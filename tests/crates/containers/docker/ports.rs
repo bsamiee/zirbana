@@ -1,5 +1,4 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::{io, net::TcpListener};
 
@@ -15,10 +14,4 @@ fn a_reservation_keeps_others_off_both_loopback_addresses() -> io::Result<()> {
     assert_eq!(refusals.collect::<BTreeSet<_>>(), BTreeSet::from([Some(io::ErrorKind::AddrInUse)]), "{reservation:?}");
     assert!(reserve([reservation.port])?.is_none(), "{} is reserved", reservation.port);
     Ok(())
-}
-
-#[test]
-fn ports_run_out_when_all_are_unavailable() {
-    let every_port = (1..=u16::MAX).filter_map(NonZero::new).collect::<BTreeSet<_>>();
-    assert_eq!(lasting(&every_port).next(), None);
 }

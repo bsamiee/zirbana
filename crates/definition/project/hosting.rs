@@ -2,11 +2,11 @@
 
 use core::num::NonZero;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::{NEVec, NonEmptyIterator};
+use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
 use serde::de::{Error, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -16,14 +16,13 @@ use serde_with::DeserializeAs;
 use zirbana_rollouts::autoscaling::Policy;
 
 use crate::decoding::{Either, OneOrMore};
-use crate::errors::{InvalidValue, Refusal, Site};
+use crate::errors::{Refusal, Site};
 use crate::machine::MachineReference;
-use crate::names::{Name, VariableName};
+use crate::names::Name;
 use crate::network::host_bits;
-use crate::provider::{Admission, ObjectStorage, aws, azure, digitalocean, google, neon};
+use crate::provider::{Admission, ObjectStorage, ProviderLocation, ProviderScope, aws, azure, digitalocean, google, neon};
 use crate::quantities::{Cpus, Duration, Size};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
-use crate::resource::postgres;
 use crate::schema::{Annotation, builder, record, words};
 use crate::values::SettingValue;
 
@@ -57,7 +56,6 @@ pub enum ServiceKind {
 }
 
 impl ServiceKind {
-    #[must_use]
     pub const fn server(self) -> Self {
         match self {
             Self::Queue | Self::Resource(ResourceKind::Stream) => Self::Resource(ResourceKind::Postgres),
@@ -133,24 +131,33 @@ pub struct Terms<'service> {
     pub serves: ServiceKind,
     pub size: Option<Cow<'service, str>> = None,
     pub admits: Option<&'service [Admission]> = None,
-    pub credential: Option<&'service VariableName> = None,
 }
 
 impl HostedService {
-    #[must_use]
     pub fn terms(&self) -> Terms<'_> {
         let (postgres, bucket) = (ServiceKind::Resource(ResourceKind::Postgres), ServiceKind::Resource(ResourceKind::Bucket));
         match self {
-            Self::AwsRds(aws::Rds { class, credential, .. }) => Terms { serves: postgres, size: Some(Cow::Borrowed(&**class)), credential: credential.as_ref(), .. },
-            Self::AzurePostgres(azure::FlexibleServer { size, admits, credential, .. })
-            | Self::GoogleCloudSql(google::CloudSql { tier: size, admits, credential, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, admits, credential, .. }) =>
-                Terms { serves: postgres, size: Some(Cow::Borrowed(&**size)), admits: Some(admits.as_slice()), credential: credential.as_ref() },
-            Self::NeonPostgres(neon::Postgres { size, admits, credential, .. }) =>
-                Terms { serves: postgres, size: Some(Cow::Owned(size.to_string())), admits: admits.as_deref(), credential: credential.as_ref() },
-            Self::AwsObjectStorage(ObjectStorage { credential, .. }) | Self::DigitaloceanSpaces(ObjectStorage { credential, .. }) => Terms { serves: bucket, credential: credential.as_ref(), .. },
-            Self::CloudflareR2 {} => Terms { serves: bucket, .. },
+            Self::AwsRds(aws::Rds { class, .. }) => Terms { serves: postgres, size: Some(Cow::Borrowed(&**class)), .. },
+            Self::AzurePostgres(azure::FlexibleServer { size, admits, .. })
+            | Self::GoogleCloudSql(google::CloudSql { tier: size, admits, .. })
+            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, admits, .. }) => Terms { serves: postgres, size: Some(Cow::Borrowed(&**size)), admits: Some(admits.as_slice()) },
+            Self::NeonPostgres(neon::Postgres { size, admits, .. }) => Terms { serves: postgres, size: Some(Cow::Owned(size.to_string())), admits: admits.as_deref() },
+            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} => Terms { serves: bucket, .. },
         }
+    }
+
+    pub fn provider_scope(&self) -> ProviderScope<'_> {
+        let (credential, location, placement) = match self {
+            Self::AwsRds(aws::Rds { region, credential, .. }) | Self::AwsObjectStorage(ObjectStorage { region, credential }) => (credential, ProviderLocation::Aws { region, zone: None }, None),
+            Self::AzurePostgres(azure::FlexibleServer { subscription, region, resource_group, credential, .. }) =>
+                (credential, ProviderLocation::Azure { subscription, region: Some(region), zone: None }, Some(&**resource_group)),
+            Self::CloudflareR2 {} => (&None, ProviderLocation::Cloudflare { account: None }, None),
+            Self::DigitaloceanPostgres(digitalocean::Postgres { region, credential, .. }) | Self::DigitaloceanSpaces(ObjectStorage { region, credential }) =>
+                (credential, ProviderLocation::Digitalocean { region: Some(region) }, None),
+            Self::GoogleCloudSql(google::CloudSql { project, region, credential, .. }) => (credential, ProviderLocation::Google { project, region: Some(region), zone: None }, None),
+            Self::NeonPostgres(neon::Postgres { organization, region, credential, .. }) => (credential, ProviderLocation::Neon { organization: organization.as_deref(), region }, None),
+        };
+        ProviderScope { credential: credential.as_ref(), location, placement }
     }
 
     pub(crate) fn check(&self, root: &Site) -> Vec<Refusal> {
@@ -179,9 +186,9 @@ pub struct Instance {
     #[schemars(description = "Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.")]
     pub major: Option<NonZero<u16>> = None,
     #[schemars(description = "Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL \
-        instance takes a named queue whose receiving app has no database.", with = "Option<Vec<Address>>", length(min = 1))]
+        instance takes a named queue whose receiving app has no database.", with = "Option<BTreeSet<Address>>", length(min = 1))]
     #[schemars(transform = Annotation::Reference(vec!["app", "queue"]))]
-    pub serves: Option<NEVec<Address>> = None,
+    pub serves: Option<NEBTreeSet<Address>> = None,
     #[schemars(description = "Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.")]
     pub hosted: Option<HostedService> = None,
     #[schemars(description = "Memory requested and limited for the self-hosted server. Omit for its default allocation.")]
@@ -201,24 +208,6 @@ pub struct Instance {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-impl Instance {
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let Self { id, service, hosted, volume, standbys, settings, .. } = self;
-        let server = ServiceKind::from(*service).server();
-        let is_postgres = server == ServiceKind::Resource(ResourceKind::Postgres);
-        let supplied = hosted.as_ref().map(|offering| (offering, offering.terms().serves)).filter(|(_, serves)| *serves != server);
-        let refused = at.faults([
-            (&["hosted"], supplied.map(|(offering, serves)| format!("{offering} supplies `{serves}`, and `{id}` serves `{service}`"))),
-            (&["standbys"], standbys.filter(|_| !is_postgres).map(|_| format!("PostgreSQL alone has standbys, and `{id}` serves `{service}`"))),
-            (&["standbys"], standbys.and(volume.as_ref()).map(|volume| format!("each server keeps its data on a machine of its own, and `{volume}` stands on one. Leave out `standbys`, or `volume`"))),
-        ]);
-        let offering = hosted.iter().flat_map(|offering| offering.check(&at.key("hosted")));
-        let replication = standbys.iter().flat_map(|standbys| standbys.check(&at.key("standbys")));
-        let configured = is_postgres.then_some(settings).into_iter().flat_map(|settings| postgres::check_settings(at.key("settings"), settings));
-        refused.chain(offering).chain(replication).chain(configured).collect()
-    }
-}
-
 #[record(Copy)]
 #[schemars(description = "PostgreSQL servers that repeat every change of the writer, the one server that apps write to. Each holds all of its data, on a machine of its own.")]
 pub struct Standbys {
@@ -232,10 +221,8 @@ pub struct Standbys {
 }
 
 impl Standbys {
-    #[must_use]
     pub fn servers(&self) -> NonZero<usize> { NonZero::<usize>::from(self.count).saturating_add(1) }
 
-    #[must_use]
     pub fn failover(&self) -> Failover {
         self.failover.unwrap_or(match self.synchronous {
             0 => Failover::Manual,
@@ -243,7 +230,7 @@ impl Standbys {
         })
     }
 
-    fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
         let Self { count, synchronous, failover } = self;
         let is_unprovable = *synchronous == 0 && *failover == Some(Failover::Lossless);
         at.faults([
@@ -275,7 +262,6 @@ pub enum ServiceHost<'document> {
 }
 
 impl<'document> ServiceHost<'document> {
-    #[must_use]
     pub const fn provider(self) -> Option<&'document HostedService> {
         match self {
             Self::Provider(offering) => Some(offering),
@@ -313,29 +299,17 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::From, crate::Rewrite)]
 #[serde(untagged)]
 pub enum ComputeTargets {
-    Machines(NEVec<MachineReference>),
+    Machines(NEBTreeSet<MachineReference>),
     Cluster(Id<{ Kind::Cluster }>),
-}
-
-impl ComputeTargets {
-    pub fn addresses(&self) -> impl Iterator<Item = Address> {
-        let (machines, cluster) = match self {
-            Self::Machines(machines) => (Some(machines), None),
-            Self::Cluster(cluster) => (None, Some(cluster)),
-        };
-        machines.into_iter().flatten().map(Address::from).chain(cluster.map(Address::from))
-    }
 }
 
 impl<'de> Deserialize<'de> for ComputeTargets {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let targets: NEVec<Address> = OneOrMore::deserialize_as(deserializer)?;
-        let read = match targets.as_ref().as_slice() {
-            [cluster] if cluster.kind() == Kind::Cluster => Id::try_from(cluster).map(Self::Cluster),
-            _ if targets.iter().any(|target| target.kind() == Kind::Cluster) => Err(InvalidValue::withheld("a list of machines and machine pools, or one cluster")),
-            _ => targets.nonempty_iter().map(MachineReference::try_from).collect::<Result<_, _>>().map(Self::Machines),
-        };
-        read.map_err(Error::custom)
+        match targets.as_ref().as_slice() {
+            [target] if let Ok(cluster) = Id::<{ Kind::Cluster }>::try_from(target) => Ok(Self::Cluster(cluster)),
+            _ => targets.nonempty_iter().map(MachineReference::try_from).collect::<Result<_, _>>().map(Self::Machines).map_err(Error::custom),
+        }
     }
 }
 
@@ -351,7 +325,6 @@ pub enum Workload {
 }
 
 impl Workload {
-    #[must_use]
     pub const fn declared(&self) -> Option<&Address> {
         match self {
             Self::Declared(address) => Some(address),
@@ -387,26 +360,16 @@ const impl Default for Replicas {
 impl<'de> Deserialize<'de> for Replicas {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        enum Declared {
-            Each,
-            Autoscale(Policy<Duration>),
-        }
-
-        impl From<Declared> for Replicas {
-            fn from(value: Declared) -> Self {
-                match value {
-                    Declared::Each => Self::Each,
-                    Declared::Autoscale(autoscale) => Self::Autoscale(autoscale),
-                }
-            }
+        #[serde(deny_unknown_fields)]
+        struct Range {
+            autoscale: Policy<Duration>,
         }
 
         UntaggedEnumVisitor::new()
             .expecting("a count above zero, `each`, or `autoscale` with a range and its targets")
             .u64(|count| NonZero::deserialize(count.into_deserializer()).map(Self::Count))
-            .string(|word| Declared::deserialize(word.into_deserializer()).map(Self::from))
-            .map(|range| range.deserialize::<Declared>().map(Self::from))
+            .string(|word| (word == "each").then_some(Self::Each).ok_or_else(|| Error::unknown_variant(word, &["each"])))
+            .map(|range| range.deserialize().map(|Range { autoscale }| Self::Autoscale(autoscale)))
             .deserialize(deserializer)
     }
 }

@@ -18,7 +18,7 @@ path = "main.rs"
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["debug"] }
 jiff.workspace = true
 object_store.workspace = true
 tokio = { workspace = true, features = ["time"] }
@@ -26,7 +26,7 @@ zirbana-faults.workspace = true
 zirbana-state.workspace = true
 
 [dev-dependencies]
-derive_more = { workspace = true, features = ["display", "error", "from"] }
+derive_more = { workspace = true, features = ["error", "from"] }
 futures.workspace = true
 http.workspace = true
 object_store = { workspace = true, features = ["aws"] }

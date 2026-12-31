@@ -182,7 +182,6 @@ fn rename_platform_fields(mut document: Value, source_keys: [&str; 2], destinati
     document
 }
 
-#[must_use]
 pub fn sha256(bytes: &[u8]) -> Digest { encoded(Sha256::default().chain(bytes)) }
 
 #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]

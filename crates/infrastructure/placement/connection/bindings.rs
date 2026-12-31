@@ -57,20 +57,18 @@ impl<'definition, P> ServiceBinding<'definition, P> {
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
     logins: HashMap<(&'definition Address, Option<&'definition Address>), ServiceBinding<'definition, P>>,
-    homes: HashMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
 }
 
 impl<'definition, P> Bindings<'definition, P> {
-    #[must_use]
     pub fn new(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> Self {
-        let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).collect_vec();
-        let logins = shares.iter().flat_map(|&(instance, share)| ServiceBinding::all(instance, share));
-        let stored = shares.iter().flat_map(|&home| home.1.kind.messages().filter(|message| message.delivery.is_stored()).map(move |message| (&message.name, home)));
-        Self { logins: logins.map(|binding| ((binding.principal, binding.message.map(|message| &message.name)), binding)).collect(), homes: stored.collect() }
+        let logins = instances.into_iter().flat_map(|instance| instance.shares.iter().flat_map(move |share| ServiceBinding::all(instance, share)));
+        Self { logins: logins.map(|binding| ((binding.principal, binding.message.map(|message| &message.name)), binding)).collect() }
     }
 
-    #[must_use]
-    pub fn home(&self, message: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(message).copied() }
+    pub fn home(&self, message: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> {
+        let is_stored = |held: &MessageBinding| held.name == *message && held.delivery.is_stored();
+        self.logins.values().find(|binding| binding.message.is_some_and(is_stored)).map(|binding| (binding.instance, binding.share))
+    }
 
     pub fn resolve(&self, view: View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, connection)| {

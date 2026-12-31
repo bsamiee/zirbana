@@ -5,6 +5,7 @@ use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
+use futures::future::join_all;
 use itertools::Itertools;
 use rstest::rstest;
 use serde::Deserialize;
@@ -15,16 +16,19 @@ use zirbana::network::Wireguard;
 use zirbana::reference::Address;
 use zirbana::route::Ingress;
 use zirbana_accounts_tests::Outcome;
+use zirbana_deployment::CallerPath;
 use zirbana_deployment::state::work::Outputs;
 use zirbana_docker_tests::{Endpoint, Network, Outage, docker};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_reachability::paths::{Encryption, Route};
+use zirbana_provisioning::graph::Reason;
+use zirbana_reachability::networks::{Reach, Route};
+use zirbana_reachability::paths::Encryption;
 
 use super::grants::{Consumer, DATABASE, ROWS, parameter};
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, answering, app, eventually};
+use crate::support::deployment::{Deployment, Plan, answering, app, eventually};
 use crate::support::machines::{Machine, private_url};
-use crate::support::succeeded;
+use crate::support::{BUSYBOX, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -81,13 +85,6 @@ struct Counter {
 
 // --- [CALLS]
 
-#[derive(Debug, Deserialize)]
-struct CallerPath {
-    from: String,
-    route: Route<String>,
-    encryption: Encryption,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Answer {
     caller: Ipv4Addr,
@@ -110,9 +107,9 @@ fn identities(machines: &[&Machine]) -> Vec<String> { machines.iter().map(|machi
 
 fn paths(plan: &Value) -> Outcome<BTreeSet<(String, Option<IpAddr>, Encryption)>> {
     let imported = plan.get("imports").and_then(Value::as_object).into_iter().flat_map(Map::values).filter_map(|import| import.get("paths"));
-    let listed = plan.get("paths").into_iter().chain(imported).map(serde_path_to_error::deserialize::<_, Vec<CallerPath>>).collect::<Result<Vec<_>, _>>()?;
-    let address = |route: Route<String>| if let Route::Link(link) = route { link.to.address } else { None };
-    Ok(listed.into_iter().flatten().map(|CallerPath { from, route, encryption }| (from, address(route), encryption)).collect())
+    let listed = plan.get("paths").into_iter().chain(imported).map(serde_path_to_error::deserialize::<_, Vec<CallerPath<String>>>).collect::<Result<Vec<_>, _>>()?;
+    let address = |route: Route<String>| route.to.filter(|_| route.reach() != Reach::Machine)?.address;
+    Ok(listed.into_iter().flatten().map(|CallerPath { from, route, encryption, .. }| (from.to_string(), address(route), encryption)).collect())
 }
 
 fn path(from: &str, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, Option<IpAddr>, Encryption)> { [(format!("machine:{from}"), Some(to.into()), encryption)].into() }
@@ -428,6 +425,7 @@ async fn a_worker_moves_to_a_second_supplier_behind_a_firewall_while_its_app_goe
             sleep 0.05
         done"#;
     const VISIT: &str = r#"page=$(curl --silent --max-time 5 "http://$0/") && echo "0 $page" || echo "$?""#;
+    const DIAL: &str = r#"nc -z -w 2 "$0" "$1" && echo open || echo closed"#;
     let shop = Deployment::over(Network::public()?, "second", ["front", "near", "far"]).await?;
     let [front, near, far] = &shop.machines;
     let [north, south] = [Supplier::of("north", &[front, near])?, Supplier::of("south", &[far])?];
@@ -453,6 +451,16 @@ async fn a_worker_moves_to_a_second_supplier_behind_a_firewall_while_its_app_goe
     let (socket, address) = (published(near, GRIND, at_near).await?, variable(front, CALL, "ZIRBANA_MILL_URL").await?);
     hears(&former).await?;
     assert_eq!(visited(socket)?, format!("0 {former}"), "the copy answers at its own address too");
+    let stranger = || -> Outcome<String> {
+        let (_, [network, address]) = north.network.place();
+        Ok(docker(&["run", "--rm", &network, &address, BUSYBOX, "sh", "-c", DIAL, &socket.ip().to_string(), &socket.port().to_string()], "")?.trim().to_owned())
+    };
+    let before = stranger()?;
+    near.exec(&["nft", "delete", "table", "inet", "host-firewall"])?;
+    let (plan, runtime, reason) = (Plan::deserialize(shop.plan().await?)?, "machine:near/runtime".parse::<Address>()?, Reason::Drifted(["upkeep.firewall.missingRules".to_owned()].into()));
+    assert_eq!((before.as_str(), stranger()?.as_str(), plan.reasons()), ("closed", "open", BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules of the copy");
+    shop.converge().await?;
+    assert_eq!(stranger()?, "closed", "`apply` puts them back");
     let (unencrypted, begun) = (shop.plan().await?, journal().await?.len());
 
     define(far, &json!({ "mesh": mesh() }))?;
@@ -472,6 +480,43 @@ async fn a_worker_moves_to_a_second_supplier_behind_a_firewall_while_its_app_goe
     let open = json!({ "kind": "unencryptedPath", "from": "machine:front", "to": "machine:near", "servers": [GRIND], "remedy": "declaration" });
     assert_eq!([paths(&unencrypted)?, paths(&encrypted)?], [path("front", at_near, Encryption::None), path("front", mesh_address(far)?, Encryption::Mesh)]);
     assert_eq!([&unencrypted, &encrypted].map(open_ways), [vec![open], Vec::new()], "a mesh would close the open way");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renamed_worker_leaves_no_port_open_and_its_namesake_has_rules_of_its_own() -> Outcome {
+    const RULED: &str = r"nft list tables | grep -q host-firewall || exit 0
+        nft list table inet host-firewall | sed -n 's/.* tcp dport \([0-9]*\) .*/\1/p'";
+    let shop = Deployment::over(Network::public()?, "renamed", ["front", "near"]).await?;
+    let [front, near] = &shop.machines;
+    let north = Supplier::of("north", &[front, near])?;
+    let at_near = north.address(near)?;
+    let grind = |app: &str| format!("app:{app}/process:grind");
+    let define = |workers: &[(&str, Option<&str>)]| {
+        let called = workers.iter().map(|(name, _)| ((*name).to_owned(), json!({ "process": grind(name) }))).collect::<Value>();
+        let web = app("web", &called, &json!({ "call": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }));
+        let workers = workers.iter().map(|(name, former)| {
+            let place = json!({ "workload": grind(name), "on": "machine:near" });
+            (with(app(name, &json!({}), &json!({ "grind": answering("ground") })), &json!({ "aliases": former.as_slice() })), place)
+        });
+        let (apps, places) = workers.chain([(web, json!({ "workload": CALL, "on": "machine:front" }))]).unzip::<_, _, Vec<_>, Vec<_>>();
+        shop.define(&json!(apps), &json!({ "networks": [north.declaration(&[front, near])], "place": places }))
+    };
+    for (workers, situation) in [
+        ([("mill", None)].as_slice(), "before the rename"),
+        (&[("press", Some("app:mill"))], "after the rename"),
+        (&[("press", None), ("mill", None)], "beside a new worker under the former name"),
+        (&[("mill", None)], "once the renamed worker has left"),
+    ] {
+        define(workers)?;
+        shop.converge().await?;
+        let ruled = near.exec(&["sh", "-ec", RULED])?.lines().map(str::parse).collect::<Result<BTreeSet<u16>, _>>()?;
+        let running = join_all(workers.iter().map(async |(name, _)| published(near, &grind(name), at_near).await.map(|address| address.port()))).await;
+        assert_eq!(ruled, running.into_iter().collect::<Outcome<BTreeSet<_>>>()?, "{situation}");
+    }
+    define(&[])?;
+    shop.converge().await?;
+    assert_eq!(near.exec(&["sh", "-ec", RULED])?, "", "nobody calls this machine any more");
     Ok(())
 }
 

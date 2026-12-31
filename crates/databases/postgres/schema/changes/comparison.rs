@@ -7,9 +7,9 @@ use nonempty_collections::NEVec;
 
 use super::names::Rename;
 use super::objects::Generation;
-use super::{Conflict, Disposition, Objects, Retention, lineage, reach};
+use super::{Conflict, Disposition, Objects, Retention, reach};
 use crate::hazards::{Hazard, HazardKind};
-use crate::schema::catalog::{Alteration, Column, ColumnValue, Compatibility, Constraint, Detail, Id, IndexedKey, Interface, Kind, Object, Origin, RuleClass, Sequence, Type, View, Work};
+use crate::schema::catalog::{Alteration, Column, ColumnValue, Compatibility, Constraint, Detail, Id, IndexedKey, Interface, Kind, Object, Origin, RuleClass, Sequence, Type, View, Work, lineage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,9 +17,8 @@ use crate::schema::catalog::{Alteration, Column, ColumnValue, Compatibility, Con
 pub(super) enum Fate<'schema> {
     Created,
     Extended(Vec<String>),
-    Altered { release: Option<&'schema str>, statement: Option<Cow<'schema, str>>, work: Work },
-    Validated,
-    Rebuilt,
+    Altered { release: Option<String>, statement: Option<Cow<'schema, str>>, work: Work },
+    Finished,
     Exchanged,
     Replaced,
     Dropped,
@@ -50,45 +49,41 @@ pub(super) struct Comparison<'schema> {
 // --- [FATES]
 
 impl Object {
-    fn fate<'schema>(&'schema self, declared: &'schema Self) -> Option<Fate<'schema>> {
+    fn fate<'schema>(&'schema self, id: &Id, declared: &'schema Self) -> Option<Fate<'schema>> {
+        if self.definition == declared.definition {
+            return (self.is_unfinished && !declared.is_unfinished).then_some(Fate::Finished);
+        }
         let altered = || self.alter.as_ref().zip(declared.alter.as_ref()).filter(|(held, alteration)| held.within == alteration.within).map(|(_, alteration)| Fate::from(alteration));
-        let differs = self.definition != declared.definition;
         let fate = match (&self.detail, &declared.detail) {
-            (Detail::Column(held), Detail::Column(column))
-                if let Some(ColumnValue::Stored { drop_expression }) = &held.value
-                    && !declared.is_generated() =>
-            {
+            (Detail::Column(held), Detail::Column(column)) if held.value == ColumnValue::Stored && !column.is_computed() => {
                 let alteration = declared.alter.as_ref().filter(|_| held.data_type != column.data_type);
                 Some(Fate::Altered {
-                    release: Some(drop_expression),
+                    release: self.parent.as_ref().map(|table| format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", table.path, held.name)),
                     statement: alteration.map(|alteration| Cow::Borrowed(alteration.statement.as_str())),
                     work: alteration.map_or_default(|alteration| alteration.work),
                 })
             }
-            (Detail::Type(Type::Enum { labels: held, .. }), Detail::Type(Type::Enum { labels, add })) if differs => extension(held, labels, add).map(Fate::Extended),
-            (Detail::Sequence(held), Detail::Sequence(sequence)) if differs => declared.alter.as_ref().map(|alteration| Fate::Altered {
+            (Detail::Type(Type::Enum(held)), Detail::Type(Type::Enum(labels))) => extension(&id.path, held, labels).map(Fate::Extended),
+            (Detail::Sequence(held), Detail::Sequence(sequence)) => declared.alter.as_ref().map(|alteration| Fate::Altered {
                 release: None,
                 statement: Some(if held.is_unused || held.passes(sequence) { format!("{} RESTART", alteration.statement).into() } else { alteration.statement.as_str().into() }),
                 work: Work::Definition,
             }),
-            (Detail::View(held), Detail::View(view)) if differs => altered().filter(|_| {
+            (Detail::View(held), Detail::View(view)) => altered().filter(|_| {
                 iter::zip(&held.columns, &view.columns).all(|(held, column)| (&held.name, &held.data_type) == (&column.name, &column.data_type)) && held.columns.len() <= view.columns.len()
             }),
-            (Detail::Routine(held), Detail::Routine(routine)) if differs => altered().filter(|_| held.defaults <= routine.defaults),
-            (Detail::Constraint(_), Detail::Constraint(_)) if !differs => return (!self.is_finished() && declared.is_finished()).then_some(Fate::Validated),
-            (Detail::Index(_), Detail::Index(_)) if !differs => return (!self.is_finished() && declared.is_finished()).then_some(Fate::Rebuilt),
-            _ if differs => altered(),
-            _ => return None,
+            (Detail::Routine(held), Detail::Routine(routine)) => altered().filter(|_| held.call.defaults <= routine.call.defaults),
+            _ => altered(),
         };
         Some(fate.unwrap_or(Fate::Replaced))
     }
 }
 
-fn extension(held: &[String], labels: &[String], add: &str) -> Option<Vec<String>> {
+fn extension(path: &str, held: &[String], labels: &[String]) -> Option<Vec<String>> {
     let is_kept = !held.is_empty() && labels.iter().filter(|label| held.contains(label)).eq(held);
     let first = held.first().map(|label| format!("BEFORE {label}"));
     let places = first.into_iter().chain(labels.iter().map(|label| format!("AFTER {label}")));
-    let added = iter::zip(labels, places).filter(|(label, _)| !held.contains(label)).map(|(label, place)| format!("{add}{label} {place}"));
+    let added = iter::zip(labels, places).filter(|(label, _)| !held.contains(label)).map(|(label, place)| format!("ALTER TYPE {path} ADD VALUE {label} {place}"));
     is_kept.then(|| added.collect())
 }
 
@@ -102,7 +97,7 @@ impl<'schema> Comparison<'schema> {
         let differing = live.iter().merge_join_by(declared, |(held, _), (declared, _)| held.cmp(declared)).filter_map(|entry| match entry {
             EitherOrBoth::Left((id, _)) => compared.dispositions.get(id).filter(|disposition| !disposition.stays()).map(|_| (id, Fate::Dropped)),
             EitherOrBoth::Right((id, object)) => (object.origin == Origin::Declared).then_some((id, Fate::Created)),
-            EitherOrBoth::Both((id, held), (_, object)) => (held.is_declared(declared) && object.origin == Origin::Declared).then(|| held.fate(object)).flatten().map(|fate| (id, fate)),
+            EitherOrBoth::Both((id, held), (_, object)) => (held.is_declared(declared) && object.origin == Origin::Declared).then(|| held.fate(id, object)).flatten().map(|fate| (id, fate)),
         });
         compared.fates = differing.collect();
         compared.recompute()?;
@@ -133,9 +128,10 @@ impl<'schema> Comparison<'schema> {
             let held = &live[id];
             let refuses = held.rule.as_ref().filter(|rule| rule.is_enforced() && rule.rejects_null);
             let is_open = |column: &Id| versions.contains_key(column) && !compatible.contains(column) && live[column].parent.as_ref().is_some_and(|table| declared.contains_key(table));
-            let is_filled = |column: &Id| live[column].column().is_some_and(|column| column.value.is_some());
+            let is_filled = |column: &Id| live[column].column().is_some_and(|column| column.value != ColumnValue::Absent);
             refuses.is_some_and(|rule| held.requirements().any(|need| need.kind == Kind::Column && is_open(need) && !(rule.class == RuleClass::NotNull && is_filled(need))))
         };
+        let is_leaving = |id: &Id| lacking.contains(id) && !excluded.contains(id) && !compatible.contains(id);
         let disposed = lacking.iter().map(|&id| {
             let disposition = match versions.get(id).cloned().and_then(NEVec::try_from_vec) {
                 _ if excluded.contains(id) => Disposition::Excluded,
@@ -144,20 +140,13 @@ impl<'schema> Comparison<'schema> {
                 Some(versions) => {
                     let occupied = declared.keys().find(|other| id.kind.shares_names() && other.kind.shares_names() && other.path == id.path);
                     occupied.map_or(Ok(()), |other| Err(Conflict::Occupied { object: id.clone(), declared: other.clone(), versions: versions.clone() }))?;
-                    Disposition::Deferred { versions, hazard: None }
+                    Disposition::Deferred { versions, hazard: self.loss(id, is_leaving) }
                 }
                 None => Disposition::Dropped,
             };
             Ok((id, disposition))
         });
-        let disposed = disposed.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let is_leaving = |id: &Id| disposed.get(id).is_some_and(|disposition| !matches!(disposition, Disposition::Excluded | Disposition::Compatibility));
-        let hazards = disposed.keys().filter_map(|&id| Some((id, self.loss(id, is_leaving)?))).collect::<BTreeMap<_, _>>();
-        let disposed = disposed.into_iter().map(|(id, disposition)| match disposition {
-            Disposition::Deferred { versions, .. } => (id, Disposition::Deferred { versions, hazard: hazards.get(id).cloned() }),
-            other => (id, other),
-        });
-        Ok(disposed.collect())
+        disposed.collect()
     }
 
     pub(super) fn preparation(&self, id: &Id, object: &Object) -> Option<(Id, String)> {
@@ -277,10 +266,9 @@ impl<'schema> Comparison<'schema> {
                 Some(Hazard { kind, path: id.path.clone() })
             }
             Fate::Exchanged | Fate::Replaced | Fate::Dropped if self.live.contains_key(id) => self.loss(id, |held| self.leaves(held)),
-            Fate::Created | Fate::Extended(_) | Fate::Altered { .. } | Fate::Validated | Fate::Rebuilt | Fate::Exchanged | Fate::Replaced | Fate::Dropped => None,
+            Fate::Created | Fate::Extended(_) | Fate::Altered { .. } | Fate::Finished | Fate::Exchanged | Fate::Replaced | Fate::Dropped => None,
         });
-        let deferred = self.dispositions.values().filter_map(|disposition| if let Disposition::Deferred { hazard, .. } = disposition { hazard.clone() } else { None });
-        chain!(lost, deferred, self.exposures()).collect()
+        chain!(lost, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
     }
 
     // --- [VERSIONS]

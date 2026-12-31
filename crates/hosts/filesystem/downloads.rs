@@ -7,11 +7,13 @@ use std::sync::OnceLock;
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::MultiGzDecoder;
+use futures::TryStreamExt;
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, copy};
+use tokio_util::io::{InspectReader, StreamReader};
 
 use crate::locks::{Access, Lock, LockFile};
 use crate::replacement::{Occupied, clear, commit, move_synced, parent, prepare_parent, sync, sync_folder};
@@ -54,7 +56,6 @@ pub enum DownloadError {
 }
 
 impl DownloadError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Request { source, .. } if source.is_timeout() => ErrorKind::TimedOut,
@@ -218,7 +219,7 @@ async fn transfer<W: AsyncWrite + Unpin>(url: &str, target: impl Fn() -> io::Res
     let build = || {
         let builder = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")));
         let builder = builder.connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(30));
-        builder.no_gzip().no_brotli().no_zstd().no_deflate().build()
+        builder.no_decompression().build()
     };
     let client = CLIENT.get_or_try_init(build).map_err(|source| DownloadError::Request { url: url.to_owned(), source })?;
     (|| attempt(client, url, &target)).retry(ExponentialBuilder::default().with_jitter()).when(DownloadError::is_transient).await
@@ -226,29 +227,18 @@ async fn transfer<W: AsyncWrite + Unpin>(url: &str, target: impl Fn() -> io::Res
 
 async fn attempt<W: AsyncWrite + Unpin>(client: &Client, url: &str, target: &impl Fn() -> io::Result<W>) -> Result<(W, [u8; 32]), DownloadError> {
     let request_error = |source| DownloadError::Request { url: url.to_owned(), source };
-    let mut response = client.get(url).send().await.map_err(request_error)?;
-    match response.status() {
-        StatusCode::OK => {
-            let (mut target, mut hash) = (target()?, Sha256::new());
-            let mut next = response.chunk().await;
-            while let Ok(Some(chunk)) = next {
-                hash.update(&chunk);
-                target.write_all(&chunk).await?;
-                next = response.chunk().await;
-            }
-            target.flush().await?;
-            next.map(drop).map_err(request_error)?;
-            Ok((target, hash.finalize().into()))
-        }
-        status => {
-            const LIMIT: usize = 4096;
-            let mut body = Vec::new();
-            while body.len() < LIMIT
-                && let Ok(Some(chunk)) = response.chunk().await
-            {
-                body.extend_from_slice(chunk.get(..LIMIT - body.len()).unwrap_or(&chunk));
-            }
-            Err(DownloadError::Status { url: url.to_owned(), status, body: String::from_utf8_lossy(&body).into_owned() })
-        }
+    let response = client.get(url).send().await.map_err(request_error)?;
+    let status = response.status();
+    let content = StreamReader::new(Box::pin(response.bytes_stream().map_err(io::Error::other)));
+    if status != StatusCode::OK {
+        const LIMIT: u64 = 4096;
+        let mut body = Vec::new();
+        drop(content.take(LIMIT).read_to_end(&mut body).await);
+        return Err(DownloadError::Status { url: url.to_owned(), status, body: String::from_utf8_lossy_owned(body) });
     }
+    let (mut target, mut hash) = (target()?, Sha256::new());
+    let copied = copy(&mut InspectReader::new(content, |bytes| hash.update(bytes)), &mut target).await;
+    copied.map_err(|failure| failure.downcast().map_or_else(DownloadError::Io, request_error))?;
+    target.flush().await?;
+    Ok((target, hash.finalize().into()))
 }

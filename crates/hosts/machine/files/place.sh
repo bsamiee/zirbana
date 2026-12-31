@@ -1,7 +1,7 @@
 # --- [VALUES] ---------------------------------------------------------------------------
 
 words=$(dd bs="$1" count=1 iflag=fullblock status=none) && eval "$words" || exit
-batch=$1 missing=
+batch=$1 missing= last=
 shift
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -52,7 +52,7 @@ each() {
         kind=$1 path=$2 outer=$3 mode=$4 owner=$5 detail=$6
         parent=${outer:-$path}
         parent=${parent%/*}
-        staged=$parent/$batch.new/${path#"$parent/"} former=$parent/$batch.old
+        staged=$parent/$batch.new/${path#"$parent/"} former=$parent/$batch.gone
         $step
     done
 }
@@ -148,11 +148,13 @@ retire() {
 
 commit() {
     test -z "$outer" || return 0
+    test -z "$last" || test "$last" = "$parent" || test ! -d "$last/" || persist_folder "$last/"
+    last=$parent
     case $missing in *" $index "*) kind=absent;; esac
     if ! present "$staged"; then
         test "$kind" = absent || test -d "$parent/" || refuse "$path" 'No such file or directory'
         present "$path" || return 0
-        retire "$parent/$batch.gone"
+        retire "$former"
     elif same; then
         return 0
     else
@@ -162,19 +164,19 @@ commit() {
     printf '%s\0' "$path" || :
 }
 
-restore() { test -n "$outer" || present "$path" || ! present "$former/${path##*/}" || mv -- "$former/${path##*/}" "$parent/"; }
+restore() { test -n "$outer" || ! present "$staged" || present "$path" || ! present "$former/${path##*/}" || mv -- "$former/${path##*/}" "$parent/"; }
 
 # --- [FOLDERS]
 
 above() { test ! -d "$parent/" || printf '%s\0' "$parent/"; }
 
 beside() {
-    for folder in "$parent/$batch.new" "$former" "${detail%/*}/$batch.old"; do
+    for folder in "$parent/$batch.new" "${detail%/*}/$batch.old"; do
         test ! -d "$folder" || "$@" "$folder"
     done
 }
 
-removed() { test ! -d "$parent/$batch.gone" || "$@" "$parent/$batch.gone"; }
+removed() { test ! -d "$former" || "$@" "$former"; }
 
 keep() { rmdir -- "$1" 2>/dev/null || :; }
 

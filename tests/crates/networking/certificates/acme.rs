@@ -1,18 +1,17 @@
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{
     assert_matches,
     error::Error,
     future::{pending, ready},
     time::Duration,
 };
-use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use data_encoding::BASE64URL_NOPAD;
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use hex_literal::hex;
 use jiff::Timestamp;
 use nonempty_collections::nebts;
@@ -23,8 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey, Basis, CertificateId, ExternalAccountKey, Order, OrderRequest, ProblemKind, Progress, RequestError};
-use zirbana_certificates::{Certificate, PrivateKey};
+use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey, Basis, CertificateId, Order, ProblemKind, Progress, RequestError};
+use zirbana_certificates::{Certificate, ExternalAccountKey, PrivateKey};
 use zirbana_faults::wire::served;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -50,9 +49,7 @@ struct Registration {
 impl TryFrom<Signed> for Registration {
     type Error = Box<dyn Error>;
 
-    fn try_from(Signed { payload }: Signed) -> Result<Self, Self::Error> {
-        Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&BASE64URL_NOPAD.decode(payload.as_bytes())?))?)
-    }
+    fn try_from(Signed { payload }: Signed) -> Result<Self, Self::Error> { Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(payload)?))?) }
 }
 
 // --- [CERTIFICATES]
@@ -176,41 +173,6 @@ async fn an_external_account_binds_a_key_only_while_the_authority_knows_no_accou
     Ok(())
 }
 
-#[tokio::test]
-async fn an_interrupted_order_publishes_the_proof_the_authority_already_looks_for_too() -> Result<(), Box<dyn Error>> {
-    let is_validating = Arc::new(AtomicBool::new(false));
-    let order = async |headers: HeaderMap| {
-        let state = json!({ "status": "pending", "authorizations": [url(&headers, "authorization/domain"), url(&headers, "authorization/wildcard")], "finalize": url(&headers, "finalize") });
-        (StatusCode::CREATED, [("location", url(&headers, "order/1"))], state.to_string())
-    };
-    let authorization = |status: fn(bool) -> &'static str, token: &'static str| {
-        let is_validating = Arc::clone(&is_validating);
-        post(move || {
-            let challenge = json!({ "type": "dns-01", "url": "https://authority.test/challenge", "token": token, "status": status(is_validating.load(Ordering::Relaxed)) });
-            ready(json!({ "identifier": { "type": "dns", "value": "example.com" }, "status": "pending", "challenges": [challenge] }).to_string())
-        })
-    };
-    let domain = authorization(|is_validating| if is_validating { "processing" } else { "pending" }, "domain");
-    let routes =
-        Router::new().route("/order", post(order)).route("/order/1", post(order)).route("/authorization/domain", domain).route("/authorization/wildcard", authorization(|_| "pending", "wildcard"));
-    let (account, _server) = opened(None, routes).await?;
-    let (key, mut published) = (PrivateKey::generate()?, None);
-    let unpublished = async |_: &_| Err::<(), Box<dyn Error>>("the order has no recorded proofs to publish yet".into());
-
-    let request = OrderRequest { names: nebts!["example.com".parse()?, "*.example.com".parse()?], .. };
-    let Progress::Next(placed) = account.advance(&request.into(), &key, DAY, unpublished).await? else { return Err("the order was not placed".into()) };
-    let Progress::Next(recorded) = account.advance(&placed, &key, DAY, unpublished).await? else { return Err("the proofs were not recorded".into()) };
-    is_validating.store(true, Ordering::Relaxed);
-    let interrupted = account.advance(&recorded, &key, DAY, async |proofs| {
-        published = Some(proofs.clone());
-        Err::<(), Box<dyn Error>>("interrupted".into())
-    });
-    let interrupted = interrupted.await.map(drop).map_err(|error| error.to_string());
-    let values = recorded.proofs().values().map(BTreeSet::len).collect::<Vec<_>>();
-    assert_eq!((interrupted, values, published.as_ref()), (Err("interrupted".to_owned()), vec![2], Some(recorded.proofs())));
-    Ok(())
-}
-
 #[rstest]
 #[case::certificate_replaced_before(409, "alreadyReplaced", Ok(()))]
 #[case::certificate_of_another_account(403, "unauthorized", Ok(()))]
@@ -227,17 +189,17 @@ async fn an_order_goes_on_without_its_replacement_exactly_when_the_authority_ref
 ) -> Result<(), Box<dyn Error>> {
     let requests = Arc::new(AtomicUsize::new(0));
     let (earlier, answer) = (Arc::clone(&requests), (StatusCode::from_u16(status)?, refusal(problem)));
-    let order = move || {
+    let refused = move || {
         earlier.fetch_add(1, Ordering::Relaxed);
         ready(answer.clone())
     };
-    let (account, _server) = opened(Some("renewal"), Router::new().route("/order", post(order))).await?;
+    let (account, _server) = opened(Some("renewal"), Router::new().route("/order", post(refused))).await?;
     let former = CertificateId::try_from(&issue(Timestamp::now() - DAY, 90 * DAY)?)?;
-    let request = OrderRequest { names: nebts!["example.com".parse()?], replaces: Some(former), .. };
+    let order = Order { names: nebts!["example.com".parse()?], replaces: Some(former), .. };
 
-    let progress = account.advance(&request.clone().into(), &PrivateKey::generate()?, DAY, async |_| Ok::<_, RequestError>(())).await;
-    let next = progress.map(|progress| if let Progress::Next(order) = progress { Some(order) } else { None });
-    let without = Order::from(OrderRequest { replaces: None, ..request });
+    let progress = account.advance(&order, &PrivateKey::generate()?, DAY).await;
+    let next = progress.map(|progress| if let Progress::Next(next) = progress { Some(next) } else { None });
+    let without = Order { replaces: None, ..order };
     assert_eq!((next.map_err(|error| error.kind()), requests.load(Ordering::Relaxed)), (want.map(|()| Some(without)), 1), "{problem}");
     Ok(())
 }

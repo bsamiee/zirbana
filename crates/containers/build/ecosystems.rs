@@ -70,10 +70,8 @@ pub enum Role {
 }
 
 impl Role {
-    #[must_use]
     pub fn of(path: &Path) -> Option<Self> { [node::role, python::role, rust::role, dotnet::role].into_iter().filter_map(|role| role(path)).min() }
 
-    #[must_use]
     pub const fn is_manifest(self) -> bool {
         match self {
             Self::Dependency | Self::Configuration => true,
@@ -190,7 +188,6 @@ pub struct Evaluation<'files> {
 }
 
 impl Evaluation<'_> {
-    #[must_use]
     pub fn key(&self, platform: &Platform) -> Digest {
         let Self { image, files, folder, command, network, secrets, packages } = self;
         identity(&(image.reference.whole(), files.iter().map(|(path, bytes)| (path, sha256(bytes))).collect::<BTreeMap<_, _>>(), folder, command, network, platform, secrets, packages))
@@ -371,17 +368,17 @@ fn decode<'de, T: Deserialize<'de>>(input: &str, bytes: &'de [u8]) -> Result<T, 
     json.end().map(|()| value).map_err(EcosystemError::malformed(input))
 }
 
-pub(crate) fn reachable_from<N: Ord + Clone, E>(start: impl IntoIterator<Item = N>, mut edges: impl FnMut(&N) -> Result<Vec<N>, E>) -> Result<BTreeMap<N, Vec<N>>, E> {
+pub(crate) fn reachable_from<N: Ord + Clone>(start: impl IntoIterator<Item = N>, edges: impl Fn(&N) -> Vec<N>) -> BTreeMap<N, Vec<N>> {
     let mut pending = start.into_iter().collect::<Vec<_>>();
     let mut reached = BTreeMap::new();
     while let Some(node) = pending.pop() {
         if let btree_map::Entry::Vacant(place) = reached.entry(node) {
-            let next = edges(place.key())?;
+            let next = edges(place.key());
             pending.extend(next.iter().cloned());
             place.insert(next);
         }
     }
-    Ok(reached)
+    reached
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

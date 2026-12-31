@@ -8,13 +8,12 @@ use jiff::Timestamp;
 use serde::Serialize;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use zirbana::reference::Address;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::progress::{Activity, Progress, Session};
 use zirbana_deployment::requests::{Kind, Surface};
-use zirbana_deployment::{Cancel, DeploymentError};
-use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::program::log;
-use zirbana_terminal::status_lines::{Amount, LineWriter, Status, StatusLines, Unit};
+use zirbana_terminal::status_lines::{LineWriter, Status, StatusLines};
 
 use crate::arguments::{OutputFormat, ProgressFormat};
 use crate::errors::CliError;
@@ -67,10 +66,7 @@ impl ProgressDisplay {
             Progress::Output { address, text } => (Some(address), Some(text.clone())),
             event => (None, session.apply(event, Timestamp::now())),
         };
-        self.lines.show(session.activities().map(|(subject, Activity { step, transfer, since })| {
-            let amount = transfer.map(|transfer| Amount { done: transfer.done_bytes, total: transfer.total_bytes.map(Into::into), unit: Unit::Bytes });
-            Status { subject, step, amount, since }
-        }));
+        self.lines.show(session.activities().map(|(subject, Activity { step, transfer, since })| Status { subject, step, amount: transfer, since }));
         let Some(line) = line else { return Ok(()) };
         let writer = match writers.entry(program.cloned()) {
             Entry::Occupied(writer) => writer.into_mut(),
@@ -120,7 +116,6 @@ pub(crate) struct Printer<'command> {
     pub(crate) output: &'command Output,
     pub(crate) channel: Channel,
     pub(crate) format: OutputFormat,
-    pub(crate) ended: Option<Result<ExitStatus, Cancel>>,
 }
 
 impl Surface for Printer<'_> {
@@ -134,8 +129,6 @@ impl Surface for Printer<'_> {
             (Output::Events | Output::Quiet, _) => self.format.report(report),
         }
     }
-
-    fn ended(&mut self, ended: Result<ExitStatus, Cancel>) { self.ended = Some(ended); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

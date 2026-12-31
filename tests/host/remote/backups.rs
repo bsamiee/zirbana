@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::future::pending;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
@@ -28,11 +29,15 @@ use zirbana::daemon::HostDuty;
 use zirbana::decoding::read;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_backup::{Archive, ArchiveId, Extent, Problem, Repository, RepositoryError, Store};
+use zirbana_backup::{Archive, ArchiveId, Extent, Need, Problem, Repository, RepositoryError, Store, Versions};
 use zirbana_deployment::containers::volumes::versions::Listing;
-use zirbana_deployment::continuity::recovery::DataOutcome;
+use zirbana_deployment::continuity::recovery::{DataOutcome, Forgotten, Restore};
+use zirbana_deployment::continuity::removal::Removed;
+use zirbana_deployment::development::copies::Copied;
+use zirbana_deployment::images::{ImageReason, ImageReport};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_deployment::state::work::continuity::{DataChange, FormerData, ObjectDifference, Restoration, RestoreOutcome, RestoreSource};
+use zirbana_docker::containers::State;
 use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, Fault, Pause, wire};
 use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
@@ -42,13 +47,12 @@ use zirbana_postgres::installation::PORT;
 use zirbana_postgres_tests::login;
 
 use super::shared_files::{EXPORTED, publish};
-use crate::support::checkout::{Checkout, whole, with};
-use crate::support::deployment::{Deployment, WITHIN, app, eventually, handover, internet, run_to_end};
-use crate::support::endpoint::local_docker;
+use crate::support::checkout::{Checkout, with};
+use crate::support::deployment::{Deployment, app, eventually, handover, internet};
 use crate::support::machines::Machine;
 use crate::support::services::{database_server, recorded_port};
-use crate::support::stores::{Answer, Tenant, archive_store, archive_store_on};
-use crate::support::{BUSYBOX, Report, interrupt_worker, signal_worker, succeeded, variant};
+use crate::support::stores::{Answer, Archives, Tenant, archive_store, archive_store_on};
+use crate::support::{BUSYBOX, Invocation, Report, WITHIN, interrupt_worker, signal_worker, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,24 +79,6 @@ struct UnpackedFiles {
     uncovered: usize,
 }
 
-#[derive(Deserialize)]
-struct Images {
-    repositories: Vec<StoredImages>,
-}
-
-#[derive(Deserialize)]
-struct StoredImages {
-    needed: Vec<NeededImage>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NeededImage {
-    image: String,
-    is_absent: bool,
-    needs: Vec<Value>,
-}
-
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 struct Applied {
     #[serde(flatten)]
@@ -102,25 +88,9 @@ struct Applied {
     verified: BTreeMap<String, VerifiedRestore>,
 }
 
-#[derive(Deserialize)]
-struct Copied {
-    empty: BTreeSet<Address>,
-}
-
 #[derive(Debug, Deserialize)]
 struct GivenUp {
     outcomes: Vec<DataOutcome>,
-}
-
-#[derive(Deserialize)]
-struct Forgotten {
-    removed: Vec<FormerData>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct Removed {
-    was_absent: bool,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -139,7 +109,7 @@ pub(super) fn in_an_hour() -> String { (Timestamp::now() + Duration::from_hours(
 
 // --- [COMMANDS]
 
-pub(super) async fn finished(mut command: Command, login: [(&str, &str); 2]) -> Result<Output, Box<dyn Error>> { run_to_end(command.envs(internet()).envs(login), WITHIN).await }
+pub(super) async fn finished(mut command: Command, login: [(&str, &str); 2]) -> Result<Output, Box<dyn Error>> { command.envs(internet()).envs(login).within(WITHIN).await }
 
 pub(super) async fn archives(command: Command, login: [(&str, &str); 2]) -> Result<Vec<Archive>, Box<dyn Error>> {
     Ok(read::<Archived>(succeeded(finished(command, login).await?)?.as_bytes())?.archives)
@@ -151,6 +121,8 @@ async fn give_up(shop: &Deployment, login: [(&str, &str); 2]) -> Result<Vec<Rest
 }
 
 fn identities(archives: &[Archive]) -> Vec<Uuid> { archives.iter().map(|archive| archive.id).collect() }
+
+fn announces(uri: &Uri, event: &str) -> bool { uri.path().split_once("/.journal/").and_then(|(_, entry)| entry.split_once('/')).is_some_and(|(_, stated)| stated.starts_with(event)) }
 
 async fn relayed(endpoint: &str, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
     let (address, relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse().map_err(io::Error::other)?, point, is_effect).await?;
@@ -178,7 +150,7 @@ async fn object(storage: &ObjectStorage, key: &str) -> Result<Vec<u8>, Box<dyn E
 async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_rows_stay_beside_it() -> Result<(), Box<dyn Error>> {
     let shop = Deployment::start("returned").await?;
     let [web] = &shop.machines;
-    let (_storage, endpoint, [writer, deletion]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, deletion, .. } = archive_store("archives", false).await?;
     let apps = [("web", json!({})), ("desk", json!({ "protect": true })), ("blog", json!({}))].map(|(name, options)| app(name, &json!({ "db": { "postgres": options } }), &serving()));
     let define = |endpoint: &str| {
         let shared = json!({ "app": "app:desk", "resources": { "db": { "existing": "web_db" } } });
@@ -200,7 +172,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
     let point = Fault::CrashAfter.at(0);
     let (losing, _relay) = relayed(&endpoint, &point, |method, _| *method == Method::PUT).await?;
     define(&losing)?;
-    let create = ["backup", "create", "--json", "production", "--instance", "rows", "--database", "web_db"];
+    let create = ["backup", "create", "--json", "production", "rows/web_db"];
     let upload = finished(shop.engine(&create), writer);
     assert_matches!(timeout(WITHIN, point.run(upload)).await?, None, "the client is gone while its upload completes");
     define(&endpoint)?;
@@ -210,15 +182,15 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
     let created = archives(shop.engine(&create), writer).await?;
     assert_eq!(identities(&list().await?), [identities(&created), vec![lost.id]].concat(), "the new archive, then the one whose reply was lost");
     let id = lost.id.to_string();
-    let refused = finished(shop.engine(&["backup", "remove", "production", "rows", "web_db", &id, "--apply"]), deletion).await?;
+    let refused = finished(shop.engine(&["backup", "remove", "production", "rows/web_db", &id, "--apply"]), deletion).await?;
     assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::DataErr), "an app that only reads the database protects its archives: {refused:?}");
 
     let (plan, until) = (shop.path("restore.json"), in_an_hour());
-    let mut review = shop.engine(&["backup", "restore", "--json", "production", "rows", "--database", "web_db", "--archive", &id, "--keep-until", &until, "--out"]);
+    let mut review = shop.engine(&["backup", "restore", "--json", "production", "rows/web_db", &id, "--keep-until", &until, "--out"]);
     review.arg(&plan);
     let running = web.components().await?;
     let (answer, interrupted) = web.changes(async { succeeded(finished(review, writer).await?) }).await?;
-    let reviewed = variant::<Restoration>(answer.as_bytes())?;
+    let Restore::Data(reviewed) = variant::<Restore>(answer.as_bytes())? else { return Err(format!("a restore of data: {answer}").into()) };
     let [entry] = reviewed.entries.as_slice() else { return Err(format!("a review of one database: {reviewed:?}").into()) };
     let RestoreSource::Archive { archive, .. } = &entry.source else { return Err(format!("a restore from an archive: {entry:?}").into()) };
     let DataChange::Postgres { objects, .. } = &entry.change else { return Err(format!("a review without the rows it changes: {entry:?}").into()) };
@@ -232,7 +204,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
     };
     let (applied, events) = web.changes(apply()).await?;
     let restarted = web.components().await?;
-    assert_eq!((&applied.review, restarted.keys().collect::<Vec<_>>()), (&reviewed, running.keys().collect()), "another checkout carries out the review");
+    assert_eq!((&applied.review, restarted.keys().collect::<Vec<_>>()), (&*reviewed, running.keys().collect()), "another checkout carries out the review");
     let (apps, servers): (Vec<_>, Vec<_>) = running.iter().zip(&restarted).partition(|((address, _), _)| matches!(address.root(), Segment::App(_)));
     let apps = apps.into_iter().map(|((_, former), (_, next))| handover(&events, former, next)).collect::<Vec<_>>();
     let (stays, replaced) = (Vec::new(), vec!["die", "start"]);
@@ -266,7 +238,7 @@ async fn copies_on_a_machine_without_the_data_go_for_a_restore_and_start_on_the_
     const SERVE: &str = "app:web/process:serve";
     let shop = Deployment::on("everywhere", ["web", "edge"]).await?;
     let [web, edge] = &shop.machines;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let environment = json!({
         "networks": shop.networks(),
         "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:web"] }],
@@ -304,7 +276,7 @@ async fn an_archive_loads_and_a_server_starts_on_a_machine_without_the_image_whi
     let ([web, spare], registry, published) = (&shop.machines, Service::registry(None)?, ServiceEngine::Postgres.image());
     let stored = shop.network.join(&registry.container)?;
     let host = format!("{}:{}", stored.address, registry.port);
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let define = |homes: &[(&str, &str)]| {
         let apps = homes.iter().map(|(name, _)| app(name, &json!({ "db": { "postgres": {} } }), &serving())).collect_vec();
         let instances = homes.iter().map(|(name, _)| json!({ "id": format!("instance:{name}"), "service": "postgres", "serves": [format!("app:{name}")] })).collect_vec();
@@ -319,22 +291,21 @@ async fn an_archive_loads_and_a_server_starts_on_a_machine_without_the_image_whi
     let archive = archives(shop.engine(&["backup", "create", "--json", "production"]), writer).await?.into_iter().exactly_one()?;
 
     let (digest, subject) = (published.digest.to_string(), archive.subject.to_string());
-    let report = read::<Images>(succeeded(finished(shop.engine(&["images", "--json"]), writer).await?)?.as_bytes())?;
-    let kept = report
-        .repositories
-        .into_iter()
-        .flat_map(|repository| repository.needed)
-        .filter(|needed| needed.image.ends_with(&digest))
-        .exactly_one()
-        .map_err(|other| format!("{} images {digest}", other.count()))?;
-    let subjects = kept.needs.iter().filter_map(|need| need.pointer("/reason/archive/subject")?.as_str()).collect_vec();
-    assert_eq!((kept.is_absent, subjects), (false, vec![subject.as_str()]), "the registry of the environment has the image, for its archives alone: {:?}", kept.needs);
+    let report = read::<ImageReport>(succeeded(finished(shop.engine(&["images", "--json"]), writer).await?)?.as_bytes())?;
+    let (needed, absent): (Vec<_>, Vec<_>) = report.repositories.into_iter().map(|repository| (repository.needed, repository.absent)).unzip();
+    let (_, needs) = needed.into_iter().flatten().filter(|(image, _)| image.ends_with(&digest)).exactly_one().map_err(|other| format!("{} images {digest}", other.count()))?;
+    let subjects = needs.iter().filter_map(|need| match &need.reason {
+        ImageReason::Archive { subject, .. } => Some(subject.as_str()),
+        ImageReason::Definition | ImageReason::Release(_) | ImageReason::Plan { .. } => None,
+    });
+    let subjects = subjects.collect_vec();
+    assert_eq!((absent.iter().all(BTreeSet::is_empty), subjects), (true, vec![subject.as_str()]), "the registry of the environment has the image, for its archives alone: {needs:?}");
 
     spare.exec(&["sh", "-c", r#"echo "0.0.0.0 $0" >>/etc/hosts"#, published.reference.registry()])?;
     spare.exec(&["docker", "image", "rm", "--force", &digest])?;
     let pulled = spare.exec(&["docker", "pull", "--quiet", &published.to_string()]);
     assert!(pulled.is_err(), "the publisher still answers this machine: {pulled:?}");
-    let test = shop.engine(&["backup", "test", "--json", "production", "web", "web_db", "--archive", &archive.id.to_string(), "--machine", "machine:spare"]);
+    let test = shop.engine(&["backup", "test", "--json", "production", "web/web_db", &archive.id.to_string(), "--machine", "machine:spare"]);
     let tested = read::<Value>(succeeded(finished(test, writer).await?)?.as_bytes())?;
     assert_eq!(tested.pointer("/checked/restored/rows"), Some(&json!(1)), "{tested}");
 
@@ -354,7 +325,7 @@ async fn programs_on_two_machines_stand_still_until_the_files_they_share_are_cap
     let shop = Deployment::on("moment", ["web", "edge", "files"]).await?;
     let [web, edge, files] = &shop.machines;
     files.export(EXPORTED)?;
-    let (storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { storage, endpoint, writer, .. } = archive_store("archives", false).await?;
     let counting = json!({ "serve": { "entry": ["sh", "-c", COUNT], "mounts": { "/data": "volume:uploads" }, "keep": { "stop": { "signal": "KILL" } } } });
     let environment = json!({
         "sharedFilesystems": [{ "id": "shared-filesystem:media", "source": { "nfsExport": { "location": format!("{}:{EXPORTED}", files.address()) } } }],
@@ -371,7 +342,7 @@ async fn programs_on_two_machines_stand_still_until_the_files_they_share_are_cap
     eventually(&reached).await?;
     let running = [web.components().await?, edge.components().await?];
 
-    let created = archives(shop.engine(&["backup", "create", "--json", "production", "--resource", "volume:uploads"]), writer).await?;
+    let created = archives(shop.engine(&["backup", "create", "--json", "production", "volume:uploads"]), writer).await?;
     let archive = created.iter().exactly_one().map_err(|_| "one volume has one archive")?;
     let repository = Repository::new(Store::s3(storage, "archives".to_owned()), &format!("{}/production/backups/", shop.backend));
     let (file, unpacked) = (repository.download(archive, NamedTempFile::new()?).await?, TempDir::new()?);
@@ -391,12 +362,139 @@ async fn programs_on_two_machines_stand_still_until_the_files_they_share_are_cap
 }
 
 #[tokio::test]
+async fn a_leader_stopped_while_it_captures_shared_files_wakes_their_program_and_archives_them_once_it_leads_again() -> Result<(), Box<dyn Error>> {
+    const SERVE: &str = "app:web/process:serve";
+    const VOLUMES: [&str; 2] = ["volume:media", "volume:papers"];
+    let mut shop = Deployment::on("led", ["web", "files"]).await?.with_shared_state().await?;
+    let Archives { storage, endpoint, writer, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
+    shop.author.credentials.extend(writer.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let [web, files] = &shop.machines;
+    files.export(EXPORTED)?;
+    let [media, papers] = VOLUMES;
+    let serve = json!({ "serve": { "entry": ["sleep", "infinity"], "mounts": { "/media": media, "/papers": papers }, "keep": { "stop": { "signal": "KILL" } } } });
+    let environment = json!({
+        "sharedFilesystems": [{ "id": "shared-filesystem:files", "source": { "nfsExport": { "location": format!("{}:{EXPORTED}", files.address()) } } }],
+        "volumes": VOLUMES.map(|volume| json!({ "id": volume, "storage": "shared-filesystem:files", "access": "shared" })).as_slice(),
+        "place": [{ "workload": SERVE, "on": "machine:web" }],
+        "backup": {
+            "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } },
+            "schedule": { "every": "1d", "keep": "30d" }
+        }
+    });
+    shop.define(&json!([app("web", &json!({}), &serve)]), &environment)?;
+    shop.converge().await?;
+    run_in(web, SERVE, "echo written >/media/word && echo written >/papers/word").await?;
+    let repository = Repository::new(Store::s3(storage, "archives".to_owned()), &format!("{}/production/backups/", shop.backend));
+    let archived = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(repository.list(None, Versions::Current).await?.archives.into_iter().map(|archive| archive.subject.service).collect()) };
+
+    let pause = Pause::before(0);
+    let interception = web.intercept(&pause.point, |method, uri| *method == Method::POST && uri.path().ends_with("/pause"))?;
+    shop.install_controller(web).await?;
+    let held = timeout(WITHIN, pause.during(pending::<()>())).await?.map_err(|unreached| unreached.to_string())?;
+    shop.stop_controller(web, || held.resume()).await?;
+    drop(interception);
+    let before = archived().await?;
+    assert!(before.len() < VOLUMES.len(), "the leader begins no other volume once it has to stop, and it has archived {before:?}\n{}", shop.controller_journals());
+    eventually(async || run_in(web, SERVE, "cat /media/word").await).await?;
+
+    web.exec(&["systemctl", "start", &shop.controller_unit()])?;
+    let whole = async || {
+        let archived = archived().await?;
+        Ok(archived.iter().eq(VOLUMES).ok_or_else(|| format!("{archived:?} have an archive, and not each volume"))?)
+    };
+    eventually(whole).await.map_err(|error| format!("{error}\n{}", shop.controller_journals()))?;
+    eventually(async || run_in(web, SERVE, "cat /papers/word").await).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_program_stands_still_for_each_shared_volume_it_writes_to_and_a_pause_by_somebody_else_is_waited_for_or_named() -> Result<(), Box<dyn Error>> {
+    const SERVE: &str = "app:web/process:serve";
+    const VOLUMES: [&str; 2] = ["volume:media", "volume:papers"];
+    const COUNT: &str = "count=0
+        while :; do count=$((count + 1)); for file in first last; do for folder in /media /papers; do echo $count >$folder/new && mv $folder/new $folder/$file; done; done; done";
+    const OVERLAP: Duration = Duration::from_secs(15);
+    let shop = Deployment::on("turns", ["web", "files"]).await?;
+    let [web, files] = &shop.machines;
+    files.export(EXPORTED)?;
+    let Archives { storage, endpoint, writer, .. } = archive_store("archives", false).await?;
+    let [media, papers] = VOLUMES;
+    let counting = json!({ "serve": { "entry": ["sh", "-c", COUNT], "mounts": { "/media": media, "/papers": papers }, "keep": { "stop": { "signal": "KILL" } } } });
+    let environment = json!({
+        "sharedFilesystems": [{ "id": "shared-filesystem:files", "source": { "nfsExport": { "location": format!("{}:{EXPORTED}", files.address()) } } }],
+        "volumes": VOLUMES.map(|volume| json!({ "id": volume, "storage": "shared-filesystem:files", "access": "shared" })).as_slice(),
+        "place": [{ "workload": SERVE, "on": "machine:web" }],
+        "backup": archived_at(&endpoint)
+    });
+    shop.define(&json!([app("web", &json!({}), &counting)]), &environment)?;
+    shop.converge().await?;
+    eventually(async || run_in(web, SERVE, "cat /media/last /papers/last").await).await?;
+    let (process, running) = (SERVE.parse::<Address>()?, web.components().await?);
+    let program = running.iter().find_map(|(address, id)| process.contains(address).then_some(id)).ok_or_else(|| format!("nobody writes to the volumes: {running:?}"))?;
+    let state = async || Ok::<_, Box<dyn Error>>(web.docker.container(program).await?.map(|held| held.state));
+    let paused = async || Ok::<_, Box<dyn Error>>((state().await? == Some(State::Paused)).ok_or("the program runs")?);
+    let create = |volumes: &[&str]| finished(shop.engine(&[&["backup", "create", "--json", "production"][..], volumes].concat()), writer);
+    let turns = |events: &[String]| {
+        let own = events.iter().filter_map(|event| event.split_once(' ')).filter(|(_, held)| held.starts_with(program.as_str()));
+        own.map(|(action, _)| action.to_owned()).collect_vec()
+    };
+
+    let first = Pause::before(0);
+    let archiving = async {
+        let _interception = web.intercept(&first.point, |method, uri| *method == Method::POST && uri.path().ends_with("/pause"))?;
+        let mut creating = pin!(create(&[]));
+        let held = timeout(WITHIN, first.during(creating.as_mut())).await??;
+        drop(timeout(OVERLAP, eventually(&paused)).await);
+        held.resume();
+        Ok::<_, Box<dyn Error>>(read::<Archived>(succeeded(creating.await?)?.as_bytes())?.archives)
+    };
+    let (created, events) = web.changes(archiving).await?;
+    assert_eq!(turns(&events), ["pause", "unpause", "pause", "unpause"], "no volume is read in the pause of another one: {events:?}");
+    let repository = Repository::new(Store::s3(storage, "archives".to_owned()), &format!("{}/production/backups/", shop.backend));
+    let mut steps = BTreeMap::new();
+    for archive in &created {
+        let (file, unpacked) = (repository.download(archive, NamedTempFile::new()?).await?, TempDir::new()?);
+        succeeded(Command::new("tar").arg("-xf").arg(file.path()).arg("-C").arg(unpacked.path()).output().await?)?;
+        let [first, last] = ["first", "last"].try_map(|file| Ok::<_, Box<dyn Error>>(fs_err::read_to_string(unpacked.path().join(file))?.trim().parse::<u64>()?))?;
+        steps.insert(archive.subject.service.as_str(), first.checked_sub(last));
+    }
+    assert!(steps.keys().eq(&VOLUMES) && steps.values().all(|step| matches!(step, Some(0 | 1))), "both volumes are in the archive, each as it was at one moment: {steps:?}");
+
+    let first = Pause::before(0);
+    let archiving = async {
+        let _interception = web.intercept(&first.point, |method, uri| *method == Method::POST && uri.path().ends_with("/pause"))?;
+        let mut creating = pin!(create(&[media]));
+        let held = timeout(WITHIN, first.during(creating.as_mut())).await??;
+        let overlapping = async { eventually(paused).await.map(|()| held.resume()) };
+        let (beside, overlapped) = tokio::join!(create(&[papers]), overlapping);
+        overlapped?;
+        succeeded(beside?)?;
+        succeeded(creating.await?)
+    };
+    let (_, events) = web.changes(archiving).await?;
+    assert_eq!(turns(&events), ["pause", "unpause", "pause", "unpause"], "two commands that both saw the program running do not share a pause: {events:?}");
+
+    web.docker.api().pause_container(program).await?;
+    let mut waiting = pin!(create(&[media]));
+    let ended = timeout(OVERLAP, waiting.as_mut()).await;
+    assert!(ended.is_err(), "the program could go on at any moment, and the backup does not wait for that: {ended:?}");
+    web.docker.api().unpause_container(program).await?;
+    succeeded(waiting.await?)?;
+
+    web.docker.api().pause_container(program).await?;
+    let refused = create(&[media]).await?;
+    let is_named = String::from_utf8_lossy(&[refused.stdout.as_slice(), &refused.stderr].concat()).contains("stay paused");
+    assert_eq!((ExitCode::try_from(refused.status), is_named, state().await?), (Ok(ExitCode::DataErr), true, Some(State::Paused)), "who paused the program decides when it goes on: {refused:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_version_that_nobody_kept_comes_back_from_its_archive_under_its_name() -> Result<(), Box<dyn Error>> {
     const SERVE: &str = "app:web/process:serve";
     let shop = Deployment::on("version", ["web", "files"]).await?;
     let [web, files] = &shop.machines;
     files.export(EXPORTED)?;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let reader = json!({ "serve": { "entry": ["sleep", "infinity"], "mounts": { "/data": "volume:dataset" }, "keep": { "stop": { "signal": "KILL" } } } });
     let environment = json!({
         "sharedFilesystems": [{ "id": "shared-filesystem:media", "source": { "nfsExport": { "location": format!("{}:{EXPORTED}", files.address()) } } }],
@@ -407,28 +505,28 @@ async fn a_version_that_nobody_kept_comes_back_from_its_archive_under_its_name()
     shop.define(&json!([app("web", &json!({}), &reader)]), &environment)?;
     shop.converge().await?;
     let selected = async || -> Result<(String, usize), Box<dyn Error>> {
-        let Listing { versions, .. } = shop.answer(&["volume", "versions", "production", "dataset"]).await?;
+        let Listing { versions, .. } = shop.answer(&["volume", "versions", "production", "volume:dataset"]).await?;
         let selected = versions.iter().find(|(_, version)| version.selected).map(|(id, _)| id.to_string());
         Ok((selected.ok_or("no version is selected")?, versions.len()))
     };
 
     publish(&shop, "one").await?;
     let (first, _) = selected().await?;
-    let created = archives(shop.engine(&["backup", "create", "--json", "production", "--resource", "volume:dataset"]), writer).await?;
+    let created = archives(shop.engine(&["backup", "create", "--json", "production", "volume:dataset"]), writer).await?;
     assert_eq!(created.len(), 1, "the selected version has one archive: {created:?}");
     publish(&shop, "two").await?;
     let (second, _) = selected().await?;
     eventually(async || {
-        succeeded(timeout(WITHIN, shop.engine(&["volume", "select", "production", "dataset", &second, "--apply"]).output()).await??)?;
+        succeeded(timeout(WITHIN, shop.engine(&["volume", "select", "production", "volume:dataset", &second, "--apply"]).output()).await??)?;
         let left = selected().await?;
         Ok((left == (second.clone(), 1)).ok_or_else(|| format!("the first version is still there after the second that `keep` gives it: {left:?}"))?)
     })
     .await?;
 
-    let refused = finished(shop.engine(&["backup", "restore", "production", "--resource", "volume:dataset", "--keep-until", &in_an_hour(), "--apply"]), writer).await?;
+    let refused = finished(shop.engine(&["backup", "restore", "production", "volume:dataset", "--keep-until", &in_an_hour(), "--apply"]), writer).await?;
     let names_the_way_back = String::from_utf8_lossy(&refused.stderr).contains("archive:UUID");
     assert_eq!((refused.status.success(), names_the_way_back), (false, true), "a restore never changes the files of a published version: {refused:?}");
-    succeeded(finished(shop.engine(&["volume", "publish", "production", "dataset", "archive:latest", "--apply"]), writer).await?)?;
+    succeeded(finished(shop.engine(&["volume", "publish", "production", "volume:dataset", "archive:latest", "--apply"]), writer).await?)?;
     assert_eq!((selected().await?, run_in(web, SERVE, "cat /data/first").await?), ((first, 2), "one".to_owned()), "the version of the archive, and who reads it");
     Ok(())
 }
@@ -440,15 +538,15 @@ async fn every_kind_of_data_comes_back_whole_and_a_checkout_gets_only_what_the_a
     let [files, _, cart] = KINDS;
     let shop = Deployment::start("kinds").await?;
     let [web] = &shop.machines;
-    let (storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { storage, endpoint, writer, .. } = archive_store("archives", false).await?;
     let copied = json!({
         "db": { "postgres": { "copies": { "sanitize": "sanitize" } } },
         "cart": { "kv": { "copies": { "omit": ["session:*"] } } },
         "files": { "bucket": { "copies": { "omit": ["exports/*"] } } },
         "ledger": { "postgres": {} },
     });
-    fs_err::create_dir(shop.author.path().join("sanitize"))?;
-    fs_err::write(shop.author.path().join("sanitize/kept.sql"), SANITIZED)?;
+    fs_err::create_dir(shop.root.path().join("sanitize"))?;
+    fs_err::write(shop.root.path().join("sanitize/kept.sql"), SANITIZED)?;
     let app = app("web", &with(Tenant::resources(&json!({})), &copied), &serving());
     shop.define(&json!([app]), &json!({ "backup": archived_at(&endpoint) }))?;
     shop.converge().await?;
@@ -469,7 +567,7 @@ async fn every_kind_of_data_comes_back_whole_and_a_checkout_gets_only_what_the_a
     let ([rows, carts, _], [.., later]) = (held("archived"), held("later"));
     assert_eq!(data.read().await?, [rows, carts, later], "without a selection, databases and keys return together and files stay");
 
-    let restore = ["backup", "restore", "production", "--resource", files, "--keep-until", &until];
+    let restore = ["backup", "restore", "production", files, "--keep-until", &until];
     let plan = shop.path("files.json");
     let mut review = shop.engine(&restore);
     review.arg("--out").arg(&plan);
@@ -498,14 +596,13 @@ async fn every_kind_of_data_comes_back_whole_and_a_checkout_gets_only_what_the_a
     };
     assert_eq!([holds(cart, ["kept", "session:1"]).await?, holds(files, ["kept", "exports/all"]).await?], [[true, false]; 2], "carts and files, without sessions and exports");
 
-    let checkout = Checkout::of_backend(&local_docker().await?, shop.backend.clone())?;
+    let checkout = Checkout::of_backend(shop.backend.clone()).await?;
     checkout.write("sanitize/kept.sql", SANITIZED)?;
     checkout.define(&json!({ "apps": [app], "environments": [{ "id": "environment:production", "backup": archived_at(&endpoint) }] }))?;
     let _session = checkout.session_process().await?;
-    let answer = succeeded(finished(checkout.engine(&["copy", "production", "--json"])?, writer).await?)?;
+    let answer = succeeded(finished(checkout.engine(&["copy", "production", "--json"]), writer).await?)?;
     assert_eq!(read::<Copied>(answer.as_bytes())?.empty, BTreeSet::from(["app:web/database:ledger".parse()?]), "the developer hears what they do not get");
     let up = checkout.up().await?;
-    whole(&up.session)?;
     let branch = Tenant::recorded(&checkout.state().await?, "web")?;
     let [_, carts, stored] = held("archived");
     assert_eq!(branch.read().await?, [Answer::Holds("sanitized".to_owned()), carts, stored], "the app of the checkout reads changed rows, and carts and files as they were");
@@ -519,11 +616,11 @@ async fn a_restore_shares_its_volume_with_no_other_command_and_hands_it_back_whe
     const FILES: &str = "volume:files";
     let shop = Deployment::start("handed-back").await?;
     let [web] = &shop.machines;
-    let (storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { storage, endpoint, writer, .. } = archive_store("archives", false).await?;
     let define = |endpoint: &str| shop.define(&json!([]), &json!({ "containers": [keeper(&json!({ "/data": FILES }))], "volumes": [{ "id": FILES }], "backup": archived_at(endpoint) }));
-    let create = || shop.engine(&["backup", "create", "--json", "production", "--resource", FILES]);
+    let create = || shop.engine(&["backup", "create", "--json", "production", FILES]);
     let until = in_an_hour();
-    let restore = |archive: Uuid| shop.engine(&["backup", "restore", "--json", "production", "--resource", FILES, "--archive", &archive.to_string(), "--keep-until", &until]);
+    let restore = |archive: Uuid| shop.engine(&["backup", "restore", "--json", "production", FILES, &archive.to_string(), "--keep-until", &until]);
     let apply = async |archive: Uuid| {
         let mut command = restore(archive);
         command.arg("--apply");
@@ -533,7 +630,7 @@ async fn a_restore_shares_its_volume_with_no_other_command_and_hands_it_back_whe
     shop.converge().await?;
     write(web, "archived").await?;
     let archive = archives(create(), writer).await?.into_iter().exactly_one()?;
-    let rehearsing = shop.engine(&["backup", "test", "--json", "production", "--resource", FILES, "--archive", &archive.id.to_string(), "--machine", "machine:web"]);
+    let rehearsing = shop.engine(&["backup", "test", "--json", "production", FILES, &archive.id.to_string(), "--machine", "machine:web"]);
     let rehearsed = read::<Rehearsed>(succeeded(finished(rehearsing, writer).await?)?.as_bytes())?.checked;
     let bytes = u64::try_from("archived\n".len())?;
     assert_eq!(rehearsed, UnpackedFiles { files: 1, bytes, uncovered: 0 }, "the archive holds the one file, and it came back");
@@ -557,12 +654,13 @@ async fn a_restore_shares_its_volume_with_no_other_command_and_hands_it_back_whe
     assert_eq!((ExitCode::try_from(beside.status), events, mark(web).await?.as_str()), (Ok(ExitCode::TempFail), Vec::new(), "current"), "a restore beside a backup of the same files: {beside:?}");
 
     let saving = Pause::before(0);
-    let (slow, _reservations) = relayed(&endpoint, &saving.point, |method, uri| *method == Method::PUT && uri.path().contains("/.journal/reservation/") && uri.path().contains("/archive/")).await?;
+    let (slow, _reservations) = relayed(&endpoint, &saving.point, |method, uri| *method == Method::PUT && announces(uri, "reservation/archive/")).await?;
     define(&slow)?;
     let plan = shop.path("files.json");
     let mut review = restore(archive.id);
     review.arg("--out").arg(&plan);
-    let reviewed = variant::<Restoration>(succeeded(finished(review, writer).await?)?.as_bytes())?;
+    let planned = succeeded(finished(review, writer).await?)?;
+    let Restore::Data(reviewed) = variant::<Restore>(planned.as_bytes())? else { return Err(format!("a restore of data: {planned}").into()) };
     let spaces = reviewed.entries.iter().map(|entry| entry.space.map(|space| (space.bytes, space.available.is_some()))).collect::<Vec<_>>();
     assert_eq!(spaces, [Some((bytes, true))], "the plan says what the files need and that it read the room they have");
     let replay = || {
@@ -578,7 +676,9 @@ async fn a_restore_shares_its_volume_with_no_other_command_and_hands_it_back_whe
     assert_eq!((refused, web.components().await?), ([Ok(ExitCode::TempFail), Ok(ExitCode::TempFail)], BTreeMap::new()), "nothing archives half a restore or starts its writers: {beside:?}");
     let repository = Repository::new(Store::s3(storage, "archives".to_owned()), &format!("{}/production/backups/", shop.backend));
     let refused = repository.remove(&archive.subject, &ArchiveId::from(&archive)).await;
-    let Err(RepositoryError::Archive { problem: Problem::Reserved { request }, .. }) = refused else { return Err(format!("removing an archive under restoration returned {refused:?}").into()) };
+    let Err(RepositoryError::Archive { problem: Problem::Needed(Need::Reserved { request }), .. }) = refused else {
+        return Err(format!("removing an archive under restoration returned {refused:?}").into());
+    };
     repository.release(&archive.subject, request).await?;
     stopped.resume();
     let failed = restoring.await?;
@@ -604,24 +704,24 @@ async fn a_killed_restore_is_given_up_in_any_stage_and_half_written_files_wait_f
     const FILES: &str = "volume:files";
     let shop = Deployment::start("given-up").await?;
     let [web] = &shop.machines;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let define = |endpoint: &str| shop.define(&json!([]), &json!({ "containers": [keeper(&json!({ "/data": FILES }))], "volumes": [{ "id": FILES }], "backup": archived_at(endpoint) }));
     define(&endpoint)?;
     shop.converge().await?;
     write(web, "archived").await?;
-    let archive = archives(shop.engine(&["backup", "create", "--json", "production", "--resource", FILES]), writer).await?.into_iter().exactly_one()?;
+    let archive = archives(shop.engine(&["backup", "create", "--json", "production", FILES]), writer).await?.into_iter().exactly_one()?;
     write(web, "current").await?;
     let (running, until, id) = (web.components().await?, in_an_hour(), archive.id.to_string());
     let restore = || {
-        let mut command = shop.engine(&["backup", "restore", "production", "--resource", FILES, "--archive", &id, "--keep-until", &until, "--apply"]);
+        let mut command = shop.engine(&["backup", "restore", "production", FILES, &id, "--keep-until", &until, "--apply"]);
         command.envs(internet()).envs(writer);
         command
     };
 
     let uploads: [(&str, fn(&Method, &Uri) -> bool); 3] = [
-        ("reserves the archive", |method, uri| *method == Method::PUT && uri.path().contains("/.journal/reservation/")),
+        ("reserves the archive", |method, uri| *method == Method::PUT && announces(uri, "reservation/")),
         ("saves the files it replaces", |method, uri| *method == Method::PUT && !uri.path().contains("/.journal/")),
-        ("reserves what it saved", |method, uri| *method == Method::PUT && uri.path().contains("/.journal/reservation/") && uri.path().contains("/archive/")),
+        ("reserves what it saved", |method, uri| *method == Method::PUT && announces(uri, "reservation/archive/")),
     ];
     for (stage, is_effect) in uploads {
         let point = Fault::CrashAfter.at(0);
@@ -657,7 +757,7 @@ async fn a_restore_killed_while_a_server_takes_its_copy_is_finished_or_given_up_
     const WAITING: &str = "SELECT pid FROM pg_locks WHERE relation = 'pg_shdescription'::regclass AND NOT granted";
     let shop = Deployment::start("exchanged").await?;
     let [web] = &shop.machines;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let servers = [("kv", "keys"), ("postgres", "rows"), ("bucket", "files")].map(|(service, name)| json!({ "service": service, "id": format!("instance:{name}") }));
     shop.define(&json!([app("web", &Tenant::resources(&json!({})), &serving())]), &json!({ "instances": servers.as_slice(), "backup": archived_at(&endpoint) }))?;
     shop.converge().await?;
@@ -698,7 +798,7 @@ async fn a_restore_killed_while_a_server_takes_its_copy_is_finished_or_given_up_
         Ok(session.ok_or("the restore does not exchange its databases")?)
     });
     let exchange = exchanging.await?;
-    signal_worker(&restoring, Signal::KILL)?;
+    signal_worker(restoring.id(), Signal::KILL)?;
     timeout(WITHIN, restoring.wait()).await??;
     drop(interception);
     sqlx::query("SELECT pg_terminate_backend($1)").bind(exchange).execute(&mut holder).await?;
@@ -750,7 +850,7 @@ async fn a_restore_killed_while_a_server_takes_its_copy_is_finished_or_given_up_
 async fn a_restore_names_the_queue_whose_jobs_came_later_and_keeps_them_without_their_rows_once_that_is_accepted() -> Result<(), Box<dyn Error>> {
     let shop = Deployment::start("unsent").await?;
     let [web] = &shop.machines;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let queue = json!({ "queue": { "name": "orders" } });
     let apps = [("web", json!({ "db": { "postgres": {} }, "orders": queue })), ("mail", json!({ "db": { "postgres": {} }, "inbox": { "receive": queue } }))];
     let apps = apps.map(|(name, resources)| app(name, &resources, &serving()));
@@ -769,11 +869,11 @@ async fn a_restore_names_the_queue_whose_jobs_came_later_and_keeps_them_without_
     };
     let restore = async |accepted: &[&str]| -> Result<Output, Box<dyn Error>> {
         let until = in_an_hour();
-        let restore = ["backup", "restore", "production", "rows", "--database", "web_db", "--keep-until", &until, "--apply"];
+        let restore = ["backup", "restore", "production", "rows/web_db", "--keep-until", &until, "--apply"];
         finished(shop.engine(&[&restore[..], accepted].concat()), writer).await
     };
     change("CREATE TABLE placed (id int)").await?;
-    succeeded(finished(shop.engine(&["backup", "create", "production", "--instance", "rows", "--database", "web_db"]), writer).await?)?;
+    succeeded(finished(shop.engine(&["backup", "create", "production", "rows/web_db"]), writer).await?)?;
     change("INSERT INTO placed VALUES (1); SELECT jobs.send('orders', '1')").await?;
     arrived(&["1"]).await?;
 
@@ -794,7 +894,7 @@ async fn an_expired_archive_goes_once_it_is_neither_the_last_proven_copy_nor_res
     const FILES: &str = "volume:files";
     let shop = Deployment::start("expired").await?;
     let [web] = &shop.machines;
-    let (endpoint, [writer, deletion], _joined) = archive_store_on(&shop.network, "archives").await?;
+    let Archives { endpoint, writer, deletion, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
     let define = |endpoint: &str| {
         let backup = with(archived_at(endpoint), &json!({ "schedule": { "every": "1d", "keep": "1us" } }));
         shop.define(&json!([]), &json!({ "containers": [keeper(&json!({ "/data": FILES }))], "volumes": [{ "id": FILES }], "backup": backup }))
@@ -814,14 +914,14 @@ async fn an_expired_archive_goes_once_it_is_neither_the_last_proven_copy_nor_res
     let made = list().await?;
     let [newer, older] = made.as_array().ok_or_else(|| format!("the machine makes one archive each time its unit starts: {made:?}"))?;
     let [(_, id), (_, secret)] = writer;
-    let storage = ObjectStorage::compatible(&Endpoint::compatible(&endpoint, REGION), AccessKey { id, secret, session_token: None });
+    let storage = Endpoint::new(&endpoint, REGION).open(AccessKey { id, secret, session_token: None });
     let repository = Repository::new(Store::s3(storage, "archives".to_owned()), &format!("{}/production/backups/", shop.backend));
     repository.reserve(older, Uuid::new_v4(), Extent::Subject).await?;
     let prune = async || finished(shop.engine(&["backup", "prune", "production", "--apply"]), deletion).await;
-    let test = |archive: Uuid| finished(shop.engine(&["backup", "test", "production", "--resource", FILES, "--archive", &archive.to_string(), "--machine", "machine:web"]), writer);
+    let test = |archive: Uuid| finished(shop.engine(&["backup", "test", "production", FILES, &archive.to_string(), "--machine", "machine:web"]), writer);
 
     let proof = Pause::before(0);
-    let (slow, _proofs) = relayed(&endpoint, &proof.point, |method, uri| *method == Method::PUT && uri.path().contains("/.journal/rehearsal/")).await?;
+    let (slow, _proofs) = relayed(&endpoint, &proof.point, |method, uri| *method == Method::PUT && announces(uri, "rehearsal/")).await?;
     define(&slow)?;
     let mut testing = pin!(test(older.id));
     let proving = timeout(WITHIN, proof.during(testing.as_mut())).await??;
@@ -834,9 +934,9 @@ async fn an_expired_archive_goes_once_it_is_neither_the_last_proven_copy_nor_res
     succeeded(test(newer.id).await?)?;
 
     let point = Fault::CrashAfter.at(0);
-    let (losing, _requests) = relayed(&endpoint, &point, |method, uri| *method == Method::PUT && uri.path().contains("/.journal/reservation/") && uri.path().contains("/subject/")).await?;
+    let (losing, _requests) = relayed(&endpoint, &point, |method, uri| *method == Method::PUT && announces(uri, "reservation/subject/")).await?;
     define(&losing)?;
-    let mut restore = shop.engine(&["backup", "restore", "production", "--resource", FILES, "--archive", &older.id.to_string(), "--keep-until", &in_an_hour(), "--apply"]);
+    let mut restore = shop.engine(&["backup", "restore", "production", FILES, &older.id.to_string(), "--keep-until", &in_an_hour(), "--apply"]);
     assert!(interrupt_worker(&point, restore.envs(writer), Signal::KILL).await?, "a restore dies once it reserved its archive");
     define(&endpoint)?;
     for _ in 0..2 {
@@ -858,11 +958,11 @@ async fn a_reviewed_removal_takes_that_archive_alone_through_a_renamed_volume_an
     const FILES: &str = "volume:files";
     const LIBRARY: &str = "volume:library";
     let shop = Deployment::start("removed").await?;
-    let (storage, endpoint, [writer, deletion]) = archive_store("archives", false).await?;
+    let Archives { storage, endpoint, writer, deletion, .. } = archive_store("archives", false).await?;
     let define = |endpoint: &str, volumes: &Value, mounts: &Value| shop.define(&json!([]), &json!({ "containers": [keeper(mounts)], "volumes": volumes, "backup": archived_at(endpoint) }));
-    let list = async |address: &str| finished(shop.engine(&["backup", "list", "--json", "production", "--resource", address]), writer).await;
+    let list = async |address: &str| finished(shop.engine(&["backup", "list", "--json", "production", address]), writer).await;
     let review = async |address: &str, archive: Uuid, plan: &str| {
-        let mut command = shop.engine(&["backup", "remove", "production", "--resource", address, "--archive", &archive.to_string(), "--out"]);
+        let mut command = shop.engine(&["backup", "remove", "production", address, &archive.to_string(), "--out"]);
         command.arg(shop.path(plan));
         succeeded(finished(command, deletion).await?)
     };
@@ -873,7 +973,7 @@ async fn a_reviewed_removal_takes_that_archive_alone_through_a_renamed_volume_an
     };
     define(&endpoint, &json!([{ "id": FILES }]), &json!({ "/data": FILES }))?;
     shop.converge().await?;
-    let archive = archives(shop.engine(&["backup", "create", "--json", "production", "--resource", FILES]), writer).await?.into_iter().exactly_one()?;
+    let archive = archives(shop.engine(&["backup", "create", "--json", "production", FILES]), writer).await?.into_iter().exactly_one()?;
     review(FILES, archive.id, "former.json").await?;
 
     define(&endpoint, &json!([{ "id": LIBRARY, "aliases": [FILES] }]), &json!({ "/data": LIBRARY }))?;
@@ -893,7 +993,7 @@ async fn a_reviewed_removal_takes_that_archive_alone_through_a_renamed_volume_an
     review(LIBRARY, archive.id, "current.json").await?;
     assert!(interrupt_worker(&point, replay("current.json").envs(deletion), Signal::KILL).await?, "the removal dies before it hears that the archive is gone");
     let repeated = succeeded(finished(replay("current.json"), deletion).await?)?;
-    assert_eq!(variant::<Removed>(repeated.as_bytes())?, Removed { was_absent: true });
+    assert!(variant::<Removed>(repeated.as_bytes())?.was_absent, "{repeated}");
     let key = Repository::new(Store::s3(storage.clone(), "archives".to_owned()), &format!("{}/production/backups/", shop.backend)).key(&archive.subject, archive.id);
     storage.s3().put_object().bucket("archives").key(&key).body(ByteStream::from_static(b"another")).send().await?;
     let refused = finished(replay("current.json"), deletion).await?;
@@ -906,11 +1006,12 @@ async fn an_environment_reaches_the_archives_of_a_store_it_left_until_the_last_o
     const FILES: &str = "volume:files";
     let shop = Deployment::start("left").await?;
     let [web] = &shop.machines;
-    let [(_, first, [writer, deletion]), (_, second, _)] = [archive_store("archives", false).await?, archive_store("archives", false).await?];
+    let Archives { endpoint: first, writer, deletion, .. } = archive_store("archives", false).await?;
+    let second = archive_store("archives", false).await?.endpoint;
     let define = |backup: &Value| shop.define(&json!([]), &with(json!({ "containers": [keeper(&json!({ "/data": FILES }))], "volumes": [{ "id": FILES }] }), backup));
     let save = async |contents: &str| {
         write(web, contents).await?;
-        Ok::<_, Box<dyn Error>>(archives(shop.engine(&["backup", "create", "--json", "production", "--resource", FILES]), writer).await?.into_iter().exactly_one()?.id)
+        Ok::<_, Box<dyn Error>>(archives(shop.engine(&["backup", "create", "--json", "production", FILES]), writer).await?.into_iter().exactly_one()?.id)
     };
     let list = async || {
         let listed = succeeded(finished(shop.engine(&["backup", "list", "--json", "production"]), writer).await?)?;
@@ -931,10 +1032,10 @@ async fn an_environment_reaches_the_archives_of_a_store_it_left_until_the_last_o
     define(&json!({}))?;
     shop.converge().await?;
     assert_eq!(list().await?, (Vec::new(), vec![vec![newer], vec![older]]), "the store left last comes first");
-    succeeded(finished(shop.engine(&["backup", "remove", "production", "--resource", FILES, "--archive", &newer.to_string(), "--apply"]), deletion).await?)?;
+    succeeded(finished(shop.engine(&["backup", "remove", "production", FILES, &newer.to_string(), "--apply"]), deletion).await?)?;
     assert_eq!(list().await?, (Vec::new(), vec![vec![older]]), "a store is forgotten with its last archive");
 
-    let restore = shop.engine(&["backup", "restore", "production", "--resource", FILES, "--archive", &older.to_string(), "--keep-until", &in_an_hour(), "--apply"]);
+    let restore = shop.engine(&["backup", "restore", "production", FILES, &older.to_string(), "--keep-until", &in_an_hour(), "--apply"]);
     succeeded(finished(restore, writer).await?)?;
     assert_eq!(mark(web).await?, "older");
     Ok(())

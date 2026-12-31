@@ -31,7 +31,6 @@ impl fmt::Display for Endpoint {
 }
 
 impl Endpoint {
-    #[must_use]
     pub const fn port(&self) -> Option<NonZero<u16>> {
         match self {
             Self::Tcp { port, .. } => NonZero::new(*port),
@@ -64,13 +63,13 @@ async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> io::R
     }
 }
 
-pub(crate) fn configure(socket: TcpStream) -> TcpStream {
+fn configure(socket: TcpStream) -> TcpStream {
     let options = socket.set_nodelay(true).and_then(|()| Ok(sockopt::set_socket_keepalive(&socket, true)?));
     options.unwrap_or_else(|error| tracing::debug!(%error, "could not tune a socket of an SSH connection"));
     socket
 }
 
-pub(crate) fn scoped_host(address: SocketAddr) -> String {
+fn scoped_host(address: SocketAddr) -> String {
     match address {
         SocketAddr::V6(ipv6) if ipv6.scope_id() > 0 => format!("{}%{}", ipv6.ip(), ipv6.scope_id()),
         _ => address.ip().to_string(),

@@ -25,14 +25,14 @@ path = "../tests/host/main.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "suggestions", "usage"] }
-clap_complete.workspace = true
 clap-verbosity-flag.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+clap_complete.workspace = true
+derive_more.workspace = true
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 idna_adapter.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
+itertools.workspace = true
+jiff.workspace = true
 rlimit.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
@@ -61,6 +61,7 @@ aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
+derive_more = { workspace = true, features = ["deref"] }
 hex.workspace = true
 http.workspace = true
 hyper.workspace = true
@@ -72,14 +73,14 @@ reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp = { workspace = true, features = ["client"] }
 rstest.workspace = true
 russh.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
 secrecy.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
+strum.workspace = true
 tar.workspace = true
 temp-env.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-tungstenite = { workspace = true, features = ["handshake"] }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
@@ -91,6 +92,7 @@ zirbana-backup-tests.workspace = true
 zirbana-code-hosts.workspace = true
 zirbana-code-hosts-tests.workspace = true
 zirbana-configuration.workspace = true
+zirbana-declarations.workspace = true
 zirbana-dns-tests.workspace = true
 zirbana-docker.workspace = true
 zirbana-docker-tests.workspace = true
@@ -115,7 +117,7 @@ zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-state-tests.workspace = true
-zirbana-telemetry = { workspace = true, features = ["viewer"] }
+zirbana-telemetry = { workspace = true, features = ["serve"] }
 zirbana-valkey = { workspace = true, features = ["docker"] }
 
 [lints]

@@ -12,28 +12,18 @@ use strum::VariantArray;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until};
 use zirbana::quantities;
-use zirbana_provisioning::errors::{Pending, StepError};
-use zirbana_state::{Scope, StateFailure};
+use zirbana_state::Scope;
 
-use super::Controller;
 use super::leadership::Leader;
-use crate::application::workloads;
-use crate::clusters::k3s;
-use crate::containers::volumes::versions;
-use crate::continuity::{failover, recovery, sanitized, server_copies, shared};
-use crate::definition::target;
+use crate::DeploymentError;
 use crate::errors::both;
-use crate::grants;
 use crate::host::{Host, Run};
-use crate::network::ingress;
-use crate::observation::monitoring;
-use crate::plan::drift;
-use crate::releases::runs::{self, Deployed};
-use crate::releases::{addresses, machines, rollback, rollouts};
-use crate::services::postgres::maintenance;
+use crate::operator::Context;
+use crate::releases::machines;
+use crate::releases::runs;
+use crate::releases::runs::source::Deployed;
 use crate::state::controllers::{Duty, Failure};
 use crate::state::environment_address;
-use crate::{Cancel, DeploymentError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,7 +39,7 @@ pub enum Turn {
 }
 
 impl From<Result<Self, DeploymentError>> for Turn {
-    fn from(outcome: Result<Self, DeploymentError>) -> Self { outcome.unwrap_or_else(|error| if is_awaited(&error) { Self::Waiting } else { Self::Failed(Report::new(&error).to_string()) }) }
+    fn from(outcome: Result<Self, DeploymentError>) -> Self { outcome.unwrap_or_else(|error| if error.is_postponed() { Self::Waiting } else { Self::Failed(Report::new(&error).to_string()) }) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,13 +55,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    #[must_use]
     pub fn new(lease: Duration, now: Instant) -> Self { Self { lease, entries: Duty::VARIANTS.iter().map(|duty| (*duty, Entry { due: now, failure: None })).collect() } }
 
-    #[must_use]
     pub fn next(&self, lane: &[Duty]) -> Option<(Instant, Duty)> { lane.iter().filter_map(|duty| Some((self.entries.get(duty)?.due, *duty))).min() }
 
-    #[must_use]
     pub fn after(mut self, duty: Duty, turn: Turn, now: Instant, at: Timestamp) -> Self {
         let former = self.entries.remove(&duty).and_then(|entry| entry.failure);
         let failure = match turn {
@@ -84,10 +71,8 @@ impl Schedule {
         self
     }
 
-    #[must_use]
     pub fn failures(&self) -> BTreeMap<Duty, Failure> { self.entries.iter().filter_map(|(duty, entry)| Some((*duty, entry.failure.clone()?))).collect() }
 
-    #[must_use]
     pub fn overdue(&self, at: Timestamp) -> BTreeMap<Duty, Failure> {
         self.failures().into_iter().filter(|(_, failure)| Duration::try_from(at.duration_since(failure.since)).is_ok_and(|age| age >= self.lease)).collect()
     }
@@ -107,9 +92,23 @@ impl Duty {
         }
     }
 
-    fn limit(self) -> Option<quantities::Duration> {
+    fn limit(self, declared: Option<quantities::Duration>) -> Option<quantities::Duration> {
         const REVIEW: quantities::Duration = quantities::Duration::from_secs(const { NonZero::new(15 * 60).unwrap() });
-        matches!(self, Self::Controllers | Self::Drift | Self::Queues | Self::Backups | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses).then_some(REVIEW)
+        match self {
+            Self::Machines => None,
+            Self::Controllers | Self::Drift | Self::Queues | Self::Backups | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => declared.into_iter().chain([REVIEW]).min(),
+            Self::Runs
+            | Self::Restores
+            | Self::Rollouts
+            | Self::Clusters
+            | Self::Failovers
+            | Self::Entrances
+            | Self::Grants
+            | Self::Repair
+            | Self::Scaling
+            | Self::Commands
+            | Self::SanitizedArchives => declared,
+        }
     }
 }
 
@@ -142,7 +141,7 @@ impl Leader<'_> {
                     false
                 });
                 let performed = lifetime.renewed().without_waiting().connected(async |run| self.perform(duty, run).await).await;
-                performed.as_ref().err().filter(|error| !is_awaited(error)).into_iter().for_each(|error| {
+                performed.as_ref().err().filter(|error| !error.is_postponed()).into_iter().for_each(|error| {
                     tracing::warn!(environment = %self.controller.configuration.environment, %duty, error = %Report::new(error), "a duty of the leader failed");
                 });
                 self.controller.leading.send_if_modified(|schedule| {
@@ -160,13 +159,14 @@ impl Leader<'_> {
     fn next(&self, lane: &[Duty]) -> Option<(Instant, Duty)> { self.controller.leading.borrow().as_ref()?.next(lane) }
 
     fn changes<'leader>(&'leader self, lifetime: &'leader Run, duty: Duty) -> Option<LocalBoxStream<'leader, Duty>> {
-        let Controller { configuration, connection, document, .. } = self.controller;
-        let main = || connection.partition(|fleet| fleet.main.clone());
-        let machines = target::environment(document, &configuration.environment).ok().filter(|_| duty == Duty::Machines).map(|named| &named.machines);
-        let submitted = (duty == Duty::Runs).then(|| runs::changes(&main(), POLL).map(drop).boxed_local());
-        let releases = || main().changes(&Scope::write([environment_address()]), POLL).map(drop).boxed();
-        let granted = (duty == Duty::Grants).then(|| stream::unfold(Granted { releases: releases(), changes: None }, move |held| self.granted(lifetime, held)).boxed_local());
-        let changes = submitted.or(granted).or_else(|| machines.map(|machines| machines::wishes(&main(), machines).boxed_local()));
+        let main = &self.controller.fleet.main;
+        let machines = self.controller.operator(lifetime).ok().filter(|_| duty == Duty::Machines).map(|operator| &operator.environment.machines);
+        let submitted = (duty == Duty::Runs).then(|| runs::changes(main, POLL).map(drop).boxed_local());
+        let granted = (duty == Duty::Grants).then(|| {
+            let releases = main.changes(&Scope::write([environment_address()]), POLL).map(drop).boxed();
+            stream::unfold(Granted { releases, changes: None }, move |held| self.granted(lifetime, held)).boxed_local()
+        });
+        let changes = submitted.or(granted).or_else(|| machines.map(|machines| machines::requests(main, machines).boxed_local()));
         changes.map(|changes| changes.map(move |()| duty).boxed_local())
     }
 
@@ -187,7 +187,7 @@ impl Leader<'_> {
     async fn follow(&self, lifetime: &Run) -> Option<BoxStream<'static, ()>> {
         let renewed = lifetime.renewed();
         let following = renewed.connected(async |run| match self.deployed(run).await? {
-            Some((deployed, _)) => grants::changes(run, &deployed.document, &self.controller.configuration.environment, &deployed.host, POLL).await,
+            Some((deployed, _)) => Context::new(run, &deployed.host, &deployed.document).operator(&self.controller.configuration.environment)?.grant_changes(POLL).await,
             None => Ok(stream::empty().boxed()),
         });
         let followed = self.controller.report("follow the grants of other backends", following.await);
@@ -199,52 +199,45 @@ impl Leader<'_> {
         let environment = &self.controller.configuration.environment;
         if duty == Duty::Runs {
             let host = Host { started: Timestamp::now(), ..self.controller.host.clone() };
-            let fleet = self.controller.connection.current();
-            return Box::pin(runs::drive_pending(run, &self.controller.document, environment, &fleet.main, &host)).await.map(|_| Turn::Complete);
+            let operator = Context::new(run, &host, &self.controller.document).operator(environment)?;
+            return Box::pin(operator.drive_pending_runs(&self.controller.fleet.main)).await.map(|_| Turn::Complete);
         }
         let Some((deployed, state)) = self.deployed(run).await? else { return Ok(Turn::Complete) };
         let Deployed { document, revision, .. } = &*deployed;
-        let limit = if duty == Duty::Machines { None } else { document.timeout.into_iter().chain(duty.limit()).min() };
-        let (host, run) = (&Host { started: Timestamp::now(), ..deployed.host.clone() }, &run.within(limit));
+        let (host, run) = (&Host { started: Timestamp::now(), ..deployed.host.clone() }, &run.within(duty.limit(document.timeout)));
+        let operator = Context::new(run, host, document).operator(environment)?;
         match duty {
             Duty::Runs => (),
-            Duty::Restores => recovery::tick(run, document, environment, host).await?,
-            Duty::Rollouts => rollouts::tick(run, document, environment, host).await?,
-            Duty::Machines => machines::tick(run, document, environment, host).await?,
-            Duty::Clusters => k3s::tick(run, document, environment, host).await?,
-            Duty::Failovers => failover::tick(run, document, environment, host).await?,
-            Duty::Entrances => ingress::tick(run, document, environment, host).await?,
-            Duty::Addresses => addresses::tick(run, document, environment, host).await?,
-            Duty::Controllers => self.controller.attend(run, document, host, &state).await?,
-            Duty::Grants => grants::tick(run, document, environment, host).await?,
-            Duty::Drift => drift::tick(run, document, environment, host).await?,
-            Duty::Repair => rollback::reconcile(run, document, environment, host, *revision).await?,
+            Duty::Restores => operator.continue_restores().await?,
+            Duty::Rollouts => operator.advance_rollouts().await?,
+            Duty::Machines => operator.advance_machines().await?,
+            Duty::Clusters => operator.maintain_clusters().await?,
+            Duty::Failovers => operator.advance_failovers().await?,
+            Duty::Entrances => operator.attend_entrances().await?,
+            Duty::Addresses => operator.follow_addresses().await?,
+            Duty::Controllers => self.controller.attend(&operator, &state).await?,
+            Duty::Grants => operator.settle_grants().await?,
+            Duty::Drift => operator.follow_drift().await?,
+            Duty::Repair => operator.repair(*revision).await?,
             Duty::Scaling => {
                 let mut scaler = self.scaler.lock().await;
-                let turn = Box::pin(scaler.tick(run, document, environment, host, (&state, self.controller.leadership.lease))).await;
+                let turn = Box::pin(scaler.advance(&operator, &state, self.controller.fleet.main.lease)).await;
                 self.controller.unmet.send_replace(scaler.unmet.clone());
                 turn?;
             }
-            Duty::Commands => workloads::tick(run, document, environment, host).await?,
-            Duty::Queues => monitoring::dead_letters(run, document, environment, host).await?,
+            Duty::Commands => operator.dispatch_workloads().await?,
+            Duty::Queues => operator.review_dead_letters().await?,
             Duty::Backups => {
-                let settled = server_copies::settle(run, document, environment, host).await;
-                let archived = Box::pin(shared::tick(run, document, environment, host)).await;
-                let discarded = Box::pin(versions::tick(run, document, environment, host)).await;
-                both(both(settled, archived), both(discarded, monitoring::backups(run, document, environment, host).await))?;
+                let settled = operator.settle_server_copies().await;
+                let archived = Box::pin(operator.archive_shared_files()).await;
+                let discarded = Box::pin(operator.discard_versions()).await;
+                both(both(settled, archived), both(discarded, operator.review_backups().await))?;
             }
-            Duty::SanitizedArchives => Box::pin(sanitized::tick(run, document, environment, host)).await?,
-            Duty::Rehearsals => monitoring::rehearsals(run, document, environment, host).await?,
-            Duty::Partitions => maintenance::advance_structures(run, document, environment, host).await?,
-            Duty::Databases => maintenance::tick(run, document, environment, host).await?,
+            Duty::SanitizedArchives => Box::pin(operator.sanitize_archives()).await?,
+            Duty::Rehearsals => operator.review_rehearsals().await?,
+            Duty::Partitions => operator.advance_partitions().await?,
+            Duty::Databases => operator.maintain_databases().await?,
         }
         Ok(Turn::Complete)
     }
-}
-
-pub(crate) fn is_awaited(error: &DeploymentError) -> bool {
-    error.leaves(None).all(|(_, leaf)| match leaf {
-        DeploymentError::Store(StateFailure::Held { .. } | StateFailure::Changed { .. }) | DeploymentError::Ended { cancel: Cancel::Requested | Cancel::Signal(_), .. } => true,
-        leaf => matches!(leaf.pending(), Some(Pending::Stopped | Pending::Unobserved | Pending::Underway | Pending::Awaiting(_))),
-    })
 }

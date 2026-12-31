@@ -1,6 +1,6 @@
 # [REACHABILITY]
 
-`zirbana-reachability` answers how a program on one machine reaches a server on another: which address to dial, over which network, what the server sees as the source, and whether anything on the way travels without encryption. It calculates from facts you pass and sends nothing.
+`zirbana-reachability` answers how a program on one machine reaches a server on another: which address to dial, over which network, what the server sees as the source, and whether anything on the way travels without encryption. It calculates from facts you pass and sends nothing itself.
 
 ## [01]-[FIND_A_PATH]
 
@@ -16,22 +16,24 @@ use nonempty_collections::NEVec;
 use zirbana_reachability::networks::Topology;
 use zirbana_reachability::paths::{Caller, Namespace, Path, Server, Unreachable};
 
-fn database_paths(topology: &Topology<String>, web: &String, project: &String, database: &Server<String, String>) -> Result<NEVec<Path<String>>, Box<Unreachable<String>>> {
+fn database_paths(topology: &Topology<String>, web: &String, project: &String, database: &Server<String, String>) -> Result<NEVec<Path<String>>, Unreachable> {
     topology.paths(&Caller { host: web, namespace: Namespace::Container, project }, database)
 }
 ```
 
-Every way there is in the answer. Encrypted ones come first, then follows the order of `Route`: the same machine, a mesh, a private network, a peering, a gateway, the internet. Among meshes, the one that stands first in `Host::interfaces` of the caller wins, once the server has an address there. `Path::endpoints` has the socket of each port by its name, and `Display` writes one line for an operator, such as `postgres at 10.20.1.4:5432 in main, without encryption`.
+Every way there is in the answer. Encrypted ones come first, then follows this order: the same machine, a mesh, a private network, a peering, another machine that passes the traffic on, the internet. Among meshes, the one that stands first in `Host::interfaces` of the caller wins, once the server has an address there. `Path::endpoints` has the socket of each port by its name, and `Display` writes one line for an operator, such as `postgres at 10.20.1.4:5432 in main, without encryption`.
 
-- `Admission::Open` marks ways the server lets the caller use now. Dial them in order, as a firewall in between can be unknown to the caller
+- `Admission::Open` marks ways the server lets the caller use now. Let `select` try them, as a firewall in between can be unknown to the caller
+- `select` chooses among the ways to a set of servers. You dial the sockets it hands you, and it takes the first way of each server that answered
 - `Path::can_replace` says whether another way may stand in for the first one when that does not answer. One that gives up its encryption never does
 - `Admission::Project` stands for a container of a project the server does not let in, and `Admission::Ranges` holds the addresses it has yet to admit
 - `Admission::Private` stands for a host without a public address, and `Admission::Unreported` for one whose address nobody knows
 - `Unreachable` names the callers and the server with their networks when nothing connects them
 - `common_paths` answers for the nodes of a cluster at once, with one path for each node per listener
 - Listeners that every node reaches over an encrypted way come first there
+- `Route` says what carries the connection, `through` which machine it goes, the address it dials (`to`) and the sources the server sees (`from`)
 - `Route::identified` gives the machine a route leads through another name, for a report whose readers do not know the ID
-- `Connection` joins the paths of a call through a proxy. Its encryption is that of the weakest path
+- `Encryption` is ordered from the safest to the weakest. A call through a proxy is as safe as the greatest among its paths
 
 ## [02]-[SERVERS]
 
@@ -44,11 +46,13 @@ Every way there is in the answer. Encrypted ones come first, then follows the or
 
 `Path::openings` lists what the firewall of a server has to let in for one caller: a source, the address it dials and the port. On a mesh, `device` names the interface the traffic arrives on. A neighbor on another interface can dial the address too, without encryption.
 
-- `Audience::Networks` marks a listener for everybody in the networks of the host, their peers and its mesh. `Topology::visitors` lists its openings
+- `Interface::visitors` lists the openings to an address for everybody in its network, the peers of that network or its mesh
 - `admits` holds the ranges a firewall or an allowlist lets in now. `None` stands for a server without either
 - `Listener::ports` names each port, and the endpoints of a path keep the names
 - `Port::number` is `None` before somebody assigned it. Paths then say how the server will be reached
 - `Port::hostname` is the name containers dial
+- `Server::listening` gives every binding the same ports
+- `Binding::from(&interface)` binds a listener to the address of an interface
 - Clients that dial an address verify the certificate against that name, which `Endpoint::server_name` holds
 - `Trust` says how a client verifies the server: by public authorities, by one that signs many servers, by one of this server alone, or by none
 - Servers without a `host` are public. One that a supplier runs inside a network, such as a mount target, is a host with one interface
@@ -66,6 +70,7 @@ Every way there is in the answer. Encrypted ones come first, then follows the or
 - `Interface::routes` holds static routes of that subnet. As in the network itself, the longest prefix wins
 - `Interface::forwards` says whether the kernel passes on what arrives there. A route whose next hop does not forward leads nowhere
 - `Network::prefixes` are the ranges the network routes without a static route
+- `Host::new`, `Interface::new` and `Network::new` take what each needs. Everything else starts empty, and struct update adds it
 - `is_private` tells the addresses of private networks and meshes from public ones
 
 | [INDEX] | [DECLARED_BY] | [IDENTITY]          | [JOINED_BY]                                      |
@@ -74,4 +79,4 @@ Every way there is in the answer. Encrypted ones come first, then follows the or
 |  [02]   | Each side     | Known on both sides | Equal mesh or native network, or a peering       |
 |  [03]   | Each side     | Unknown on one side | Ranges that contain the address of the other end |
 
-`Topology::links` keeps the ways between each pair of machines for a scheduler that asks often. A way counts when both directions are open.
+`Topology::between` lists the ways from one machine to another, and `Topology::joined` holds every pair with a way between them, for a scheduler that asks often. A way counts when both directions are open.

@@ -1,28 +1,13 @@
 use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 
-use async_trait::async_trait;
 use bytesize::ByteSize;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::Serialize;
-use zirbana_accounts::{ProviderError, Refusal, Supplier};
+use serde::{Deserialize, Serialize};
 use zirbana_costs::prices::Estimate;
 
-use crate::servers::{Engine, Server, major_version};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "aws")]
-mod aws;
-#[cfg(feature = "azure")]
-pub(crate) mod azure;
-#[cfg(feature = "digitalocean")]
-mod digitalocean;
-#[cfg(feature = "google")]
-mod google;
-#[cfg(feature = "neon")]
-mod neon;
+use crate::servers::{Engine, major_version};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,33 +22,7 @@ pub struct Terms<'input> {
     pub at: Timestamp,
 }
 
-#[async_trait]
-pub trait Catalog: Supplier<Server> {
-    async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
-}
-
-impl dyn Catalog + '_ {
-    pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
-        let Terms { engine, size, major, oldest_major, .. } = terms;
-        let unavailable = || {
-            let region = self.location().region.as_deref().unwrap_or("the account");
-            self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"))
-        };
-        self.capabilities().engines.contains(engine).ok_or_else(unavailable)?;
-        let offer = self.lookup(terms).await?.ok_or_else(unavailable)?;
-        let version_restriction = offer.versions.as_ref().and_then(|versions| match major {
-            _ if versions.is_empty() => Some(Restriction::Unversioned),
-            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
-            _ => None,
-        });
-        let ordered = major.or_else(|| offer.default_major()).zip(*oldest_major);
-        let outdated = ordered.filter(|(major, oldest)| major < oldest).map(|(major, oldest)| Restriction::Outdated { major, oldest });
-        let unreported = offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
-        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), restrictions: offer.restrictions.into_iter().chain(version_restriction).chain(outdated).collect(), ..offer })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     pub engine: Engine,
@@ -80,13 +39,13 @@ pub struct Offer {
     pub extensions: Option<BTreeSet<String>> = None,
     #[serde(flatten)]
     pub estimate: Estimate,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restrictions: Vec<Restriction> = Vec::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Restriction {
     #[display("no version of the engine is available")]
@@ -100,8 +59,19 @@ pub enum Restriction {
 }
 
 impl Offer {
-    #[must_use]
     pub fn default_major(&self) -> Option<NonZero<u16>> { self.default_major.or_else(|| self.versions.iter().flatten().filter_map(|version| major_version(version)).max()) }
+
+    pub(crate) fn reviewed(self, Terms { size, major, oldest_major, .. }: &Terms<'_>) -> Self {
+        let unavailable = self.versions.as_ref().and_then(|versions| match major {
+            _ if versions.is_empty() => Some(Restriction::Unversioned),
+            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
+            Some(_) | None => None,
+        });
+        let ordered = major.or_else(|| self.default_major()).zip(*oldest_major);
+        let outdated = ordered.filter(|(major, oldest)| major < oldest).map(|(major, oldest)| Restriction::Outdated { major, oldest });
+        let unreported = self.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
+        Self { notes: self.notes.into_iter().chain(unreported).collect(), restrictions: self.restrictions.into_iter().chain(unavailable).chain(outdated).collect(), ..self }
+    }
 }
 
 impl fmt::Display for Offer {

@@ -45,6 +45,8 @@ Wildcards answer for names with one label in their place: `*.example.com` for `w
 `Authority` signs certificates for names no public authority knows, such as `db.internal` or an address in a private network. Its own certificate permits a scope of domains and address ranges, and clients refuse everything else it signs. Give it the private names and ranges of one environment, so that nobody can answer for another site with a stolen key. `Scope::private` holds the address ranges of private use, and a scope without a domain permits none. A domain stands for all names below it, so `*.internal` and `internal` are the same scope.
 
 ```rust
+#![feature(default_field_values)]
+
 use core::error::Error;
 
 use jiff::{Span, Timestamp};
@@ -53,7 +55,7 @@ use zirbana_certificates::{Authority, Certificate, Domain, Scope, Trust};
 
 pub fn database(now: Timestamp) -> Result<(Trust, Certificate), Box<dyn Error>> {
     let scope = nebts![Scope::from("internal".parse::<Domain>()?), Scope::Range("10.77.0.0/24".parse()?)];
-    let trust = Trust::Settled(Authority::new("shop/production", scope, &(now..=now + Span::new().hours(5 * 365 * 24)))?);
+    let trust = Trust { current: Authority::new("shop/production", scope, &(now..=now + Span::new().hours(5 * 365 * 24)))?, .. };
     let certificate = trust.issue(&nebts!["db.internal".parse()?, "10.77.0.4".parse()?], &(now..=now + Span::new().hours(90 * 24)))?;
     Ok((trust, certificate))
 }
@@ -67,11 +69,13 @@ Each certificate has the name of its authority as organization. Linux reads no c
 
 Clients read their trust once at the start, so an authority is replaced in steps. Save `Trust` after each one. While the next authority is introduced, it already signs for names outside the scope of the present one, and for all names once that one has ended.
 
-| [INDEX] | [STATE]       | [ISSUES]  | [CLIENTS_TRUST] | [GO_ON_WHEN]                                                               |
-| :-----: | :------------ | :-------- | :-------------- | :------------------------------------------------------------------------- |
-|  [01]   | `Settled`     | `current` | `current`       | `needs_next` answers `true`, by age or for a wider scope. Call `introduce` |
-|  [02]   | `Introducing` | `current` | Both            | Every client has the new bundle. Call `advance`                            |
-|  [03]   | `Retiring`    | `current` | Both            | Every server has a certificate of `current`. Call `advance`                |
+| [INDEX] | [BESIDE_CURRENT] | [CLIENTS_TRUST] | [GO_ON_WHEN]                                                               |
+| :-----: | :--------------- | :-------------- | :------------------------------------------------------------------------- |
+|  [01]   | Nothing          | `current`       | `needs_next` answers `true`, by age or for a wider scope. Call `introduce` |
+|  [02]   | `next`           | Both            | Every client has the new bundle. Call `advance`                            |
+|  [03]   | `former`         | Both            | Every server has a certificate of `current`. Call `advance`                |
+
+`introduce` leaves a trust as it is while another change goes on.
 
 ## [03]-[ORDER_CERTIFICATES]
 
@@ -82,6 +86,8 @@ With the feature `acme`, the library orders certificates from a public authority
 reqwest = "0.13"
 zirbana-certificates = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["acme"] }
 ```
+
+`acme` takes `instant-acme` 0.9.0 from a commit of its repository, as crates.io has 0.8.6. Once 0.9.0 is released there, take `git` and `rev` out of its line in the root manifest.
 
 ### [03.1]-[ACCOUNT]
 
@@ -128,12 +134,13 @@ trait Team {
 async fn obtain(account: &Account, team: &impl Team, key: &PrivateKey, mut order: Order) -> Result<Certificate, Box<dyn Error>> {
     loop {
         team.save(&order).await?;
-        match account.advance(&order, key, Duration::from_mins(1), async |proofs| team.publish(proofs).await).await? {
+        team.publish(&order.proofs).await?;
+        match account.advance(&order, key, Duration::from_mins(1)).await? {
             Progress::Next(next) => order = next,
             Progress::Wait { .. } => (),
-            Progress::Issued(certificate) => return team.withdraw(order.proofs()).await.map(|()| certificate),
+            Progress::Issued(certificate) => return team.withdraw(&order.proofs).await.map(|()| certificate),
             Progress::Ended(reason) => {
-                team.withdraw(order.proofs()).await?;
+                team.withdraw(&order.proofs).await?;
                 return Err(reason.into());
             }
         }
@@ -141,19 +148,19 @@ async fn obtain(account: &Account, team: &impl Team, key: &PrivateKey, mut order
 }
 ```
 
-New orders start as `Order::Requested(OrderRequest { names, .. })`, with a key from `PrivateKey::generate`. Encrypt and store the key before the first call. The order holds no secret, so you can show it and compare its request with the one you want now.
+New orders start as `Order { names, .. }`, with a key from `PrivateKey::generate`. Encrypt and store the key before the first call. The order holds no secret, so you can show it and compare its `names` with those you want now.
 
 - Save each order that `Next` gives you before you go on with it
 - Call `advance` any number of times, as it asks the authority where the order stands and does what is left
-- Expect a call of `publish` when the authority is about to look for proofs, and after an interruption one with the same values
+- Publish `proofs` before each call, also after an interruption, as the authority may already look for them. New orders have none
 - Publish each value as a `TXT` record at `Domain::validation_name`, all values of a domain beside each other
 - Keep the values of `example.com` and `*.example.com` together, as both are proven at the same name
-- Return from `publish` once every name server gives the values, as an authority that finds none ends the order
+- Call `advance` once every name server gives the values, as an authority that finds none ends the order
 - `Wait` means that the authority needs more time than you gave `advance`. Call it again, after `until` if it says so
 - Store the certificate before you forget the order. Until then, `advance` gives it again
 - If the reply to the first call is lost, call again. Some authorities then hold a second order, which nobody completes and which expires
 
-| [INDEX] | [REQUEST]  | [CHOICE]                                                                                     |
+| [INDEX] | [FIELD]    | [CHOICE]                                                                                     |
 | :-----: | :--------- | :------------------------------------------------------------------------------------------- |
 |  [01]   | `names`    | Domains and wildcards                                                                        |
 |  [02]   | `profile`  | Kind of certificate, one of `Account::profiles`. Let's Encrypt has `shortlived` for six days |
@@ -183,4 +190,4 @@ Store the answer, and call again only after `ask_again`. Once `at` has passed, o
 |  [04]   | `InvalidInput`, `AlreadyExists`, `Unsupported` | Change the request, or the records the message names |
 |  [05]   | `InvalidData`                                  | Check the key and the PEM text                       |
 
-`Refused` and `Unproven` hold a map with what the authority said about each name. An `Err` leaves the order as it was. `Progress::Ended` is final for the order: withdraw its proofs and place a new one when its cause is gone. Let's Encrypt allows five failed proofs per name and hour.
+`Refused` holds a map with what the authority said about each name, also when it did not find the proof of one. An `Err` leaves the order as it was. `Progress::Ended` is final for the order: withdraw its proofs and place a new one when its cause is gone. Let's Encrypt allows five failed proofs per name and hour.

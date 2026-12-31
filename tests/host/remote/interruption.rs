@@ -30,16 +30,15 @@ use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana::reference::Address;
 use zirbana_deployment::host::progress::Progress;
-use zirbana_deployment::releases::runs::{RunReport, RunState};
-use zirbana_deployment::requests::runs::Action;
+use zirbana_deployment::releases::runs::{Action, RunReport, RunState};
 use zirbana_deployment::{Failure, RunHandle};
 use zirbana_docker_tests::Outage;
 use zirbana_faults::{Failpoint, Fault, Pause, SweepError, sweep};
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, eventually, internet, unrouted};
+use crate::support::deployment::{Deployment, answering, app, eventually, internet, unrouted};
 use crate::support::machines::{Machine, creates_a_component, creates_a_network, names_a_container, starts_a_container, writes_the_routes};
-use crate::support::{Report, interrupt_worker, signal_worker, succeeded, unique, variant};
+use crate::support::{Report, WITHIN, interrupt_worker, signal_worker, succeeded, unique, variant};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -288,7 +287,7 @@ async fn an_interrupted_release_leaves_its_visitors_the_former_copies_and_resume
     let mut applying = shop.engine(&["apply", "production", "--json"]).spawn()?;
     let paused = timeout(WITHIN, pause.during(applying.wait())).await??;
     let stopping = async {
-        signal_worker(&applying, Signal::INT)?;
+        signal_worker(applying.id(), Signal::INT)?;
         paused.resume();
         timeout(WITHIN, applying.wait_with_output()).await?
     };
@@ -478,7 +477,7 @@ async fn a_run_that_lost_its_environment_touches_nothing_of_the_release_after_it
     shop.converge().await?;
 
     let observed = async || -> Result<_, Box<dyn Error>> {
-        let containers = web.docker.project_containers(&shop.project).await?.into_iter().map(|container| Some((container.id?, (container.names, container.state))));
+        let containers = web.docker.summaries().await?.into_iter().map(|container| Some((container.id?, (container.names, container.state))));
         Ok(containers.collect::<Option<BTreeMap<_, _>>>().ok_or("Docker omitted the ID of a container")?)
     };
     let released = observed().await?;

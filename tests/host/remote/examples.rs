@@ -53,7 +53,7 @@ async fn a_csharp_team_deploys_its_typed_queue_and_an_order_over_http_has_the_re
     const PORT: NonZero<u16> = NonZero::new(8080).unwrap();
     const WITH_A_BUILD: Duration = Duration::from_mins(7);
     let shop = Deployment::on("orders", ["server"]).await?;
-    let ([server], root) = (&shop.machines, shop.author.path());
+    let ([server], root) = (&shop.machines, shop.root.path());
     examples::copy("orders", root)?;
     examples::pack(root, Some(engine_for_images()?.path())).await?;
     let declared = fs_err::read_to_string(root.join("backend.cs"))?;

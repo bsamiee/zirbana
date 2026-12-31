@@ -27,6 +27,7 @@ enum Reply {
     Located {
         folder: PathBuf,
         imports_source: bool,
+        incomplete_config: Option<PathBuf>,
     },
     Refused {
         project: PathBuf,
@@ -44,7 +45,7 @@ struct Manifest {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path) -> Result<Reader, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, is_site: bool) -> Result<Reader, ProjectError> {
     let folder = &folder.components().collect::<PathBuf>();
     let (start, root) = (folder.clone(), workspace.root.clone());
     let discovered = spawn_blocking(move || Ok::<_, ProjectError>((discover_configs(&start, &root).map_err(inaccessible(&start))?, dependencies(&start, &root)?)));
@@ -56,13 +57,16 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path) -> Result<R
     };
     let Some(first) = configs.first() else { return Ok(reader(folder, Language::TypeScript, true)) };
     let (scripts, typed): (Vec<_>, Vec<_>) = configs.iter().partition(|path| path.ends_with("jsconfig.json"));
-    let (language, projects) = if typed.is_empty() { (Language::JavaScript, scripts) } else { (Language::TypeScript, typed) };
+    let (language, extension, projects) = if typed.is_empty() { (Language::JavaScript, "js", scripts) } else { (Language::TypeScript, "ts", typed) };
     let compiler = std::path::absolute(workspace.toolchain.compiler_root.unwrap_or(&workspace.root)).map_err(inaccessible(folder))?;
     let mut command = Command::new("node");
     command.current_dir(&workspace.root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]);
-    command.args([&compiler, &Reader::within(Path::new(""), language, library).path, folder]).args(projects);
+    command.args([&compiler, &Reader::within(Path::new(""), language, library).path.with_extension(extension), folder]).args(projects);
     match workspace.evaluate(command, first, COMPILER, &[]).await? {
-        Reply::Located { folder, imports_source } => Ok(reader(&folder, language, imports_source)),
+        Reply::Located { folder, imports_source, incomplete_config } => {
+            let is_script = language == Language::JavaScript;
+            Ok(Reader { incomplete_config: incomplete_config.filter(|_| is_script && !is_site), ..reader(&folder, language, is_script || imports_source) })
+        }
         Reply::Refused { project, reason } => Err(ProjectError::Refused { project, reason }),
         Reply::Unavailable(reason) => Err(ProjectError::Unavailable { tool: COMPILER, project: first.clone(), reason }),
     }

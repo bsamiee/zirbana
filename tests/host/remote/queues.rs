@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use itertools::Itertools;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 use zirbana::daemon::HostDuty;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Segment;
 use zirbana_accounts_tests::Outcome;
+use zirbana_deployment::CallerPath;
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_docker_tests::Outage;
 use zirbana_jobs::postgres::schema::Schema;
@@ -37,17 +37,6 @@ UPDATE jobs.outbox SET acknowledged_at = acknowledged_at - interval '30 days';
 UPDATE jobs.job SET finished_at = finished_at - interval '30 days';
 SELECT jobs.delete_expired(ARRAY(SELECT name FROM jobs.queue), 1000);
 ";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct RelayPath {
-    caller: Address,
-    server: Address,
-    from: Address,
-    to: Option<Address>,
-    encryption: Encryption,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -132,15 +121,15 @@ async fn mailed(backend: &Deployment<2>, worker: &Worker, step: &str, count: usi
 
 // --- [RELAYS]
 
-async fn relay_paths(backend: &Deployment<2>) -> Outcome<Vec<RelayPath>> {
+async fn relay_paths(backend: &Deployment<2>) -> Outcome<Vec<CallerPath>> {
     let plan = backend.plan().await?;
-    let paths = plan.get("paths").map(serde_path_to_error::deserialize::<_, Vec<RelayPath>>).transpose()?;
+    let paths = plan.get("paths").map(serde_path_to_error::deserialize::<_, Vec<CallerPath>>).transpose()?;
     Ok(paths.into_iter().flatten().filter(|path| matches!(path.caller.segments(), [Segment::Machine(_), Segment::Daemon(_)])).collect())
 }
 
 async fn delivering(counter: &Machine) -> Outcome<String> {
     let session = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
-        AND (classid::bigint << 32) | objid::bigint IN (SELECT jobs.relay_lock(destination) FROM jobs.queue)";
+        AND (classid::bigint << 32) | objid::bigint IN (SELECT jobs.lock_id('relay', destination) FROM jobs.queue)";
     let session = counter.query(SHOP, session).await?;
     Ok(Some(session.trim().to_owned()).filter(|session| !session.is_empty()).ok_or("no relay delivers to mail")?)
 }

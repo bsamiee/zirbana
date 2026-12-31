@@ -18,9 +18,8 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use super::{exec::Limits, temporary};
-use crate::client::{Docker, within};
+use crate::client::{Docker, ProjectClient, within};
 use crate::errors::{DockerError, allow_missing};
-use crate::ownership::Namespace;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -233,19 +232,23 @@ impl Docker {
     pub async fn file_status(&self, container: &str, path: &str) -> Result<Option<PathStatResponse>, DockerError> {
         allow_missing(self.api().get_container_archive_info(container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await)
     }
+}
 
-    pub async fn read_file(&self, namespace: &Namespace, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
+impl ProjectClient {
+    pub async fn read_file(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
         let path = &absolute(path);
         let Some(file) = self.file_status(container, path).await? else { return Ok(None) };
         permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: container.to_owned(), path: path.clone() })?;
-        match self.run_within(namespace, container, &["cat", "--"], &[path], limits).await {
+        match self.run_within(container, &["cat", "--"], &[path], limits).await {
             Err(stopped) if stopped.status() == Some(409) => self.read_archived(container, path, limits).await,
             Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(128..), .. }, .. }) => self.read_archived(container, path, limits).await,
             Err(DockerError::Exited { .. }) if self.file_status(container, path).await?.is_none() => Ok(None),
             read => read.map(Some),
         }
     }
+}
 
+impl Docker {
     pub(crate) async fn read_archived(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
         Ok(self.read_upload(container, path, limits).await?.map(|file| file.bytes.expose_secret().to_vec()))
     }
@@ -281,23 +284,23 @@ impl Docker {
 
 // --- [COMMANDS]
 
-impl Docker {
-    async fn run_within(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[impl AsRef<str>], limits: Limits) -> Result<Vec<u8>, DockerError> {
+impl ProjectClient {
+    async fn run_within(&self, container: &str, command: &[&str], paths: &[impl AsRef<str>], limits: Limits) -> Result<Vec<u8>, DockerError> {
         let own = words(command, "", paths);
         let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(own.clone()), ..ExecConfig::default() };
-        match self.capture(container, config, None, limits).await?.success(|| line(&own)).map_err(DockerError::exited(container)) {
+        match self.capture(container, config, None, limits).await?.success(line(&own)).map_err(DockerError::exited(container)) {
             Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                self.run_beside(namespace, container, host, words(command, "/proc/1/root", paths), limits).await
+                self.run_beside(container, host, words(command, "/proc/1/root", paths), limits).await
             }
             ran => ran,
         }
     }
 
-    pub(super) async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
+    pub(super) async fn run_beside(&self, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
         let invocation = line(&command);
-        let started = temporary::Container::with_curl(self, namespace, host).await?;
-        started.scoped(async |helper| helper.run(command, limits).await?.success(|| invocation).map_err(DockerError::exited(container))).await
+        let started = temporary::Container::with_curl(self, host).await?;
+        started.scoped(async |helper| helper.run(command, limits).await?.success(invocation).map_err(DockerError::exited(container))).await
     }
 }
 

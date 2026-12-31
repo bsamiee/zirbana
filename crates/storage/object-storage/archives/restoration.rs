@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use strum::VariantArray;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 
-use super::{BucketArchive, BucketError, Index, Member, Object, Observed, Revision, blocking};
+use super::{BucketArchive, BucketError, Index, Listing, Member, Object, Observed, Revision, blocking};
 use crate::capabilities::{Capabilities, Enforcement, ObjectProperty};
 use crate::objects::write_objects;
 use crate::s3::ObjectStorage;
@@ -36,11 +36,12 @@ pub struct BucketChanges {
 
 impl BucketChanges {
     fn count(operations: &BTreeMap<String, Operation>) -> Self {
-        operations.values().fold(Self::default(), |changes, operation| match operation {
-            Operation::Add { .. } => Self { added: changes.added + 1, ..changes },
-            Operation::Replace { .. } => Self { replaced: changes.replaced + 1, ..changes },
-            Operation::Remove(_) => Self { removed: changes.removed + 1, ..changes },
-        })
+        let count = |is_counted: fn(&Operation) -> bool| operations.values().filter(|operation| is_counted(operation)).count();
+        Self {
+            added: count(|operation| matches!(operation, Operation::Add { .. })),
+            replaced: count(|operation| matches!(operation, Operation::Replace { .. })),
+            removed: count(|operation| matches!(operation, Operation::Remove(_))),
+        }
     }
 }
 
@@ -110,10 +111,8 @@ pub struct BucketRestore {
 }
 
 impl BucketRestore {
-    #[must_use]
     pub fn changes(&self) -> BucketChanges { BucketChanges::count(&self.operations) }
 
-    #[must_use]
     pub const fn conditions(&self) -> &RestoreConditions { &self.conditions }
 
     pub fn covers(&self, remaining: &Self) -> Result<(), BucketError> {
@@ -141,7 +140,7 @@ impl fmt::Display for BucketRestore {
 struct Review {
     plan: BucketRestore,
     index: Index,
-    etags: BTreeMap<String, String>,
+    objects: BTreeMap<String, Listing>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -166,13 +165,13 @@ impl ObjectStorage {
 
     async fn review(&self, bucket: &str, archive: &Path, concurrency: NonZero<usize>) -> Result<Review, BucketError> {
         let path = archive.to_owned();
-        let (etags, index) = futures::join!(self.etags(bucket), blocking(move || Index::read(&path)));
-        let (etags, index) = (etags?, index?);
+        let (objects, index) = futures::join!(self.visible_objects(bucket, None), blocking(move || Index::read(&path)));
+        let (objects, index) = (objects?, index?);
         index.members.iter().try_for_each(|(key, member)| self.require(format_args!("{bucket}/{key}"), member.object.properties.admitted(self.capabilities)))?;
         let is_tagged = index.members.values().any(|member| member.object.properties.is_tagged());
 
-        let compared = stream::iter(&etags).map(async |(key, etag)| {
-            let current = self.read_object(bucket, key, None).await?.filter(|current| current.revision.etag == *etag).ok_or_else(|| BucketError::Changed(key.clone()))?;
+        let compared = stream::iter(&objects).map(async |(key, listing)| {
+            let current = self.read_object(bucket, key, None).await?.filter(|current| current.revision.etag == listing.etag).ok_or_else(|| BucketError::Changed(key.clone()))?;
             let has_tags = current.properties.tags.is_some() || !is_tagged;
             self.require(format_args!("{bucket}/{key}"), has_tags.ok_or(Refusal::Unsupported("it keeps no object tags, and the archive has some")))?;
             let operation = match index.members.get(key) {
@@ -182,13 +181,13 @@ impl ObjectStorage {
             };
             Ok::<_, BucketError>(operation.map(|operation| (key.clone(), operation)))
         });
-        let missing = index.members.iter().filter(|(key, _)| !etags.contains_key(*key));
+        let missing = index.members.iter().filter(|(key, _)| !objects.contains_key(*key));
         let additions = missing.map(|(key, member)| Ok((key.clone(), Operation::Add { version: member.object.version.clone() })));
         let changes = compared.buffer_unordered(concurrency.get()).try_filter_map(async |change| Ok(change));
         let operations = changes.chain(stream::iter(additions)).try_collect().await?;
         let conditions = RestoreConditions::new(self.provider, self.capabilities, BucketChanges::count(&operations));
         let plan = BucketRestore { bucket: bucket.to_owned(), archive: index.fingerprint, conditions, operations };
-        if plan.conditions.is_blocked() { Err(BucketError::Unsupported(Box::new(plan))) } else { Ok(Review { plan, index, etags }) }
+        if plan.conditions.is_blocked() { Err(BucketError::Unsupported(Box::new(plan))) } else { Ok(Review { plan, index, objects }) }
     }
 
     async fn has_contents(&self, bucket: &str, Member { object, checksum, .. }: &Member, current: &Observed) -> Result<bool, BucketError> {
@@ -200,12 +199,11 @@ impl ObjectStorage {
     }
 
     async fn read_digest(&self, bucket: &str, key: &str, revision: &Revision) -> Result<[u8; 32], BucketError> {
-        const READ: &str = "read the bucket object's contents";
         let request = self.s3.get_object().bucket(bucket).key(key).if_match(&revision.etag).set_version_id(revision.version.clone());
-        let answer = request.send().await.map_err(|source| self.object_read_error(key, READ, source))?;
+        let answer = request.send().await.map_err(|source| self.object_read_error(key, source))?;
         self.is_revision(revision, answer.e_tag(), answer.version_id()).ok_or_else(|| BucketError::Changed(key.to_owned()))?;
         let parts = stream::try_unfold(answer.body, async |mut body| body.try_next().await.map(|part| part.map(|part| (part, body))));
-        let hash = parts.try_fold(Sha256::new(), async |hash, part| Ok(hash.chain_update(part))).await.map_err(ProviderError::sdk(self.provider, READ))?;
+        let hash = parts.try_fold(Sha256::new(), async |hash, part| Ok(hash.chain_update(part))).await.map_err(ProviderError::sdk(self.provider, "read the contents of the bucket object"))?;
         Ok(hash.finalize().into())
     }
 
@@ -213,28 +211,24 @@ impl ObjectStorage {
 
     pub async fn install_bucket(&self, archive: &Path, plan: &BucketRestore, concurrency: NonZero<usize>) -> Result<BucketArchive, BucketError> {
         let bucket = plan.bucket.as_str();
-        let Review { plan: remaining, index, etags: mut expected } = self.review(bucket, archive, concurrency).await?;
+        let Review { plan: remaining, index, objects: mut expected } = self.review(bucket, archive, concurrency).await?;
         plan.covers(&remaining)?;
-        let writes = remaining.operations.iter().filter_map(|(key, operation)| {
-            let reviewed = match operation {
+        let writes = index.members.iter().filter_map(|(key, member)| {
+            let reviewed = match remaining.operations.get(key)? {
                 Operation::Add { .. } => None,
-                Operation::Replace { current, .. } => Some(current),
-                Operation::Remove(_) => return None,
+                Operation::Replace { current, .. } | Operation::Remove(current) => Some(current),
             };
-            Some(self.restore_object(bucket, archive, index.members.get(key)?, reviewed))
+            Some(self.restore_object(bucket, archive, member, reviewed))
         });
         expected.extend(write_objects(writes, concurrency).await?);
-        let removals = remaining.operations.iter().filter_map(|(key, operation)| match operation {
-            Operation::Remove(reviewed) => Some(self.remove_reviewed(bucket, key, reviewed)),
-            Operation::Add { .. } | Operation::Replace { .. } => None,
-        });
+        let removals = remaining.operations.iter().filter_map(|(key, operation)| if let Operation::Remove(reviewed) = operation { Some(self.remove_reviewed(bucket, key, reviewed)) } else { None });
         write_objects(removals, concurrency).await?;
         expected.retain(|key, _| index.members.contains_key(key));
-        (self.etags(bucket).await? == expected).ok_or_else(|| BucketError::Concurrent(bucket.to_owned()))?;
+        (self.visible_objects(bucket, None).await? == expected).ok_or_else(|| BucketError::Concurrent(bucket.to_owned()))?;
         Ok(index.contents())
     }
 
-    async fn restore_object(&self, bucket: &str, archive: &Path, member: &Member, reviewed: Option<&Revision>) -> Result<(String, String), BucketError> {
+    async fn restore_object(&self, bucket: &str, archive: &Path, member: &Member, reviewed: Option<&Revision>) -> Result<(String, Listing), BucketError> {
         let Member { object: Object { key, properties, bytes, .. }, checksum, offset } = member;
         let changed = || BucketError::Changed(key.clone());
         let replaced_tags = match reviewed {
@@ -254,7 +248,7 @@ impl ObjectStorage {
         let restored = async {
             let current = self.read_object(bucket, key, None).await?.ok_or_else(changed)?;
             let is_restored = self.has_contents(bucket, member, &current).await?;
-            is_restored.then(|| (key.clone(), current.revision.etag)).ok_or_else(changed)
+            is_restored.then(|| (key.clone(), Listing { etag: current.revision.etag, version: None })).ok_or_else(changed)
         };
         restored.await.map_err(|error| failure.unwrap_or(error))
     }

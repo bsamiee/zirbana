@@ -96,7 +96,7 @@ async fn a_killed_upgrade_brings_docker_back_and_the_next_one_leaves_held_packag
             *' --only-upgrade install '*) printf '%s\n' "${arguments##* -- }" >>/srv/packages;;
         esac"#;
     const INSTALLED: &str = "#!/bin/sh\nprintf 'install half-configured\\tdocker-ce\\tamd64\\t5:29\\nhold installed\\tcontainerd.io\\tamd64\\t2.2\\n'\n";
-    let docker = || Updates { packages: ["docker-ce", "containerd.io", "runc"].map(str::to_owned).into(), services: ["docker", "containerd"].map(str::to_owned).into() };
+    let docker = || Updates { packages: ["docker-ce", "containerd.io", "runc"].map(str::to_owned).into(), services: ["docker", "containerd"].map(str::to_owned).into(), ..Updates::default() };
     let mut host = Host::start("debian").await?;
     let service = "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n";
     host.machine.root().place([("/etc/systemd/system/docker.service", Content::file(service, 0o644))]).await?;

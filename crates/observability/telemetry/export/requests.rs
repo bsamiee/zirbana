@@ -1,9 +1,8 @@
-use core::{cmp::Reverse, error::Error, time::Duration};
+use core::{cmp::Reverse, fmt::Display, iter, time::Duration};
 use std::{borrow::Cow, io};
 
 use backon::{ExponentialBuilder, Retryable};
-use flate2::{Compression, bufread::GzEncoder};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
 use prost::{Message, bytes::Bytes};
@@ -11,14 +10,12 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
 use reqwest::{Body, Client, Url};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
-use tonic::codec::CompressionEncoding;
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
 
-use super::{DeliveryError, Disposition};
-use crate::protocol::encoding::{excerpt, read, read_json};
-use crate::protocol::exchange::store_id;
-use crate::protocol::messages::{ExportResponse, PartialSuccess, decode_grpc_message};
+use super::{Answer, DeliveryError, Disposition};
+use crate::protocol::encoding::{excerpt, read_json};
+use crate::protocol::exchange::{ExportResponse, STORE_ID};
 use crate::signals::retry_delay;
 use crate::{Acceptance, Batch, Payload, Protocol, Provenance};
 
@@ -38,11 +35,9 @@ pub(super) struct Route {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REQUESTS]
-
 impl Route {
     pub(super) async fn deliver(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> {
-        let body = self.encode(payload).await?;
+        let body = self.encode(payload.clone()).await?;
         let mut headers = self.headers.clone();
         Provenance { identity: payload.provenance.identity.filter(|_| self.identify_batches), ..payload.provenance }.write(&mut headers);
         let started = Instant::now();
@@ -53,96 +48,77 @@ impl Route {
         timeout(self.timeout, attempts).await?
     }
 
-    async fn encode(&self, Payload { signal, protobuf, .. }: &Payload) -> Result<Bytes, DeliveryError> {
-        let (signal, protobuf, protocol, is_compressed, limit) = (*signal, protobuf.clone(), self.protocol, self.is_compressed, self.request_bytes);
+    async fn encode(&self, Payload { signal, protobuf, .. }: Payload) -> Result<Bytes, DeliveryError> {
+        let (protocol, is_compressed, limit) = (self.protocol, self.is_compressed, self.request_bytes);
         let encoding = spawn_blocking(move || -> Result<Bytes, DeliveryError> {
             let message = match protocol {
                 Protocol::Grpc | Protocol::HttpProtobuf => protobuf,
                 Protocol::HttpJson => Batch::decode(signal, Protocol::HttpProtobuf, &protobuf).map_err(io::Error::other)?.encode(protocol).map_err(io::Error::from)?.into(),
             };
             (message.len() <= limit).ok_or(DeliveryError::RequestSize { limit })?;
-            let message = if is_compressed { read(GzEncoder::new(&*message, Compression::default()))?.into() } else { message };
-            match protocol {
-                Protocol::Grpc => {
-                    let length = u32::try_from(message.len()).map_err(|_| DeliveryError::RequestSize { limit })?;
-                    Ok([&[u8::from(is_compressed)][..], &length.to_be_bytes(), &message].concat().into())
-                }
-                Protocol::HttpProtobuf | Protocol::HttpJson => Ok(message),
-            }
+            Ok(protocol.pack(message, is_compressed)?)
         });
         encoding.await.map_err(io::Error::from)?
     }
 
-    async fn attempt(&self, request_headers: &HeaderMap, body: Bytes) -> Result<Acceptance, DeliveryError> {
-        let answer = self.client.post(self.endpoint.clone()).headers(request_headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
-        let (status, headers, limit) = (answer.status(), answer.headers().clone(), self.response_bytes);
-        let reply = Limited::new(Body::from(answer), limit).collect().await;
+    async fn attempt(&self, headers: &HeaderMap, body: Bytes) -> Result<Acceptance, DeliveryError> {
+        let response = self.client.post(self.endpoint.clone()).headers(headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
+        let (status, headers, limit) = (response.status(), response.headers().clone(), self.response_bytes);
+        let reply = Limited::new(Body::from(response), limit).collect().await;
         if !status.is_success() {
-            let message = reply.ok().and_then(|reply| refusal(&reply.to_bytes(), |text| self.diagnostic(text)));
-            return Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(|value| retry_delay(value.to_str().ok()?, Timestamp::now())), message });
+            let advice = headers.get(RETRY_AFTER).and_then(|value| retry_delay(value.to_str().ok()?, Timestamp::now()));
+            let answer = Answer::Http(status);
+            return Err(DeliveryError::Answered { answer, disposition: answer.disposition(advice), message: reply.ok().and_then(|reply| self.refusal(&reply.to_bytes())) });
         }
         let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(DeliveryError::ResponseSize { limit }, |error| error.without_url().into()))?;
         let ended = reply.trailers().into_iter().chain([&headers]).find_map(Status::from_header_map);
-        let received = reply.to_bytes();
-        let decoded = match (self.protocol, ended, Protocol::from_headers(&headers)) {
-            (Protocol::Grpc, None, _) => Err(outside("the reply holds no gRPC status")),
-            (Protocol::Grpc, Some(refused), _) if refused.code() != Code::Ok => Err(self.grpc_failure(&refused)),
-            _ if received.is_empty() => Ok(ExportResponse::default()),
-            (Protocol::Grpc, Some(_), _) => {
-                let message = decode_grpc_message(Full::new(received), Some(CompressionEncoding::Gzip), limit).await.map_err(|refused| refused.map_or(DeliveryError::ResponseSize { limit }, outside));
-                message.and_then(|message| Protocol::Grpc.decode(&message).map_err(outside))
-            }
-            (_, _, Some(stated @ (Protocol::HttpProtobuf | Protocol::HttpJson))) => stated.decode(&received).map_err(outside),
-            (_, _, Some(Protocol::Grpc) | None) => Err(outside(format!("a reply of type {:?} to {}", headers.get(CONTENT_TYPE), self.protocol.content_type()))),
+        let stated = match (self.protocol, ended) {
+            (Protocol::Grpc, None) => return Err(self.outside("the reply holds no gRPC status")),
+            (Protocol::Grpc, Some(refused)) if refused.code() != Code::Ok => return Err(self.grpc_failure(&refused)),
+            (Protocol::Grpc, Some(_)) => Some(Protocol::Grpc),
+            (Protocol::HttpProtobuf | Protocol::HttpJson, _) => Protocol::from_headers(&headers).filter(|stated| *stated != Protocol::Grpc),
         };
-        let accepted = decoded.and_then(|response| {
-            let PartialSuccess { rejected, error_message } = response.partial_success.unwrap_or_default();
-            Ok(Acceptance { store: store_id(&headers), rejected: u64::try_from(rejected).map_err(outside)?, message: self.diagnostic(&error_message) })
-        });
-        accepted.map_err(|error| match error {
-            DeliveryError::Response(reason) => outside(self.diagnostic(&reason.to_string()).unwrap_or_default()),
-            error => error,
+        let reply = reply.to_bytes();
+        let response = if reply.is_empty() {
+            ExportResponse::default()
+        } else {
+            let stated = stated.ok_or_else(|| self.outside(format_args!("a reply of type {:?} to {}", headers.get(CONTENT_TYPE), self.protocol.content_type())))?;
+            let message = stated.unpack(reply, false, limit as u64).map_err(|error| self.outside(error))?.ok_or(DeliveryError::ResponseSize { limit })?;
+            stated.decode(&message).map_err(|error| self.outside(error))?
+        };
+        let partial = response.partial_success.unwrap_or_default();
+        Ok(Acceptance {
+            store: headers.get(STORE_ID).and_then(|id| id.to_str().ok()?.parse().ok()),
+            rejected: u64::try_from(partial.rejected).map_err(|error| self.outside(error))?,
+            message: self.diagnostic(&partial.error_message),
         })
     }
 
     // --- [REFUSALS]
 
     fn grpc_failure(&self, status: &Status) -> DeliveryError {
-        let code = status.code();
-        let disposition = match (code, status.get_details_retry_info()) {
-            (Code::ResourceExhausted, None) => Disposition::Refused,
-            (Code::OutOfRange, _) if status.message().starts_with("Error, decoded message length too large:") => Disposition::Refused,
-            (Code::Cancelled | Code::DeadlineExceeded | Code::Aborted | Code::OutOfRange | Code::Unavailable | Code::DataLoss | Code::ResourceExhausted, advice) =>
-                Disposition::Retryable { after: advice.and_then(|details| details.retry_delay).unwrap_or_default() },
-            _ => Disposition::Refused,
-        };
-        DeliveryError::Grpc { code, message: self.diagnostic(status.message()), disposition }
+        let answer = Answer::Grpc(status.code());
+        let is_oversized = status.message().starts_with("Error, decoded message length too large:");
+        let advice = status.get_details_retry_info().map(|advice| advice.retry_delay.unwrap_or_default());
+        let disposition = if is_oversized { Disposition::Refused } else { answer.disposition(advice) };
+        DeliveryError::Answered { answer, disposition, message: self.diagnostic(status.message()) }
     }
+
+    fn refusal(&self, body: &[u8]) -> Option<String> {
+        let json = || self.diagnostic(read_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
+        let protobuf = || self.diagnostic(&tonic_types::Status::decode(body).ok()?.message);
+        json().or_else(protobuf).or_else(|| self.diagnostic(str::from_utf8(body).ok()?))
+    }
+
+    fn outside(&self, reason: impl Display) -> DeliveryError { DeliveryError::Response(self.diagnostic(&reason.to_string()).unwrap_or_default()) }
 
     fn diagnostic(&self, text: &str) -> Option<String> {
-        let headers = self
-            .headers
-            .iter()
-            .filter(|(_, value)| value.is_sensitive())
-            .filter_map(|(name, value)| {
-                let value = str::from_utf8(value.as_bytes()).ok()?;
-                let token = (name == AUTHORIZATION).then(|| value.split_once(' ').map(|(_, token)| token.trim())).flatten();
-                Some([Some(value), token].into_iter().flatten().map(Cow::Borrowed))
-            })
-            .flatten();
-        let credentials = self.endpoint.password().into_iter().chain([self.endpoint.username()]);
-        let credentials = credentials.flat_map(|value| [Cow::Borrowed(value), percent_decode_str(value).decode_utf8_lossy()]);
-        let query = self.endpoint.query_pairs().map(|(_, value)| value);
-        let mut secrets = headers.chain(credentials).chain(query).filter(|value| !value.is_empty()).collect::<Vec<_>>();
-        secrets.sort_unstable_by_key(|value| Reverse(value.len()));
+        let sensitive = self.headers.iter().filter(|(_, value)| value.is_sensitive()).filter_map(|(name, value)| Some((name, str::from_utf8(value.as_bytes()).ok()?)));
+        let headers = sensitive.flat_map(|(name, value)| iter::once(value).chain(value.split_once(' ').filter(|_| *name == AUTHORIZATION).map(|(_, token)| token.trim())));
+        let login = [self.endpoint.username(), self.endpoint.password().unwrap_or_default()].into_iter().flat_map(|part| [Cow::Borrowed(part), percent_decode_str(part).decode_utf8_lossy()]);
+        let secrets = headers.map(Cow::Borrowed).chain(login).chain(self.endpoint.query_pairs().map(|(_, value)| value));
+        let mut secrets = secrets.filter(|secret| !secret.is_empty()).collect::<Vec<_>>();
+        secrets.sort_unstable_by_key(|secret| Reverse(secret.len()));
         excerpt(&secrets.iter().fold(text.to_owned(), |text, secret| text.replace(&**secret, "[redacted]")))
     }
-}
-
-fn outside(source: impl Into<Box<dyn Error + Send + Sync>>) -> DeliveryError { DeliveryError::Response(source.into()) }
-
-fn refusal(body: &[u8], diagnostic: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let json = || diagnostic(read_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
-    let protobuf = || diagnostic(&tonic_types::Status::decode(body).ok()?.message);
-    json().or_else(protobuf).or_else(|| diagnostic(str::from_utf8(body).ok()?))
 }

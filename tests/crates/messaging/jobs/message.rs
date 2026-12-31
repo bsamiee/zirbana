@@ -1,12 +1,11 @@
 use core::cell::RefCell;
-use core::{assert_matches, error::Error, future::pending, num::NonZero, time::Duration};
+use core::{assert_matches, error::Error, future::pending, num::NonZero};
 
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use tokio::time::sleep;
-use zirbana_jobs::{Cron, DeadLetterCause, JobsError, MemoryQueue, MessageSchema, MessageSchemaError, Mismatch, NewJob, Outcome, PositiveDuration, WorkerConfig};
+use zirbana_jobs::{Cron, DeadLetterCause, JobStatus, JobsError, MemoryQueue, MessageSchema, Mismatch, NewJob, Outcome, PositiveDuration, WorkerConfig};
 
-use crate::{ONE_SLOT, decode, worker_config};
+use crate::{ONE_SLOT, decode, settle, worker_config};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -30,14 +29,13 @@ struct Refused<'text> {
 
 #[test]
 fn a_worker_refuses_the_payloads_that_every_sender_refuses_at_the_same_path() -> Result<(), Box<dyn Error>> {
-    let tables = decode::<Vec<Table<'_>>>(include_str!("../../../sdks/messages.json"))?;
-    let found = tables.iter().map(|Table { name, schema, admitted, refused }| {
-        let schema = MessageSchema::try_from(schema.clone())?;
+    for Table { name, schema, admitted, refused } in decode::<Vec<Table<'_>>>(include_str!("../../../sdks/messages.json"))? {
+        let schema = MessageSchema::try_from(schema)?;
         let path = |payload: &RawValue| schema.check(payload).err().map(|mismatch| mismatch.path);
-        Ok::<_, MessageSchemaError>((*name, admitted.iter().map(|payload| path(payload)).collect::<Vec<_>>(), refused.iter().map(|refused| path(refused.payload)).collect::<Vec<_>>()))
-    });
-    let expected = tables.iter().map(|Table { name, admitted, refused, .. }| (*name, vec![None; admitted.len()], refused.iter().map(|refused| Some(refused.path.to_owned())).collect::<Vec<_>>()));
-    assert_eq!(found.collect::<Result<Vec<_>, _>>()?, expected.collect::<Vec<_>>());
+        assert_eq!(admitted.iter().filter_map(|payload| path(payload)).collect::<Vec<_>>(), Vec::<String>::new(), "admitted {name}");
+        let expected = refused.iter().map(|refused| Some(refused.path.to_owned())).collect::<Vec<_>>();
+        assert_eq!(refused.iter().map(|refused| path(refused.payload)).collect::<Vec<_>>(), expected, "refused {name}");
+    }
     Ok(())
 }
 
@@ -46,22 +44,12 @@ async fn a_payload_outside_the_schema_never_reaches_a_handler_and_ends_as_invali
     let (queue, handled) = (MemoryQueue::new(PositiveDuration::week()), RefCell::new(Vec::new()));
     let schema = MessageSchema::try_from(json!({ "type": "object", "properties": { "order": { "type": "integer" } }, "required": ["order"] }))?;
     let [text, number] = [queue.send(NewJob::new(&json!({ "order": "4242" }))?), queue.send(NewJob::new(&json!({ "order": 7 }))?)];
-    let exhausted = async {
-        while queue.dead_letters(NonZero::<u16>::MAX.into()).is_empty() {
-            sleep(Duration::from_millis(1)).await;
-        }
-    };
-    let worker = queue.worker(WorkerConfig { message: Some(schema), ..worker_config() });
-    let run = worker.run(ONE_SLOT, exhausted, async |delivery| {
-        handled.borrow_mut().push(delivery.envelope().lease.id);
-        Outcome::Completed
-    });
-    run.await?;
-    let letters = queue.dead_letters(NonZero::<u16>::MAX.into());
-    assert!(letters.iter().filter_map(|letter| letter.failure.as_deref()).all(|reason| !reason.contains("4242")), "the refused value is in a reason of {letters:?}");
-    let place = |reason: &str| reason.split_once(": ").map(|(place, _)| place.to_owned());
-    let found = letters.iter().map(|letter| (letter.id, letter.attempt, letter.cause, letter.failure.as_deref().and_then(place))).collect::<Vec<_>>();
-    assert_eq!((handled.into_inner(), found), (vec![number], vec![(text, worker_config().retry.attempts.get(), DeadLetterCause::Invalid, Some("payload/order".to_owned()))]));
+    let config = WorkerConfig { message: Some(schema), ..worker_config() };
+    let attempts = NonZero::<u64>::from(config.retry.attempts).get();
+    settle(queue.worker(config), attempts + 1, async |delivery| handled.borrow_mut().push(delivery.envelope().lease.id)).await?;
+    assert_eq!(handled.into_inner(), [number]);
+    let is_named = |reason: &str| reason.starts_with("payload/order: ") && !reason.contains("4242");
+    assert_matches!(queue.status(text), Some(JobStatus::Failed { cause: DeadLetterCause::Invalid, failure: Some(reason), .. }) if is_named(&reason), "the place, without the refused value");
     Ok(())
 }
 

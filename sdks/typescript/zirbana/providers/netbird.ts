@@ -2,7 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type NetworkOptions = {
     readonly credential?: string;
@@ -11,7 +12,7 @@ export type NetworkOptions = {
 };
 
 /** NetBird network, hosted or on your own server. */
-export interface Network extends Declared<"netbird.network"> {}
+export interface Network extends values.Declared<"netbird.network"> {}
 
 /**
  * NetBird network, hosted or on your own server.

@@ -214,7 +214,7 @@ impl Mount {
         [Unit { definition: automount.into(), options: UnitOptions { before: [docker.clone()].into(), .. }, wanted_by: [target, docker].into() }, mount]
     }
 
-    async fn require_own(&self, machine: &Machine, manager: &Units<'_>, units: &[Unit]) -> Result<(), VolumeError> {
+    async fn require_own(&self, machine: &Machine, manager: &Units, units: &[Unit]) -> Result<(), VolumeError> {
         let files = units.iter().map(|unit| Ok((manager.path(&unit.name()), unit.contents()?))).collect::<Result<Vec<_>, VolumeError>>()?;
         let installed = machine.contents::<Vec<u8>>(files.iter().map(|(path, _)| path.as_path())).await?;
         let foreign = files.into_iter().find(|(path, contents)| installed.get(path).is_some_and(|installed| installed != contents.as_bytes()));
@@ -225,7 +225,6 @@ impl Mount {
 
     // --- [VOLUMES]
 
-    #[must_use]
     pub fn directory(&self, volume: Uuid) -> PathBuf { self.path.join(CATALOG).join(volume.to_string()) }
 }
 

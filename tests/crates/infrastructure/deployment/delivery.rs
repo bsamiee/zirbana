@@ -37,7 +37,8 @@ const OPENED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 fn request(state: &str, base: &str, origin: Option<u64>) -> Outcome<PullRequest> {
     let revision = |branch: &str, repository: Option<u64>| json!({ "ref": branch, "sha": COMMIT, "repo": repository.map(|id| json!({ "id": id })) });
-    let request = json!({ "merged": false, "state": state, "created_at": OPENED, "base": revision(base, Some(REPOSITORY.get())), "head": revision("topic", origin) });
+    let closed = (state == "closed").then_some(OPENED);
+    let request = json!({ "number": NUMBER, "state": state, "created_at": OPENED, "closed_at": closed, "base": revision(base, Some(REPOSITORY.get())), "head": revision("topic", origin) });
     Ok(read(request.to_string().as_bytes())?)
 }
 
@@ -56,38 +57,23 @@ const fn waiting() -> Unfinished { Unfinished::Pending(DeploymentError::Unresolv
 
 fn withheld(needs: impl IntoIterator<Item = Address>) -> Unfinished { Unfinished::Withheld(needs.into_iter().map(|address| (address.into(), Wait::End)).collect()) }
 
-fn policy() -> Outcome<(Name, Duration)> { Ok((Name::try_new("staging")?, "7d".parse()?)) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::last_second(SignedDuration::from_secs(604_799), true)]
-#[case::end_of_its_lifetime(SignedDuration::from_secs(604_800), false)]
-fn a_pull_request_is_previewed_at_its_head_for_a_lifetime_that_starts_when_it_opens(#[case] age: SignedDuration, #[case] is_previewed: bool) -> Outcome {
-    let policy = policy()?;
+#[case::is_previewed_at_its_head("open", "main", Some(REPOSITORY.get()), 604_799, true, None)]
+#[case::outlives_its_preview("open", "main", Some(REPOSITORY.get()), 604_800, true, Some(Pull::Retire))]
+#[case::comes_from_a_fork("open", "main", Some(1), 0, true, Some(Pull::Unserved))]
+#[case::comes_from_a_repository_that_is_gone("open", "main", None, 0, true, Some(Pull::Unserved))]
+#[case::finds_no_template("open", "main", Some(REPOSITORY.get()), 0, false, Some(Pull::Unserved))]
+#[case::goes_to_another_base("open", "next", Some(REPOSITORY.get()), 0, true, Some(Pull::Retire))]
+#[case::is_closed("closed", "main", Some(REPOSITORY.get()), 0, true, Some(Pull::Retire))]
+#[case::is_closed_without_a_template("closed", "main", Some(REPOSITORY.get()), 0, false, Some(Pull::Retire))]
+fn a_pull_request(#[case] state: &str, #[case] base: &str, #[case] origin: Option<u64>, #[case] seconds: i64, #[case] has_policy: bool, #[case] decided: Option<Pull<'static>>) -> Outcome {
+    let policy = (Name::try_new("staging")?, "7d".parse::<Duration>()?);
     let preview = Preview { source: Commit { repository: REPOSITORY, id: COMMIT.parse()? }, pull: NUMBER, expires: OPENED + SignedDuration::from_hours(7 * 24) };
-    let expected = [Pull::Retire, Pull::Stage(&policy.0, preview)][usize::from(is_previewed)];
-    assert_eq!(Pull::of(NUMBER, &request("open", "main", Some(REPOSITORY.get()))?, REPOSITORY, "main", Some(&policy), OPENED + age)?, expected, "{age:?} after it was opened");
-    Ok(())
-}
-
-#[rstest]
-#[case::fork("open", "main", Some(1), true, Pull::Unserved)]
-#[case::repository_that_is_gone("open", "main", None, true, Pull::Unserved)]
-#[case::no_template("open", "main", Some(REPOSITORY.get()), false, Pull::Unserved)]
-#[case::another_base("open", "next", Some(REPOSITORY.get()), true, Pull::Retire)]
-#[case::closed("closed", "main", Some(REPOSITORY.get()), true, Pull::Retire)]
-#[case::closed_without_a_template("closed", "main", Some(REPOSITORY.get()), false, Pull::Retire)]
-fn a_pull_request_outside_the_policy_gets_no_preview_and_one_that_left_it_loses_its_own(
-    #[case] state: &str,
-    #[case] base: &str,
-    #[case] origin: Option<u64>,
-    #[case] has_policy: bool,
-    #[case] expected: Pull<'static>,
-) -> Outcome {
-    let policy = policy()?;
-    let policy = has_policy.then_some(&policy);
-    assert_eq!(Pull::of(NUMBER, &request(state, base, origin)?, REPOSITORY, "main", policy, OPENED)?, expected);
+    let now = OPENED + SignedDuration::from_secs(seconds);
+    let pull = Pull::of(&request(state, base, origin)?, REPOSITORY, "main", has_policy.then_some(&policy), now)?;
+    assert_eq!(pull, decided.unwrap_or(Pull::Stage(&policy.0, preview)));
     Ok(())
 }
 

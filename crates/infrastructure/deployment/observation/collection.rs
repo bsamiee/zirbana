@@ -1,45 +1,41 @@
 use core::net::SocketAddr;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Report;
-use std::path::PathBuf;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::Client;
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use zirbana::daemon::HostDuty;
 use zirbana::environment::Environment;
-use zirbana::names::{Name, VariableName};
+use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::telemetry::{Collection, ObservationStore, SignalLimit, SignalRetention, Telemetry};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
-use zirbana_provisioning::outputs::Exposed;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Service, ServiceId, ServiceManager};
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::{Forwarding, TelemetryServer, fetch};
-use zirbana_telemetry::storage::{QueueQuery, Request, Retention, StoreError, Subscription};
-use zirbana_telemetry::{OtlpExporter, Signal, TelemetryStore};
+use zirbana_telemetry::storage::{Query, QueueFilter, Retention, StoreError, Subscription};
+use zirbana_telemetry::{OtlpExporter, ServiceIdentity, Signal, TelemetryStore};
 
+use super::duties::HostDuties;
+use super::metrics::{Daemons, Sources, machine_service};
+use super::service::Settings;
+use super::{Recorder, Supplied, external};
 use crate::DeploymentError;
 use crate::host::Run;
-use crate::machines::daemons::{service_prefix, settings_path};
-use crate::observation::duties::HostDuties;
-use crate::observation::metrics::{Daemons, Sources, machine_service};
-use crate::observation::service::Settings;
-use crate::observation::stores::first_answer;
-use crate::observation::{Recorder, monitoring};
+use crate::machines::daemons::{UnitName, service_prefix};
 use crate::state::record::Record;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -51,22 +47,18 @@ mod journal;
 #[derive(Deserialize, Serialize)]
 pub(super) struct Collecting {
     keep: SignalRetention,
-    forwarding: Option<External>,
-    sources: Sources,
+    forwarding: Option<Supplied<Telemetry>>,
+    pub(super) sources: Sources,
 }
 
 impl Collecting {
     pub(super) async fn new(duties: &HostDuties<'_>, manager: &ServiceManager, beside: &[Service], is_complete: bool) -> Result<Option<Self>, DeploymentError> {
-        let HostDuties { operator, environment, placement, state, machine, .. } = *duties;
-        let Some(Collection { keep, .. }) = configured(environment) else { return Ok(None) };
-        let telemetry = super::settings(operator.document, Some(environment)).filter(|_| forwards(environment, machine));
-        let forwarding = telemetry.map(|telemetry| {
-            let secrets = telemetry.headers.values().filter_map(|name| Some((name.clone(), operator.held.names.get(name.as_ref())?.clone()))).collect();
-            let external = External { telemetry: telemetry.clone(), secrets };
-            external.destinations().map(|_| external)
-        });
-        let (forwarding, daemons) = (forwarding.transpose()?, daemons(&operator.project, manager, beside, is_complete).await?);
-        let sources = Sources::placed((operator, environment), placement, state, machine, daemons);
+        let HostDuties { operator, placement, state, machine, .. } = *duties;
+        let Some(Collection { keep, .. }) = configured(operator.environment) else { return Ok(None) };
+        let telemetry = operator.telemetry().filter(|_| forwards(operator.environment, machine));
+        let forwarding = telemetry.map(|telemetry| Supplied::new(telemetry.clone(), telemetry.headers.values(), &operator.secrets));
+        forwarding.iter().try_for_each(|forwarding| external(&forwarding.declaration, &forwarding.secrets).map(drop))?;
+        let sources = Sources::placed(operator, placement, state, machine, daemons(&operator.project, manager, beside, is_complete).await?);
         Ok(Some(Self { keep, forwarding, sources }))
     }
 
@@ -76,16 +68,24 @@ impl Collecting {
     }
 }
 
-#[serde_as]
-#[derive(Deserialize, Serialize)]
-struct External {
-    telemetry: Telemetry,
-    #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
-    secrets: BTreeMap<VariableName, SecretString>,
+pub(super) struct Collector<'run> {
+    pub(super) settings: &'run Settings,
+    pub(super) collecting: &'run Collecting,
+    pub(super) project: Project,
+    pub(super) identity: ServiceIdentity,
+    pub(super) recorder: Recorder<'run>,
+    pub(super) parallel: NonZero<usize>,
+    pub(super) stop: CancellationToken,
 }
 
-impl External {
-    fn destinations(&self) -> Result<Destinations, DeploymentError> { super::external(&self.telemetry, |name| self.secrets.get(name)) }
+impl Collector<'_> {
+    async fn receive(&self, server: &TelemetryServer, listen: SocketAddr) {
+        let serving = async || server.clone().serve(TcpListener::bind(listen).await?, self.stop.clone().cancelled_owned()).await;
+        while let Err(error) = serving().await {
+            tracing::error!(%listen, error = %Report::new(error), "the shared observation store does not receive");
+            let Some(()) = self.stop.run_until_cancelled(server.forward(sleep(Forwarding::INTERVAL))).await else { break };
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,49 +100,19 @@ pub(crate) fn stores(environment: &Environment) -> impl Iterator<Item = &Observa
 
 pub(crate) fn forwards(environment: &Environment, machine: &Id<{ Kind::Machine }>) -> bool { stores(environment).next().is_none() || stores(environment).any(|store| store.on == *machine) }
 
-pub(super) fn ahead<'stores>(stores: impl IntoIterator<Item = &'stores ObservationStore>, host: &Name) -> impl Iterator<Item = Url> {
-    stores.into_iter().take_while(move |store| store.on.name() != host).map(|store| store.endpoint.as_ref().clone())
-}
-
-pub(super) async fn is_first<'store>(client: &Client, ahead: impl IntoIterator<Item = &'store Url>) -> bool {
-    let query = QueueQuery::default();
-    join_all(ahead.into_iter().map(|store| fetch(client, store, &query, Limits::default()))).await.iter().all(Result::is_err)
-}
-
 pub(super) fn reads_endpoints(environment: &Environment, machine: &Id<{ Kind::Machine }>) -> bool {
     match stores(environment).next() {
         Some(_) => forwards(environment, machine),
-        None => monitoring::machines(environment).next() == Some(machine),
+        None => environment.hosts().next().map(|first| &first.id) == Some(machine),
     }
 }
 
-pub(super) fn peers<'stores>(project: &Project, stores: impl IntoIterator<Item = &'stores ObservationStore>, host: &Name) -> impl Iterator<Item = (String, (u32, &'stores ObservationStore))> {
-    (0..).zip(stores).filter(move |(_, store)| store.on.name() != host).map(move |(position, store)| (format!("{}/{}", project.name, store.on.name()), (position, store)))
+pub(super) async fn is_first<'store>(client: &Client, ahead: impl IntoIterator<Item = &'store Url>) -> bool {
+    let query = Query::from(QueueFilter::default());
+    join_all(ahead.into_iter().map(|store| fetch(client, store, &query, Limits::default()))).await.iter().all(Result::is_err)
 }
 
-pub(crate) fn destination(environment: &Environment, on: Option<&Id<{ Kind::Machine }>>) -> Option<Destinations> {
-    let own = stores(environment).find(|store| on == Some(&store.on));
-    own.or_else(|| stores(environment).next()).map(|store| receiver(store.endpoint.as_ref().clone()))
-}
-
-pub(super) fn receiver(endpoint: Url) -> Destinations {
-    let base = Destination { endpoint, protocol: None };
-    Destinations { base: Some(base), identify_batches: true, ..Destinations::default() }
-}
-
-pub(super) fn path(project: &Project) -> PathBuf { settings_path(project, HostDuty::Monitor.into_str()).with_file_name("observations.sqlite3") }
-
-pub(crate) async fn search<Q: Request>(environment: &Environment, request: &Q) -> Result<Q::Response, DeploymentError> {
-    let client = Client::new();
-    let asked = first_answer(stores(environment), async |store| {
-        let answer = fetch(&client, store.endpoint.as_ref(), request, Limits::default()).await;
-        answer.map_err(|source| DeploymentError::from(source).during(format!("query the observations of {} on {}", environment.id, store.on)))
-    });
-    asked.await.map(|(_, answer)| answer).or_else(|failures| {
-        DeploymentError::all(failures.into_iter().map(|(_, error)| error))?;
-        Err(StoreError::Query(format!("{} declares no shared observation store", environment.id)).into())
-    })
-}
+pub(super) fn receiver(endpoint: Url) -> Destinations { Destinations { base: Some(Destination { endpoint, protocol: None }), identify_batches: true, ..Destinations::default() } }
 
 // --- [INSTALLATION]
 
@@ -160,7 +130,7 @@ async fn daemons(project: &Project, manager: &ServiceManager, beside: &[Service]
     let listing = join_all(Scope::ALL.into_iter().filter(|_| !is_complete).map(|scope| manager.installed(&prefix, scope)));
     let (installed, failures): (Vec<_>, Vec<_>) = listing.await.into_iter().partition_result();
     DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
-    let is_kept = |id: &ServiceId| !matches!(id.name.strip_prefix(&prefix).map(str::parse), Some(Ok(HostDuty::Monitor))) && beside.iter().all(|service| service.id.name != id.name);
+    let is_kept = |id: &ServiceId| UnitName::read(project, &id.name) != Some(HostDuty::Monitor.into()) && beside.iter().all(|service| service.id.name != id.name);
     let kept = installed.into_iter().flatten().map(|unit| unit.service).filter(is_kept);
     let watched = kept.chain(beside.iter().map(|service| service.id.clone())).collect::<BTreeSet<_>>();
     let login = OptionFuture::from(watched.iter().find(|id| id.scope == Scope::User).map(|_| manager.machine.user())).await.transpose()?;
@@ -169,52 +139,43 @@ async fn daemons(project: &Project, manager: &ServiceManager, beside: &[Service]
 
 // --- [COLLECTION]
 
-pub(super) async fn collect(run: &Run, settings: &Settings, Collecting { keep, forwarding, sources }: &Collecting) -> Result<(), DeploymentError> {
-    let Settings { backend, environment, host, database, period, stores, .. } = settings;
-    let (project, identity, store) = (settings.project(), machine_service(backend, environment, Some(host)), TelemetryStore::new(database));
-    let retention = [(Signal::Metrics, keep.metrics), (Signal::Logs, keep.logs), (Signal::Traces, keep.traces)];
-    let retention = retention.map(|(signal, SignalLimit { age, size, backlog })| (signal, Retention { age: age.into(), bytes: size.map(|size| size.0), backlog: Some(backlog.0) }));
-    store.apply_retention(retention, Timestamp::now()).await?;
-    let shared = settings.peers().into_iter().map(|(name, (position, store))| {
-        let endpoint = store.endpoint.as_ref();
-        Ok((name, (Subscription::History { endpoint: endpoint.to_string(), position }, receiver(endpoint.clone()))))
-    });
-    let external = forwarding.iter().map(|external| Ok((project.name.clone(), (Subscription::Arrivals, external.destinations()?))));
-    let declared = shared.chain(external).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-    let names = declared.keys().map(String::as_str).collect::<Vec<_>>();
-    let recorder = Recorder { store: &store, destinations: &names };
-    let subscriptions = declared.iter().map(|(name, (subscription, _))| (name.clone(), subscription.clone())).collect();
-    let leaving = store.subscribe(&subscriptions, Timestamp::now()).await?.into_iter().map(|(name, endpoint)| {
-        let endpoint = endpoint.parse().map_err(|error: url::ParseError| StoreError::Query(format!("{name} left its history at `{endpoint}`: {error}")))?;
-        Ok::<_, DeploymentError>((name, receiver(endpoint)))
-    });
-    let destinations = leaving.chain(declared.iter().map(|(name, (_, destinations))| Ok((name.clone(), destinations.clone()))));
-    let destinations = destinations.map(|destination| destination.and_then(|(name, destinations)| Ok((name, OtlpExporter::new(&destinations, env::vars_os())?))));
-    let forwarding = Forwarding { destinations: destinations.collect::<Result<_, _>>()?, ..Forwarding::default() };
-    let server = TelemetryServer::new(store.clone(), Limits::default(), forwarding);
-    let (stop, lifetime) = (CancellationToken::new(), run.unlimited());
-    let intake = stop.clone().drop_guard();
-    let ending = async move {
-        _ = lifetime.interrupted().await;
-        drop(intake);
-    };
-    let receiving = async {
-        match stores.iter().find(|store| store.on.name() == host) {
-            Some(own) => receive(&server, own.listen, &stop).await,
-            None => server.forward(stop.cancelled()).await,
-        }
-    };
-    let ahead = ahead(stores, host).collect::<Vec<_>>();
-    let sampling = sources.measure(&project, &identity, (run.parallel, *period), &ahead, recorder, &stop);
-    let logs = journal::collect(&project, &identity, &sources.daemons, recorder, keep.logs.age, &stop);
-    tokio::join!(ending, Box::pin(receiving), Box::pin(sampling), Box::pin(logs));
-    Ok(())
-}
+impl Settings {
+    pub(super) async fn collect(&self, run: &Run, collecting: &Collecting) -> Result<(), DeploymentError> {
+        let SignalRetention { metrics, logs, traces } = collecting.keep;
+        let (project, store) = (self.project(), TelemetryStore::new(&self.database));
+        let retention = [(Signal::Metrics, metrics), (Signal::Logs, logs), (Signal::Traces, traces)];
+        let retention = retention.map(|(signal, SignalLimit { age, size, backlog })| (signal, Retention { age: age.into(), bytes: size.map(|size| size.0), backlog: Some(backlog.0) }));
+        store.apply_retention(retention, Timestamp::now()).await?;
+        let shared = self.peers().into_iter().map(|(name, (position, store))| {
+            let endpoint = store.endpoint.as_ref();
+            Ok((name, (Subscription::History { endpoint: endpoint.to_string(), position }, receiver(endpoint.clone()))))
+        });
+        let outside = collecting.forwarding.iter().map(|Supplied { declaration, secrets }| Ok((project.name.clone(), (Subscription::Arrivals, external(declaration, secrets)?))));
+        let declared = shared.chain(outside).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let subscriptions = declared.iter().map(|(name, (subscription, _))| (name.clone(), subscription.clone())).collect();
+        let leaving = store.subscribe(&subscriptions, Timestamp::now()).await?.into_iter().map(|(name, endpoint)| {
+            let endpoint = endpoint.parse().map_err(|error: url::ParseError| StoreError::Query(format!("{name} left its history at `{endpoint}`: {error}")))?;
+            Ok::<_, DeploymentError>((name, receiver(endpoint)))
+        });
+        let destinations = leaving.chain(declared.iter().map(|(name, (_, destinations))| Ok((name.clone(), destinations.clone()))));
+        let destinations = destinations.map(|destination| destination.and_then(|(name, destinations)| Ok((name, OtlpExporter::new(&destinations, env::vars_os())?))));
+        let server = TelemetryServer::new(store.clone(), Limits::default(), Forwarding { destinations: destinations.collect::<Result<_, _>>()?, .. });
 
-async fn receive(server: &TelemetryServer, listen: SocketAddr, stop: &CancellationToken) {
-    let serving = async || server.clone().serve(TcpListener::bind(listen).await?, stop.clone().cancelled_owned()).await;
-    while let Err(error) = serving().await {
-        tracing::error!(%listen, error = %Report::new(error), "the shared observation store does not receive");
-        let Some(()) = stop.run_until_cancelled(server.forward(sleep(Forwarding::INTERVAL))).await else { break };
+        let names = declared.keys().map(String::as_str).collect::<Vec<_>>();
+        let (recorder, identity) = (Recorder { store: &store, destinations: &names }, machine_service(&self.backend, &self.environment, Some(&self.host)));
+        let collector = Collector { settings: self, collecting, project, identity, recorder, parallel: run.parallel, stop: CancellationToken::new() };
+        let (lifetime, _intake) = (run.unlimited(), collector.stop.clone().drop_guard());
+        let ending = async {
+            _ = lifetime.interrupted().await;
+            collector.stop.cancel();
+        };
+        let receiving = async {
+            match self.stores.iter().find(|store| *store.on.name() == self.host) {
+                Some(own) => collector.receive(&server, own.listen).await,
+                None => server.forward(collector.stop.cancelled()).await,
+            }
+        };
+        tokio::join!(ending, Box::pin(receiving), Box::pin(collector.sample()), Box::pin(collector.follow_journals()));
+        Ok(())
     }
 }

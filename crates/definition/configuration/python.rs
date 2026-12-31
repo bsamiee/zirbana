@@ -9,15 +9,16 @@ use itertools::Itertools;
 use strum::VariantArray;
 use zirbana::names::python_identifier;
 use zirbana::resource::connection::{Encoding, Interface};
+use zirbana_bindings::format_source;
+use zirbana_bindings::python::{Spelling, blocks};
 
 use crate::access::{Access, Audience, Entry, Fixtures, Form, LIBRARY, Library, WHOLE, request_words, unions};
 use crate::errors::unwritten;
-use crate::writer::{Content, Files, Layout, Writer, format_source};
+use crate::writer::{Content, Files, Layout, Writer};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod clients;
-mod messages;
 mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -30,6 +31,8 @@ pub(crate) const LAYOUT: Layout = Layout {
 };
 
 const DIRECTIVES: &str = "# flake8: noqa\n# fmt: off";
+
+const SPELLING: Spelling = Spelling { json: "object", is_deferred: false };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,7 +56,7 @@ impl Writer for Python {
         Ok(match content {
             Content::Reader => vec![(file, reader(access))],
             Content::Connections => vec![(file, connections(&access.heading("Connections"), &access.interfaces(), access.audience, [], []))],
-            Content::Messages => vec![(file, messages::render(access))],
+            Content::Messages => vec![(file, module(access, "Messages", &blocks(SPELLING.declarations(&access.messages.types))))],
             Content::Queries =>
                 vec![(file.with_file_name("_queries.py"), document(&access.heading("Queries"), include_str!("python/queries.py"))), (file, queries::render(access).map_err(unwritten)?)],
             Content::Clients => clients::render(&file, access)?,
@@ -99,8 +102,6 @@ impl Names {
 fn document(heading: &str, body: &str) -> String { format!("{}\n\n{DIRECTIVES}\n\n{body}", docstring(heading)) }
 
 fn module(access: &Access<'_>, content: &str, body: &python::Tokens) -> String { document(&access.heading(content), &format_source(body)) }
-
-fn blocks(blocks: impl IntoIterator<Item = python::Tokens>) -> python::Tokens { quote!($("\n")$(for block in blocks join ($("\n\n")) => $block$['\r'])) }
 
 fn docstring(text: &str) -> String { format!(r#""""{text}""""#) }
 

@@ -9,9 +9,9 @@ use zirbana::reference::Address;
 use zirbana_code_hosts_tests::committed;
 use zirbana_docker_tests::Service;
 
-use crate::support::deployment::{Deployment, WITHIN, internet};
+use crate::support::deployment::{Deployment, internet};
 use crate::support::machines::Machine;
-use crate::support::{BUSYBOX, succeeded, unique};
+use crate::support::{BUSYBOX, WITHIN, succeeded, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ async fn a_tested_release_reaches_production_with_the_same_image_and_the_setting
     ]);
     shop.define_in(&json!({ "registries": { host.as_str(): "http" }, "environments": environments }), &json!([app]), &json!({}))?;
     let recipe = format!("FROM {BUSYBOX}\nWORKDIR /www\nCOPY index.html .\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\"]");
-    let write = |page: &str| committed(shop.author.path(), &[("Dockerfile", &recipe), ("index.html", page)], &[]);
+    let write = |page: &str| committed(shop.root.path(), &[("Dockerfile", &recipe), ("index.html", page)], &[]);
     let run = async |arguments: &[&str]| -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, shop.engine(arguments).envs(internet()).output()).await??) };
     write("released")?;
     succeeded(run(&["apply", "staging"]).await?)?;

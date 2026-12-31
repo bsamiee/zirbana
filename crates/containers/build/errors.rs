@@ -1,8 +1,11 @@
 use core::fmt;
 use core::time::Duration;
+use std::error::Report;
 use std::io::{self, ErrorKind};
 
+use itertools::Itertools;
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use zirbana_docker::DockerError;
 use zirbana_registry::{RegistryError, platforms};
@@ -16,6 +19,8 @@ use crate::variables::VariableError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
+    #[error("{}", _0.iter().map(Report::new).format("\n"))]
+    Independent(NEVec<Self>),
     #[error(transparent)]
     Source(#[from] SourceError),
     #[error(transparent)]
@@ -25,7 +30,7 @@ pub enum BuildError {
     #[error("the build of `{name}` exited with status {code} at {step}{}", printed(output))]
     Command { name: String, step: String, code: u32, output: Box<str> },
     #[error("BuildKit cannot build `{name}`{}{}: {reason}", stated(" at", step.as_ref()), stated(", line", line.as_ref()))]
-    Dockerfile { name: String, step: Option<String>, line: Option<usize>, reason: Box<str> },
+    Dockerfile { name: String, step: Option<String>, line: Option<usize>, image: Option<Box<Reference>>, reason: Box<str> },
     #[error("BuildKit failed to build `{name}`{}: {reason}{}", stated(" at", step.as_ref()), printed(output))]
     Solve { name: String, step: Option<String>, reason: Box<str>, output: Box<str> },
     #[error("the builder of `{name}` has no disk space, memory or open files left: {reason}")]
@@ -47,9 +52,9 @@ pub enum BuildError {
 }
 
 impl BuildError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
+            Self::Independent(failures) => failures.iter().map(Self::kind).find(|kind| *kind == ErrorKind::InvalidInput).unwrap_or_else(|| failures.first().kind()),
             Self::Source(SourceError::Io(source)) | Self::Io(source) => source.kind(),
             Self::Registry(source) => source.kind(),
             Self::Docker(source) => source.kind(),
@@ -60,10 +65,6 @@ impl BuildError {
             Self::Unread { .. } => ErrorKind::TimedOut,
         }
     }
-}
-
-impl From<BuildError> for NEVec<BuildError> {
-    fn from(failure: BuildError) -> Self { Self::new(failure) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

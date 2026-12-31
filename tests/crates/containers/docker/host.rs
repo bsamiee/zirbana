@@ -1,16 +1,18 @@
-use core::{error::Error, fmt::Debug, mem::DropGuard, num::NonZero, slice, time::Duration};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{error::Error, fmt::Debug, future::ready, mem::DropGuard, net::Ipv4Addr, num::NonZero, slice, time::Duration};
 use std::{collections::HashMap, io, path::Path, sync::Arc};
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
-use bollard::query_parameters::{EventsOptions, WaitContainerOptions};
+use bollard::query_parameters::EventsOptions;
 use futures::{Stream, StreamExt, TryStreamExt};
-use http::Method;
+use http::{Method, Uri};
 use jiff::Timestamp;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::nev;
 use serde_json::{Value, json};
+use tar::{Builder, EntryType, Header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpStream, runtime::Runtime, time::timeout};
-use tokio_util::{context::RuntimeExt, task::AbortOnDropHandle};
+use tokio_util::context::RuntimeExt;
 use uuid::Uuid;
 use zirbana_docker::containers::attachment::Attached;
 use zirbana_docker::containers::files::Upload;
@@ -18,10 +20,10 @@ use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::published_ports;
 use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::projects::plan::{Change, Plan, Policy};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
-use zirbana_docker_tests::{Object, engine_socket, own};
-use zirbana_faults::{Failpoint, Fault, sweep, wire};
+use zirbana_docker::projects::plan::Change;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project, ProjectClient, Resource};
+use zirbana_docker_tests::{Object, Proxy, engine_socket, own};
+use zirbana_faults::{Failpoint, Fault, sweep};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -35,9 +37,7 @@ mod helpers;
 mod images;
 mod interaction;
 mod pause;
-mod reloads;
 mod replacement;
-mod runs;
 mod scopes;
 mod statistics;
 mod storage;
@@ -56,12 +56,11 @@ const ORDERS: &[u8] = b"order 37";
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
-fn shown(failures: impl Into<Vec<DockerError>>) -> Box<dyn Error> { format!("{:?}", failures.into()).into() }
-
-fn refusal<T: Debug>(answer: Result<T, NEVec<DockerError>>) -> Outcome<DockerError> {
-    match answer.map_err(|failures| <[DockerError; 1]>::try_from(Vec::from(failures))) {
-        Err(Ok([failure])) => Ok(failure),
-        other => Err(format!("one refusal was expected: {other:?}").into()),
+fn refusal<T: Debug>(answer: Result<T, DockerError>) -> Outcome<DockerError> {
+    match answer {
+        Err(DockerError::Independent(failures)) => Err(format!("one refusal was expected: {failures:?}").into()),
+        Err(refusal) => Ok(refusal),
+        Ok(done) => Err(format!("a refusal was expected: {done:?}").into()),
     }
 }
 
@@ -69,18 +68,21 @@ fn refusal<T: Debug>(answer: Result<T, NEVec<DockerError>>) -> Outcome<DockerErr
 
 fn engine() -> Outcome<Docker> { Ok(Docker::connect(Host::socket(engine_socket()?))?) }
 
-fn project(purpose: &str) -> Outcome<Project> {
+fn project(purpose: &str) -> Outcome<ProjectClient> {
     let project = Project::new(Namespace::from(format!("zirbana-docker-{purpose}-{}", Uuid::new_v4().simple())), "shop");
     let key = project.namespace.key(Label::Project);
     own(None, &[project.name.as_str(), "helper"].map(|name| Object::Labelled(&key, name)))?;
-    Ok(project)
+    Ok(engine()?.project(&project, BOUND))
 }
 
-fn cut(folder: &Path, point: &Arc<Failpoint>) -> Outcome<(Docker, AbortOnDropHandle<io::Result<()>>)> {
-    let socket = folder.join(Uuid::new_v4().simple().to_string());
-    let wire = wire::http(&socket, engine_socket()?, point, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
-    Ok((Docker::connect(Host::socket(&socket))?, wire))
+fn behind(engine: &ProjectClient, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> Outcome<(ProjectClient, Proxy)> {
+    let proxy = Proxy::new(engine.host().local_socket().ok_or("the engine has no local socket")?, point, is_effect)?;
+    Ok((ProjectClient { docker: Docker::connect(Host::socket(&proxy.socket))?, ..engine.clone() }, proxy))
 }
+
+fn on(request: &'static str) -> impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static { move |_, uri| uri.path().ends_with(request) }
+
+fn cut(engine: &ProjectClient, point: &Arc<Failpoint>) -> Outcome<(ProjectClient, Proxy)> { behind(engine, point, |method, _| !matches!(*method, Method::GET | Method::HEAD)) }
 
 fn run_program<T>(point: &Failpoint, work: impl Future<Output = T>) -> impl Future<Output = Outcome<Option<T>>> {
     let program = Box::pin(point.run(work));
@@ -97,16 +99,32 @@ async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Out
     sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map(drop).map_err(|broken| broken.to_string().into())
 }
 
-fn changes(engine: &Docker, project: &Project, actions: &[&str]) -> impl Stream<Item = Result<(String, String), bollard::errors::Error>> + use<> {
-    let label = format!("{}={project}", project.namespace.key(Label::Project));
+async fn at_each_closed_fence<T>(engine: &ProjectClient, work: impl AsyncFn(&ProjectClient, usize) -> Result<T, DockerError>, left: impl AsyncFn(usize) -> Outcome<()>) -> Outcome<usize> {
+    let mut admitted = 0;
+    loop {
+        let asked = AtomicUsize::new(0);
+        let fenced = engine.clone().fenced(move || Box::pin(ready((asked.fetch_add(1, Ordering::Relaxed) < admitted).ok_or_else(|| io::Error::other("the claim ended")))));
+        let done = work(&fenced, admitted).await;
+        fenced.finished().await;
+        match done {
+            Ok(_) => break Ok(admitted),
+            Err(DockerError::Fenced(_)) => left(admitted).await?,
+            Err(failure) => break Err(format!("the fence closed after {admitted} writes, and the work ended with {failure:?}").into()),
+        }
+        admitted += 1;
+    }
+}
+
+fn changes(engine: &ProjectClient, actions: &[&str]) -> impl Stream<Item = Result<(String, String), bollard::errors::Error>> + use<> {
+    let label = format!("{}={}", engine.project.namespace.key(Label::Project), engine.project);
     let filters = HashMap::from([("event".to_owned(), actions.iter().map(|&action| action.to_owned()).collect()), ("label".to_owned(), vec![label])]);
     let now = Timestamp::now();
     let options = EventsOptions { since: Some(format!("{}.{:09}", now.as_second(), now.subsec_nanosecond())), filters: Some(filters), ..EventsOptions::default() };
     engine.api().events(Some(options)).try_filter_map(async |event| Ok(event.action.zip(event.actor.and_then(|actor| actor.attributes?.remove("name")))))
 }
 
-async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), NEVec<DockerError>> {
-    Sweep { engines: slice::from_ref(engine), namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
+async fn remove_expired(engine: &ProjectClient, deadlines: &Path, now: Timestamp) -> Result<(), DockerError> {
+    Sweep { engines: slice::from_ref(&engine.docker), namespace: &engine.project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
 }
 
 // --- [CONTAINERS]
@@ -114,7 +132,7 @@ async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, no
 fn echoing(project: &Project, name: &str) -> ContainerSpec {
     let entrypoint = Some(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"].map(str::to_owned).into());
     let body = ContainerCreateBody { entrypoint, stop_timeout: Some(0), ..ContainerCreateBody::default() };
-    ContainerSpec { project: project.clone(), identity: name.to_owned(), name: project.container_name(name), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
+    ContainerSpec { identity: name.to_owned(), name: project.container_name(name), owner: project.owner.clone(), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
 }
 
 fn with_settings(spec: ContainerSpec, fields: Value) -> Outcome<ContainerSpec> {
@@ -126,13 +144,16 @@ fn with_settings(spec: ContainerSpec, fields: Value) -> Outcome<ContainerSpec> {
     Ok(ContainerSpec { body: serde_path_to_error::deserialize(merged)?, ..spec })
 }
 
-fn mounted_web(project: &Project) -> Outcome<ContainerSpec> {
-    let body = json!({
-        "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } },
-        "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] }
-    });
-    with_settings(echoing(project, "web"), body)
+fn service(project: &Project, name: &str, settings: Value) -> Outcome<ContainerSpec> {
+    let ContainerSpec { image, body, drain, .. } = with_settings(echoing(project, name), settings)?;
+    Ok(ContainerSpec { drain, ..ContainerSpec::service(project, name, image, &[], body.0) })
 }
+
+fn mounted_web(project: &Project) -> Outcome<ContainerSpec> {
+    service(project, "web", json!({ "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] } }))
+}
+
+fn published() -> Value { json!({ "80/tcp": [{ "HostIp": "127.0.0.1" }] }) }
 
 fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
 
@@ -140,14 +161,41 @@ fn shell(script: &str) -> ExecConfig { ExecConfig { cmd: Some(["sh", "-c", scrip
 
 fn orders() -> Upload { Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec().into(), .. } }
 
-async fn planned(engine: &Docker, spec: &ContainerSpec) -> Outcome<Change> {
-    let observed = engine.observe_project(&spec.project, BOUND).await.map_err(shown)?;
-    let mut steps = Plan::new(slice::from_ref(spec), &[], &observed, &Policy::default())?.steps;
-    steps.pop().map(|step| step.change).ok_or_else(|| "the plan leaves its container out".into())
+fn archive(files: &[(&str, Option<&[u8]>)]) -> Outcome<Vec<u8>> {
+    let mut packing = Builder::new(Vec::new());
+    for &(path, content) in files {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(content.map_or(EntryType::Directory, |_| EntryType::Regular));
+        header.set_size(u64::try_from(content.map_or(0, <[u8]>::len))?);
+        header.set_mode(0o755);
+        packing.append_data(&mut header, path, content.unwrap_or_default())?;
+    }
+    Ok(packing.into_inner()?)
+}
+
+async fn started(purpose: &str) -> Outcome<(ProjectClient, String)> {
+    let engine = project(purpose)?;
+    let id = engine.install(&echoing(&engine.project, "web")).await?;
+    Ok((engine, id))
+}
+
+async fn settled(engine: &ProjectClient, spec: &ContainerSpec) -> Outcome<String> {
+    let id = engine.install(spec).await?;
+    let again = engine.plan(&spec.clone().into(), &engine.observe().await?)?;
+    match again.step(&Resource::Container(spec.name.clone())).map(|step| &step.change) {
+        Some(Change::Keep { adjustments, .. }) if adjustments.is_empty() => Ok(id),
+        change => Err(format!("a second plan would go on: {change:?}").into()),
+    }
 }
 
 async fn port(engine: &Docker, container: &str) -> Outcome<u16> {
     published_ports(engine.container(container).await?.as_slice()).into_iter().next().map(NonZero::get).ok_or_else(|| "Docker published no port".into())
+}
+
+async fn client(engine: &Docker, container: &str) -> Outcome<TcpStream> {
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port(engine, container).await?)).await?;
+    echoed(&mut client).await?;
+    Ok(client)
 }
 
 async fn echoed(client: &mut TcpStream) -> io::Result<()> {
@@ -163,9 +211,4 @@ async fn printing(engine: &Docker, container: &str, script: &str) -> Outcome<Att
     Ok(running)
 }
 
-async fn removed(engine: &Docker, container: &str) -> Outcome<()> {
-    match timeout(4 * ENDING, engine.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() }))).await? {
-        Err(DockerError::Engine(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
-        ended => Ok(ended.map(drop)?),
-    }
-}
+async fn removed(engine: &Docker, container: &str) -> Outcome<()> { Ok(timeout(4 * ENDING, engine.wait_removed(container)).await??) }

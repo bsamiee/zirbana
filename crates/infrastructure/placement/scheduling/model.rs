@@ -6,19 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use zirbana::errors::{Site, Subject, grouped};
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::names::Name;
+use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_costs::rates::Rate;
 
 use super::SearchLimits;
-use super::occupancy::{Holding, Occupancy, Pool, amount, proxy, proxy_bytes};
+use super::occupancy::{Holding, Occupancy, Pool, amount, proxy};
 use super::program::{Domain, Program, Range, Row, Variable, whole};
-use super::workloads::{Demand, Prerequisite, Workloads};
+use super::workloads::{Demand, Load, Prerequisite, Workloads};
 use crate::candidates::Assignment;
 use crate::errors::{Interruption, PlacementConflict, PlanError, require_empty};
-use crate::inventory::{Availability, Quota, Reservation, Resource};
+use crate::inventory::{Availability, Limits, Quota, Reservation, Resource};
 use crate::links::Link;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,8 +29,8 @@ use crate::links::Link;
 #[derive(Debug, Clone)]
 pub(super) enum Limit<'held> {
     Stated(PlacementConflict),
-    Capacity { machine: &'held Id<{ Kind::Machine }>, resource: Resource },
-    Port { machine: &'held Id<{ Kind::Machine }>, port: NonZero<u16> },
+    Capacity { machine: &'held ComputeTarget, resource: Resource },
+    Port { machine: &'held ComputeTarget, port: NonZero<u16> },
     Quota(&'held Quota),
     Connections { database: &'held Address, most: usize },
     Copies(&'held Address),
@@ -37,7 +38,7 @@ pub(super) enum Limit<'held> {
 
 // --- [GOALS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Goal {
     #[display("failure domains")]
@@ -85,9 +86,9 @@ impl Objective<'_> {
 // --- [SOLUTIONS]
 
 #[derive(Debug, Clone)]
-pub(super) struct Solution {
+pub(super) struct Solution<'held> {
     pub domain: Domain,
-    pub fitting: Domain,
+    pub rates: BTreeMap<&'held ComputeTarget, Option<Rate>>,
     pub interruption: Option<Interruption>,
 }
 
@@ -101,58 +102,40 @@ pub(super) struct Seat {
 
 #[derive(Debug)]
 pub(super) struct Model<'held> {
-    pub occupancy: &'held Occupancy<'held>,
+    pub occupancy: &'held Occupancy,
     pub program: Program<Limit<'held>>,
     pub objectives: Vec<Objective<'held>>,
-    pub opened: BTreeMap<&'held Id<{ Kind::Machine }>, Variable>,
-    pub pods: BTreeMap<&'held Address, Variable>,
-    seats: BTreeMap<&'held Address, BTreeMap<&'held Id<{ Kind::Machine }>, Seat>>,
-    sleeping: BTreeMap<&'held Address, BTreeMap<&'held Id<{ Kind::Machine }>, Seat>>,
-    fronted: BTreeMap<&'held Id<{ Kind::Machine }>, Variable>,
-    prepared: BTreeMap<&'held Id<{ Kind::Machine }>, Variable>,
+    pub opened: BTreeMap<&'held ComputeTarget, Variable>,
+    seats: BTreeMap<&'held Address, BTreeMap<&'held ComputeTarget, Seat>>,
+    sleeping: BTreeMap<&'held Address, BTreeMap<&'held ComputeTarget, Seat>>,
+    fronts: BTreeMap<&'held ComputeTarget, Variable>,
 }
 
 impl<'held> Model<'held> {
-    pub(super) fn new(occupancy: &'held Occupancy<'held>) -> Self {
+    pub(super) fn new(occupancy: &'held Occupancy) -> Self {
         let mut program = Program::new();
-        let Workloads { requested, clustered, .. } = occupancy.workloads;
-        let pods = requested.iter().filter_map(|(workload, demand)| Some((workload, demand, clustered.get(workload)?))).map(|(workload, demand, cluster)| {
-            let range = match occupancy.evidence.assigned.get(workload) {
-                Some(Assignment::Cluster { cluster: recorded, copies }) if recorded == cluster => Range::exactly(whole(*copies)),
-                Some(Assignment::Cluster { .. } | Assignment::Machines(_)) => Range::exactly(0),
-                None => demand.copies,
-            };
-            (workload, program.count(range))
-        });
-        let pods = pods.collect::<BTreeMap<_, _>>();
-        let on_machines = requested.iter().filter(|(workload, _)| !clustered.contains_key(*workload));
-        let (asleep, awake): (Vec<_>, Vec<_>) = on_machines.partition(|(_, demand)| demand.is_asleep());
-        let seats = awake.into_iter().map(|(workload, demand)| {
-            let seats = demand.machines.iter().map(|(machine, &range)| {
-                let copies = program.count(occupancy.range(workload, demand, (machine, range)));
-                (machine, Seat { copies, is_taken: program.any(vec![copies]) })
+        let requested = &occupancy.workloads.requested;
+        let (asleep, awake): (Vec<_>, Vec<_>) = requested.iter().partition(|(_, demand)| demand.is_asleep());
+        let [seats, sleeping] = [awake, asleep].map(|workloads| {
+            let seated = workloads.into_iter().map(|(workload, demand)| {
+                let seats = demand.targets.iter().map(|(target, &range)| {
+                    let copies = program.count(occupancy.range(workload, demand, target, range));
+                    (target, Seat { copies, is_taken: program.any(vec![copies]) })
+                });
+                (workload, seats.collect::<BTreeMap<_, _>>())
             });
-            (workload, seats.collect::<BTreeMap<_, _>>())
+            seated.collect::<BTreeMap<_, _>>()
         });
-        let seats = seats.collect::<BTreeMap<_, _>>();
-        let sleeping = asleep.into_iter().map(|(workload, demand)| {
-            let seats = demand.machines.keys().map(|machine| {
-                let waking = program.count(Range::up_to(1));
-                (machine, Seat { copies: waking, is_taken: waking })
-            });
-            (workload, seats.collect::<BTreeMap<_, _>>())
-        });
-        let sleeping = sleeping.collect::<BTreeMap<_, _>>();
 
-        let here = grouped::<_, _, Vec<_>>(seats.values().flatten().map(|(&machine, seat)| (machine, [seat.is_taken])));
-        let opened = here.into_iter().map(|(machine, taken)| (machine, program.any(taken))).collect();
+        let here = grouped::<_, _, Vec<_>>(seats.values().flatten().filter(|(target, _)| target.try_as_machine_ref().is_some()).map(|(&machine, seat)| (machine, [seat.is_taken])));
+        let opened = here.into_iter().map(|(machine, taken)| (machine, program.any(taken))).collect::<BTreeMap<_, _>>();
         let prepared = occupancy.prepared_fronts();
-        let fronts = seats.iter().filter(|(workload, _)| requested.get(**workload).is_some_and(|demand| occupancy.is_front(workload, demand))).flat_map(|(_, seats)| seats);
-        let fronts = fronts.filter(|(machine, _)| !prepared.contains(*machine) && !occupancy.is_fronted(machine)).map(|(&machine, seat)| (machine, [seat.is_taken]));
-        let fronted = grouped::<_, _, Vec<_>>(fronts).into_iter().map(|(machine, taken)| (machine, program.any(taken))).collect();
-        let prepared = prepared.into_iter().map(|machine| (machine, program.count(Range::exactly(1)))).collect();
+        let fronted = seats.iter().filter(|(workload, _)| requested.get(**workload).is_some_and(|demand| demand.is_proxied)).flat_map(|(_, seats)| seats);
+        let fronted = fronted.filter(|(machine, _)| opened.contains_key(*machine) && !prepared.contains(*machine) && !occupancy.is_fronted(machine)).map(|(&machine, seat)| (machine, [seat.is_taken]));
+        let mut fronts = grouped::<_, _, Vec<_>>(fronted).into_iter().map(|(machine, taken)| (machine, program.any(taken))).collect::<BTreeMap<_, _>>();
+        fronts.extend(prepared.into_iter().map(|machine| (machine, program.count(Range::exactly(1)))));
 
-        let mut model = Self { occupancy, program, objectives: Vec::new(), opened, pods, seats, sleeping, fronted, prepared };
+        let mut model = Self { occupancy, program, objectives: Vec::new(), opened, seats, sleeping, fronts };
         let ordered = model.ordered();
         let rows = [model.located(), model.suited(), model.reached(), model.fitted(), model.published(), ordered, model.paid(), model.connected(), model.counted()];
         model.program.limit(rows.into_iter().flatten());
@@ -164,39 +147,38 @@ impl<'held> Model<'held> {
 
     // --- [SEATS]
 
-    fn seating(&self, workload: &Address) -> Option<&BTreeMap<&'held Id<{ Kind::Machine }>, Seat>> { self.seats.get(workload).or_else(|| self.sleeping.get(workload)) }
+    fn seating(&self, workload: &Address) -> Option<&BTreeMap<&'held ComputeTarget, Seat>> { self.seats.get(workload).or_else(|| self.sleeping.get(workload)) }
 
-    fn berths(&self, workload: &Address) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, Seat)> { self.seating(workload).into_iter().flatten().map(|(&machine, &seat)| (machine, seat)) }
+    fn claims(&self, workload: &Address) -> impl Iterator<Item = Variable> { self.seating(workload).into_iter().flat_map(BTreeMap::values).map(|seat| seat.copies) }
 
-    pub(super) fn seats(&self, workload: &Address) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, Seat)> {
-        self.seats.get(workload).into_iter().flatten().map(|(&machine, &seat)| (machine, seat))
+    fn berths(&self, workload: &Address) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, &'held ComputeTarget, Seat)> {
+        self.seating(workload).into_iter().flatten().filter_map(|(&target, &seat)| Some((target.try_as_machine_ref()?, target, seat)))
     }
 
-    pub(super) fn copies(&self, workload: &Address) -> impl Iterator<Item = Variable> { self.seats(workload).map(|(_, seat)| seat.copies).chain(self.pods.get(workload).copied()) }
+    pub(super) fn seats(&self, workload: &Address) -> impl Iterator<Item = (&'held ComputeTarget, Seat)> { self.seats.get(workload).into_iter().flatten().map(|(&target, &seat)| (target, seat)) }
 
-    fn claims(&self, workload: &Address) -> impl Iterator<Item = Variable> { self.berths(workload).map(|(_, seat)| seat.copies).chain(self.pods.get(workload).copied()) }
+    fn needed(&self, workload: &Address) -> Range { self.occupancy.workloads.requested.get(workload).map_or_default(Demand::seated) }
 
-    fn needed(&self, workload: &Address) -> Range {
-        let demand = self.occupancy.workloads.requested.get(workload);
-        demand.map_or_default(|demand| if self.pods.contains_key(workload) { demand.copies } else { demand.seated() })
-    }
-
-    fn hosts(&self, workload: &Address) -> Option<Vec<(Id<{ Kind::Machine }>, Option<Variable>)>> {
-        let seated = self.seating(workload).map(|seats| seats.iter().map(|(&machine, seat)| (machine.clone(), Some(seat.is_taken))).collect());
-        seated.or_else(|| Some(self.occupancy.place(workload)?.into_iter().map(|machine| (machine, None)).collect()))
+    fn hosts(&self, workload: &Address, seats: Option<&BTreeMap<&'held ComputeTarget, Seat>>) -> Option<Vec<(Id<{ Kind::Machine }>, Option<Variable>)>> {
+        let seated = seats.map(|seats| seats.iter().map(|(&target, seat)| (target.clone(), Some(seat.is_taken))).collect_vec());
+        let places = seated.or_else(|| Some(self.occupancy.place(workload)?.0.into_keys().map(|target| (target, None)).collect()))?;
+        let hosts = places.iter().map(|(target, seat)| Some(self.occupancy.fleet.hosts(target)?.into_iter().map(|machine| (machine.clone(), *seat)).collect_vec()));
+        hosts.collect::<Option<Vec<_>>>().map(|hosts| hosts.concat())
     }
 
     // --- [CONSTRAINTS]
 
     fn located(&self) -> Vec<Row<Limit<'held>>> {
-        let Workloads { requested, others, required, .. } = self.occupancy.workloads;
+        let Workloads { requested, others, required, .. } = &self.occupancy.workloads;
         let places = required.iter().filter(|workload| !requested.contains_key(*workload)).filter_map(|workload| Some((workload, others.get(workload), self.occupancy.place(workload)?)));
-        let misplaced = places.flat_map(|(workload, demand, hosts)| {
+        let misplaced = places.flat_map(|(workload, demand, on)| {
+            let hosts = on.machines().collect_vec();
             let most = demand.map_or(1, |demand| demand.copies.most.max(1)) as usize;
             let is_single = matches!(workload.kind(), Kind::Instance | Kind::Volume | Kind::Daemon | Kind::Container) && !demand.is_some_and(Demand::is_task);
             let ambiguous = hosts.first().filter(|_| is_single && hosts.len() > most);
-            let ambiguous = ambiguous.map(|machine| unsuitable(workload, machine, format!("its location is ambiguous across {}", hosts.iter().map(Id::name).format(", "))));
-            let outside = demand.filter(|_| workload.kind() == Kind::Volume).and_then(|demand| hosts.iter().find(|machine| !demand.machines.contains_key(*machine)));
+            let ambiguous = ambiguous.map(|machine| unsuitable(workload, machine, format!("its location is ambiguous across {}", hosts.iter().map(|machine| machine.name()).format(", "))));
+            let outside =
+                demand.filter(|_| workload.kind() == Kind::Volume).and_then(|demand| hosts.iter().find(|machine| !demand.targets.keys().any(|target| target.try_as_machine_ref() == Some(**machine))));
             let reason = "its recorded machine is outside the volume's placement. Include the volume and its consumers to move it";
             let outside = outside.map(|machine| unsuitable(workload, machine, reason.to_owned()));
             ambiguous.into_iter().chain(outside).map(Row::refusal).collect_vec()
@@ -205,20 +187,20 @@ impl<'held> Model<'held> {
     }
 
     fn suited(&self) -> Vec<Row<Limit<'held>>> {
-        let (occupancy, evidence) = (self.occupancy, self.occupancy.evidence);
-        let on_machines = occupancy.workloads.requested.iter().filter(|(workload, _)| !self.pods.contains_key(*workload));
+        let (occupancy, evidence) = (self.occupancy, &self.occupancy.evidence);
+        let on_machines = occupancy.workloads.requested.iter().filter(|(workload, _)| !occupancy.is_clustered(workload));
         let rows = on_machines.flat_map(|(workload, demand)| {
-            let assigned = evidence.assigned.get(workload).into_iter().flat_map(Assignment::machines).filter(|(machine, _)| evidence.availability(machine) != Availability::Lost);
-            let unfit = assigned.filter(|(machine, copies)| demand.machines.get(*machine).is_none_or(|range| copies.get() > range.most as usize));
-            let unfit = unfit.map(|(machine, _)| Row::refusal(unsuitable(workload, machine, "its recorded copies conflict with its placement rules".to_owned())));
-            let unsuited = self.berths(workload).filter_map(|(machine, seat)| Some((seat, unsuitable(workload, machine, occupancy.unsuitable(workload, demand, machine)?))));
+            let assigned = evidence.assigned.get(workload).into_iter().flat_map(Assignment::running).filter(|(target, _)| evidence.availability(target) != Availability::Lost);
+            let unfit = assigned.filter(|(target, copies)| demand.targets.get(*target).is_none_or(|range| copies.get() > range.most as usize));
+            let unfit = unfit.filter_map(|(target, _)| Some(Row::refusal(unsuitable(workload, target.try_as_machine_ref()?, "its recorded copies conflict with its placement rules".to_owned()))));
+            let unsuited = self.berths(workload).filter_map(|(machine, _, seat)| Some((seat, unsuitable(workload, machine, occupancy.unsuitable(workload, demand, machine.name())?))));
             let unsuited = unsuited.map(|(seat, limit)| Row::new(limit, [(seat.is_taken, 1)], 0));
-            let cordoned = self.seats(workload).filter(|(machine, _)| occupancy.is_cordoned(machine));
-            let cordoned = cordoned.map(|(machine, seat)| {
+            let awake = || self.berths(workload).filter(|_| !demand.is_asleep());
+            let cordoned = awake().filter(|(_, target, _)| occupancy.is_cordoned(target)).map(|(machine, target, seat)| {
                 let limit = unsuitable(workload, machine, "it is cordoned, so it keeps the copies it has and takes no other".to_owned());
-                Row::new(limit, [(seat.copies, 1)], evidence.copies(workload, machine) as i128)
+                Row::new(limit, [(seat.copies, 1)], evidence.copies(workload, target) as i128)
             });
-            let sharing = self.seats(workload).filter(|(machine, _)| occupancy.fleet.is_clustered(machine)).filter_map(|(machine, seat)| Some((machine, seat, demand.scale?.share)));
+            let sharing = awake().filter(|(_, target, _)| occupancy.fleet.is_member(target)).filter_map(|(machine, _, seat)| Some((machine, seat, demand.scale?.share)));
             let sharing = sharing.map(|(machine, seat, share)| {
                 let limit = unsuitable(workload, machine, format!("its cluster leaves room for {share} copies of it there"));
                 Row::new(limit, [(seat.copies, 1)], share as i128)
@@ -229,7 +211,7 @@ impl<'held> Model<'held> {
     }
 
     fn reached(&self) -> Vec<Row<Limit<'held>>> {
-        let Workloads { requested, prerequisites, .. } = self.occupancy.workloads;
+        let Workloads { requested, prerequisites, .. } = &self.occupancy.workloads;
         let checked = prerequisites.iter().filter(|Prerequisite { link, is_new }| *is_new || requested.contains_key(&link.from) || requested.contains_key(&link.to));
         checked.flat_map(|prerequisite| self.paths(prerequisite)).collect()
     }
@@ -240,9 +222,9 @@ impl<'held> Model<'held> {
         let targets = match to.kind() {
             Kind::SharedFilesystem => Some(vec![(to.clone(), None)]),
             _ if requested.get(to).is_some_and(Demand::is_asleep) => None,
-            _ => self.hosts(to).map(|hosts| hosts.into_iter().map(|(machine, seat)| (Address::from(&machine), seat)).collect()),
+            _ => self.hosts(to, self.seating(to)).map(|hosts| hosts.into_iter().map(|(machine, seat)| (Address::from(&machine), seat)).collect()),
         };
-        let Some((sources, targets)) = self.hosts(from).zip(targets) else { return Vec::new() };
+        let Some((sources, targets)) = self.hosts(from, self.seating(from)).zip(targets) else { return Vec::new() };
         let stopped = (prerequisite.is_entry() && sources.is_empty()).then(|| PlacementConflict::Count { workload: from.clone(), copies: 1, assigned: 0 });
         let is_listening = |machine: &Id<{ Kind::Machine }>, port| occupancy.evidence.machines.get(machine.name()).is_some_and(|limits| limits.is_taken(port, |_| true));
         let is_entrance = |machine: &Id<{ Kind::Machine }>, claim: &Site| prerequisite.is_entry() && Address::from(machine) == *to && claim.subject != Subject::from(to.clone());
@@ -264,11 +246,11 @@ impl<'held> Model<'held> {
 
     fn fitted(&self) -> Vec<Row<Limit<'held>>> {
         let occupancy = self.occupancy;
-        let machines = iter::chain(&self.opened, &self.prepared).map(|(&machine, _)| machine).collect::<BTreeSet<_>>();
-        let observed = machines.into_iter().filter_map(|machine| Some((machine, occupancy.evidence.machines.get(machine.name())?)));
+        let machines = iter::chain(self.opened.keys(), self.fronts.keys()).copied().collect::<BTreeSet<_>>();
+        let observed = machines.into_iter().filter_map(|machine| Some((machine, occupancy.evidence.limits(machine)?)));
         let rows = observed.cartesian_product(Resource::VARIANTS).filter_map(|((machine, limits), &resource)| {
-            let front = self.front(machine).zip(proxy_bytes(limits, resource).map(i128::from));
-            let is_used = *self.prepared.get(machine).filter(|_| front.is_some()).or_else(|| self.opened.get(machine))?;
+            let front = self.front(machine, limits, resource).map(|(front, amount)| (front, amount.into()));
+            let is_used = front.map(|(front, _)| front).filter(|&front| self.program.domain().range(front).least > 0).or_else(|| self.opened.get(machine).copied())?;
             let asked = occupancy.starting(machine, resource).filter_map(|holding| Some((self.seats.get(holding.workload)?.get(machine)?.copies, i128::from(amount(holding, limits, resource)))));
             let terms = asked.chain(front).chain([(is_used, -occupancy.room(machine, limits, resource))]);
             Some(Row::new(Limit::Capacity { machine, resource }, terms, 0))
@@ -276,19 +258,22 @@ impl<'held> Model<'held> {
         rows.collect()
     }
 
-    fn front(&self, machine: &Id<{ Kind::Machine }>) -> Option<Variable> { self.prepared.get(machine).or_else(|| self.fronted.get(machine)).copied() }
+    fn front(&self, machine: &ComputeTarget, limits: &Limits, resource: Resource) -> Option<(Variable, u64)> {
+        let amount = limits.capacity(resource).map(|_| Demand::proxy().reserved.amount(resource)).filter(|amount| *amount > 0);
+        self.fronts.get(machine).copied().zip(amount)
+    }
 
     fn published(&self) -> Vec<Row<Limit<'held>>> {
         let (occupancy, requested) = (self.occupancy, &self.occupancy.workloads.requested);
         let claims = self.seats.iter().filter_map(|(&workload, seats)| Some((workload, seats, &requested.get(workload)?.ports)));
         let claims = claims.flat_map(|(workload, seats, ports)| seats.iter().cartesian_product(ports).map(move |((&machine, seat), &port)| ((machine, port), [(workload, seat.is_taken)])));
         let rows = grouped::<_, _, Vec<_>>(claims).into_iter().flat_map(|((machine, port), claims)| {
-            let is_held = occupancy.fleet.ports.contains_key(&(machine.clone(), port)) || occupancy.holdings(machine).any(|holding| holding.demand.ports.contains(&port));
+            let is_held = occupancy.fleet.claim(machine, port).is_some() || occupancy.holdings(machine).any(|holding| holding.demand.ports.contains(&port));
             let shared = Row::new(Limit::Port { machine, port }, claims.iter().map(|&(_, is_taken)| (is_taken, 1)), 1 - i128::from(is_held));
-            let limits = occupancy.evidence.machines.get(machine.name());
+            let limits = occupancy.evidence.limits(machine);
             let is_blocked = limits.is_some_and(|limits| limits.is_taken(port, |address| address.is_unspecified() || address == Ipv4Addr::LOCALHOST));
             let blocked = claims.into_iter().filter(move |_| is_blocked).map(move |(workload, is_taken)| {
-                let conflict = PlacementConflict::Taken { machine: machine.name().clone(), port, claim: port_of(workload) };
+                let conflict = PlacementConflict::Taken { machine: name(machine).clone(), port, claim: port_of(workload) };
                 Row::new(Limit::Stated(conflict), [(is_taken, 1)], 0)
             });
             iter::chain([shared], blocked)
@@ -299,8 +284,8 @@ impl<'held> Model<'held> {
     fn ordered(&mut self) -> Vec<Row<Limit<'held>>> {
         let Occupancy { evidence, fleet, .. } = self.occupancy;
         let Self { program, opened, .. } = self;
-        let is_optional = |machine: &Id<{ Kind::Machine }>| fleet.pool(machine).is_some() && evidence.availability(machine) == Availability::Unordered;
-        let optional = |order: &Address| Id::<{ Kind::Machine }>::try_from(order).ok().filter(is_optional);
+        let is_optional = |target: &ComputeTarget| fleet.pool(target).is_some() && evidence.availability(target) == Availability::Unordered;
+        let optional = |order: &Address| ComputeTarget::try_from(order).ok().filter(is_optional);
         let rows = evidence.quotas.iter().map(|quota| {
             let (members, certain): (Vec<_>, Vec<_>) = quota.orders.iter().partition_map(|(order, &units)| match optional(order) {
                 Some(machine) => Either::Left((opened.get(&machine).copied(), i128::from(units))),
@@ -328,11 +313,11 @@ impl<'held> Model<'held> {
         let Occupancy { evidence, fleet, .. } = self.occupancy;
         let rows = fleet.pools.iter().filter_map(|pool| Some((pool, pool.spend?))).flat_map(|(pool, spend)| {
             let (unpriced, priced): (Vec<_>, Vec<_>) = self.orderable(pool).partition_map(|(machine, is_opened)| {
-                let count = evidence.machines.get(machine.name()).and_then(|limits| limits.cost?.count_within(spend));
+                let count = evidence.limits(machine).and_then(|limits| limits.cost?.count_within(spend));
                 count.map_or(Either::Left((machine, is_opened)), |count| Either::Right((is_opened, count)))
             });
             let unpriced = unpriced.into_iter().map(|(machine, is_opened)| {
-                let conflict = PlacementConflict::Unpriced { pool: pool.id.clone(), machine: machine.name().clone(), currency: spend.currency().to_string() };
+                let conflict = PlacementConflict::Unpriced { pool: pool.id.clone(), machine: name(machine).clone(), currency: spend.currency().to_string() };
                 Row::new(Limit::Stated(conflict), [(is_opened, 1)], 0)
             });
             let allowed = priced.iter().map(|(_, count)| *count).min().unwrap_or(u64::MAX);
@@ -344,18 +329,18 @@ impl<'held> Model<'held> {
         rows.collect()
     }
 
-    fn orderable(&self, pool: &'held Pool) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, Variable)> {
+    fn orderable(&self, pool: &'held Pool) -> impl Iterator<Item = (&'held ComputeTarget, Variable)> {
         let unordered = pool.members.iter().filter(move |machine| self.occupancy.evidence.availability(machine) == Availability::Unordered);
         unordered.filter_map(move |machine| Some((machine, *self.opened.get(machine)?)))
     }
 
     fn interchangeable(&self) -> Vec<[Variable; 2]> {
         let Occupancy { evidence, fleet, .. } = self.occupancy;
-        let offered = |machine: &Id<{ Kind::Machine }>| self.seats.values().map(|seats| seats.get(machine).map(|seat| self.program.domain().range(seat.copies))).collect_vec();
-        let is_alike = |one: &Id<{ Kind::Machine }>, next: &Id<{ Kind::Machine }>| evidence.machines.get(one.name()) == evidence.machines.get(next.name()) && offered(one) == offered(next);
+        let offered = |machine: &ComputeTarget| self.seats.values().map(|seats| seats.get(machine).map(|seat| self.program.domain().range(seat.copies))).collect_vec();
+        let is_alike = |one: &ComputeTarget, next: &ComputeTarget| evidence.limits(one) == evidence.limits(next) && offered(one) == offered(next);
         let pairs = fleet.pools.iter().flat_map(|pool| {
             let members = self.orderable(pool).collect_vec();
-            let following = |at: usize, one: &Id<{ Kind::Machine }>| members.iter().skip(at + 1).find(|(next, _)| is_alike(one, next)).map(|&(_, next)| next);
+            let following = |at: usize, one: &ComputeTarget| members.iter().skip(at + 1).find(|(next, _)| is_alike(one, next)).map(|&(_, next)| next);
             members.iter().enumerate().filter_map(|(at, &(machine, first))| Some([first, following(at, machine)?])).collect_vec()
         });
         pairs.collect()
@@ -366,10 +351,8 @@ impl<'held> Model<'held> {
         let limits = evidence.connections.iter().filter_map(|(database, &most)| Some((database, workloads.clients.get(database)?, most)));
         let rows = limits.map(|(database, clients, most)| {
             let is_client = |workload: &Address| clients.contains(workload);
-            let on_machines = self.occupancy.staying().filter(|(workload, _)| is_client(workload)).flat_map(|(_, hosts)| hosts.values()).sum::<usize>();
-            let in_clusters = evidence.clustered.iter().filter(|(workload, _)| !workloads.requested.contains_key(*workload) && is_client(workload));
-            let running = on_machines + in_clusters.map(|(_, (_, copies))| copies).sum::<usize>();
-            let starting = workloads.requested.keys().filter(|workload| is_client(workload)).flat_map(|workload| self.copies(workload)).map(|copies| (copies, 1));
+            let running = self.occupancy.staying().filter(|(workload, _)| is_client(workload)).map(|(_, on)| on.copies()).sum::<usize>();
+            let starting = workloads.requested.keys().filter(|workload| is_client(workload)).flat_map(|workload| self.seats(workload)).map(|(_, seat)| (seat.copies, 1));
             Row::new(Limit::Connections { database, most }, starting, (most as i128 - running as i128).max(0))
         });
         rows.collect()
@@ -392,16 +375,17 @@ impl<'held> Model<'held> {
         let own = |workload: &'held Address, variable: Variable| Term { of: BTreeSet::from([workload]), variable, weight: 1 };
 
         let ranges = workloads.requested.iter().filter(|(_, demand)| demand.copies.least < demand.copies.most);
-        let ranges = ranges.map(|(workload, demand)| (self.copies(workload).collect_vec(), demand.copies.most)).collect_vec();
+        let ranges = ranges.map(|(workload, demand)| (self.claims(workload).collect_vec(), demand.copies.most)).collect_vec();
         let most = Objective { aim: Aim::Demand, terms: ranges.iter().flat_map(|(copies, _)| copies).map(|&copies| everything(copies, 1)).collect() };
         let fairest = (ranges.len() > 1).then(|| self.program.least_part(ranges));
         let fairest = Objective { aim: Aim::Demand, terms: fairest.map(|part| everything(part, 1)).into_iter().collect() };
 
-        let seats = self.seats.iter().flat_map(|(&workload, seats)| seats.iter().map(move |(&machine, &seat)| (workload, machine, seat))).collect_vec();
+        let seats = self.seats.iter().flat_map(|(&workload, seats)| seats.iter().map(move |(&machine, &seat)| (workload, machine, seat)));
+        let seats = seats.filter(|(_, machine, _)| self.opened.contains_key(machine)).collect_vec();
         let cordoned = seats.iter().filter(|(_, machine, _)| occupancy.is_cordoned(machine));
         let drained = Objective { aim: Aim::Drained, terms: cordoned.map(|(.., seat)| everything(seat.copies, -1)).collect() };
         let kept = fleet.pools.iter().flat_map(|pool| occupancy.kept(pool)).collect::<BTreeSet<_>>();
-        let is_extra = |machine: &Id<{ Kind::Machine }>| fleet.pool(machine).is_some() && !kept.contains(machine);
+        let is_extra = |machine: &ComputeTarget| fleet.pool(machine).is_some() && !kept.contains(machine);
         let closed = [Availability::Unordered, Availability::Retiring, Availability::Ordered, Availability::Active].map(|state| {
             let members = self.opened.iter().filter(|(machine, _)| is_extra(machine) && evidence.availability(machine) == state);
             Objective { aim: Aim::Members, terms: members.map(|(_, &is_opened)| everything(is_opened, -1)).collect() }
@@ -409,8 +393,8 @@ impl<'held> Model<'held> {
 
         let several = seats.iter().copied().filter(|(workload, ..)| workloads.requested.get(*workload).is_some_and(|demand| demand.copies.most > 1)).collect_vec();
         let lasting = several.iter().copied().filter(|(_, machine, _)| !is_extra(machine)).collect_vec();
-        let mut apart = |seats: Vec<(&'held Address, &'held Id<{ Kind::Machine }>, Seat)>| {
-            let domains = seats.iter().filter_map(|&(workload, machine, seat)| Some(((workload, evidence.machines.get(machine.name())?.failure_domain.as_ref()?), [seat.is_taken])));
+        let mut apart = |seats: Vec<(&'held Address, &'held ComputeTarget, Seat)>| {
+            let domains = seats.iter().filter_map(|&(workload, machine, seat)| Some(((workload, evidence.limits(machine)?.failure_domain.as_ref()?), [seat.is_taken])));
             let domains = grouped::<_, _, Vec<_>>(domains).into_iter().map(|((workload, _), taken)| own(workload, self.program.any(taken))).collect();
             [(Goal::Domains, domains), (Goal::Machines, seats.into_iter().map(|(workload, _, seat)| own(workload, seat.is_taken)).collect())]
         };
@@ -425,29 +409,23 @@ impl<'held> Model<'held> {
     }
 
     fn beside(&mut self, of @ [called, caller]: [&'held Address; 2]) -> Vec<Term<'held>> {
-        let occupancy = self.occupancy;
-        let machines = of.into_iter().filter_map(|workload| self.seats.get(workload)).flat_map(BTreeMap::keys).copied().collect::<BTreeSet<_>>();
-        let pairs = machines.into_iter().flat_map(|machine| {
-            let seat = |workload: &Address| self.seats.get(workload)?.get(machine).map(|seat| seat.is_taken);
-            let stands = |workload: &Address| !self.seats.contains_key(workload) && occupancy.place(workload).is_some_and(|machines| machines.contains(machine));
-            let from = seat(caller);
-            let both = match (seat(called), from) {
-                (Some(at), Some(from)) => Some(self.program.both([at, from])),
-                (Some(at), None) => stands(caller).then_some(at),
-                (None, Some(from)) => stands(called).then_some(from),
-                (None, None) => None,
-            };
-            both.map(|both| (both, 1)).into_iter().chain(from.map(|from| (from, -1)))
+        let [at, from] = [called, caller].map(|workload| self.hosts(workload, self.seats.get(workload)).unwrap_or_default().into_iter().collect::<BTreeMap<_, _>>());
+        let joined = at.into_iter().filter_map(|(host, at)| match (at, *from.get(&host)?) {
+            (Some(at), Some(from)) => Some(self.program.both([at, from])),
+            (seat, None) | (None, seat) => seat,
         });
-        pairs.map(|(variable, weight)| Term { of: BTreeSet::from(of), variable, weight }).collect()
+        let joined = joined.collect_vec();
+        let leaving = self.seats.get(caller).into_iter().flat_map(BTreeMap::values).map(|seat| (seat.is_taken, -1));
+        joined.into_iter().map(|both| (both, 1)).chain(leaving).map(|(variable, weight)| Term { of: BTreeSet::from(of), variable, weight }).collect()
     }
 
-    pub(super) fn rates(&self, domain: &Domain) -> BTreeMap<&'held Id<{ Kind::Machine }>, Option<Rate>> {
-        let vacant = self.opened.iter().filter(|(machine, is_opened)| domain.range(**is_opened).most > 0 && self.occupancy.holdings(machine).next().is_none());
-        vacant.filter_map(|(&machine, _)| Some((machine, self.occupancy.evidence.machines.get(machine.name())?.cost))).collect()
+    pub(super) fn rates(&self, domain: &Domain) -> BTreeMap<&'held ComputeTarget, Option<Rate>> {
+        let is_vacant = |machine: &ComputeTarget| self.occupancy.holdings(machine).all(|holding| holding.demand.load == Load::Proxy);
+        let vacant = self.opened.iter().filter(|(machine, is_opened)| domain.range(**is_opened).most > 0 && is_vacant(machine));
+        vacant.filter_map(|(&machine, _)| Some((machine, self.occupancy.evidence.limits(machine)?.cost))).collect()
     }
 
-    fn cost(&self, rates: &BTreeMap<&'held Id<{ Kind::Machine }>, Option<Rate>>) -> BTreeMap<Variable, i128> {
+    fn cost(&self, rates: &BTreeMap<&'held ComputeTarget, Option<Rate>>) -> BTreeMap<Variable, i128> {
         rates.iter().filter(|_| incomparable(rates).is_none()).filter_map(|(machine, rate)| Some((*self.opened.get(machine)?, -nanos((*rate)?)))).collect()
     }
 
@@ -455,18 +433,18 @@ impl<'held> Model<'held> {
 
     fn alone(&self) -> Domain {
         let domain = self.program.domain();
-        let seats = self.seats.values().flat_map(BTreeMap::values);
-        self.program.narrowed(domain, seats.map(|seat| (seat.copies, Range { least: 0, ..domain.range(seat.copies) }))).domain
+        let seats = self.seats.values().flatten().filter(|(target, _)| self.opened.contains_key(*target));
+        self.program.narrowed(domain, seats.map(|(_, seat)| (seat.copies, Range { least: 0, ..domain.range(seat.copies) }))).0
     }
 
-    fn eligible(&self, alone: &Domain, workload: &Address) -> BTreeMap<&'held Id<{ Kind::Machine }>, Result<Range, PlacementConflict>> {
+    fn eligible(&self, alone: &Domain, workload: &Address) -> BTreeMap<&'held ComputeTarget, Result<Range, PlacementConflict>> {
         let most = self.needed(workload).most;
-        let ranges = self.berths(workload).map(|(machine, Seat { copies, .. })| {
+        let ranges = self.berths(workload).map(|(_, machine, Seat { copies, .. })| {
             let Range { least, most: here } = self.program.domain().range(copies);
-            let others = self.berths(workload).filter(|(other, _)| *other != machine).map(|(_, other)| (other.copies, Range::up_to(alone.range(other.copies).most.min(most.saturating_sub(1)))));
-            let tried = self.program.narrowed(alone, others.chain([(copies, Range { least: least.max(1), most: here.max(1) })]));
-            let refusal = if here == 0 { None } else { tried.refuted().next().map(|row| self.conflict(row, &tried.domain)) };
-            (machine, refusal.map_or_else(|| Ok(Range { least, most: self.program.most(&tried.domain, copies).min(here) }), Err))
+            let others = self.berths(workload).filter(|(_, other, _)| *other != machine).map(|(.., other)| (other.copies, Range::up_to(alone.range(other.copies).most.min(most.saturating_sub(1)))));
+            let (tried, refuted) = self.program.narrowed(alone, others.chain([(copies, Range { least: least.max(1), most: here.max(1) })]));
+            let refusal = refuted.filter(|_| here > 0).map(|row| self.conflict(row, &tried));
+            (machine, refusal.map_or_else(|| Ok(Range { least, most: self.program.most(&tried, copies).min(here) }), Err))
         });
         ranges.collect()
     }
@@ -475,7 +453,7 @@ impl<'held> Model<'held> {
         let (domain, alone) = (self.program.domain(), self.alone());
         let eligible = self.occupancy.workloads.requested.keys().map(|workload| (workload, self.eligible(&alone, workload))).collect::<BTreeMap<_, _>>();
         let ranges = eligible.iter().flat_map(|(workload, machines)| {
-            let fitting = self.berths(workload).map(|(machine, Seat { copies, .. })| {
+            let fitting = self.berths(workload).map(|(_, machine, Seat { copies, .. })| {
                 let declared = domain.range(copies);
                 let range = match machines.get(machine) {
                     Some(Ok(range)) => *range,
@@ -488,7 +466,7 @@ impl<'held> Model<'held> {
             let capacity = fitting.iter().map(|(_, range)| range.most).fold(0, u32::saturating_add);
             fitting.into_iter().map(move |(copies, Range { least, most })| (copies, Range { least: needed.saturating_sub(capacity.saturating_sub(most)).min(most).max(least), most }))
         });
-        let tightened = self.program.narrowed(domain, ranges).domain;
+        let (tightened, _) = self.program.narrowed(domain, ranges);
         let refuted = self.program.refuted(&tightened).collect_vec();
         let unplaced = refuted.iter().filter_map(|row| if let Limit::Copies(workload) = &row.limit { eligible.get(workload) } else { None });
         let causes = unplaced.flat_map(BTreeMap::values).filter_map(|range| range.as_ref().err()).cloned();
@@ -498,39 +476,47 @@ impl<'held> Model<'held> {
 
     // --- [SOLUTIONS]
 
-    pub(super) fn solve(&self, is_optimal: bool, limits: &mut SearchLimits) -> Result<Solution, PlanError> {
-        let fitting = self.tightened()?;
-        let rates = self.rates(&fitting);
-        let goals = self.objectives.iter().map(Objective::weights).chain([self.cost(&rates)]).filter(|_| is_optimal);
-        let (domain, interruption) = self.program.maximize(&fitting, goals, limits).map_err(|error| match error {
-            PlanError::Solver(microlp::Error::Infeasible) => NEVec::try_from_vec(self.shortages(&fitting, limits)).map_or(error, PlanError::Conflicts),
+    pub(super) fn fit(&self, limits: &mut SearchLimits) -> Result<Domain, PlanError> { Ok(self.search(&self.tightened()?, [], limits)?.0) }
+
+    pub(super) fn solve(&self, fitting: Option<Domain>, limits: &mut SearchLimits) -> Result<Solution<'held>, PlanError> {
+        let tightened = self.tightened()?;
+        let rates = self.rates(&tightened);
+        let goals = self.objectives.iter().map(Objective::weights).chain([self.cost(&rates)]);
+        let (domain, interruption) = match (self.search(&tightened, goals, limits), fitting) {
+            (Err(PlanError::Interrupted(reason)), Some(fitting)) => (fitting, Some(reason)),
+            (solved, _) => solved?,
+        };
+        Ok(Solution { domain, rates, interruption })
+    }
+
+    fn search(&self, tightened: &Domain, goals: impl IntoIterator<Item = BTreeMap<Variable, i128>>, limits: &mut SearchLimits) -> Result<(Domain, Option<Interruption>), PlanError> {
+        let solved = self.program.maximize(tightened, goals, limits).map_err(|error| match error {
+            PlanError::Solver(microlp::Error::Infeasible) => NEVec::try_from_vec(self.shortages(tightened, limits)).map_or(error, PlanError::Conflicts),
             error => error,
         })?;
-        self.admit(&domain)?;
-        Ok(Solution { domain, fitting, interruption })
+        self.admit(&solved.0)?;
+        Ok(solved)
     }
 
     pub(super) fn assignments(&self, domain: &Domain) -> BTreeMap<Address, Assignment> {
-        let Occupancy { workloads, evidence, .. } = self.occupancy;
-        let count = |copies: Variable| domain.range(copies).least as usize;
-        let prepared = self.occupancy.movable().map(|(workload, demand)| (workload.clone(), demand.machines.keys().map(|machine| (machine.clone(), 0)).collect::<BTreeMap<_, _>>()));
-        let staying = self.occupancy.staying().map(|(workload, hosts)| (workload.clone(), hosts.clone()));
-        let seated = workloads.requested.iter().filter(|(workload, _)| !self.pods.contains_key(*workload)).map(|(workload, demand)| {
-            let seats = self.berths(workload).map(|(machine, seat)| (machine.clone(), count(seat.copies))).filter(|(_, copies)| *copies > 0);
-            (workload.clone(), seats.map(|(machine, copies)| (machine, if demand.is_asleep() { 0 } else { copies })).collect())
+        let prepared = self.occupancy.movable().map(|(workload, demand)| {
+            let machines = demand.targets.keys().filter(|target| target.try_as_machine_ref().is_some());
+            (workload.clone(), machines.map(|machine| (machine.clone(), 0)).collect_vec())
         });
-        let on_machines = grouped::<_, _, BTreeMap<_, _>>(prepared.chain(staying).chain(seated)).into_iter().map(|(workload, hosts)| (workload, Assignment::Machines(hosts)));
-        let in_clusters = workloads.clustered.iter().map(|(workload, cluster)| {
-            let recorded = evidence.clustered.get(workload).map_or(0, |(_, copies)| *copies);
-            (workload.clone(), Assignment::Cluster { cluster: cluster.clone(), copies: self.pods.get(workload).map_or(recorded, |&pods| count(pods)) })
+        let staying = self.occupancy.staying().map(|(workload, on)| (workload.clone(), on.clone().0.into_iter().collect_vec()));
+        let seated = self.occupancy.workloads.requested.iter().map(|(workload, demand)| {
+            let seats = self.seating(workload).into_iter().flatten().map(|(&target, seat)| (target, domain.range(seat.copies).least as usize));
+            let taken = seats.filter(|(target, copies)| *copies > 0 || target.try_as_cluster_ref().is_some());
+            (workload.clone(), taken.map(|(target, copies)| (target.clone(), if demand.is_asleep() { 0 } else { copies })).collect_vec())
         });
-        on_machines.chain(in_clusters).collect()
+        let fronted = self.fronts.iter().filter(|(_, front)| domain.range(**front).least > 0).filter_map(|(target, _)| Some((proxy(target.try_as_machine_ref()?), vec![((*target).clone(), 1)])));
+        grouped(prepared.chain(staying).chain(seated).chain(fronted))
     }
 
     pub(super) fn admit(&self, domain: &Domain) -> Result<(), PlanError> {
-        let (alone, evidence) = (self.alone(), self.occupancy.evidence);
+        let (alone, evidence) = (self.alone(), &self.occupancy.evidence);
         let stranded = self.sleeping.keys().filter_map(|workload| {
-            let refused = self.eligible(&alone, workload).into_iter().map(|(machine, range)| range.err().filter(|_| evidence.machines.contains_key(machine.name())));
+            let refused = self.eligible(&alone, workload).into_iter().map(|(machine, range)| range.err().filter(|_| evidence.limits(machine).is_some()));
             refused.collect::<Option<Vec<_>>>()
         });
         let refuted = self.program.refuted(domain).map(|row| self.conflict(row, domain));
@@ -549,20 +535,19 @@ impl<'held> Model<'held> {
 
     pub(super) fn conflict(&self, row: &Row<Limit<'held>>, domain: &Domain) -> PlacementConflict {
         let (occupancy, excess) = (self.occupancy, row.excess(domain));
-        let copies = |workload: &Address, machine: &Id<{ Kind::Machine }>| self.seats.get(workload).and_then(|seats| seats.get(machine)).map_or(0, |seat| domain.range(seat.copies).least);
+        let copies = |workload: &Address, machine: &ComputeTarget| self.seats.get(workload).and_then(|seats| seats.get(machine)).map_or(0, |seat| domain.range(seat.copies).least);
         match &row.limit {
             Limit::Stated(conflict) => conflict.clone(),
             Limit::Capacity { machine, resource } => {
-                let limits = occupancy.evidence.machines.get(machine.name()).cloned().unwrap_or_default();
+                let limits = occupancy.evidence.limits(machine).cloned().unwrap_or_default();
                 let asked = occupancy.starting(machine, *resource);
                 let asked = asked.map(|holding| (holding.workload.clone(), amount(holding, &limits, *resource).saturating_mul(copies(holding.workload, machine).into())));
-                let front = self.front(machine).filter(|&front| domain.range(front).least > 0).and_then(|_| proxy_bytes(&limits, *resource));
-                let held = [occupancy.held(machine, &limits, *resource), occupancy.busy(machine, &limits, *resource)];
+                let front = self.front(machine, &limits, *resource).filter(|&(front, _)| domain.range(front).least > 0).map(|(_, amount)| amount);
                 PlacementConflict::Capacity {
-                    machine: machine.name().clone(),
+                    machine: name(machine).clone(),
                     resource: *resource,
-                    needed: asked.chain(front.map(|bytes| (proxy(machine), bytes))).filter(|(_, amount)| *amount > 0).collect(),
-                    held: held.into_iter().flatten().collect(),
+                    needed: asked.chain(machine.try_as_machine_ref().map(proxy).zip(front)).filter(|(_, amount)| *amount > 0).collect(),
+                    held: occupancy.claims(machine, &limits, *resource).into_iter().flatten().filter(|(_, amount)| *amount > 0).collect(),
                     observed: limits.capacity(*resource),
                     others: Some(limits.occupied_bytes()).filter(|bytes| *resource == Resource::Memory && *bytes > 0),
                 }
@@ -570,8 +555,8 @@ impl<'held> Model<'held> {
             Limit::Port { machine, port } => {
                 let starting = occupancy.requested(machine).filter(|holding| copies(holding.workload, machine) > 0);
                 let claims = starting.chain(occupancy.holdings(machine)).filter(|Holding { demand, .. }| demand.ports.contains(port)).map(|holding| port_of(holding.workload));
-                let claims = claims.chain(occupancy.fleet.ports.get(&((*machine).clone(), *port)).cloned()).collect();
-                PlacementConflict::Port { machine: machine.name().clone(), port: *port, claims }
+                let claims = claims.chain(occupancy.fleet.claim(machine, *port).cloned()).collect();
+                PlacementConflict::Port { machine: name(machine).clone(), port: *port, claims }
             }
             Limit::Quota(Quota { scope, name, remaining, .. }) =>
                 PlacementConflict::Quota { scope: scope.clone(), name: name.clone(), required: remaining.saturating_add(excess), remaining: *remaining },
@@ -589,9 +574,16 @@ impl<'held> Model<'held> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn incomparable<'held>(rates: &BTreeMap<&'held Id<{ Kind::Machine }>, Option<Rate>>) -> Option<(&'held Id<{ Kind::Machine }>, Option<Rate>)> {
+pub(super) fn incomparable<'held>(rates: &BTreeMap<&'held ComputeTarget, Option<Rate>>) -> Option<(&'held ComputeTarget, Option<Rate>)> {
     let currency = rates.values().flatten().next().map(|rate| rate.currency());
     rates.iter().find(|(_, rate)| rate.is_none_or(|rate| Some(rate.currency()) != currency)).map(|(&machine, &rate)| (machine, rate))
+}
+
+const fn name(target: &ComputeTarget) -> &Name {
+    match target {
+        ComputeTarget::Machine(machine) => machine.name(),
+        ComputeTarget::Cluster(cluster) => cluster.name(),
+    }
 }
 
 fn nanos(rate: Rate) -> i128 { (rate.hourly() * Decimal::from(1_000_000_000_u64)).to_i128().unwrap_or(i128::MAX) }

@@ -1,9 +1,9 @@
 use core::{any::type_name, assert_matches, fmt::Debug, time::Duration};
 use std::sync::Arc;
 
-use futures::{TryStreamExt, future::OptionFuture};
+use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::{Guarantees, Lookup, ObjectReference, Observation, Operation, Ownership, Progress, ProviderError, Recovery, Resource, Submission, Supplier, http};
+use zirbana_accounts::{Guarantees, Lookup, ObjectReference, Observation, Operation, Ownership, Progress, ProviderError, Resource, Submission, Supplier, http};
 use zirbana_faults::{Failpoint, Fault, sweep};
 
 use crate::proxy::{Internet, Loss, Outcome};
@@ -30,12 +30,7 @@ where
         Ok(initial)
     }
 
-    async fn locate(&self, request: &T::Request<'_>, owner: Uuid) -> Outcome<Option<Observation<T>>> {
-        Ok(match self.supplier.recover(request, owner).await? {
-            Recovery::Object(found) | Recovery::Candidate(found) => Some(found),
-            Recovery::Absent(_) => None,
-        })
-    }
+    async fn locate(&self, request: &T::Request<'_>, owner: Uuid) -> Outcome<Option<Observation<T>>> { Ok(self.supplier.find_order(request, owner).await?) }
 
     async fn create_and_recover(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
         let (supplier, Guarantees { ownership, idempotency }, owner) = (self.supplier, self.supplier.guarantees(), Uuid::new_v4());
@@ -60,12 +55,11 @@ where
         let (sent, request) = (supplier.create((self.request)(&held), owner).await?, (self.request)(&held));
         let id = read_created(supplier, &sent, owner).await?.identity.id;
         let (is_found, listed) = (self.locate(&request, owner).await?.is_some(), census(supplier).await?.len());
-        let followed = OptionFuture::from(sent.operation.as_ref().map(|operation| supplier.status(operation)));
-        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, followed.await) };
+        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, supplier.status(&sent.operation).await) };
         let (read, made, discovered, progress) = self.internet.losing(point, loss, reads).await;
-        let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(Recovery::Absent(_)))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
+        let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(None))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
         assert!(!is_absent, "{case} is absent from {read:?}, {made:?} or {discovered:?}");
-        assert_matches!(progress, None | Some(Err(_) | Ok(Progress::Finished)), "{case} changed a finished operation");
+        assert_matches!(progress, Err(_) | Ok(Progress::Finished), "{case} changed a finished operation");
         Ok(())
     }
 
@@ -138,7 +132,7 @@ where
     }
 
     async fn follow_operation(&self, answer: &Result<Submission, ProviderError>) -> Outcome {
-        if let Ok(Submission { operation: Some(operation), .. }) = answer {
+        if let Ok(Submission { operation, .. }) = answer {
             let recorded = http::parse::<Operation>(&serde_json::to_vec(operation)?)?;
             assert_eq!(self.supplier.status(&recorded).await?, Progress::Finished, "{operation} after serialization");
         }

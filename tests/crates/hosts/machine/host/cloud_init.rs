@@ -13,12 +13,14 @@ use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh::{Client, ClientConfig, SshError};
 use zirbana_ssh_tests::{Container, Order};
 
+use super::start;
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn ordered(order: Order<'_>) -> Result<(Container, Client), Box<dyn Error>> {
     let size = Size::Named("small".to_owned());
-    let port = Some(order.port).filter(|port| port.get() != 22);
-    Container::order(order, |public_key| Request { name: "web", size: &size, boot: BootDisk::default(), network: None, public_key, port, launch: &() }.user_data(order.user)).await
+    let (user, port) = (order.user, Some(order.port).filter(|port| port.get() != 22));
+    Container::order(order, |public_key| Request { name: "web", size: &size, boot: BootDisk::default(), network: None, user, public_key, port, launch: &() }.user_data()).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -33,8 +35,8 @@ async fn ordered(order: Order<'_>) -> Result<(Container, Client), Box<dyn Error>
 #[tokio::test]
 async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_key(#[case] system: &str, #[case] user: &str, #[case] port: u16) -> Result<(), Box<dyn Error>> {
     let (mut container, client) = ordered(Order { system, user, port: port.try_into()?, .. }).await?;
-    let mut machine = Machine::from(client);
-    assert_eq!(cloud_init::wait(&mut machine, Duration::from_mins(1)).await?, CloudInit::Complete);
+    let machine = Machine::from(client);
+    assert_eq!(cloud_init::wait(&machine, Duration::from_mins(1)).await?, CloudInit::Complete);
 
     let login = machine.exec(["id", "--user", "--name"]).await?;
     let account = machine.root().exec(shell(r#"id --user --name; getent shadow "$1" | cut -d : -f 2 | cut -c 1"#).args([user])).await?;
@@ -51,7 +53,7 @@ async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_ke
 #[tokio::test]
 async fn what_a_first_boot_could_not_do_is_an_error_in_the_words_of_cloud_init(#[values("debian_12", "ubuntu_24_04", "almalinux_9")] system: &str) -> Result<(), Box<dyn Error>> {
     let (_container, client) = ordered(Order { system, user: "deploy", vendor_data: "#cloud-config\nruncmd: ['false']\n", .. }).await?;
-    let ended = cloud_init::wait(&mut Machine::from(client), Duration::from_mins(1)).await;
+    let ended = cloud_init::wait(&Machine::from(client), Duration::from_mins(1)).await;
     assert_matches!(&ended, Err(MachineError::Command { source, .. }) if source.diagnostic.contains("1 failures (runcmd)"), "{ended:?}");
     Ok(())
 }
@@ -63,20 +65,20 @@ async fn a_first_boot_is_waited_out_across_a_reboot_and_says_what_it_lacks() -> 
     const REBOOT: &str = "test ! -e booted || return 0; touch booted; sudo systemctl stop ssh.service
         sudo systemd-run --quiet sh -c 'sleep 1; systemctl start ssh.service'
         sudo kill -KILL $(grep -ls '[t]rial@notty' /proc/[0-9]*/cmdline | cut -d / -f 3)";
-    let report = |status: &str, warnings: &[&str]| json!({ "status": status, "detail": "DataSourceNone", "errors": [], "recoverable_errors": { "WARNING": warnings } }).to_string();
-    let done = format!("test -e booted && echo '{}' || echo '{}'", report("done", &[]), report("running", &[]));
-    let (_container, client) = Container::start().await?;
-    let mut machine = Machine::from(client);
+    let report = |status: &str, warnings: &[&str]| format!("echo '{}'", json!({ "status": status, "detail": "DataSourceNone", "errors": [], "recoverable_errors": { "WARNING": warnings } }));
+    let earlier = [(1, "not run"), (2, "not started"), (3, "running")].map(|(turn, stage)| format!("{turn}) {};; ", report(stage, &[]))).concat();
+    let (_container, machine) = start().await?;
     machine.root().place([(Path::new("/usr/local/bin/cloud-init"), Content::file(PROGRAM, 0o755))]).await?;
-    let mut booted = async |waiting: &str, status: &str, within| {
-        machine.exec(shell(r#"rm -f booted; echo "$1" >waiting; echo "$2" >status"#).args([waiting, status])).await?;
-        cloud_init::wait(&mut machine, Duration::from_secs(within)).await
+    let booted = async |waiting: &str, status: &str, within| {
+        machine.current().await?.exec(shell(r#"rm -f booted; echo "$1" >waiting; echo "$2" >status"#).args([waiting, status])).await?;
+        cloud_init::wait(&machine, Duration::from_secs(within)).await
     };
-    let degraded = format!("echo '{}'; exit 2", report("done", &["no data source"]));
-    assert_eq!(booted("", &degraded, 20).await?, CloudInit::Degraded { detail: "WARNING: no data source".to_owned() });
-    let failed = booted("", &format!("echo '{}'; exit 1", report("error", &[])), 20).await;
+    let degraded = format!("case $(wc -c <asked) in {earlier}*) {}; exit 2;; esac", report("done", &["no data source"]));
+    let ended = booted("printf . >>asked", &degraded, 20).await?;
+    assert_eq!(ended, CloudInit::Degraded { detail: "WARNING: no data source".to_owned() }, "asked again while the boot is under way, in the words of old and new releases");
+    let failed = booted("", &format!("{}; exit 1", report("error", &[])), 20).await;
     assert_matches!(failed, Err(MachineError::Command { source, .. }) if source.diagnostic == "DataSourceNone", "an error without a list of errors still says where the boot stopped");
-    assert_matches!(booted("sleep 60; touch booted", &done, 1).await, Err(MachineError::Timeout { .. }));
-    assert_eq!(booted(REBOOT, &done, 40).await?, CloudInit::Complete);
+    assert_matches!(booted("sleep 60", &report("running", &[]), 1).await, Err(MachineError::Timeout { .. }));
+    assert_eq!(booted(REBOOT, &report("done", &[]), 40).await?, CloudInit::Complete);
     Ok(())
 }

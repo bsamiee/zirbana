@@ -1,32 +1,33 @@
+#![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a request that takes no option")]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::ValueHint;
-use futures::future::OptionFuture;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
-use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana::reference::Address;
 use zirbana_configuration::Written;
-use zirbana_placement::selection::Target;
+use zirbana_placement::selection;
+use zirbana_terminal::process::ExitStatus;
 
-use super::{Answered, Operation, Project, Reply, Single, Watch, Watched, declared, defined, operations};
-use crate::DeploymentError;
+use super::{Arguments, At, Folder, Kind, Operation, Partial, Project, Reply, Unary, operations, request};
 use crate::definition::Definition;
 use crate::definition::disclosure::Printable;
+use crate::definition::target::Target;
+use crate::development::copies::{Copied, CopyFrom, CopyRequest};
 use crate::development::environment::Scope;
-use crate::development::{self, Update, checkouts, cleanup, copies};
+use crate::development::{self, Update, checkouts, cleanup};
 use crate::host::paths::EngineHome;
-use crate::host::{Host, Run};
+use crate::releases::reviews::Rendered;
+use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Project::Required)]
 pub struct Up {
     #[arg(value_name = "ADDRESS", help = "What to start, with everything it needs, such as app:shop, app:shop/process:web, container:search or app:shop/database:db. Everything by default")]
     #[schemars(description = "Addresses of the apps, processes, containers, daemons and resources to start, with everything they need. Everything by default")]
@@ -39,20 +40,29 @@ pub struct Up {
 }
 
 impl Operation for Up {
-    type Answer<'answer> = Watch<Update<'answer>>;
+    type Report<'answer> = Update<'answer>;
+    type Output = Update<'static>;
 
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { names, schedules } = self;
-        let starting = schedules.then(|| declared(run, host, None, async |run, document| copies::start_schedules(run, document, host).await));
-        OptionFuture::from(starting).await.transpose()?;
-        let targets = names.into_iter().map(Target::Component).collect::<BTreeSet<_>>();
-        let scope = Scope::Session(Some(targets).filter(|targets| !targets.is_empty()));
-        reply.send_each(async |send| Box::pin(development::up(run, host, scope, send)).await).await
+    const KIND: Kind = Kind::Watch { overlaps: true };
+
+    async fn perform(self, Folder { run, host }: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        if self.schedules {
+            Definition::load(run, host).await?.open(run, host, &Target::Local, async |context| context.start_schedules().await).await?;
+        }
+        let targets = self.names.into_iter().map(selection::Target::Component).collect::<BTreeSet<_>>();
+        let mut report = |update: &Update<'_>| {
+            reply.send(update)?;
+            if update.session.settled {
+                reply.settled();
+            }
+            Ok::<_, DeploymentError>(())
+        };
+        Box::pin(development::up(run, host, Scope::Session(Some(targets).filter(|targets| !targets.is_empty())), &mut report)).await?;
+        Ok(Ok(ExitStatus::Exited(0)))
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct CopyData {
     #[arg(value_name = "SOURCE", value_hint = ValueHint::DirPath, help = "Folder of another checkout of this backend, such as ../main, or an environment with sanitized archives, such as production")]
     pub source: CopyFrom,
@@ -71,91 +81,64 @@ pub struct CopyData {
     pub schedules: bool,
 }
 
-impl Operation for CopyData {
-    type Answer<'answer> = Single<copies::Copied>;
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        reply.send(&defined(run, host, None, async |run, definition| Box::pin(copies::copy(run, definition, host, self)).await).await?)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(from = "String")]
-#[schemars(with = "String", description = "Folder of another checkout of this backend, relative to this one, or the name of an environment with sanitized archives")]
-pub enum CopyFrom {
-    #[display("{}", _0.display())]
-    Checkout(PathBuf),
-    Environment(Name),
-}
-
-impl From<String> for CopyFrom {
-    fn from(source: String) -> Self { source.parse().map_or_else(|_| Self::Checkout(source.into()), Self::Environment) }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[request]
 pub struct Config {
     #[arg(long, help = "Print the engine's definition schema")]
     #[serde(skip)]
     pub schema: bool,
 }
 
-impl Operation for Config {
-    type Answer<'answer> = Single<Evaluated<'answer>>;
+impl Arguments for Config {
+    type On = Project;
 
-    fn project(&self) -> Project { if self.schema { Project::Directory } else { Project::Required } }
+    fn on(&self) -> Project { if self.schema { Project::Directory } else { Project::Required } }
+}
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+impl Unary for Config {
+    type Answer = Evaluated;
+
+    async fn answer(self, Folder { run, host }: At<'_, Self>) -> Result<Evaluated, DeploymentError> {
         if self.schema {
-            reply.send(&Evaluated::Schema(Document::schema().to_value()))
-        } else {
-            defined(lifetime, host, None, async |_, definition| reply.send(&Evaluated::Document(definition))).await
+            return Ok(Evaluated::Schema(Document::schema().to_value()));
         }
+        Definition::load(run, host).await.map(Box::new).map(Evaluated::Document)
     }
 }
 
-#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
+#[serde(untagged)]
+#[schemars(with = "Document")]
+pub enum Evaluated {
+    #[display("{}", String::from_utf8_lossy(_0.bytes()))]
+    Document(#[serde(serialize_with = "document")] Box<Definition>),
+    #[display("{_0}\n")]
+    Schema(Value),
+}
+
+impl Printable for Evaluated {}
+
+#[request(Target::Local)]
 pub struct Generate {}
 
-impl Operation for Generate {
-    type Answer<'answer> = Single<Written>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        reply.send(&declared(lifetime, host, None, async |run, document| run.bounded(async || development::configuration::write(document, &document.apps, host, run.parallel).await).await).await?)
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Project::Directory)]
 pub struct Prune {
     #[arg(long, help = "Prune the engine's system folder instead of the user's")]
     #[serde(default)]
     pub system: bool,
 }
 
-impl Operation for Prune {
-    type Answer<'answer> = Single<cleanup::Removed>;
+impl Unary for Prune {
+    type Answer = Partial<Rendered<cleanup::Removed>>;
 
-    fn project(&self) -> Project { Project::Directory }
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+    async fn answer(self, Folder { run, host }: At<'_, Self>) -> Result<Self::Answer, DeploymentError> {
         let home = if self.system { EngineHome::System } else { EngineHome::User(&host.home) };
-        let stop = CancellationToken::new();
-        let mut collecting = Box::pin(cleanup::collect(home, &stop));
-        let (removed, ended) = tokio::select! {
-            biased;
-            cancel = run.interrupted() => {
-                stop.cancel();
-                (collecting.await, Some(run.ended(cancel)))
-            }
-            removed = &mut collecting => (removed, None),
-        };
-        reply.send_partial(removed?, |removed| removed.failures.into_iter().chain(ended))
+        let (removed, stopped) = Box::pin(cleanup::collect(home, run.interrupted())).await?;
+        let ended = stopped.map(|cancel| run.ended(cancel));
+        Partial::failing(removed, |removed| removed.failures.into_iter().chain(ended))
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request]
 pub struct Rebind {
     #[arg(help = "ID of the Docker engine to give up with its data, as the refusal of another command names it")]
     pub engine: String,
@@ -163,56 +146,35 @@ pub struct Rebind {
     pub folder: Option<PathBuf>,
 }
 
-impl Operation for Rebind {
-    type Answer<'answer> = Single<checkouts::Rebound>;
+impl Arguments for Rebind {
+    type On = Project;
 
-    fn project(&self) -> Project {
-        match self.folder {
-            Some(_) => Project::Directory,
-            None => Project::Optional,
-        }
-    }
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { engine, folder } = self;
-        let folder = match folder {
-            Some(folder) => {
-                let path = host.root.join(folder);
-                zirbana_filesystem::existing(fs_err::tokio::canonicalize(&path).await)?.unwrap_or_else(|| path.components().collect())
-            }
-            None => host.root.clone(),
-        };
-        reply.send(&run.bounded(async || checkouts::rebind(host, &folder, &engine, run.parallel).await).await?)
-    }
+    fn on(&self) -> Project { if self.folder.is_some() { Project::Directory } else { Project::Optional } }
 }
 
-#[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
-#[serde(untagged)]
-#[schemars(with = "Document")]
-pub enum Evaluated<'source> {
-    #[display("{}", String::from_utf8_lossy(_0.bytes()))]
-    Document(#[serde(serialize_with = "document")] &'source Definition),
-    #[display("{_0}\n")]
-    Schema(Value),
-}
+impl Unary for Rebind {
+    type Answer = checkouts::Rebound;
 
-impl Printable for Evaluated<'_> {}
+    async fn answer(self, Folder { run, host }: At<'_, Self>) -> Result<checkouts::Rebound, DeploymentError> {
+        let folder = host.root.join(self.folder.unwrap_or_default());
+        let folder = zirbana_filesystem::existing(fs_err::tokio::canonicalize(&folder).await)?.unwrap_or_else(|| folder.components().collect());
+        run.bounded(async || checkouts::rebind(run, host, &folder, &self.engine).await).await
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document<S: Serializer>(definition: &Definition, serializer: S) -> Result<S::Ok, S::Error> { definition.document().serialize(serializer) }
 
-impl Watched for Update<'_> {
-    fn is_settled(&self) -> bool { self.session.settled }
-}
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
     up: Change Up, "Run the apps and their services locally, and follow edits";
-    copy: Replace CopyData, "Start this checkout with the data of another checkout, which goes on running, or with the sanitized data of an environment";
+    copy: Replace CopyData(source, resource, replace, expire, schedules) =
+        context.copy(CopyRequest { source, resources: resource.into_iter().collect(), replace, expire: expire.map(Into::into), schedules }) => Copied,
+        "Start this checkout with the data of another checkout, which goes on running, or with the sanitized data of an environment";
     config: Read Config, "Print the evaluated definition as JSON";
-    generate: Change Generate, "Write each app's typed interface and list the files";
+    generate: Change Generate() = context.generate(&context.document.apps) => Written, "Write each app's typed interface and list the files";
     prune: Replace Prune, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left";
     rebind: Replace Rebind, "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use";
 }

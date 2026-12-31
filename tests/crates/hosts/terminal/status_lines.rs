@@ -3,7 +3,6 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::mpsc;
 use std::{fs::File, process::Stdio, thread};
 
 use jiff::{SignedDuration, Timestamp};
@@ -14,10 +13,10 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use vt100::{Color, Parser};
 use zirbana_terminal::standard_streams::Reader;
-use zirbana_terminal::status_lines::{Amount, Status, StatusLines, Unit};
+use zirbana_terminal::status_lines::{Status, StatusLines};
 
 use super::process::{DEADLINE, caller};
-use super::pty;
+use crate::{open_terminal, resize};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,7 +28,7 @@ struct Emulator {
 
 impl Emulator {
     fn open(rows: u16, columns: u16) -> Result<(Self, OwnedFd), Box<dyn Error>> {
-        let (controller, peer) = pty::open()?;
+        let (controller, peer) = open_terminal()?;
         let output = Reader::from_fd(controller.as_fd())?;
         let mut emulator = Self { controller, output, terminal: Parser::default() };
         emulator.resize(rows, columns)?;
@@ -38,7 +37,7 @@ impl Emulator {
 
     fn resize(&mut self, rows: u16, columns: u16) -> Result<(), Box<dyn Error>> {
         self.terminal.set_size(NonZero::try_from(rows)?, NonZero::try_from(columns)?);
-        Ok(pty::resize(&self.controller, rows, columns)?)
+        Ok(resize(&self.controller, rows, columns)?)
     }
 
     async fn wait_until(&mut self, is_shown: impl Fn(&str) -> bool) -> Result<String, Box<dyn Error>> {
@@ -64,7 +63,7 @@ impl Emulator {
     }
 }
 
-fn status(subject: &'static str, step: &'static str, amount: Option<Amount>) -> Status<&'static str, &'static str> {
+fn status(subject: &'static str, step: &'static str, amount: Option<&'static str>) -> Status<&'static str, &'static str, &'static str> {
     Status { subject, step, amount, since: Timestamp::now() + SignedDuration::from_hours(1) }
 }
 
@@ -80,7 +79,7 @@ async fn status_lines_stay_below_what_several_writers_print() -> Result<(), Box<
         let (mut screen, peer) = Emulator::open(8, 40)?;
         let lines = StatusLines::open(peer.as_fd())?;
         let (mut api, mut worker) = (lines.writer(peer.as_fd(), "api    | ")?, lines.writer(peer.as_fd(), "worker | ")?);
-        lines.show([status("api", "builds", Some(Amount { done: 3, total: Some(10), unit: Unit::Items })), status("worker", "waits for api", None)]);
+        lines.show([status("api", "builds", Some("3/10")), status("worker", "waits for api", None)]);
         screen.shows(&["api     builds  3/10  0s", "worker  waits for api  0s"]).await?;
 
         write!(api, "listens at ")?;
@@ -189,38 +188,21 @@ async fn a_process_has_one_set_of_status_lines_and_writes_to_every_terminal() ->
 }
 
 #[test]
-fn without_a_terminal_output_stays_as_printed_and_status_lines_are_left_out() -> Result<(), Box<dyn Error>> {
-    let (mut printed, stream) = io::pipe()?;
-    let lines = StatusLines::open(stream.as_fd())?;
-    lines.show([status("api", "builds", None)]);
-    let mut writer = lines.writer(stream.as_fd(), "api | ")?;
-    let paused = lines.pause()?;
-    write!(writer, "\x1b[31mred\x1b[m\nunfinished")?;
-    drop(writer);
-    drop(paused);
-    drop(lines);
-    drop(stream);
-    let mut text = String::new();
-    printed.read_to_string(&mut text)?;
-    assert_eq!(text, "api | \x1b[31mred\x1b[m\napi | unfinished\n");
-    Ok(())
-}
-
-#[test]
-fn a_pipe_that_stands_still_stops_no_program_and_loses_nothing() -> Result<(), Box<dyn Error>> {
-    let text = "a line\n".repeat(1 << 15);
+fn a_pipe_gets_everything_as_printed_and_stops_no_program_while_nobody_reads() -> Result<(), Box<dyn Error>> {
+    const LINES: usize = 1 << 16;
     let (reader, stream) = io::pipe()?;
     let lines = StatusLines::open(stream.as_fd())?;
-    let mut program = lines.writer(stream.as_fd(), "")?;
+    lines.show([status("api", "builds", None)]);
+    let mut program = lines.writer(stream.as_fd(), "api | ")?;
+    let paused = lines.pause()?;
     drop(stream);
-    let (finished, outcome) = mpsc::channel();
-    let output = text.clone();
-    thread::spawn(move || finished.send(Write::write_all(&mut program, output.as_bytes())));
-    outcome.recv_timeout(DEADLINE)??;
+    write!(program, "{}unfinished", "\x1b[31mred\x1b[m\n".repeat(LINES))?;
+    drop((program, paused));
     let reading = thread::spawn(move || io::read_to_string(reader));
     drop(lines);
     let read = reading.join().map_err(|_| "the reader panicked")??;
-    assert!(read == text, "{} of {} bytes arrived in their order", read.len(), text.len());
+    let want = format!("{}api | unfinished\n", "api | \x1b[31mred\x1b[m\n".repeat(LINES));
+    assert!(read == want, "{} of {} bytes arrived as they were printed", read.len(), want.len());
     Ok(())
 }
 

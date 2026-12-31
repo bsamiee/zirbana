@@ -8,7 +8,7 @@ Our pinned nightly solves traits with the next solver and checks borrows with Po
 
 ### [01.1]-[LANGUAGE]
 
-Each form replaces code that a crate would otherwise write by hand. Mark the function that makes row 09 with `#[define_opaque(Saving)]`. Sections below name the features of what they explain.
+Each form replaces code that a crate would otherwise write by hand. Mark the function that makes row 09 with `#[define_opaque(Saving)]`. Sections below name the features of what they explain. Row 01 needs a field with a default, as in `retries: u8 = 3`. The standard library, `serde`, `schemars` and `clap` derive for such a struct. Derives that still parse with `syn` 2 panic on it, among them those of `derive_more`, `thiserror`, `strum` and `sqlx`.
 
 | [INDEX] | [FORM]                                             | [FEATURE]                  | [REPLACES]                                             |
 | :-----: | :------------------------------------------------- | :------------------------- | :----------------------------------------------------- |
@@ -45,7 +45,6 @@ Each form replaces code that a crate would otherwise write by hand. Mark the fun
 ### [01.3]-[NOT_READY]
 
 - `generic_const_exprs` puts the whole crate back on the former solver. Compute lengths in [const items](#022-lengths)
-- `view_types` names a borrow of some fields, and no expression makes one from a struct. Pass the fields a function reads
 - `pattern_types` restricts an integer by a range, and `as` does not read it back. Use `NonZero` or a type with a constructor
 - `forget_trait` and `move_trait` have no final contract. Pin what must stay at its address
 - `async_drop` gives no result. Closing something that can fail stays a method
@@ -403,6 +402,7 @@ fn frame(bytes: &[u8]) -> Result<Option<Frame<'_>>, UnknownStream> {
 
 - Destructure `let Self { lines, output, .. } = self` to use both fields at once. Closures borrow the fields they name, methods all of `self`
 - Let the `None` arm of `match sessions.get_mut(&key)` insert into the map, also when the other arm returns the entry. It needs no `contains_key`
+- Ask for fields with `&mut view_type!(Session.{ lines, output })`, lent by `view_projection!` with the same list (`view_types`). The rest stays free
 - `move` says how values enter a closure, and its body decides between `Fn`, `FnMut` and `FnOnce`. One that only reads can be called again
 
 [Closure types](https://doc.rust-lang.org/reference/types/closure.html) · [Associated type families](https://doc.rust-lang.org/reference/items/associated-items.html#associated-types) · [Temporary scopes](https://doc.rust-lang.org/reference/destructors.html#temporary-scopes) · [Patterns in edition 2024](https://doc.rust-lang.org/edition-guide/rust-2024/match-ergonomics.html)

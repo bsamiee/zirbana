@@ -19,15 +19,15 @@ use zirbana::{hosting::ServiceKind, names::Name};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, interface};
 use zirbana_placement::postgres::role_names;
-use zirbana_placement::services::{Hosting, NativeNames, Share};
+use zirbana_placement::services::{Hosting, NativeNames, ServicePlacement, Share};
 use zirbana_postgres::installation::{ADMINISTRATOR, Installation, RoleNames};
-use zirbana_postgres::roles::IssuedLogin;
+use zirbana_postgres::roles::{IssuedLogin, Principal};
 use zirbana_provisioning::outputs::Exposed;
 use zirbana_state::records::Fingerprint;
 
 use super::volumes::{VolumeSource, Volumes};
 use super::work::rotation::Client;
-use super::work::{Infrastructure, Rewrite};
+use super::work::{Infrastructure, Rewrite, stored};
 use crate::RecordError;
 use crate::definition::disclosure::Disclose;
 use crate::state::is_stored_alike;
@@ -45,7 +45,6 @@ pub struct Record {
 }
 
 impl Record {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
 
     pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.instances.values().flat_map(Instance::owners) }
@@ -66,6 +65,8 @@ impl Record {
     pub(crate) fn member<'record>(&'record self, name: &Name, machine: Option<&Name>) -> Result<MemberRecord<'record>, PlanError> {
         self.members(name).find(|server| server.machine.map(Id::name) == machine).ok_or_else(|| PlanError::unrecorded(name))
     }
+
+    pub(crate) fn has_data(&self, name: &Name, on: &Name) -> bool { self.member(name, Some(on)).is_ok_and(|server| server.member.slot.is_some()) }
 
     pub(crate) fn has_certificate(&self, name: &Name) -> bool { self.members(name).any(|server| server.member.has_certificate) }
 
@@ -95,7 +96,6 @@ impl Record {
         held.into_iter().for_each(|held| held.members.retain(|location, _| location.machine().is_none_or(|machine| placed.hosting.runs_on(machine.name()))));
     }
 
-    #[must_use]
     pub fn ports(&self, machine: Option<&Name>) -> BTreeMap<(Name, ListeningPort), NonZero<u16>> {
         let servers = self.instances.keys().filter_map(|name| self.member(name, machine).ok());
         let servers = servers.flat_map(|server| server.member.listening().map(move |(listening, native)| ((server.name.clone(), listening), native)));
@@ -195,14 +195,13 @@ impl Record {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
     }
 
-    pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
-        let placed = placed.into_iter().collect::<Vec<_>>();
+    pub(crate) fn place<'part, P: ServicePlacement + 'part>(mut self, instances: impl IntoIterator<Item = &'part zirbana_placement::services::Instance<P>>) -> (Self, Vec<(Address, RecordError)>) {
+        let placed = instances.into_iter().map(|instance| (instance, instance.hosting.engine().unwrap_or(ServiceEngine::Postgres))).collect::<Vec<_>>();
         let stored = self.durable().collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.iter().map(move |(native, owner)| (owner, (name, native.as_str())))).collect::<BTreeMap<_, _>>();
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
-            let differs = |held: &&Ownership| (held.category, ServiceEngine::from(&held.engine), held.declared.as_ref()) != (instance.category, requested, instance.declared.as_ref());
-            let changed = held.filter(differs).map(|Ownership { category, engine, declared, shares, .. }| match (declared, &instance.declared) {
+            let changed = held.filter(|held| !held.is_of(instance, Some(requested))).map(|Ownership { category, engine, declared, shares, .. }| match (declared, &instance.declared) {
                 (Some(former), Some(next)) if former != next => {
                     let data = shares.values().map(ToString::to_string).pad_using(1, |_| "other data".to_owned()).join(", ");
                     format!("{name} is the server of {former} and holds {data}. List {former} in the `aliases` of {next} if you renamed it")
@@ -235,9 +234,7 @@ impl Record {
             let has_volume = instance_record.volumes().next().is_some();
             let held = &mut instance_record.ownership;
             let earlier = held.take_if(|held| has_volume || held.keeps_data());
-            let ownership = held.insert(earlier.unwrap_or_else(|| {
-                Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), shares: BTreeMap::new(), readers: BTreeMap::new(), former: BTreeMap::new() })
-            }));
+            let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), .. })));
             ownership.shares.retain(|_, owner| !instance.shares.iter().any(|share| share.is_read() && share.owner == *owner));
             ownership.shares.extend(instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.native_name.clone(), share.owner.clone())));
             let readers = instance.shares.iter().filter(|share| share.is_read());
@@ -254,17 +251,17 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    pub(crate) category: ServiceKind,
-    pub(crate) engine: Engine,
-    declared: Option<Id<{ Kind::Instance }>>,
+    pub category: ServiceKind,
+    pub engine: Engine,
+    pub declared: Option<Id<{ Kind::Instance }>> = None,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    pub(crate) shares: BTreeMap<String, Address>,
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    readers: BTreeMap<String, Reader>,
+    pub shares: BTreeMap<String, Address> = BTreeMap::new(),
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) former: BTreeMap<String, FormerAddress>,
+    pub readers: BTreeMap<String, Reader> = BTreeMap::new(),
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub former: BTreeMap<String, FormerAddress> = BTreeMap::new(),
 }
 
 impl Rewrite<Infrastructure> for Ownership {
@@ -305,6 +302,14 @@ impl Engine {
             ServiceEngine::Zitadel | ServiceEngine::Cloudflared => None,
         }
     }
+
+    pub(crate) const fn administrator(&self) -> Option<&'static str> {
+        match self {
+            Self::Postgres(_) => Some(ADMINISTRATOR),
+            Self::KeyValue(_) => Some(zirbana_valkey::ADMINISTRATOR),
+            Self::ObjectStorage(_) | Self::ReverseProxy => None,
+        }
+    }
 }
 
 impl From<&Engine> for ServiceEngine {
@@ -324,15 +329,17 @@ impl fmt::Display for Engine {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { ServiceEngine::from(self).fmt(out) }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Cluster {
     pub installation: Installation,
-    pub system: Option<u64>,
+    pub system: Option<u64> = None,
 }
 
 impl Ownership {
+    pub(crate) fn is_of<P>(&self, instance: &zirbana_placement::services::Instance<P>, engine: Option<ServiceEngine>) -> bool {
+        (Some(ServiceEngine::from(&self.engine)), self.category, self.declared.as_ref()) == (engine, instance.category, instance.declared.as_ref())
+    }
+
     fn keeps_data(&self) -> bool { interface(self.category).keeps_data }
 
     fn holder(&self, login: &str) -> Option<&Address> { self.shares.get(login).or_else(|| self.readers.get(login).map(|reader| &reader.owner)) }
@@ -340,9 +347,9 @@ impl Ownership {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
 #[serde(deny_unknown_fields)]
-struct Reader {
-    owner: Address,
-    object: String,
+pub struct Reader {
+    pub owner: Address,
+    pub object: String,
 }
 
 impl PartialEq for Instance {
@@ -364,27 +371,27 @@ impl Disclose for Record {
 pub struct Instance {
     #[serde_as(serialize_as = "MapPreventDuplicates<_, Exposed>", deserialize_as = "MapPreventDuplicates<_, _>")]
     #[schemars(with = "BTreeMap<String, String>")]
-    pub secrets: BTreeMap<Generated, SecretString>,
+    pub secrets: BTreeMap<Generated, SecretString> = BTreeMap::new(),
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    pub shares: BTreeMap<String, ShareCredentials>,
-    #[serde(default, skip_serializing_if = "Credentials::is_empty")]
+    pub shares: BTreeMap<String, ShareCredentials> = BTreeMap::new(),
     #[schemars(skip)]
-    pub credentials: Credentials,
-    pub ownership: Option<Box<Ownership>>,
+    #[serde(default, skip_serializing_if = "Credentials::is_empty")]
+    pub credentials: Credentials = Credentials { .. },
+    pub ownership: Option<Box<Ownership>> = None,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(with = "BTreeMap<String, Member>")]
-    pub members: BTreeMap<Location, Member>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub members: BTreeMap<Location, Member> = BTreeMap::new(),
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[schemars(with = "BTreeMap<String, Pooler>")]
-    pub poolers: BTreeMap<Location, Pooler>,
-    pub memory: Option<Size>,
-    pub cpus: Option<Cpus>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub startup: BTreeMap<String, SettingValue>,
+    pub poolers: BTreeMap<Location, Pooler> = BTreeMap::new(),
+    pub memory: Option<Size> = None,
+    pub cpus: Option<Cpus> = None,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub copies: BTreeMap<Address, usize>,
+    pub startup: BTreeMap<String, SettingValue> = BTreeMap::new(),
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copies: BTreeMap<Address, usize> = BTreeMap::new(),
 }
 
 impl Instance {
@@ -440,7 +447,6 @@ impl Instance {
         roles
     }
 
-    #[must_use]
     pub fn share_secret(&self, share: &str, field: Generated) -> Option<&SecretString> {
         match (self.shares.get(share)?, field) {
             (ShareCredentials::Login { password }, Generated::Password) => Some(password),
@@ -450,7 +456,6 @@ impl Instance {
         }
     }
 
-    #[must_use]
     pub fn login(&self, share: &str) -> Option<(&str, &SecretString)> {
         match self.credentials.logins.get(share) {
             Some(current) => Some((&current.user, &current.password)),
@@ -473,7 +478,6 @@ pub enum Location {
 }
 
 impl Location {
-    #[must_use]
     pub const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> {
         match self {
             Self::Local => None,
@@ -492,34 +496,26 @@ impl FromStr for Location {
     fn from_str(text: &str) -> Result<Self, InvalidValue> { if text == "local" { Ok(Self::Local) } else { text.parse().map(Self::Machine) } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(Copy, schemars::JsonSchema)]
 pub struct Pooler {
     pub port: NonZero<u16>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub is_ready: bool,
+    pub is_ready: bool = false,
 }
 
-#[serde_as]
-#[skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Member {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, _>")]
     #[schemars(with = "BTreeMap<NonZero<u16>, NonZero<u16>>")]
-    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fronts: BTreeMap<Address, NonZero<u16>>,
-    pub volume: Option<VolumeSource>,
-    pub directory: Option<String>,
-    pub slot: Option<String>,
-    pub duty: Option<MemberDuty>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub has_certificate: bool,
+    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>> = BTreeMap::new(),
+    pub fronts: BTreeMap<Address, NonZero<u16>> = BTreeMap::new(),
+    pub volume: Option<VolumeSource> = None,
+    pub directory: Option<String> = None,
+    pub slot: Option<String> = None,
+    pub duty: Option<MemberDuty> = None,
+    pub has_certificate: bool = false,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct MemberDuty {
     pub settings: Fingerprint,
     pub engine: String,
@@ -609,28 +605,28 @@ pub enum ShareCredentials {
 #[serde(default, deny_unknown_fields)]
 pub struct Credentials {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) administrator: Option<String>,
+    pub(crate) administrator: Option<String> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) former_administrator: Option<Authority>,
+    pub(crate) former_administrator: Option<Login> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) replication: Option<Login>,
+    pub(crate) replication: Option<Login> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) router: Option<Login>,
+    pub(crate) router: Option<Login> = None,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) logins: BTreeMap<String, Login>,
+    pub(crate) logins: BTreeMap<String, Login> = BTreeMap::new(),
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) overlapping_logins: BTreeMap<String, Login>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) overlapping_logins: BTreeMap<String, Login> = BTreeMap::new(),
     #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
-    pub(crate) overlapping_keys: BTreeMap<String, SecretString>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) generations: BTreeMap<String, Uuid>,
+    pub(crate) overlapping_keys: BTreeMap<String, SecretString> = BTreeMap::new(),
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) data: BTreeMap<String, Uuid>,
+    pub(crate) generations: BTreeMap<String, Uuid> = BTreeMap::new(),
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) passing: BTreeMap<String, Client>,
+    pub data: BTreeMap<String, Uuid> = BTreeMap::new(),
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) passing: BTreeMap<String, Client> = BTreeMap::new(),
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(crate) revoked: BTreeSet<String>,
+    pub revoked: BTreeSet<String> = BTreeSet::new(),
 }
 
 impl Credentials {
@@ -658,22 +654,6 @@ impl Credentials {
             && self.data.is_empty()
             && self.passing.is_empty()
             && self.revoked.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Authority {
-    Login(Login),
-    Bucket(BucketKey),
-}
-
-impl Authority {
-    pub(crate) fn login(&self) -> Option<(&str, &SecretString)> {
-        match self {
-            Self::Login(login) => Some((&login.user, &login.password)),
-            Self::Bucket(_) => None,
-        }
     }
 }
 
@@ -711,7 +691,9 @@ impl Login {
         Self { user: format!("login_{}", Uuid::new_v4().simple()), object: object.to_owned(), password: draw(Generated::Password, &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)) }
     }
 
-    pub(crate) fn issued<'login>(&'login self, principal: &'login str) -> IssuedLogin<'login> { IssuedLogin { user: &self.user, principal, password: &self.password, database: &self.object, .. } }
+    pub(crate) fn issued<'login>(&'login self, principal: &'login str) -> IssuedLogin<'login> {
+        IssuedLogin { user: &self.user, principal: Principal::Role(principal), password: &self.password, database: &self.object }
+    }
 }
 
 impl<'login> From<&'login Login> for zirbana_valkey::Login<'login> {
@@ -729,6 +711,8 @@ pub struct CredentialRequest<'part> {
     pub secrets: &'part [Generated],
 }
 
+zirbana::Rewrite! { Infrastructure: Installation, zirbana_object_storage::servers::Engine }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_exchanged(owner: &Address) -> bool { matches!(owner.kind(), Kind::Queue | Kind::Stream) }
@@ -745,11 +729,10 @@ where R: CryptoRng {
     }
 }
 
-pub fn draw_secrets<R>(mut record: Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, RecordError>
+pub fn draw_secrets<R>(mut record: Record, wanted: &[CredentialRequest<'_>], mut random: R) -> Result<Record, RecordError>
 where R: CryptoRng {
     RecordError::retained(wanted.iter().filter_map(|CredentialRequest { instance, volume, secrets }| {
-        let volume = volume.filter(|&volume| volumes.contains(volume))?;
-        let stored = record.instances.get(instance);
+        let (volume, stored) = ((*volume)?, record.instances.get(instance));
         let lacks = secrets.iter().any(|secret| stored.is_none_or(|held| !held.secrets.contains_key(secret)));
         lacks.then(|| format!("the store lacks a secret `{instance}` reads, and its volume `{volume}` may hold data written under it"))
     }))?;
@@ -762,14 +745,14 @@ where R: CryptoRng {
     Ok(record)
 }
 
-pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
+pub fn draw_credentials<R>(mut record: Record, instance: &Name, asked: impl IntoIterator<Item = (impl Into<String>, CredentialKind)>, mut random: R) -> Record
 where R: CryptoRng {
     let Instance { shares, credentials, .. } = record.instances.entry(instance.clone().into()).or_default();
-    asked.into_iter().for_each(|(share, kind)| {
-        credentials.revoked.remove(share);
-        let held = shares.remove(share).filter(|held| CredentialKind::from(held) == kind);
+    asked.into_iter().map(|(share, kind)| (share.into(), kind)).for_each(|(share, kind)| {
+        credentials.revoked.remove(&share);
+        let held = shares.remove(&share).filter(|held| CredentialKind::from(held) == kind);
         let credential = held.unwrap_or_else(|| {
-            credentials.data.insert(share.to_owned(), Builder::from_random_bytes(random.random()).into_uuid());
+            credentials.data.insert(share.clone(), Builder::from_random_bytes(random.random()).into_uuid());
             match kind {
                 CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password, &mut random) },
                 CredentialKind::Key => {
@@ -778,7 +761,7 @@ where R: CryptoRng {
                 }
             }
         });
-        shares.insert(share.to_owned(), credential);
+        shares.insert(share, credential);
     });
     record
 }

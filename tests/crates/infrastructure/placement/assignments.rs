@@ -1,646 +1,446 @@
+use core::cmp::Reverse;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
-use core::{cmp::Reverse, iter};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, nebts};
+use itertools::{Either, Itertools};
+use nonempty_collections::NEBTreeSet;
 use proptest::array::{uniform2, uniform3};
-use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
-use proptest::{bool::weighted, collection::vec};
-use proptest::{option, property_test, sample::select};
+use proptest::collection::vec;
+use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::sample::{select, subsequence};
+use proptest::{bool::weighted, option, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
-use serde_json::{Value, json};
-use zirbana::hosting::ResourceKind;
+use zirbana::hosting::{ComputeTargets, Place, Replicas, ResourceKind, Workload};
 use zirbana::names::Name;
-use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana::{Document, DocumentError};
-use zirbana_costs::rates::{Period, Rate};
+use zirbana::quantities::{Cpus, Size};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
+use zirbana::{literal, machine::MachineReference};
+use zirbana_costs::rates::Rate;
+use zirbana_declarations::digitalocean::droplet;
+use zirbana_declarations::{Backend, MachineConnection, Process, ProcessRun, RouteTarget, Run};
+use zirbana_declarations::{app, cloudflare, container, entrance, environment, ingress, machine, node, place, route};
 use zirbana_placement::candidates::Assignment;
-use zirbana_placement::inventory::{Availability, Compute, Evidence, FailureDomain, Limits, Resource};
-use zirbana_placement::placement::{Placement, placed};
-use zirbana_placement::scheduling::{Passed, Schedule, SearchLimits};
-use zirbana_placement::{PlacementConflict, PlanError, catalog::ServiceEngine};
-use zirbana_placement::{selection::Change, services::NativeNames};
-use zirbana_placement_tests::{Backend, changed, deployed, observed, partly_read, solved};
-use zirbana_project_tests::decode;
+use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::inventory::{Availability, FailureDomain, Limits, Resource};
+use zirbana_placement::placement::Placement;
+use zirbana_placement::scheduling::{Goal, Passed, SearchLimits};
+use zirbana_placement::selection::Change;
+use zirbana_placement::{PlacementConflict, PlanError};
+use zirbana_placement_tests::{backends, scheduled};
 
-use crate::{DB, Failure, backend, production, target, web_app};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
-
-const LOG_BYTES: u64 = 50_000_000;
-
-const PROXY_MEBIBYTES: u64 = 64;
+use crate::{Failure, Fleet, copies, hourly, on, production, program, refusals, server, studio, web};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Workload {
-    demand: [u64; 3],
-    port: Option<u16> = None,
+struct Program {
+    demand: [u32; 3],
     copies: Option<u16>,
-    on: Vec<usize>,
-    calls: Vec<usize> = Vec::new(),
-    running: Vec<usize>,
-    limit: Option<u64> = None,
-    is_chosen: bool = false,
+    machines: Vec<&'static str>,
+    running: Assignment,
+    is_chosen: bool,
 }
 
-impl Workload {
-    fn needs(&self, host: usize, is_new: bool, is_read: bool) -> [u64; 4] {
+impl Program {
+    fn rule(&self, app: &Name) -> Place {
         let [cpus, gibibytes, gpus] = self.demand;
-        let here = self.running.get(host).is_some_and(|copies| *copies > 0);
-        let memory = self.limit.filter(|_| is_read && here).map_or(gibibytes, |limit| limit.max(gibibytes));
-        [cpus, memory << 10, gpus, u64::from(is_new && is_read)]
-    }
-
-    fn choices(&self, hosts: usize) -> Vec<Vec<usize>> {
-        let spread = |chosen: &[usize]| (0..hosts).map(|host| chosen.iter().filter(|held| **held == host).count()).collect();
-        match self.copies {
-            None => vec![spread(&self.on)],
-            Some(count) => self.on.iter().copied().combinations_with_replacement(count.into()).map(|chosen| spread(&chosen)).collect(),
+        let machines = self.machines.iter().map(|machine| MachineReference::Machine(literal!(Id<Machine>, machine))).collect();
+        Place {
+            workload: Workload::Declared(Segment::App(app.clone()).into()),
+            on: NEBTreeSet::try_from_set(machines).map(ComputeTargets::Machines),
+            replicas: self.copies.and_then(NonZero::new).map_or(Replicas::Each, Replicas::Count),
+            cpus: Cpus::from_thousandths(cpus * 1_000),
+            memory: NonZero::new(u64::from(gibibytes) << 30).map(Size),
+            gpus: u16::try_from(gpus).ok().and_then(NonZero::new),
+            ..
         }
     }
 }
 
 #[derive(Debug, Clone)]
-struct Fleet {
-    hosts: Vec<Limits>,
-    logins: Vec<Option<u16>>,
-    work: Vec<Workload>,
+struct Packing {
+    machines: BTreeMap<Name, Limits>,
+    programs: BTreeMap<Name, Program>,
 }
 
-impl Fleet {
-    fn document(&self) -> Result<Document, DocumentError> {
-        let apps = self.work.iter().enumerate().map(|(index, work)| {
-            let [cpus, gibibytes, gpus] = work.demand;
-            let counted = |count: u64, value: Value| (count > 0).then_some(value);
-            let sizes = [("cpus", counted(cpus, json!(cpus))), ("memory", counted(gibibytes, json!(format!("{gibibytes}GiB")))), ("gpus", counted(gpus, json!(gpus)))];
-            let web = sizes.into_iter().chain([("port", work.port.map(Value::from))]).filter_map(|(field, value)| Some((field, value?))).collect::<BTreeMap<_, _>>();
-            let calls = work.calls.iter().map(|called| (format!("a{called}"), json!({"process": format!("app:a{called}/process:web")}))).collect::<BTreeMap<_, _>>();
-            json!({"id": format!("app:a{index}"), "source": {"node": {"path": format!("a{index}")}}, "processes": {"web": web}, "resources": calls})
-        });
-        let place = self.work.iter().enumerate().map(|(index, work)| {
-            let on = work.on.iter().map(|host| format!("machine:m{host}")).collect::<Vec<_>>();
-            json!({"workload": format!("app:a{index}/process:web"), "on": on, "replicas": work.copies.map_or_else(|| json!("each"), |count| json!(count))})
-        });
-        let machines = (0..self.hosts.len()).map(|host| match self.logins.get(host).copied().flatten() {
-            Some(port) =>
-                json!({"id": format!("machine:m{host}"), "capacity": {"digitalocean.droplet": {"region": "fra1", "size": "s-1vcpu-1gb"}}, "existing": host.to_string(), "connection": {"port": port}}),
-            None => json!({"id": format!("machine:m{host}"), "capacity": {"ssh": {"host": format!("m{host}.example.net")}}}),
-        });
-        let environment = json!({"id": "environment:production", "machines": machines.collect::<Vec<_>>(), "place": place.collect::<Vec<_>>()});
-        decode(&json!({"schema": "<version>", "backend": "studio", "apps": apps.collect::<Vec<_>>(), "environments": [environment]}).to_string())
+impl Packing {
+    fn fleet(&self) -> Result<Fleet, Failure> {
+        let machines = self.machines.keys().map(|name| server(name.as_ref()));
+        let mut fleet = Fleet::new(&studio(environment("production").machines(machines)).apps(self.programs.keys().map(|name| program(name.as_ref(), Process::new()))))?;
+        fleet.environment.place = self.programs.iter().map(|(app, program)| program.rule(app)).collect();
+        let fleet = self.machines.iter().fold(fleet, |fleet, (machine, limits)| fleet.with(machine.as_ref(), |observed| observed.clone_from(limits)));
+        let running = self.programs.iter().filter(|(_, program)| program.running.copies() > 0);
+        Ok(running.fold(fleet, |fleet, (app, program)| fleet.running(web(app.as_ref()), program.running.clone())))
     }
 
-    fn evidence(&self) -> Result<Evidence, Failure> {
-        let machines = self.hosts.iter().enumerate().map(|(host, held)| Ok((format!("m{host}").parse()?, held.clone())));
-        let running = self.work.iter().enumerate().filter(|(_, work)| work.running.iter().any(|copies| *copies > 0)).map(|(index, work)| {
-            let hosts = work.running.iter().enumerate().filter(|(_, copies)| **copies > 0).map(|(host, copies)| Ok((format!("m{host}").parse()?, *copies)));
-            Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
-        });
-        let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work, work.limit?)));
-        let compute = limited.map(|(index, work, limit)| {
-            let limits = Compute { memory: NonZero::new(limit << 30).map(Size), .. };
-            let hosts = occupied(&work.running).map(|host| Ok((format!("m{host}").parse()?, limits)));
-            Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
-        });
-        let (machines, running) = (machines.collect::<Result<_, Failure>>()?, running.collect::<Result<_, Failure>>()?);
-        Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
+    fn change(&self) -> Change {
+        let chosen = self.programs.iter().filter(|(_, program)| program.is_chosen).map(|(app, _)| Segment::App(app.clone()).into());
+        Change { chosen: NEBTreeSet::try_from_set(chosen.collect()), .. }
     }
 
-    fn schedule(&self) -> Result<Schedule, Failure> { self.scheduled(self.evidence()?) }
-
-    fn scheduled(&self, evidence: Evidence) -> Result<Schedule, Failure> {
-        let document = self.document()?;
-        let environment = target(&document)?;
-        let chosen = self.work.iter().positions(|work| work.is_chosen).map(|index| format!("app:a{index}").parse::<Address>()).collect::<Result<_, _>>()?;
-        let change = Change { chosen: NEBTreeSet::try_from_set(chosen), .. };
-        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(environment, change, evidence))
+    fn chosen(&self) -> BTreeSet<Name> {
+        let is_whole = self.programs.values().all(|program| !program.is_chosen);
+        self.programs.iter().filter(|(_, program)| is_whole || program.is_chosen).map(|(app, _)| app.clone()).collect()
     }
 
-    fn chosen(&self) -> BTreeSet<usize> {
-        let chosen = self.work.iter().positions(|work| work.is_chosen).collect::<BTreeSet<_>>();
-        if chosen.is_empty() { (0..self.work.len()).collect() } else { chosen }
-    }
-
-    fn placement(&self) -> Result<Option<Placement>, Failure> {
-        match self.schedule()?.solve(SearchLimits::default()) {
-            Err(PlanError::Conflicts(_)) => Ok(None),
-            placement => Ok(Some(placement?)),
+    fn placed(&self, outcome: Result<Placement, PlanError>) -> Result<BTreeMap<Name, Assignment>, PlanError> {
+        match outcome {
+            Err(PlanError::Conflicts(_)) => Ok(BTreeMap::new()),
+            placement => {
+                let placement = placement?;
+                let placed = self.chosen().into_iter().filter(|app| !placement.refused.contains_key(&Address::from(Segment::App(app.clone()))));
+                Ok(placed.map(|app| (app.clone(), copies(&placement, app.as_ref()))).collect())
+            }
         }
     }
 
-    fn assignments(&self, placement: &Placement) -> BTreeMap<usize, Vec<usize>> {
-        let on = placement.allocations().map(|held| ((held.workload.to_string(), held.machine.to_string()), held.copies)).collect::<BTreeMap<_, _>>();
-        let copies = |index: usize| (0..self.hosts.len()).map(|host| on.get(&(format!("app:a{index}/process:web"), format!("machine:m{host}"))).copied().unwrap_or(0)).collect();
-        let is_refused = |index: &usize| placement.refused.keys().any(|address| address.to_string() == format!("app:a{index}"));
-        self.with_calls(self.chosen().into_iter().filter(|index| !is_refused(index))).into_iter().map(|index| (index, copies(index))).collect()
-    }
-
-    fn with_calls(&self, chosen: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
-        let mut closed = chosen.into_iter().collect::<BTreeSet<_>>();
-        while let Some(called) = closed.iter().filter_map(|index| self.work.get(*index)).flat_map(|work| &work.calls).copied().find(|called| !closed.contains(called)) {
-            closed.insert(called);
-        }
-        closed
-    }
-
-    fn standing<'fleet>(&'fleet self, placed: &'fleet BTreeMap<usize, Vec<usize>>) -> impl Iterator<Item = (&'fleet Workload, &'fleet Vec<usize>, bool)> + Clone {
-        self.work.iter().enumerate().map(|(index, work)| placed.get(&index).map_or((work, &work.running, false), |copies| (work, copies, true)))
-    }
-
-    fn amounts(&self, placed: &BTreeMap<usize, Vec<usize>>, (host, resource): (usize, usize), is_new: bool) -> BTreeMap<String, u64> {
-        let is_read = self.hosts.get(host).is_some_and(|held| capacity(held).get(resource).is_some_and(Option::is_some));
-        let held = self.standing(placed).enumerate().filter(|(_, (.., new))| *new == is_new);
-        let held =
-            held.filter_map(|(index, (work, copies, _))| Some((format!("app:a{index}/process:web"), work.needs(host, is_new, is_read).get(resource)? * u64::try_from(*copies.get(host)?).ok()?)));
-        let proxy = (resource == 1 && is_read && self.fronted(placed, host) == Some(is_new)).then(|| (format!("instance:reverse-proxy-m{host}"), PROXY_MEBIBYTES));
-        held.chain(proxy).filter(|(_, amount)| *amount > 0).collect()
-    }
-
-    fn fronted(&self, placed: &BTreeMap<usize, Vec<usize>>, host: usize) -> Option<bool> {
-        let runs = |copies: &[usize]| copies.get(host).is_some_and(|count| *count > 0);
-        let callers = self.standing(placed).filter(|(work, copies, is_new)| (*is_new || occupied(copies).next().is_some()) && work.calls.iter().any(|called| placed.contains_key(called)));
-        let is_prepared = |work: &Workload| work.on.contains(&host) && self.hosts.get(host).is_some_and(|held| held.availability == Availability::Active);
-        let fronts = callers.filter(|(work, copies, _)| self.hosts.len() > 1 && (runs(copies) || is_prepared(work)));
-        fronts.map(|(_, copies, is_new)| is_new || !runs(copies)).min()
-    }
-
-    fn overloaded(&self, placed: &BTreeMap<usize, Vec<usize>>) -> BTreeSet<usize> {
-        let is_overloaded = |(host, held): &(usize, &Limits)| {
-            let here = self.standing(placed).filter(|(_, copies, _)| copies.get(*host).is_some_and(|count| *count > 0)).collect::<Vec<_>>();
-            let taken = |resource: usize, is_new: bool| self.amounts(placed, (*host, resource), is_new).into_values().sum::<u64>();
-            let short = capacity(held).into_iter().enumerate().any(|(resource, read)| taken(resource, true) > read.unwrap_or(0).saturating_sub(taken(resource, false)));
-            let clashing = here.iter().array_combinations().any(|[(left, _, first), (right, _, second)]| left.port.is_some() && left.port == right.port && (*first || *second));
-            let is_taken = |port: u16| held.listeners.iter().any(|socket| socket.port() == port && socket.ip() != ELSEWHERE);
-            let shut_out = here.iter().any(|(work, _, is_new)| *is_new && work.port.is_some_and(|port| is_taken(port) || self.logins.get(*host) == Some(&Some(port))));
-            short || here.iter().any(|(.., is_new)| *is_new) && (held.availability != Availability::Active || clashing || shut_out)
-        };
-        self.hosts.iter().enumerate().filter(is_overloaded).map(|(host, _)| host).collect()
-    }
-
-    fn is_connected(&self, placed: &BTreeMap<usize, Vec<usize>>) -> bool {
-        self.standing(placed).all(|(work, copies, is_new)| {
-            let reaches = |target: &Vec<usize>| iter::zip(copies, target).all(|(calling, called)| *calling == 0 || *called > 0);
-            work.calls.iter().all(|called| placed.get(called).map_or(!is_new, reaches))
+    fn most(&self, machine: &Name, program: &Program) -> usize {
+        self.machines.get(machine).map_or(0, |limits| match limits.availability {
+            Availability::Active => usize::MAX,
+            Availability::Cordoned | Availability::Retiring => program.running.on(&literal!(Id<Machine>, machine.as_ref()).into()).map_or(0, NonZero::get),
+            Availability::Absent | Availability::Unordered | Availability::Ordered | Availability::Lost | Availability::Unreachable => 0,
         })
     }
 
-    fn feasible(&self, chosen: &BTreeSet<usize>) -> Vec<BTreeMap<usize, Vec<usize>>> {
-        let choices = chosen.iter().filter_map(|index| Some(self.work.get(*index)?.choices(self.hosts.len())));
-        let all = choices.multi_cartesian_product().map(|copies| chosen.iter().copied().zip(copies).collect());
-        all.filter(|placed| self.overloaded(placed).is_empty() && self.is_connected(placed)).collect()
+    fn choices(&self, program: &Program) -> Vec<Assignment> {
+        let spread = |machines: Vec<&str>| on(&machines.into_iter().map(|machine| (machine, 1)).collect_vec());
+        let is_counted = |machine: &&str| {
+            let machine = literal!(Name, machine);
+            self.most(&machine, program) > 0 || self.machines.get(&machine).is_some_and(|limits| limits.availability == Availability::Unreachable)
+        };
+        match program.copies {
+            None => Some(spread(program.machines.iter().copied().filter(is_counted).collect())).filter(|on| on.copies() > 0).into_iter().collect(),
+            Some(count) => program.machines.iter().copied().combinations_with_replacement(count.into()).map(spread).collect(),
+        }
     }
 
-    fn fits(&self, changing: &BTreeSet<usize>, (index, host): (usize, usize)) -> bool {
-        let work = self.work.get(index);
-        let on = |workload: usize| self.work.get(workload).is_some_and(|work| work.on.contains(&host));
-        let copies = work.map_or(0, |work| work.copies.map_or(work.on.len(), usize::from));
-        let mut callers = self.work.iter().enumerate().filter(|(at, caller)| !changing.contains(at) && caller.calls.contains(&index)).flat_map(|(_, caller)| occupied(&caller.running));
-        let reaches = |from: usize| self.hosts.get(from).is_some_and(|machine| machine.availability == Availability::Active) && work.is_some_and(|work| work.on.contains(&from));
-        let replicas = |workload| (0..self.hosts.len()).map(|at| usize::from(workload == index && at == host)).collect();
-        let alone = changing.iter().map(|&workload| (workload, replicas(workload))).collect();
-        on(index) && work.is_some_and(|work| work.calls.iter().copied().all(on)) && callers.all(|from| reaches(from) && (copies > 1 || from == host)) && !self.overloaded(&alone).contains(&host)
+    fn holds(&self, machine: &Name, placed: &BTreeMap<Name, Assignment>) -> bool {
+        let target = literal!(Id<Machine>, machine.as_ref()).into();
+        let demand = |program: &Program, on: &Assignment| program.demand.map(|amount| u64::from(amount) * on.on(&target).map_or(0, |copies| copies.get() as u64));
+        let (starting, standing): (Vec<_>, Vec<_>) = self.programs.iter().partition_map(|(app, program)| match placed.get(app) {
+            Some(on) => Either::Left(demand(program, on)),
+            None => Either::Right(demand(program, &program.running)),
+        });
+        let is_open = placed.iter().all(|(app, on)| self.programs.get(app).is_some_and(|program| on.on(&target).map_or(0, NonZero::get) <= self.most(machine, program)));
+        self.machines.get(machine).is_some_and(|limits| {
+            let left = limits.memory_bytes.map(|bytes| bytes.saturating_sub(limits.reserved_bytes + limits.unreserved_bytes) >> 30);
+            let held = [limits.cpus.map(u64::from), left, limits.gpus.map(u64::from)];
+            is_open
+                && held.into_iter().enumerate().all(|(resource, held)| {
+                    let [starting, standing] = [&starting, &standing].map(|demands| demands.iter().filter_map(|demand| demand.get(resource)).sum::<u64>());
+                    starting <= held.unwrap_or(0).saturating_sub(standing)
+                })
+        })
     }
 
-    fn prices(&self, changing: &BTreeSet<usize>) -> Option<BTreeMap<usize, Rate>> {
-        let is_vacant = |host: usize| self.work.iter().enumerate().all(|(at, work)| changing.contains(&at) || work.running.get(host).is_none_or(|count| *count == 0));
-        let open = self.hosts.iter().enumerate().filter(|(host, _)| is_vacant(*host) && changing.iter().any(|index| self.fits(changing, (*index, *host))));
-        open.map(|(host, held)| Some((host, held.cost?))).collect::<Option<BTreeMap<_, _>>>().filter(|prices| prices.values().map(|rate| rate.currency()).all_equal())
+    fn feasible(&self, placing: &BTreeSet<Name>) -> Vec<BTreeMap<Name, Assignment>> {
+        let choices = self.programs.iter().filter(|(app, _)| placing.contains(*app));
+        let choices = choices.map(|(app, program)| self.choices(program).into_iter().map(|on| (app.clone(), on)).collect_vec());
+        let placed = choices.multi_cartesian_product().map(BTreeMap::from_iter);
+        placed.filter(|placed| self.machines.keys().all(|machine| self.holds(machine, placed))).collect()
     }
 
-    fn score(&self, placed: &BTreeMap<usize, Vec<usize>>, prices: Option<&BTreeMap<usize, Rate>>) -> ([usize; 3], Reverse<Decimal>) {
-        let running = placed.iter().filter_map(|(index, copies)| Some(iter::zip(&self.work.get(*index)?.running, copies)));
-        let kept = running.flatten().map(|(before, after)| before.min(after)).sum();
-        let domains = |copies: &Vec<usize>| occupied(copies).filter_map(|host| self.hosts.get(host)?.failure_domain.as_ref()).collect::<BTreeSet<_>>().len();
-        let spread = placed.values().filter(|copies| copies.iter().sum::<usize>() > 1).map(domains).sum();
-        let machines = placed.values().flat_map(|copies| occupied(copies));
-        let cost = machines.clone().unique().filter_map(|host| Some(prices?.get(&host)?.hourly())).sum();
-        ([spread, machines.count(), kept], Reverse(cost))
+    fn score(&self, placed: &BTreeMap<Name, Assignment>) -> (Reverse<usize>, [usize; 3], Reverse<Decimal>) {
+        let limits = |machine: &Id<{ Kind::Machine }>| self.machines.get(machine.name());
+        let is_leaving = |target: &ComputeTarget| target.try_as_machine_ref().and_then(limits).is_some_and(|limits| matches!(limits.availability, Availability::Cordoned | Availability::Retiring));
+        let leaving = placed.values().flat_map(Assignment::running).filter(|(target, _)| is_leaving(target)).map(|(_, copies)| copies.get()).sum();
+        let sites = |on: &Assignment| on.machines().filter_map(|machine| limits(machine)?.failure_domain.as_ref()).collect::<BTreeSet<_>>().len();
+        let apart = placed.values().filter(|on| on.copies() > 1).map(sites).sum();
+        let spread = placed.values().map(|on| on.machines().count()).sum();
+        let staying = |on: &Assignment, program: &Program| program.running.running().map(|(target, held)| on.on(target).map_or(0, |copies| copies.min(held).get())).sum::<usize>();
+        let kept = placed.iter().filter_map(|(app, on)| Some(staying(on, self.programs.get(app)?))).sum();
+        let used = self.programs.iter().filter(|(app, _)| !placed.contains_key(*app)).flat_map(|(_, program)| program.running.machines()).collect::<BTreeSet<_>>();
+        let opened = placed.values().flat_map(Assignment::machines).filter(|machine| !used.contains(machine)).collect::<BTreeSet<_>>();
+        (Reverse(leaving), [apart, spread, kept], Reverse(opened.into_iter().filter_map(|machine| Some(limits(machine)?.cost?.hourly())).sum()))
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn rated((currency, hourly): (&str, i64)) -> Option<Rate> { Rate::new(hourly.into(), currency.parse().ok()?, Period::Hour).ok() }
-
-fn occupied(copies: &[usize]) -> impl Iterator<Item = usize> + Clone { copies.iter().positions(|count| *count > 0) }
-
-fn capacity(held: &Limits) -> [Option<u64>; 4] {
-    let memory = held.memory_bytes.map(|bytes| bytes.saturating_sub(held.reserved_bytes).saturating_sub(held.unreserved_bytes) >> 20);
-    [held.cpus.map(u64::from), memory, held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn hosts() -> impl Strategy<Value = Limits> {
-    let priced = option::weighted(0.95, (prop_oneof![7 => Just("EUR"), 1 => Just("USD")], 0_i64..=5));
-    let amounts = (uniform3(option::weighted(0.95, 2_u32..=8)), option::weighted(0.8, 1_u64..=8));
-    let listeners = select(vec![(Ipv4Addr::UNSPECIFIED, 3000), (Ipv4Addr::LOCALHOST, 4000), (ELSEWHERE, 3000), (ELSEWHERE, 4000)]).prop_map(SocketAddr::from);
-    let others = (option::weighted(0.3, listeners), select(vec![0_u64, 0, 0, 1, 2]));
-    let parts = (weighted(0.95), amounts, option::of(select(vec!["fra1", "nyc3"])), priced, others);
-    parts.prop_map(|(available, ([cpus, gibibytes, gpus], logs), location, price, (listener, reserved))| Limits {
-        availability: if available { Availability::Active } else { Availability::Unreachable },
+fn machines() -> impl Strategy<Value = Limits> {
+    let amounts = uniform3(option::weighted(0.95, 2_u32..=8));
+    let sites = option::of(select(vec!["graz", "vienna"]));
+    let leaving = select(vec![Availability::Cordoned, Availability::Retiring, Availability::Lost, Availability::Unreachable]);
+    let others = uniform2(select(vec![0_u64, 0, 0, 1 << 30]));
+    let parts = (prop_oneof![6 => Just(Availability::Active), 1 => leaving], amounts, others, sites, 0_i64..=5);
+    parts.prop_map(|(availability, [cpus, gibibytes, gpus], [reserved_bytes, unreserved_bytes], sited, price)| Limits {
+        availability,
         cpus,
         memory_bytes: gibibytes.map(|count| u64::from(count) << 30),
-        reserved_bytes: reserved << 30,
+        reserved_bytes,
+        unreserved_bytes,
         gpus,
-        disk_bytes: logs.map(|count| count * LOG_BYTES),
-        listeners: listener.into_iter().collect(),
-        failure_domain: location.map(|location| FailureDomain::Supplied { provider: "aws".to_owned(), location: location.to_owned() }),
-        cost: price.and_then(rated),
+        disk_bytes: Some(80 << 30),
+        failure_domain: sited.map(site),
+        cost: hourly(price, "EUR"),
         ..Limits::default()
     })
 }
 
-fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
-    (select(vec![1_usize, 2, 2, 3, 3]), 1_usize..=3).prop_flat_map(|(size, count)| {
-        let (needs, publishes, replicas) = (uniform3(select(vec![0_u64, 0, 1, 2])), option::weighted(0.25, select(vec![3000_u16, 4000])), option::weighted(0.85, 1_u16..=3));
-        let requested = (needs, publishes, replicas, vec(weighted(0.8), size), vec(any::<bool>(), count), vec(0_usize..=2, size), weighted(0.5), option::of(0_u64..=3), weighted(0.6));
-        let logins = vec(option::weighted(0.25, select(vec![3000_u16, 4000])), size);
-        (vec(hosts(), size), logins, vec(requested, count), vec(hosts(), size)).prop_map(move |(hosts, logins, drawn, later)| {
-            let calls = drawn.iter().enumerate().map(|(index, (_, _, _, _, calls, ..))| (0..index).filter(|called| calls.get(*called) == Some(&true)).collect::<Vec<_>>()).collect::<Vec<_>>();
-            let work = drawn.into_iter().zip(&calls).enumerate().map(|(index, ((demand, port, copies, on, _, running, is_running, limit, is_chosen), called))| {
-                let is_called = calls.iter().flatten().contains(&index);
-                let running = if is_running && !is_called { running } else { vec![0; size] };
-                let limit = limit.filter(|_| running.iter().any(|held| *held > 0));
-                let on = on.iter().positions(|is_allowed| *is_allowed).collect::<Vec<_>>();
-                let on = if on.is_empty() { (0..size).collect() } else { on };
-                Workload { demand, port: port.or_else(|| is_called.then_some(5000)), copies, on, calls: called.clone(), running, limit, is_chosen }
-            });
-            (Fleet { hosts, logins, work: work.collect() }, later)
+fn packings(sizes: RangeInclusive<usize>, programs: RangeInclusive<usize>, most: u16) -> impl Strategy<Value = Packing> {
+    (sizes, programs).prop_flat_map(move |(count, programs)| {
+        let names = ["box", "far", "web", "yard"].into_iter().take(count).collect_vec();
+        let running = vec((select(names.clone()), 1_usize..=2), 0..=2).prop_map(|places| on(&places));
+        let program = (uniform3(0_u32..=3), option::weighted(0.75, 1..=most), subsequence(names.clone(), 1..=count), running, weighted(0.6));
+        let program = program.prop_map(|(demand, copies, machines, running, is_chosen)| Program { demand, copies, machines, running, is_chosen });
+        (vec(machines(), count), vec(program, programs)).prop_map(move |(machines, programs)| Packing {
+            machines: names.iter().map(|name| literal!(Name, name)).zip(machines).collect(),
+            programs: ["api", "blog", "desk", "mail", "shop"].map(|name| literal!(Name, name)).into_iter().zip(programs).collect(),
         })
     })
 }
 
-fn packings() -> impl Strategy<Value = Fleet> {
-    let host = (uniform2(4_u32..=8), 5_i64..=9).prop_map(|([cpus, gibibytes], rate)| {
-        let cost = rated(("EUR", rate));
-        Limits { availability: Availability::Active, cpus: Some(cpus), memory_bytes: Some(u64::from(gibibytes) << 30), cost, ..Limits::default() }
-    });
-    let work = (uniform2(1_u64..=4), 0_usize..=8, weighted(0.8)).prop_map(|([cpus, gibibytes], runs, is_chosen)| {
-        let running = (0..4).map(|at| usize::from(at == runs)).collect();
-        Workload { demand: [cpus, gibibytes, 0], copies: Some(1), on: (0..4).collect(), running, is_chosen, .. }
-    });
-    (vec(host, 4), vec(work, 4..=5)).prop_map(|(hosts, work)| Fleet { hosts, logins: Vec::new(), work })
+fn site(name: &str) -> FailureDomain { FailureDomain::Site(literal!(Name, name)) }
+
+fn drawn() -> impl Strategy<Value = Packing> { prop_oneof![2 => packings(1..=3, 1..=3, 3), 1 => packings(4..=4, 4..=5, 1)] }
+
+fn of_shop<const COUNT: usize>(production: zirbana_declarations::Environment, processes: [(&str, Process); COUNT]) -> Backend {
+    studio(production).apps(processes.into_iter().fold(app("shop", node("shop")), |app, (name, process)| app.processes(name, process)))
 }
 
-fn exchanging() -> Fleet {
-    let host = |cpus, memory_bytes, gpus, disk_bytes| Limits { availability: Availability::Active, cpus, memory_bytes, gpus: Some(gpus), disk_bytes, ..Limits::default() };
-    let work = |demand, copies, on: &[usize], running: [usize; 3]| Workload { demand, copies: Some(copies), on: on.to_vec(), running: running.to_vec(), .. };
-    Fleet {
-        hosts: vec![host(Some(2), Some(3 << 30), 5, Some(LOG_BYTES)), host(None, None, 2, None), host(None, None, 2, None)],
-        logins: vec![None; 3],
-        work: vec![work([0, 0, 1], 2, &[1], [0; 3]), work([0, 0, 1], 3, &[0, 1, 2], [0; 3]), work([0, 1, 1], 1, &[0], [0, 1, 0])],
-    }
+fn entered(target: impl Into<RouteTarget>) -> zirbana_declarations::Environment {
+    let search = container("search", "busybox:1.37.0").port(8_080);
+    production(["web"]).zone(cloudflare::zone("example.com")).ingress(ingress(entrance(server("web"), "203.0.113.7"))).containers(search).routes(route(target))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [SEARCH]
+
 #[property_test]
-fn solver_maximizes_score_with_unknown_capacity_counted_as_zero(#[strategy = prop_oneof![2 => fleets().prop_map(|(fleet, _)| fleet), 1 => packings()]] fleet: Fleet) {
-    let placement = fleet.placement()?;
-    let placed = placement.as_ref().map_or_default(|placement| fleet.assignments(placement));
-    let solved = placed.keys().copied().collect();
-    let (answers, prices) = (fleet.feasible(&solved), fleet.prices(&solved));
-    let merit = |answer: &BTreeMap<usize, Vec<usize>>| fleet.score(answer, prices.as_ref());
+fn the_search_places_all_that_fits_in_the_best_way_or_says_that_it_stopped(#[strategy = drawn()] packing: Packing, #[strategy = option::weighted(0.3, 0_u64..=6)] nodes: Option<u64>) {
+    let Fleet { document, environment, evidence } = packing.fleet()?;
+    let outcome = scheduled(&document, &environment, packing.change(), evidence)?.solve(SearchLimits { nodes, .. });
+    let is_untried = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Untried(_));
+    let is_cut = match &outcome {
+        Err(PlanError::Interrupted(_)) if nodes.is_some() => return Ok(()),
+        Err(PlanError::Conflicts(conflicts)) => conflicts.iter().any(is_untried),
+        Err(_) => false,
+        Ok(placement) => placement.interruption.is_some() || placement.refused.values().flatten().any(is_untried),
+    };
+    let placed = packing.placed(outcome)?;
+    let answers = packing.feasible(&placed.keys().cloned().collect());
+    let left_out = packing.chosen().into_iter().filter(|app| !placed.contains_key(app));
+    let left_out = left_out.filter(|app| !packing.feasible(&placed.keys().chain([app]).cloned().collect()).is_empty()).collect_vec();
+    let best = answers.iter().map(|answer| packing.score(answer)).max();
     prop_assert!(answers.contains(&placed), "{:?} breaks a limit", placed);
-    prop_assert_eq!(Some(merit(&placed)), answers.iter().map(merit).max(), "merit of {:?}", placed);
-    prop_assert_eq!(placement.and_then(|placement| placement.interruption), None);
+    prop_assert!(nodes.is_some() || !is_cut, "an unlimited search stopped at {:?}", placed);
+    prop_assert!(is_cut || left_out.is_empty() && best == Some(packing.score(&placed)), "{:?} leaves out {:?}, or reaches less than {:?}", placed, left_out, best);
+}
+
+#[property_test]
+fn reviewed_places_stand_where_better_ones_exist(#[strategy = drawn()] packing: Packing) {
+    let fleet = packing.fleet()?;
+    let placing = packing.placed(fleet.changed(packing.change()))?.into_keys().collect();
+    let Some(reviewed) = packing.feasible(&placing).into_iter().min_by_key(|places| packing.score(places)) else { return Ok(()) };
+    let fleet = reviewed.iter().fold(fleet, |fleet, (app, on)| fleet.assigned(web(app.as_ref()), on.clone()));
+    prop_assert_eq!(packing.placed(fleet.changed(packing.change()))?, reviewed);
+}
+
+#[test]
+fn reviewed_programs_change_places_beside_one_that_fits_nowhere() -> Result<(), Failure> {
+    let holding = |gibibytes: u64| Limits { availability: Availability::Active, memory_bytes: Some(gibibytes << 30), disk_bytes: Some(80 << 30), cost: hourly(0, "EUR"), ..Limits::default() };
+    let using =
+        |gibibytes, copies, machines: &[&'static str], running: &[(&str, usize)]| Program { demand: [0, gibibytes, 0], copies, machines: machines.to_vec(), running: on(running), is_chosen: true };
+    let programs = [("blog", using(9, None, &["box"], &[])), ("desk", using(1, None, &["box"], &[("far", 1)])), ("mail", using(3, Some(1), &["box", "far"], &[("box", 2)]))];
+    let packing = Packing {
+        machines: [("box", holding(4)), ("far", holding(3))].map(|(machine, limits)| (literal!(Name, machine), limits)).into(),
+        programs: programs.map(|(app, program)| (literal!(Name, app), program)).into(),
+    };
+    let reviewed = [("desk", "box"), ("mail", "far")].map(|(app, machine)| (literal!(Name, app), on(&[(machine, 1)])));
+    let fleet = reviewed.iter().fold(packing.fleet()?, |fleet, (app, on)| fleet.assigned(web(app.as_ref()), on.clone()));
+    assert_eq!(packing.placed(fleet.changed(packing.change()))?, BTreeMap::from(reviewed), "each waits for the place the other one leaves");
+    Ok(())
+}
+
+#[property_test]
+fn admission_names_each_machine_that_no_longer_holds_its_copies(#[strategy = drawn()] packing: Packing, #[strategy = vec(machines(), 4)] later: Vec<Limits>) {
+    let Ok(placement) = packing.fleet()?.changed(packing.change()) else { return Ok(()) };
+    let placed = packing.placed(Ok(placement.clone()))?;
+    let later = Packing { machines: packing.machines.into_keys().zip(later).collect(), ..packing };
+    let conflicts = later.fleet()?.admission(&placement)?;
+    let named = conflicts.iter().filter_map(PlacementConflict::machine).collect::<BTreeSet<_>>();
+    prop_assert_eq!(named, later.machines.keys().filter(|machine| !later.holds(machine, &placed)).collect::<BTreeSet<_>>(), "machines that hold {:?}", placed);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn partial_measurements_preserve_service_memory_on_redeployment(#[strategy = partly_read()] (backend, evidence): (Backend, Evidence)) {
-    let Backend { document, environment } = backend;
-    let reserved = |placement: &Placement| placement.allocations().map(|held| (held.workload.clone(), held.compute.memory)).collect::<BTreeMap<_, _>>();
-    let before = solved(&document, &environment, evidence.clone())?;
-    prop_assert_eq!(&before.refused, &BTreeMap::new());
-    prop_assert_eq!(reserved(&solved(&document, &environment, deployed(&before, evidence))?), reserved(&before));
-}
-
-#[property_test]
-fn refused_apps_cannot_fit_with_scheduled_workloads(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
-    let placed = fleet.placement()?.map_or_default(|placement| fleet.assignments(&placement));
-    let refused = fleet.chosen().into_iter().filter(|index| !placed.contains_key(index));
-    let fitting = refused.filter(|index| !fleet.feasible(&fleet.with_calls(placed.keys().copied().chain([*index]))).is_empty()).collect::<Vec<_>>();
-    prop_assert_eq!(fitting, Vec::<usize>::new(), "each of these fits beside {:?}", placed);
-}
-
-#[property_test]
-fn feasible_reviewed_assignments_override_higher_scores(#[strategy = prop_oneof![7 => fleets().prop_map(|(fleet, _)| fleet), 1 => Just(exchanging())]] fleet: Fleet) {
-    let Some(placement) = fleet.placement()?.filter(|_| fleet.work.iter().all(|work| work.calls.is_empty())) else { return Ok(()) };
-    let solved = fleet.assignments(&placement).into_keys().collect();
-    let (answers, prices) = (fleet.feasible(&solved), fleet.prices(&solved));
-    let Some(reviewed) = answers.iter().min_by_key(|answer| fleet.score(answer, prices.as_ref())) else { return Ok(()) };
-    let on = |copies: &[usize]| copies.iter().enumerate().filter(|(_, count)| **count > 0).map(|(host, count)| Ok((format!("machine:m{host}").parse()?, *count))).collect::<Result<_, Failure>>();
-    let stated = reviewed.iter().map(|(index, copies)| Ok((format!("app:a{index}/process:web").parse()?, Assignment::Machines(on(copies)?)))).collect::<Result<_, Failure>>()?;
-    let resumed = fleet.scheduled(Evidence { assigned: stated, ..fleet.evidence()? })?.solve(SearchLimits::default())?;
-    prop_assert_eq!(&fleet.assignments(&resumed), reviewed, "the solver alone chose {:?}", fleet.assignments(&placement));
-}
-
-#[property_test]
-fn admission_reports_overloaded_machines_and_resource_demands(#[strategy = fleets()] (fleet, later): (Fleet, Vec<Limits>)) {
-    let Some(placement) = fleet.placement()? else { return Ok(()) };
-    let (placed, changed) = (fleet.assignments(&placement), Fleet { hosts: later, ..fleet });
-    let conflicts = match placement.admit(&changed.evidence()?).result {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect::<Vec<_>>(),
-        admitted => admitted.map(|()| Vec::new())?,
-    };
-    let refused = conflicts.iter().filter_map(PlacementConflict::machine).map(ToString::to_string).collect::<BTreeSet<_>>();
-    prop_assert_eq!(refused, changed.overloaded(&placed).into_iter().map(|host| format!("m{host}")).collect::<BTreeSet<_>>(), "machines that hold {:?}", placed);
-    for conflict in &conflicts {
-        let PlacementConflict::Capacity { machine, resource, needed, held, .. } = conflict else { continue };
-        let host = machine.as_ref().trim_start_matches('m').parse::<usize>()?;
-        let (at, unit) = match resource {
-            Resource::Cpu => (0, 1000),
-            Resource::Memory => (1, 1 << 20),
-            Resource::Gpu => (2, 1),
-            Resource::Disk => (3, LOG_BYTES),
+fn a_second_deployment_moves_nothing_and_leaves_each_server_its_memory(#[strategy = backends()] backend: zirbana_placement_tests::Backend, unread: [bool; 4]) {
+    let [cpus, memory, gpus, disk] = unread;
+    let fleet = Fleet::from(backend).with("box", |limits| {
+        *limits = Limits {
+            cpus: limits.cpus.filter(|_| !cpus),
+            memory_bytes: limits.memory_bytes.filter(|_| !memory),
+            gpus: limits.gpus.filter(|_| !gpus),
+            disk_bytes: limits.disk_bytes.filter(|_| !disk),
+            ..limits.clone()
         };
-        let amounts = |is_new: bool| changed.amounts(&placed, (host, at), is_new).into_iter().map(|(workload, amount)| (workload, amount * unit)).collect::<BTreeMap<_, _>>();
-        let told = [needed, held].map(|stated| stated.iter().map(|(workload, amount)| (workload.to_string(), *amount)).collect::<BTreeMap<_, _>>());
-        prop_assert_eq!(told, [amounts(true), amounts(false)], "{:?}", conflict);
-    }
+    });
+    let reserved = |placement: &Placement| placement.allocations().map(|held| ((held.workload.clone(), held.machine.clone()), (held.copies, held.compute.memory))).collect::<BTreeMap<_, _>>();
+    let first = fleet.placed()?;
+    prop_assert_eq!(&first.refused, &BTreeMap::new());
+    prop_assert_eq!(reserved(&fleet.deployed(&first).placed()?), reserved(&first));
+}
+
+#[test]
+fn reviewed_apps_take_their_places_together_before_any_other() -> Result<(), Failure> {
+    let using = |name: &str| program(name, Process::new().gpus(1));
+    let rules = [place(using("api")).on(server("web")).replicas(2), place(using("blog")).replicas(3), place(using("desk")).on(server("box"))];
+    let fleet = Fleet::new(&studio(production(["box", "far", "web"]).place(rules)).apps(["api", "blog", "desk"].map(using)))?;
+    let fleet = fleet.each(|limits| limits.gpus = Some(2)).with("box", |limits| limits.gpus = Some(1)).running(web("desk"), on(&[("web", 1)]));
+    let placement = fleet.assigned(web("api"), on(&[("web", 2)])).assigned(web("desk"), on(&[("box", 1)])).placed()?;
+    assert_eq!(["api", "desk"].map(|app| copies(&placement, app)), [on(&[("web", 2)]), on(&[("box", 1)])]);
+    assert_eq!(placement.refused.keys().map(ToString::to_string).collect_vec(), ["app:blog"]);
+    Ok(())
 }
 
 #[test]
 fn a_repair_moves_no_copy_from_a_machine_that_does_not_answer() -> Result<(), Failure> {
-    let apps = ["away", "near", "split"].map(|name| web_app(name, "", r#"{"memory":"256MiB"}"#));
-    let document = decode(&backend("", &["box", "web"], &apps, r#","place":[{"workload":"app:split/process:web","replicas":2}]"#))?;
-    let environment = target(&document)?;
-    let released = [("app:away/process:web", &["box"][..]), ("app:near/process:web", &["web"]), ("app:split/process:web", &["box", "web"])].map(|(process, machines)| {
-        let hosts = machines.iter().map(|name| Ok((format!("machine:{name}").parse()?, 1))).collect::<Result<_, Failure>>()?;
-        Ok::<_, Failure>((process.parse::<Address>()?, Assignment::Machines(hosts)))
-    });
-    let mut evidence = Evidence { assigned: released.into_iter().collect::<Result<_, _>>()?, ..observed(environment) };
-    evidence.machines.get_mut(&"box".parse::<Name>()?).ok_or(Failure::Missing("machine"))?.availability = Availability::Unreachable;
-    let placement = solved(&document, environment, evidence)?;
-    let placed = placement.allocations().map(|held| (held.workload.to_string(), held.machine.to_string(), held.copies)).collect::<Vec<_>>();
-    assert_eq!(placed, [("app:near/process:web".to_owned(), "machine:web".to_owned(), 1)]);
-    assert_eq!(placement.refused.keys().map(ToString::to_string).collect::<Vec<_>>(), ["app:away", "app:split"]);
+    let apps = ["away", "near", "split"].map(|name| program(name, Process::new()));
+    let fleet = Fleet::new(&studio(production(["box", "web"]).place(place(program("split", Process::new())).replicas(2))).apps(apps))?;
+    let fleet = fleet.with("box", |limits| limits.availability = Availability::Unreachable).assigned(web("away"), on(&[("box", 1)]));
+    let placement = fleet.assigned(web("near"), on(&[("web", 1)])).assigned(web("split"), on(&[("box", 1), ("web", 1)])).placed()?;
+    assert_eq!(["away", "near", "split"].map(|app| copies(&placement, app)), [on(&[]), on(&[("web", 1)]), on(&[])]);
+    assert_eq!(placement.refused.keys().map(ToString::to_string).collect_vec(), ["app:away", "app:split"]);
     Ok(())
 }
 
 #[rstest]
-#[case::between_neighbors("app:shop")]
-#[case::between_a_neighbor_and_the_selected_app("app:blog")]
-fn admission_replaces_the_previous_limits_when_two_apps_exchange_capacity(#[case] chosen: Address) -> Result<(), Failure> {
-    let apps = ["shop", "blog", "desk"].map(|name| web_app(name, "", r#"{"memory":"1GiB"}"#));
-    let document = decode(&production(&apps, ""))?;
-    let environment = target(&document)?;
-    let web = "web".parse::<Name>()?;
-    let mut evidence = observed(environment);
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(4 << 30);
-    let blog = "app:blog/process:web".parse::<Address>()?;
-    let desk = "app:desk/process:web".parse::<Address>()?;
-    evidence.running = ["app:shop/process:web".parse()?, blog.clone(), desk.clone()].map(|workload| (workload, BTreeMap::from([(web.clone(), 1)]))).into();
-    let small = BTreeMap::from([(web.clone(), Compute { memory: Some("1GiB".parse()?), .. })]);
-    let large = BTreeMap::from([(web, Compute { memory: Some("2GiB".parse()?), .. })]);
-    evidence.compute = BTreeMap::from([(blog.clone(), large.clone()), (desk.clone(), small.clone())]);
-    let placement = changed(&document, environment, Change { chosen: Some(nebts![chosen]), .. }, evidence.clone())?;
-    evidence.compute = BTreeMap::from([(blog, small), (desk, large)]);
-    Ok(placement.admit(&evidence).result?)
+#[case::refused_for_its_size(
+    |fleet: Fleet| fleet.with("box", |limits| limits.cpus = Some(1)),
+    |passed: &Passed| matches!(passed, Passed::Refused(PlacementConflict::Capacity { resource: Resource::Cpu, .. }))
+)]
+#[case::in_no_other_site(
+    |fleet: Fleet| fleet.with("web", |limits| limits.failure_domain = Some(site("graz"))), |passed: &Passed| *passed == Passed::Fewer { goal: Goal::Domains, held: 2, kept: 1 }
+)]
+#[case::dearer(|fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(3, "EUR")), |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly() == Decimal::TWO))]
+#[case::dearer_also_while_a_machine_in_use_has_no_price(
+    |fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(3, "EUR")).with("far", |limits| limits.cost = None).running(web("blog"), on(&[("far", 1)])),
+    |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly() == Decimal::TWO)
+)]
+#[case::without_a_known_price(|fleet: Fleet| fleet.with("box", |limits| limits.cost = None), |passed: &Passed| matches!(passed, Passed::Incomparable { rate: None, .. }))]
+#[case::priced_in_another_currency(
+    |fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(0, "USD")), |passed: &Passed| matches!(passed, Passed::Incomparable { rate: Some(_), .. })
+)]
+#[case::as_good(|fleet: Fleet| fleet, |passed: &Passed| *passed == Passed::Equal)]
+fn a_machine_is_passed_over(#[case] observed: fn(Fleet) -> Fleet, #[case] is_told: fn(&Passed) -> bool) -> Result<(), Failure> {
+    let shop = program("shop", Process::new().cpus(2));
+    let fleet = Fleet::new(&studio(production(["box", "far", "web"]).place(place(&shop).replicas(2))).apps(shop))?;
+    let fleet = fleet.each(|limits| (limits.cost, limits.failure_domain) = (hourly(1, "EUR"), Some(site("vienna")))).with("far", |limits| limits.failure_domain = None);
+    let placement = observed(fleet).placed()?;
+    let passed = placement.choices.values().flat_map(|choice| choice.passed.values()).collect_vec();
+    assert!(matches!(passed.as_slice(), [passed] if is_told(passed)), "{passed:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::that_nobody_knows(None)]
+#[case::in_another_currency(hourly(9, "USD"))]
+fn prices_decide_nothing_beside_one(#[case] other: Option<Rate>) -> Result<(), Failure> {
+    let fleet = Fleet::new(&studio(production(["box", "web"])).apps(program("shop", Process::new())))?;
+    let chosen = |[here, there]: [Option<Rate>; 2]| {
+        let priced = fleet.clone().with("box", |limits| limits.cost = here).with("web", |limits| limits.cost = there);
+        Ok::<_, Failure>(copies(&priced.placed()?, "shop"))
+    };
+    assert_eq!(chosen([other, hourly(1, "EUR")])?, chosen([hourly(1, "EUR"), other])?);
+    Ok(())
+}
+
+// --- [CAPACITY]
+
+#[rstest]
+#[case::a_neighbor_whose_limit_was_raised(&[("app:blog/process:web", 1, 256)], &[("app:blog/process:web", 1, 768)], Some(("app:blog/process:web", 768)))]
+#[case::a_neighbor_that_started(&[], &[("app:blog/process:web", 1, 768)], Some(("app:blog/process:web", 768)))]
+#[case::more_copies_of_a_neighbor(&[], &[("app:blog/process:web", 5, 0)], Some(("app:blog/process:web", 640)))]
+#[case::more_runs_of_a_task(&[("app:export/process:web", 1, 0)], &[("app:export/process:web", 5, 0)], Some(("app:export/process:web", 640)))]
+#[case::a_server_that_started_again(&[], &[("instance:store", 1, 0)], Some(("instance:store", 1_024)))]
+#[case::neighbors_that_exchanged_their_limits(
+    &[("app:blog/process:web", 1, 384), ("app:desk/process:web", 1, 128)], &[("app:blog/process:web", 1, 128), ("app:desk/process:web", 1, 384)], None
+)]
+#[case::the_app_and_a_neighbor_that_exchanged_their_limits(
+    &[("app:blog/process:web", 1, 128), ("app:shop/process:web", 1, 768)], &[("app:blog/process:web", 1, 384), ("app:shop/process:web", 1, 512)], None
+)]
+fn admission_counts_the_present_state_of(#[case] before: &[(&str, usize, u64)], #[case] now: &[(&str, usize, u64)], #[case] held: Option<(&str, u64)>) -> Result<(), Failure> {
+    let neighbor = |name: &str| program(name, Process::new().memory("128MiB"));
+    let apps = [program("shop", Process::new().memory("512MiB")), neighbor("blog"), neighbor("desk"), program("export", Process::new().memory("128MiB").run(ProcessRun::manual()))];
+    let fleet = Fleet::new(&studio(production(["web"])).apps(apps))?.each(|limits| limits.memory_bytes = Some(1 << 30));
+    let fleet = fleet.keeping("instance:store".parse()?, (ResourceKind::Kv, ServiceEngine::Valkey), "web");
+    let observing = |observed: &[(&str, usize, u64)]| {
+        observed.iter().try_fold(fleet.clone(), |fleet, &(workload, copies, limit)| {
+            let workload = workload.parse::<Address>()?;
+            Ok::<_, Failure>(fleet.running(workload.clone(), on(&[("web", copies)])).limited(workload, "web", limit))
+        })
+    };
+    let conflicts = observing(now)?.admission(&observing(before)?.applied("app:shop".parse()?)?)?;
+    let short = conflicts.iter().map(|conflict| if let PlacementConflict::Capacity { resource: Resource::Memory, held, .. } = conflict { held.clone() } else { BTreeMap::new() });
+    let held = held.map(|(workload, mebibytes)| Ok::<_, Failure>(BTreeMap::from([(workload.parse::<Address>()?, mebibytes << 20)]))).transpose()?;
+    assert_eq!(short.collect_vec(), Vec::from_iter(held), "{conflicts:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::an_app("app:export/process:web", studio(production(["web"])).apps(program("export", Process::new().run(ProcessRun::manual()).memory("1GiB"))))]
+#[case::a_container("container:batch", studio(production(["web"]).containers(container("batch", "busybox:1.37.0").run(Run::Manual).memory("1GiB"))))]
+fn only_the_first_run_of_a_task_takes_the_room_that_its_registration_holds(#[case] task: Address, #[case] declared: Backend) -> Result<(), Failure> {
+    let fleet = Fleet::new(&declared)?.each(|limits| limits.memory_bytes = Some(1 << 30));
+    let placement = fleet.clone().running(task.clone(), on(&[("web", 1)])).placed()?;
+    let twice = fleet.running(task, on(&[("web", 2)]));
+    let is_short = |conflicts: Vec<PlacementConflict>| conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Memory, .. }));
+    assert_eq!([twice.admission(&placement)?, refusals(twice.placed())?].map(is_short), [true, true]);
+    Ok(())
 }
 
 #[test]
-fn each_machine_reserves_its_own_copy_limit_or_the_declared_minimum() -> Result<(), Failure> {
-    let apps = [web_app("shop", "", r#"{"memory":"1GiB"}"#)];
-    let place = r#","place":[{"workload":"app:shop/process:web","on":["machine:web","machine:box"],"replicas":"each"}]"#;
-    let document = decode(&backend("", &["web", "box"], &apps, place))?;
-    let environment = target(&document)?;
-    let mut evidence = observed(environment);
-    let (web, other) = ("web".parse::<Name>()?, "box".parse::<Name>()?);
-    let owner = "app:shop/process:web".parse::<Address>()?;
-    evidence.running.insert(owner.clone(), BTreeMap::from([(web.clone(), 1), (other.clone(), 1)]));
-    let small = Compute { memory: Some("512MiB".parse()?), .. };
-    let large = Compute { memory: Some("2GiB".parse()?), .. };
-    evidence.compute.insert(owner, BTreeMap::from([(web.clone(), small), (other.clone(), large)]));
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
-    let placement = solved(&document, environment, evidence)?;
-    let reservations = placement.allocations().map(|held| (held.machine.name(), held.compute.memory)).collect::<BTreeMap<_, _>>();
-    assert_eq!(reservations, BTreeMap::from([(&web, Some("1GiB".parse()?)), (&other, large.memory)]));
+fn each_machine_reserves_the_limit_of_its_own_copy_or_the_declared_one_where_that_is_more() -> Result<(), Failure> {
+    let shop = program("shop", Process::new().memory("1GiB"));
+    let fleet = Fleet::new(&studio(production(["box", "web"]).place(place(&shop).replicas(zirbana_declarations::Replicas::each()))).apps(shop))?;
+    let fleet = fleet.running(web("shop"), on(&[("box", 1), ("web", 1)])).limited(web("shop"), "box", 2_048).limited(web("shop"), "web", 512);
+    let placement = fleet.with("web", |limits| limits.memory_bytes = Some(1 << 30)).placed()?;
+    let reserved = placement.allocations().map(|held| (held.machine.name().to_string(), held.compute.memory.map(|Size(bytes)| bytes.get() >> 20)));
+    assert_eq!(reserved.collect_vec(), [("box".to_owned(), Some(2_048)), ("web".to_owned(), Some(1_024))]);
     Ok(())
 }
 
 #[rstest]
-#[case::raised_limit(true, 1, Some("768MiB"))]
-#[case::new_limit(false, 1, Some("768MiB"))]
-#[case::new_copies(false, 3, None)]
-fn admission_counts_a_higher_limit_on_an_unselected_app(#[case] running: bool, #[case] copies: usize, #[case] memory: Option<&str>) -> Result<(), Failure> {
-    let apps = [web_app("shop", "", r#"{"memory":"512MiB"}"#), web_app("blog", "", r#"{"memory":"256MiB"}"#)];
-    let document = decode(&production(&apps, ""))?;
-    let environment = target(&document)?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(1 << 30));
-    let blog = "app:blog/process:web".parse::<Address>()?;
-    let web = "web".parse::<Name>()?;
-    evidence.running.extend(running.then(|| (blog.clone(), BTreeMap::from([(web.clone(), 1)]))));
-    let placement = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence.clone())?;
-    evidence.running.insert(blog.clone(), BTreeMap::from([(web.clone(), copies)]));
-    evidence.compute.insert(blog.clone(), BTreeMap::from([(web.clone(), Compute { memory: memory.map(str::parse).transpose()?, .. })]));
-    let Err(PlanError::Conflicts(conflicts)) = placement.admit(&evidence).result else { return Err(Failure::Missing("refusal")) };
-    let expected = PlacementConflict::Capacity {
-        machine: web,
-        resource: Resource::Memory,
-        needed: BTreeMap::from([("app:shop/process:web".parse()?, 512 << 20)]),
-        held: BTreeMap::from([(blog, 768 << 20)]),
-        observed: Some(1 << 30),
-        others: None,
-    };
-    assert_eq!(conflicts.into_iter().collect::<Vec<_>>(), [expected]);
-    Ok(())
-}
-
-#[test]
-fn admission_sizes_postgres_after_fresh_invocations_and_outside_usage() -> Result<(), Failure> {
-    let apps = [web_app("shop", DB, r#"{"memory":"1GiB"}"#), web_app("export", "", r#"{"run":"manual","memory":"1GiB"}"#)];
-    let document = decode(&production(&apps, ""))?;
-    let environment = target(&document)?;
-    let web = "web".parse::<Name>()?;
-    let mut evidence = observed(environment);
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(12 << 30);
-    let placement = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence.clone())?;
-    let database = placement.resources.instances.first().ok_or(Failure::Missing("database"))?.address();
-    let retained = "instance:archive".parse::<Address>()?;
-    let export = "app:export/process:web".parse::<Address>()?;
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.reserved_bytes = 1 << 30;
-    evidence.retained.insert(retained.clone(), BTreeSet::from([web.clone()]));
-    evidence.servers.insert(retained.clone(), (ResourceKind::Postgres.into(), ServiceEngine::Postgres));
-    evidence.running.insert(retained.clone(), BTreeMap::from([(web.clone(), 1)]));
-    evidence.compute.insert(retained, BTreeMap::from([(web.clone(), Compute { memory: Some("4GiB".parse()?), .. })]));
-    evidence.running.insert(database.clone(), BTreeMap::from([(web.clone(), 1)]));
-    evidence.compute.insert(database.clone(), BTreeMap::from([(web.clone(), Compute { memory: Some("7GiB".parse()?), .. })]));
-    evidence.running.insert(export.clone(), BTreeMap::from([(web.clone(), 2)]));
-    evidence.compute.insert(export, BTreeMap::from([(web.clone(), Compute { memory: Some("2GiB".parse()?), .. })]));
-    let mut admit = |used| {
-        evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.unreserved_bytes = used;
-        Ok::<_, Failure>(placement.admit(&evidence))
-    };
-    let quiet = admit(0)?;
-    quiet.result?;
-    let busy = admit(1 << 30)?;
-    busy.result?;
-    assert_eq!(quiet.memory.get(&database).map(|budgets| budgets.values().copied().collect::<Vec<_>>()), Some(vec!["2GiB".parse()?]));
-    assert_eq!(busy.memory, quiet.memory);
-    let Err(PlanError::Conflicts(conflicts)) = admit(3 << 30)?.result else { return Err(Failure::Missing("refusal")) };
-    let occupied = |reason: &PlacementConflict| matches!(reason, PlacementConflict::Capacity { resource: Resource::Memory, others: Some(bytes), .. } if *bytes == 4 << 30);
-    assert!(conflicts.iter().any(occupied), "{conflicts:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::app("app:shop/process:web", production(&[web_app("shop", "", r#"{"run":"manual","memory":"1GiB"}"#)], ""))]
-#[case::container("container:batch", production(&[], r#","containers":[{"id":"container:batch","image":"busybox:1.37.0","run":"manual","memory":"1GiB"}]"#))]
-fn an_active_invocation_uses_the_registration_once(#[case] owner: Address, #[case] stated: String) -> Result<(), Failure> {
-    let document = decode(&stated)?;
-    let environment = target(&document)?;
-    let web = "web".parse::<Name>()?;
-    let mut evidence = observed(environment);
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
-    evidence.running.insert(owner.clone(), BTreeMap::from([(web.clone(), 1)]));
-    let placement = solved(&document, environment, evidence.clone())?;
-    evidence.running.insert(owner.clone(), BTreeMap::from([(web, 2)]));
-    let admitted = placement.admit(&evidence).result;
-    for outcome in [admitted, solved(&document, environment, evidence).map(drop)] {
-        let Err(PlanError::Conflicts(conflicts)) = outcome else { return Err(Failure::Missing("refusal")) };
-        let short = conflicts.iter().find_map(|reason| match reason {
-            PlacementConflict::Capacity { resource: Resource::Memory, held, needed, .. } => Some([held, needed]),
-            _ => None,
-        });
-        let bytes = short.into_iter().flatten().filter_map(|claims| claims.get(&owner)).sum::<u64>();
-        assert_eq!(bytes, 2 << 30, "{conflicts:?}");
+#[case::cpus_for_all_of_them_at_once(
+    of_shop(production(["box", "web"]), ["a", "b", "c"].map(|name| (name, Process::new().cpus(3)))), |_: &mut Limits| (),
+    |conflicts: &[PlacementConflict]| {
+        matches!(conflicts, [PlacementConflict::Joint(workloads), PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4_000), .. }, ..]
+            if workloads.len().get() == 3 && needed.values().eq(&[3_000_u64; 2]))
     }
-    Ok(())
-}
-
-#[test]
-fn admission_reserves_default_memory_when_a_retained_server_restarts() -> Result<(), Failure> {
-    let document = decode(&production(&[web_app("shop", "", r#"{"memory":"512MiB"}"#)], ""))?;
-    let environment = target(&document)?;
-    let web = "web".parse::<Name>()?;
-    let server = "instance:store".parse::<Address>()?;
-    let mut evidence = observed(environment);
-    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
-    evidence.servers.insert(server.clone(), (ResourceKind::Kv.into(), ServiceEngine::Valkey));
-    evidence.retained.insert(server.clone(), BTreeSet::from([web.clone()]));
-    let placement = solved(&document, environment, evidence.clone())?;
-    evidence.running.insert(server.clone(), BTreeMap::from([(web.clone(), 1)]));
-    let Err(PlanError::Conflicts(conflicts)) = placement.admit(&evidence).result else { return Err(Failure::Missing("refusal")) };
-    let expected = PlacementConflict::Capacity {
-        machine: web,
-        resource: Resource::Memory,
-        needed: BTreeMap::from([("app:shop/process:web".parse()?, 512 << 20)]),
-        held: BTreeMap::from([(server, 1 << 30)]),
-        observed: Some(1 << 30),
-        others: None,
-    };
-    assert_eq!(conflicts.into_iter().collect::<Vec<_>>(), [expected]);
-    Ok(())
-}
-
-#[property_test(config = ProptestConfig::with_cases(64))]
-fn limited_search_reports_incomplete_optimization(#[strategy = packings()] fleet: Fleet, #[strategy = 0_u64..=6] nodes: u64) {
-    let placement = match fleet.schedule()?.solve(SearchLimits { nodes: Some(nodes), .. }) {
-        Err(PlanError::Conflicts(_) | PlanError::Interrupted(_)) => return Ok(()),
-        placement => placement?,
-    };
-    let placed = fleet.assignments(&placement);
-    let solved = placed.keys().copied().collect();
-    let (answers, prices) = (fleet.feasible(&solved), fleet.prices(&solved));
-    prop_assert!(answers.contains(&placed), "{:?} breaks a limit", placed);
-    let is_untried = placement.refused.values().flatten().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)));
-    let score = fleet.score(&placed, prices.as_ref());
-    let is_best = answers.iter().all(|other| fleet.score(other, prices.as_ref()) <= score);
-    prop_assert!(is_best || is_untried || placement.interruption.is_some(), "{:?} passes for the best answer", placed);
-}
-
-#[property_test]
-fn machine_choices_explain_the_cost_of_moving_one_copy(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
-    let Some(placement) = fleet.placement()? else { return Ok(()) };
-    let placed = fleet.assignments(&placement);
-    let solved = placed.keys().copied().collect();
-    let (answers, prices) = (fleet.feasible(&solved), fleet.prices(&solved));
-    let (goals, Reverse(cost)) = fleet.score(&placed, prices.as_ref());
-    for (index, copies) in &placed {
-        let choice = placement.choices.get(&format!("app:a{index}/process:web").parse::<Address>()?).ok_or(Failure::Missing("choice"))?;
-        let allowed = fleet.work.get(*index).into_iter().flat_map(|work| work.on.iter().copied());
-        for host in allowed.filter(|host| copies.get(*host) == Some(&0)) {
-            let after = |leaving: usize| copies.iter().enumerate().map(|(at, held)| held + usize::from(at == host) - usize::from(at == leaving)).collect::<Vec<_>>();
-            let moves = occupied(copies).map(|leaving| iter::chain(placed.clone(), [(*index, after(leaving))]).collect::<BTreeMap<_, _>>());
-            let nearest = moves.filter(|moved| answers.contains(moved)).map(|moved| fleet.score(&moved, prices.as_ref())).max();
-            let passed = choice.passed.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?);
-            let explained = match (passed, nearest) {
-                (Some(Passed::Refused(_)), nearest) => nearest.is_none(),
-                (Some(Passed::Fewer { goal, held, kept }), Some((reached, _))) => {
-                    let lost = iter::zip(goals, reached).enumerate().find(|(_, (best, moved))| best != moved);
-                    lost.is_some_and(|(at, (best, moved))| at == *goal as usize && best + kept == moved + held)
-                }
-                (Some(Passed::Costs(more)), Some((reached, Reverse(other)))) => reached == goals && prices.is_some() && more.hourly() > Decimal::ZERO && other - cost == more.hourly(),
-                (Some(Passed::Incomparable { .. }), Some((reached, _))) => reached == goals && prices.is_none(),
-                (Some(Passed::Equal), Some(nearest)) => nearest == (goals, Reverse(cost)),
-                _ => false,
-            };
-            prop_assert!(explained, "a{} on m{} beside {:?}: {:?}, where a copy moved there reaches {:?} of {:?}", index, host, placed, passed, nearest, (goals, cost));
-        }
-    }
-}
-
-#[rstest]
-#[case::unknown_beside_a_known_one([None, Some(("EUR", 1))])]
-#[case::of_two_currencies([Some(("EUR", 1)), Some(("USD", 2))])]
-fn incomparable_prices_leave_assignments_unchanged(#[case] prices: [Option<(&'static str, i64)>; 2]) -> Result<(), Failure> {
-    let chosen = |stated: [Option<(&'static str, i64)>; 2]| {
-        let hosts = stated.map(|price| Limits { availability: Availability::Active, cost: price.and_then(rated), ..Limits::default() });
-        let work = vec![Workload { demand: [0; 3], copies: Some(1), on: vec![0, 1], running: vec![0, 0], is_chosen: true, .. }];
-        let fleet = Fleet { hosts: hosts.into(), logins: Vec::new(), work };
-        Ok::<_, Failure>(fleet.placement()?.map(|placement| fleet.assignments(&placement)))
-    };
-    let [first, second] = prices;
-    let unpriced = chosen([None, None])?;
-    assert_eq!([chosen(prices)?, chosen([second, first])?], [unpriced.clone(), unpriced], "{prices:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", None, &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"],
-        |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000),
-        .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
-#[case::a_port_that_the_ingress_opens(
-    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"entrances":{"machine":"machine:web","addresses":["203.0.113.7"]}},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},
-        "routes":[{"target":"container:search"}],
-        "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
-    None, &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
+#[case::disk_for_their_logs(
+    of_shop(production(["web"]), [("web", Process::new())]), |limits: &mut Limits| limits.disk_bytes = Some(1 << 20),
+    |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Capacity { resource: Resource::Disk, .. }, ..])
 )]
-#[case::a_port_of_the_ingress_that_another_project_holds(
-    [r#"{"port":3000}"#, "{}", "{}"], r#","ingress":{"entrances":{"machine":"machine:web","addresses":["203.0.113.7"]}},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},
-        "routes":[{"target":"app:shop/process:p0"}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
-    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 80))), &[],
-    |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Taken { machine, port, .. } if machine.as_ref() == "web" && port.get() == 80)
+#[case::a_port_for_each(
+    of_shop(production(["web"]), ["a", "b"].map(|name| (name, Process::new().port(3_000)))), |_: &mut Limits| (),
+    |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Port { claims, .. }, ..] if claims.len() == 2)
 )]
-fn conflicts_identify_competing_workloads_and_resource_shortages(
-    #[case] processes: [&str; 3],
-    #[case] fields: &str,
-    #[case] listener: Option<SocketAddr>,
-    #[case] joint: &[&str],
-    #[case] is_shortage: fn(&PlacementConflict) -> bool,
-) -> Result<(), Failure> {
-    let processes = processes.iter().enumerate().map(|(index, process)| format!(r#""p{index}":{process}"#)).join(",");
-    let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{{{processes}}}}}"#);
-    let document = decode(&backend("", &["box", "web"], &[shop], fields))?;
-    let environment = target(&document)?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| (limits.cpus, limits.listeners) = (Some(4), listener.into_iter().collect()));
-    let Err(PlanError::Conflicts(conflicts)) = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence) else { return Err(Failure::Missing("refusal")) };
-    let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
-    assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");
-    assert!(conflicts.iter().any(is_shortage), "{conflicts:?}");
+#[case::a_port_that_the_entrance_leaves_free(
+    of_shop(entered(container("search", "busybox:1.37.0")), [("web", Process::new().port(80))]), |_: &mut Limits| (),
+    |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Port { .. }, ..])
+)]
+#[case::a_port_that_ssh_leaves_free(
+    of_shop(
+        environment("production").machines(machine("web", droplet("s-1vcpu-1gb").region("fra1")).existing("7").connection(MachineConnection::new().port(3_000))),
+        [("web", Process::new().port(3_000))]
+    ),
+    |_: &mut Limits| (), |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Port { .. }, ..])
+)]
+#[case::a_port_that_no_other_program_has_there(
+    of_shop(production(["web"]), [("a", Process::new().port(3_000)), ("b", Process::new().port(4_000))]),
+    |limits: &mut Limits| limits.listeners = [(Ipv4Addr::new(203, 0, 113, 7), 3_000), (Ipv4Addr::LOCALHOST, 4_000)].map(SocketAddr::from).into(),
+    |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Taken { port, .. }, ..] if port.get() == 4_000)
+)]
+#[case::an_entrance_that_no_other_program_has(
+    of_shop(entered(program("shop", Process::new())), [("web", Process::new().port(3_000))]), |limits: &mut Limits| limits.listeners = [(Ipv4Addr::UNSPECIFIED, 80)].map(SocketAddr::from).into(),
+    |conflicts: &[PlacementConflict]| matches!(conflicts, [PlacementConflict::Taken { port, .. }, ..] if port.get() == 80)
+)]
+fn programs_need(#[case] declared: Backend, #[case] observed: fn(&mut Limits), #[case] is_told: fn(&[PlacementConflict]) -> bool) -> Result<(), Failure> {
+    let conflicts = refusals(Fleet::new(&declared)?.each(observed).placed())?;
+    assert!(is_told(&conflicts), "{conflicts:?}");
     Ok(())
 }

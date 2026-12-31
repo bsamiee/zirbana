@@ -1,4 +1,4 @@
-use core::{num::NonZero, str::FromStr};
+use core::num::NonZero;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -8,10 +8,11 @@ use zirbana_costs::rates::Rate;
 use self::upkeep::Upkeep;
 use crate::errors::{InvalidValue, Refusal, Site, prefixed};
 use crate::names::{Host, Name, UserName, VariableName, text};
-use crate::provider::{Login, Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
+use crate::provider::{Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
-use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, references};
 use crate::schema::{builder, record, words};
+use crate::values::View;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -52,19 +53,16 @@ pub struct BootDisk {
 }
 
 impl Machine {
-    #[must_use]
     pub fn declaration(&self) -> Address { self.pool.as_ref().map_or_else(|| Address::from(&self.id), Address::from) }
 
-    #[must_use]
     pub const fn is_permanent(&self) -> bool { self.pool.is_none() }
 
-    #[must_use]
     pub fn reach(&self) -> Reach<'_> {
         let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
         let server = |private| ServerConnection { private, ..login(&self.connection.user, self.connection.port) };
         match (&self.capacity, &self.origin) {
             (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, *port)),
-            (_, Origin::Existing(_) | Origin::Adopt(_)) => Reach::Found(server(self.connection.private)),
+            (_, Origin::Existing(_) | Origin::Adopt { .. }) => Reach::Found(server(self.connection.private)),
             (_, Origin::Create) => match self.launch() {
                 Some(offering) => Reach::Created(server(self.connection.private.or(Some(offering.private)))),
                 None => Reach::Priced,
@@ -72,44 +70,11 @@ impl Machine {
         }
     }
 
-    #[must_use]
     pub fn server(&self) -> Option<ServerConnection> { if let Reach::Created(login) | Reach::Found(login) = self.reach() { Some(login) } else { None } }
 
     pub(crate) fn unserved(&self) -> Option<String> { (self.reach() == Reach::Priced).then(|| format!("`{}` has a price but no server to deploy to", self.id)) }
 
     pub(crate) fn launch(&self) -> Option<Offering<'_>> { self.capacity.offering().filter(|offering| offering.launches && self.origin == Origin::Create) }
-
-    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
-        let Self { capacity, connection: Connection { user, port, private, .. }, boot, origin, .. } = self;
-        let (id, launch) = (self.declaration(), self.launch());
-        let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());
-        let issued = (is_direct && exists).then(|| format!("`{id}` is reached over SSH, where no provider issues a native ID. Drop `existing` or `adopt`"));
-        let relaunched = capacity.offering().filter(|offering| offering.launches && exists);
-        let relaunched = relaunched.map(|_| format!("`{id}` names a server that exists. Drop its `launch` or `order`, or its native ID"));
-        let lacking = launch.and_then(|offering| offering.lacks).map(|lacks| format!("`{id}` needs {lacks} to launch in"));
-        let doubled = (is_direct && (user.is_some() || port.is_some() || private.is_some()))
-            .then(|| format!("`{id}` is reached over SSH. State its `user` and `port` in `ssh`, and drop `private`, which is for a provider's server"));
-        let unnamed = launch.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
-        let is_closed = launch.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
-        let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
-        let boot = boot.as_ref().and_then(|boot| match capacity {
-            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) if launch.is_none() => Some("state a launch image to size a new boot disk"),
-            Capacity::Incus(_) if boot.kind.is_some() => Some("the Incus storage pool fixes the boot disk type"),
-            Capacity::Azure(_) if boot.kind.as_ref().is_some_and(|kind| kind.iops.is_some() || kind.throughput.is_some()) => Some("Azure fixes the IOPS and throughput of a boot disk from its type"),
-            Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Incus(_) => None,
-            Capacity::Digitalocean(_) | Capacity::Hostinger(_) => Some("the provider fixes the boot disk from the machine size"),
-            Capacity::Ssh(_) => Some("an SSH machine already has a boot disk"),
-        });
-        at.faults([
-            (&["capacity"], issued),
-            (&["capacity"], relaunched),
-            (&["capacity"], lacking),
-            (&["connection"], doubled),
-            (&["connection", "user"], unnamed),
-            (&["connection", "port"], closed),
-            (&["boot"], boot.map(|reason| format!("`{id}`: {reason}"))),
-        ])
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +86,6 @@ pub enum Reach<'machine> {
 }
 
 impl Reach<'_> {
-    #[must_use]
     pub fn login(self) -> Option<ServerConnection> {
         match self {
             Self::Direct(_, login) | Self::Created(login) | Self::Found(login) => Some(login),
@@ -149,7 +113,6 @@ pub struct Ssh {
 }
 
 impl Ssh {
-    #[must_use]
     pub const fn default_port() -> NonZero<u16> { const { NonZero::new(22).unwrap() } }
 }
 
@@ -298,15 +261,12 @@ impl Capacity {
         }
     }
 
-    #[must_use]
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
-    #[must_use]
     pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
     pub(crate) fn launch_subnet(&self) -> Option<&str> { self.offering()?.subnet }
 
-    #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
 
@@ -363,7 +323,7 @@ impl MachinePool {
         })
     }
 
-    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+    pub(crate) fn check(&self, at: &Site, _: View<'_>) -> impl Iterator<Item = Refusal> + use<> {
         let Self { id, capacity, max, min, spend, boot, connection, .. } = self;
         let unnamed = Self::member(id.name(), max.get()).err().map(|_| format!("`{id}` is too long a name to give its member {max} one of its own"));
         let is_ordered = capacity.offering().is_some_and(|offering| offering.launches);
@@ -373,10 +333,11 @@ impl MachinePool {
         let joined = (is_single && max.get() > 1).then(|| format!("one network interface serves one member. Let a subnet list `{id}` in its place"));
         let is_unsized = spend.is_some() && boot.is_none() && matches!(capacity, Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_));
         let unpriced = is_unsized.then(|| "this supplier charges for the boot disk apart, so a member without a stated size has no known price. State `boot`".to_owned());
+        let capped = spend.is_some_and(Rate::is_capped).then(|| "a limit is one amount over a period. Leave out `monthly`".to_owned());
         let is_pinned = matches!(connection.host, Some(HostIdentity::Key(_)));
         let pinned = is_pinned.then(|| "each member has a host key of its own. Leave this one out, or state the `hostAuthority` that signs them".to_owned());
         let launch = &["capacity", "azure.virtualMachine", "launch", "networkInterface"];
-        at.faults([(&["id"], unnamed), (&["capacity"], unordered), (launch, joined), (&["min"], inverted), (&["spend"], unpriced), (&["connection", "host"], pinned)])
+        at.faults([(&["id"], unnamed), (&["capacity"], unordered), (launch, joined), (&["min"], inverted), (&["spend"], unpriced), (&["spend"], capped), (&["connection", "host"], pinned)])
     }
 }
 
@@ -389,7 +350,6 @@ pub enum MachineReference {
 }
 
 impl MachineReference {
-    #[must_use]
     pub fn includes(&self, machine: &Machine) -> bool {
         match self {
             Self::Machine(id) => *id == machine.id,
@@ -398,31 +358,8 @@ impl MachineReference {
     }
 }
 
-impl FromStr for MachineReference {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_from(&text.parse::<Address>()?) }
-}
-
-impl TryFrom<&Address> for MachineReference {
-    type Error = InvalidValue;
-
-    fn try_from(value: &Address) -> Result<Self, Self::Error> {
-        match value.segments() {
-            [Segment::Machine(_)] => Id::try_from(value).map(Self::Machine),
-            [Segment::MachinePool(_)] => Id::try_from(value).map(Self::Pool),
-            _ => Err(InvalidValue::new("a machine or a machine pool, such as `machine:web` or `machine-pool:burst`", value.to_string())),
-        }
-    }
-}
-
-impl From<&MachineReference> for Address {
-    fn from(value: &MachineReference) -> Self {
-        match value {
-            MachineReference::Machine(machine) => machine.into(),
-            MachineReference::Pool(pool) => pool.into(),
-        }
-    }
+references! {
+    MachineReference { Machine(Machine), Pool(MachinePool) } "a machine or a machine pool, such as `machine:web` or `machine-pool:burst`";
 }
 
 // --- [RETIREMENT]
@@ -437,17 +374,6 @@ pub struct Retirement {
     pub provider_id: ProviderName,
     #[schemars(description = "What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state `delete` there.")]
     pub storage: StorageDisposition = StorageDisposition::Retain,
-}
-
-impl Retirement {
-    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
-        let (field, reason) = match (&self.capacity, self.storage) {
-            (Capacity::Ssh(_), _) => ("capacity", "is reached over SSH, so no provider can retire it"),
-            (Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_), StorageDisposition::Retain) => ("storage", "loses its root disk with the server. State `delete` to accept that"),
-            (Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_), StorageDisposition::Delete) | (Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_), _) => return None,
-        };
-        Some(at.key(field).refuse(format!("`{}` {reason}", self.machine)))
-    }
 }
 
 #[words]

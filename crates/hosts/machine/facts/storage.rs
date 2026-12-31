@@ -32,8 +32,7 @@ pub struct Filesystem {
 impl Filesystem {
     pub async fn observe(machine: &Machine, path: &Path) -> Result<Self, MachineError> {
         const READ: &str = r#"timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$1" && readlink -f -- "$1" && exec cat /proc/self/mountinfo"#;
-        let reply = machine.exec(shell(READ).args([path])).await?;
-        let reply = String::from_utf8_lossy(&reply);
+        let reply = machine.text(shell(READ).args([path])).await?;
         reply
             .splitn(3, '\n')
             .collect_array()
@@ -49,12 +48,11 @@ impl Filesystem {
         let mounts = mount_table(machine).await?;
         let is_disk = |(path, mount): &(PathBuf, MountInfo)| path == Path::new("/") || mount.fs_type == "zfs" || mount.mount_source.as_ref().is_some_and(|source| source.starts_with("/dev/"));
         let disks = mounts.into_iter().filter(is_disk).sorted_by_key(|(_, mount)| is_read_only(mount)).unique_by(|(_, mount)| mount.majmin.clone()).collect::<Vec<_>>();
-        let sizes = machine.exec(shell(SIZES).args(disks.iter().map(|(path, _)| path))).await?;
-        let filesystems = iter::zip(disks, String::from_utf8_lossy(&sizes).lines()).filter_map(|(disk, sizes)| Self::from_mount_and_stat(disk, sizes)).collect::<Vec<_>>();
+        let sizes = machine.text(shell(SIZES).args(disks.iter().map(|(path, _)| path))).await?;
+        let filesystems = iter::zip(disks, sizes.lines()).filter_map(|(disk, sizes)| Self::from_mount_and_stat(disk, sizes)).collect::<Vec<_>>();
         (!filesystems.is_empty()).then_some(filesystems).ok_or_else(|| machine.malformed("filesystem sizes", None))
     }
 
-    #[must_use]
     pub const fn writable_bytes(&self) -> u64 { if self.read_only || (self.total_inodes > 0 && self.free_inodes == 0) { 0 } else { self.available_bytes } }
 
     fn from_mount_and_stat((path, mount): (PathBuf, MountInfo), sizes: &str) -> Option<Self> {
@@ -110,8 +108,7 @@ impl BlockDevice {
             blockdevices: Vec<BlockDevice>,
         }
         const COLUMNS: &str = "PATH,MAJ:MIN,TYPE,SIZE,RO,FSTYPE,UUID,PARTUUID,MOUNTPOINTS,SERIAL,WWN,HCTL";
-        let reply = machine.exec(["lsblk", "--json", "--bytes", "--tree", "--output", COLUMNS]).await?;
-        machine.decode("Linux block devices", &reply).map(|Report { blockdevices }| blockdevices)
+        machine.json("Linux block devices", ["lsblk", "--json", "--bytes", "--tree", "--output", COLUMNS]).await.map(|Report { blockdevices }| blockdevices)
     }
 
     pub async fn find(machine: &Machine, links: &[PathBuf], serials: &[String]) -> Result<Option<Self>, MachineError> {

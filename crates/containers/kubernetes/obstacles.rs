@@ -37,7 +37,6 @@ impl From<String> for Obstacle {
 impl Obstacle {
     const RETRY: Duration = Duration::from_secs(15);
 
-    #[must_use]
     pub const fn patience(&self) -> Option<Duration> {
         match self {
             Self::Refused(_) | Self::Container(_) | Self::Exited { .. } | Self::Interrupted => Some(Self::RETRY),
@@ -45,7 +44,6 @@ impl Obstacle {
         }
     }
 
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Refused(_) => ErrorKind::PermissionDenied,

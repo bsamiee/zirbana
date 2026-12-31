@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::{Either, Itertools};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::serde_as;
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{Comparison, Difference, Observation, Provider};
+use zirbana_accounts::{Comparison, Difference, Observation, Refusal};
 
 use super::{INTERNET, overlap};
 
@@ -18,6 +18,8 @@ pub struct Firewall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internet_gateway: Option<String>,
     pub subnets: Option<BTreeSet<IpNet>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guards: BTreeMap<IpNet, String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub exposes_machines: bool,
     pub ingress: BTreeSet<IngressRule>,
@@ -28,15 +30,15 @@ pub struct Firewall {
     pub undecoded: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FirewallRequest<'input> {
     pub owner: Uuid,
     pub network: &'input str,
-    pub subnets: BTreeMap<IpNet, &'input str>,
-    pub private: BTreeSet<IpNet>,
+    pub subnets: BTreeMap<IpNet, &'input str> = BTreeMap::new(),
+    pub private: BTreeSet<IpNet> = BTreeSet::new(),
     pub ingress: BTreeSet<IngressRule>,
-    pub internet: bool,
-    pub closes: bool,
+    pub internet: bool = false,
+    pub closes: bool = false,
 }
 
 impl zirbana_accounts::Resource for Firewall {
@@ -45,16 +47,18 @@ impl zirbana_accounts::Resource for Firewall {
 
     const KIND: &'static str = "firewall";
 
-    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, _: Provider, (): ()) -> Comparison {
-        let held = &found.observed;
+    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, (): ()) -> Comparison {
+        let (held, obstacle) = (&found.observed, found.observed.obstacle(wanted));
         let differences = [
+            obstacle.as_ref().map(|reason| Difference::new("obstacle", None::<&str>, reason)),
             held.exposes_machines.then(|| Difference::new("exposesMachines", false, true)),
             (!held.covers(wanted.subnets.keys()) && found.owner.is_none()).then(|| Difference::new("firewall", true, false)),
             (wanted.internet && held.internet_gateway.is_none()).then(|| Difference::new("internetGateway", true, false)),
             (!held.exposes_machines && !held.covers(wanted.subnets.keys())).then(|| Difference::new("subnets", wanted.subnets.keys().collect::<Vec<_>>(), &held.subnets)),
             (!held.matches(wanted)).then(|| Difference::new("ingress", &wanted.ingress, &held.ingress)),
         ];
-        Comparison { is_changing: !found.ready, differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
+        let refusal = obstacle.map(|_| Refusal::State("another owner closes what it opens"));
+        Comparison { refusal, is_changing: !found.is_ready(), differences: differences.into_iter().flatten().collect() }
     }
 }
 
@@ -101,14 +105,14 @@ impl Firewall {
         }
     }
 
-    #[must_use]
     pub fn admits(&self, rule: &IngressRule) -> bool { self.is_open(rule) || self.ingress.iter().any(|open| open.covers(rule) && !self.blocked.contains_key(open)) }
 
     fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|open| open.covers(rule)) }
 
-    #[must_use]
-    pub fn obstacle(&self, desired: &BTreeSet<IngressRule>) -> Option<String> {
-        desired.iter().filter(|rule| !self.is_open(rule)).find_map(|rule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule)?)))
+    pub(crate) fn obstacle(&self, request: &FirewallRequest<'_>) -> Option<String> {
+        let guarded = request.subnets.keys().find_map(|range| Some(format!("{} stands in front of {range}", self.guards.get(range)?)));
+        let closed = |rule: &IngressRule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule).filter(|_| !self.is_open(rule))?));
+        guarded.or_else(|| request.ingress.iter().find_map(closed)).filter(|_| !request.closes)
     }
 
     pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool {
@@ -121,11 +125,10 @@ impl Firewall {
 
     pub(crate) fn matches(&self, request: &FirewallRequest<'_>) -> bool { self.closes(request).is_empty() && self.missing(&request.ingress).next().is_none() }
 
-    #[must_use]
-    pub fn opens(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { self.missing(&request.ingress).collect() }
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn opens(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { self.missing(&request.ingress).collect() }
 
-    #[must_use]
-    pub fn closes(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { if request.closes { &self.ingress - &request.ingress } else { BTreeSet::new() } }
+    pub(crate) fn closes(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { if request.closes { &self.ingress - &request.ingress } else { BTreeSet::new() } }
 
     #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
     pub(crate) fn managed(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { &(&self.ingress - &self.closes(request)) | &self.opens(request) }
@@ -133,7 +136,7 @@ impl Firewall {
 
 // --- [ACCESS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InternetAccess {
     pub operators: BTreeSet<IngressRule>,
@@ -143,20 +146,17 @@ pub struct InternetAccess {
 }
 
 impl InternetAccess {
-    #[must_use]
     pub fn admits_operators(&self, port: NonZero<u16>) -> bool {
         let login = Protocol::Tcp(port.get().into());
         self.operators.iter().filter(|rule| rule.protocol.covers(login)).all(|rule| self.is_open(rule))
     }
 
-    #[must_use]
     pub fn shuts_out(&self, caller: IpAddr, port: NonZero<u16>) -> bool {
         let login = IngressRule { protocol: Protocol::Tcp(port.get().into()), source: caller.to_canonical().into() };
         let closed = Firewall { ingress: self.desired.clone(), ..self.observed.clone() };
         self.observed.admits(&login) && !closed.admits(&login)
     }
 
-    #[must_use]
     pub fn effective(&self, recorded: Option<&BTreeSet<IngressRule>>) -> BTreeSet<IngressRule> {
         let covered = recorded.unwrap_or(&self.desired).difference(&self.observed.ingress).filter(|rule| self.observed.admits(rule));
         self.observed.ingress.iter().chain(covered).copied().collect()
@@ -231,11 +231,9 @@ pub struct IngressRule {
 }
 
 impl IngressRule {
-    #[must_use]
     pub fn covers(&self, other: &Self) -> bool { self.protocol.covers(other.protocol) && self.source.contains(&other.source) }
 
-    #[must_use]
-    pub fn meets(&self, other: &Self) -> bool { self.protocol.shared(other.protocol).is_some() && overlap(&self.source, &other.source) }
+    pub(crate) fn meets(&self, other: &Self) -> bool { self.protocol.shared(other.protocol).is_some() && overlap(&self.source, &other.source) }
 
     pub fn without(self, taken: &[Self]) -> impl Iterator<Item = Self> + use<> { taken.iter().fold(vec![self], |left, cut| left.into_iter().flat_map(|rule| rule.minus(cut)).collect()).into_iter() }
 
@@ -247,7 +245,7 @@ impl IngressRule {
         }
     }
 
-    pub fn denial<'native>(&self, ahead: impl IntoIterator<Item = &'native NativeRule>) -> Option<String> {
+    pub(crate) fn denial<'native>(&self, ahead: impl IntoIterator<Item = &'native NativeRule>) -> Option<String> {
         let met = ahead.into_iter().filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(self))).collect::<Vec<_>>();
         let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().copied().collect::<Vec<_>>();
         self.without(&closed).next().is_none().then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
@@ -279,11 +277,9 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    #[must_use]
     pub fn covers(self, other: Self) -> bool { self.shared(other) == Some(other) }
 
-    #[must_use]
-    pub fn shared(self, other: Self) -> Option<Self> {
+    fn shared(self, other: Self) -> Option<Self> {
         let common = |held: Ports, ports: Ports| Ports::new(held.first.max(ports.first), held.last.min(ports.last)).ok();
         match (self, other) {
             (Self::Any, narrow) | (narrow, Self::Any) => Some(narrow),
@@ -294,17 +290,28 @@ impl Protocol {
         }
     }
 
+    pub(crate) fn parts(self) -> Vec<Self> { if self == Self::Any { vec![Self::Tcp(Ports::ALL), Self::Udp(Ports::ALL), Self::Icmp] } else { vec![self] } }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) const fn wire(self) -> (Option<&'static str>, Option<Ports>) {
+        match self {
+            Self::Tcp(ports) => (Some("tcp"), Some(ports)),
+            Self::Udp(ports) => (Some("udp"), Some(ports)),
+            Self::Icmp => (Some("icmp"), None),
+            Self::Any => (None, None),
+        }
+    }
+
     fn minus(self, cut: Self) -> Vec<Self> {
         match (self, cut) {
             _ if self.shared(cut).is_none() => vec![self],
             (Self::Tcp(ports), Self::Tcp(taken)) => ports.without(taken).map(Self::Tcp).collect(),
             (Self::Udp(ports), Self::Udp(taken)) => ports.without(taken).map(Self::Udp).collect(),
-            (Self::Any, Self::Tcp(_) | Self::Udp(_) | Self::Icmp) => [Self::Tcp(Ports::ALL), Self::Udp(Ports::ALL), Self::Icmp].into_iter().flat_map(|part| part.minus(cut)).collect(),
+            (Self::Any, Self::Tcp(_) | Self::Udp(_) | Self::Icmp) => self.parts().into_iter().flat_map(|part| part.minus(cut)).collect(),
             _ => Vec::new(),
         }
     }
 
-    #[must_use]
     pub fn read(name: &str, ports: Ports) -> Option<Vec<Self>> {
         match (name.to_ascii_lowercase().as_str(), ports) {
             ("tcp" | "6", ports) => Some(vec![Self::Tcp(ports)]),
@@ -317,7 +324,8 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[schemars(with = "String")]
 pub struct Ports {
     first: u16,
     last: u16,
@@ -328,28 +336,14 @@ impl Ports {
 
     pub const fn new(first: u16, last: u16) -> Result<Self, &'static str> { if first <= last { Ok(Self { first, last }) } else { Err("the first port exceeds the last port") } }
 
-    #[must_use]
     pub const fn first(self) -> u16 { self.first }
 
-    #[must_use]
     pub const fn last(self) -> u16 { self.last }
 
     fn without(self, taken: Self) -> impl Iterator<Item = Self> {
         let below = taken.first.checked_sub(1).and_then(|last| Self::new(self.first, last).ok());
         let above = taken.last.checked_add(1).and_then(|first| Self::new(first, self.last).ok());
         [below, above].into_iter().flatten()
-    }
-}
-
-impl<'de> Deserialize<'de> for Ports {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Bounds {
-            first: u16,
-            last: u16,
-        }
-        let Bounds { first, last } = Bounds::deserialize(deserializer)?;
-        Self::new(first, last).map_err(serde::de::Error::custom)
     }
 }
 

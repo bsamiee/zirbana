@@ -19,11 +19,8 @@ public sealed class AzureImage : Choice
 public sealed record AzureImageMarketplaceFields : IFields
 {
     public required string Publisher { get; init; }
-
     public required string Offer { get; init; }
-
     public required string Sku { get; init; }
-
     public required string Version { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("publisher", Publisher), ("offer", Offer), ("sku", Sku), ("version", Version)];
@@ -33,10 +30,8 @@ public sealed record AzureImageMarketplaceFields : IFields
 public sealed record AzureLaunch : IFields
 {
     public required AzureImage Image { get; init; }
-
     /// <summary>The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine.</summary>
     public string? NetworkInterface { get; init; }
-
     /// <summary>Security type. Omit to let Azure choose Trusted Launch where image and size allow it.</summary>
     public AzureSecurity? Security { get; init; }
 
@@ -158,7 +153,7 @@ public static class Azure
         new(new Call("Azure.Blob", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.blob", Fields = [("account", account), ("container", container), ("credential", credential)] });
 
     /// <summary>A public Azure DNS zone in its subscription and resource group.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>

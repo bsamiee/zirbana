@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Host;
 
-use crate::errors::{InvalidValue, Refusal, Site};
+use crate::errors::InvalidValue;
 use crate::file::FilePath;
 use crate::names::text;
 use crate::provider::{ProviderScope, aws, azure, google};
@@ -21,28 +21,6 @@ pub struct SharedFilesystem {
     pub source: Source,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
-}
-
-impl SharedFilesystem {
-    #[must_use]
-    pub const fn origin(&self) -> &Origin {
-        match &self.source {
-            Source::AwsEfs(aws::Efs { origin, .. }) | Source::AzureFiles(azure::Files { origin, .. }) | Source::GoogleFilestore(google::Filestore { origin, .. }) => origin,
-            Source::Nfs { .. } | Source::NfsExport { .. } => &Origin::Create,
-        }
-    }
-
-    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
-        let unmeasured = || format!("`{}` is a new filesystem. State its `size`, such as `1 TiB`", self.id);
-        let (path, reason): (&[&str], String) = match &self.source {
-            Source::AwsEfs(aws::Efs { zone: Some(zone), subnets, .. }) if subnets.len() > 1 =>
-                (&["source", "aws.efs", "subnets"], format!("`{}` is in `{zone}` alone, which takes one subnet", self.id)),
-            Source::AzureFiles(azure::Files { size: None, origin: Origin::Create, .. }) => (&["source", "azure.files"], unmeasured()),
-            Source::GoogleFilestore(google::Filestore { size: None, origin: Origin::Create, .. }) => (&["source", "google.filestore"], unmeasured()),
-            Source::Nfs { .. } | Source::NfsExport { .. } | Source::AwsEfs(_) | Source::AzureFiles(_) | Source::GoogleFilestore(_) => return None,
-        };
-        Some(at.keys(path).refuse(reason))
-    }
 }
 
 #[record(derive_more::From)]
@@ -64,6 +42,24 @@ pub enum Source {
     #[serde(rename = "google.filestore")]
     #[schemars(transform = builder(&[]))]
     GoogleFilestore(google::Filestore),
+}
+
+impl Source {
+    pub const fn origin(&self) -> &Origin {
+        match self {
+            Self::AwsEfs(aws::Efs { origin, .. }) | Self::AzureFiles(azure::Files { origin, .. }) | Self::GoogleFilestore(google::Filestore { origin, .. }) => origin,
+            Self::Nfs { .. } | Self::NfsExport { .. } => &Origin::Create,
+        }
+    }
+
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
+        match self {
+            Self::AwsEfs(filesystem) => Some(filesystem.scope()),
+            Self::AzureFiles(share) => Some(share.scope()),
+            Self::GoogleFilestore(instance) => Some(instance.scope()),
+            Self::Nfs { .. } | Self::NfsExport { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]

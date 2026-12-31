@@ -4,8 +4,9 @@ use tempfile::NamedTempFile;
 use tokio::time::Instant;
 
 use crate::archives::{Archive, ArchiveId, Subject};
+use crate::errors::RepositoryError;
 use crate::journal::Entry;
-use crate::repository::{Repository, RepositoryError};
+use crate::repository::Repository;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,8 +60,8 @@ impl Repository {
     }
 
     pub async fn record_rehearsal(&self, Proof { archive }: Proof) -> Result<(), RepositoryError> {
-        self.refresh(&archive).await?;
-        self.announce(&archive.subject, &Entry::rehearsal(&archive)).await?.require_present(&ArchiveId::from(&archive))
+        self.announce(&archive.subject, &Entry::rehearsal(&archive)).await?;
+        self.refresh(&archive).await.map(drop)
     }
 }
 

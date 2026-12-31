@@ -9,7 +9,6 @@ use rustix::process::setsid;
 use tokio::signal::unix::SignalKind;
 use uuid::Uuid;
 use zirbana::{app::process::Ready, decoding::read};
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::controller::{self, worker};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::definition::target::Target;
@@ -18,14 +17,14 @@ use zirbana_deployment::development::sessions::SessionProcess;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::daemons::wait_ready;
 use zirbana_deployment::observation::monitoring;
-use zirbana_deployment::releases::runs;
 use zirbana_deployment::requests::Declaration;
 use zirbana_deployment::requests::releases::Apply;
-use zirbana_jobs::bindings::{Source, serve};
+use zirbana_deployment::{Context, DeploymentError, FailureClass};
+use zirbana_jobs::bindings::{ServeError, Source, serve};
 use zirbana_leases::{Refusal, server::report_failure};
 use zirbana_service_manager::supervision::Stop;
 use zirbana_terminal::program::Runtime;
-use zirbana_terminal::signals::wait_for_signal;
+use zirbana_terminal::signals::Signals;
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
 use crate::arguments::{ProjectOptions, RegisteredCommand, print_result};
@@ -100,20 +99,28 @@ impl ServiceCommand {
                     let prepare = || {
                         setsid().map_err(io::Error::from).map_err(CliError::during("detach the process from its terminal"))?;
                         raise_file_limit()?;
-                        Ok::<_, CliError>((project.home()?, current_engine()?, wait_for_signal([SignalKind::terminate(), SignalKind::hangup()])?))
+                        Ok::<_, CliError>((project.home()?, current_engine()?, Signals::listen([SignalKind::terminate(), SignalKind::hangup()])?))
                     };
                     let (home, engine, stopped) = prepare().inspect_err(report_startup_failure)?;
                     let process = SessionProcess::new(&home, &engine, &docker_socket, daemon).map_err(CliError::during("find the session process of this home")).inspect_err(report_startup_failure)?;
                     Box::pin(process.serve(grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(drop))).await?;
                 }
                 Self::Hold => {
-                    let _interrupts = wait_for_signal([SignalKind::interrupt()])?;
+                    let _interrupts = Signals::listen([SignalKind::interrupt()])?;
                     let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
                     Box::pin(holder::serve(&Run::new("hold", project.started), &project.host().await?, streams)).await?;
                 }
                 Self::Work => {
-                    let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-                    Box::pin(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop), Source::open)).await?;
+                    let stopped = Signals::listen([SignalKind::interrupt(), SignalKind::terminate()])?;
+                    let served = Box::pin(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop), Source::open)).await;
+                    served.map_err(|error| {
+                        let class = match &error {
+                            ServeError::Connection { source } => FailureClass::from(source),
+                            ServeError::Protocol { .. } => FailureClass::Refused,
+                            ServeError::Worker(failure) => failure.into(),
+                        };
+                        DeploymentError::foreign(class, error)
+                    })?;
                 }
                 Self::Ready { name, ready } => wait_ready(&name, &ready).await?,
                 Self::Maintain { duty, settings } => {
@@ -132,7 +139,8 @@ impl ServiceCommand {
                 Self::Run { environment, id } => {
                     let (run, host) = (project.run(Apply::NAME)?, project.host().await?);
                     let definition = Definition::load(&run, &host).await?;
-                    Box::pin(runs::work(&run, definition.document(), &environment, id, &host)).await?;
+                    let context = Context::new(&run, &host, definition.document()).at(&environment)?;
+                    Box::pin(context.work(id)).await?;
                 }
                 Self::Operation { name } => {
                     let result = RegisteredCommand::invoke(project, &name).await;

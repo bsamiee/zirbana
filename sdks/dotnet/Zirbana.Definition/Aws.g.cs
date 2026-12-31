@@ -11,16 +11,12 @@ public sealed record AwsLaunch : IFields
 {
     /// <summary>The Amazon Machine Image to launch.</summary>
     public required string Ami { get; init; }
-
     /// <summary>Assign a public IPv4 address. Defaults to <c>true</c>. With <c>private: true</c> on the machine, the subnet decides.</summary>
     public bool? PublicIp { get; init; }
-
     /// <summary>IDs of existing security groups. Omit to use the default group of the network.</summary>
     public IEnumerable<string>? SecurityGroups { get; init; }
-
     /// <summary>Name of an existing EC2 key pair to admit beside the engine's own key.</summary>
     public string? SshKey { get; init; }
-
     /// <summary>An existing subnet ID. Leave it out when a declared subnet lists this machine.</summary>
     public string? Subnet { get; init; }
 
@@ -32,14 +28,14 @@ public sealed class AwsThroughput : Choice
 {
     private AwsThroughput(object value) : base(value) { }
 
+    /// <summary>Hold a fixed throughput in MiB per second.</summary>
+    public static AwsThroughput Provisioned(long provisioned) => new(new Fields(("provisioned", provisioned)));
+
     /// <summary>Follow the load, and pay for each byte read or written.</summary>
     public static AwsThroughput Elastic { get; } = new("elastic");
 
     /// <summary>Follow the amount of stored data, with credits for bursts.</summary>
     public static AwsThroughput Bursting { get; } = new("bursting");
-
-    /// <summary>Hold a fixed throughput in MiB per second.</summary>
-    public static AwsThroughput Provisioned(long provisioned) => new(new Fields(("provisioned", provisioned)));
 }
 
 /// <summary>An EC2 instance in an AWS region. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
@@ -148,7 +144,7 @@ public static class Aws
         new(new Call("Aws.S3", new(sourceFilePath, sourceLineNumber)) { Tag = "aws.s3", Fields = [("bucket", bucket), ("credential", credential), ("region", region)] });
 
     /// <summary>Amazon Route 53 public hosted zone. State its hosted zone ID as <c>existing</c> or <c>adopt</c> when the account holds several zones of the domain.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>

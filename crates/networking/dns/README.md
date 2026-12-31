@@ -10,7 +10,7 @@ What a Zirbana deployment does with records is in [routes](../../../docs/design/
 [dependencies]
 serde_json = "1"
 uuid = "1"
-zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 zirbana-dns = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["digitalocean"] }
 ```
 
@@ -48,14 +48,14 @@ Programs need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchai
 
 ### [01.1]-[STAGES]
 
-| [INDEX] | [STAGE]    | [MEANING]                                      | [NEXT_STEP]                                      |
-| :-----: | :--------- | :--------------------------------------------- | :----------------------------------------------- |
-|  [01]   | `Unsent`   | Nothing was sent for these records             | Compares them with the zone                      |
-|  [02]   | `Sent`     | Any part of the records can stand              | Compares again and writes what is left           |
-|  [03]   | `Accepted` | Provider holds them. `receipts` can be pending | Asks for its receipts, then for the name servers |
-|  [04]   | `Served`   | Every name server answers with them            | None                                             |
+| [INDEX] | [STAGE]    | [MEANING]                                      | [NEXT_STEP]                                       |
+| :-----: | :--------- | :--------------------------------------------- | :------------------------------------------------ |
+|  [01]   | `Unsent`   | Nothing was sent for these records             | Compares them with the zone                       |
+|  [02]   | `Sent`     | Any part of the records can stand              | Compares again and writes what is left            |
+|  [03]   | `Accepted` | Provider took them. `operation` can be pending | Asks the provider about it, then the name servers |
+|  [04]   | `Served`   | Every name server answers with them            | None                                              |
 
-Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. `Progress::Stage` is the publication to store before the next call. `Progress::Wait` has one too, with what is still missing and, when the provider knows it, how long to wait.
+Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. It returns the publication to store before the next call, and a `Progress`: `Stage` to go on at once, `Wait` with the `reason` and, when the provider knows it, how long to wait, or `Done`. While a zone moves, it returns what one copy got done although the other one failed, and the next call meets that failure again. `collect` joins the `Progress` of many publications into the next one to act on.
 
 ### [01.2]-[PROOFS_FOR_CERTIFICATES]
 
@@ -112,11 +112,11 @@ Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Witho
 
 Azure DNS refuses `TXT` values outside UTF-8, and more than 4,096 characters in one `TXT` set. DigitalOcean refuses `TXT` with a backslash, and `CAA` with parameters or with `;` alone.
 
-`ZoneClient::records` returns what a zone holds, and `Record::content` says what each record is. `Content::Set` can be written at another provider. `Alias`, `Routed`, `Managed` and `Signing` are records that their provider alone can answer: an address of its own resource, a routing policy or health check, a record of another product or the `SOA`, and the keys of a signed zone. `Record::set` returns the record set or an error that names which of them stands there.
+`ZoneClient::records` returns what a zone holds, and `Record::content` says what each record is. `Content::Set` can be written at another provider. `Alias`, `Routed`, `Managed` and `Signing` are records that their provider alone can answer: an address of its own resource, a routing policy or health check, a record of another product or the `SOA`, and the keys of a signed zone. `Routed` names each policy as the provider does, such as `Weight` or `geo`. `Record::set` returns the record set or an error that names which of them stands there.
 
 ### [02.2]-[CAPACITY]
 
-`ZoneClient::check` answers for one record set without a request: name, type, TTL, proxy, a `CNAME` at the apex, and the number and form of its values. Before an address is known, `ZoneClient::check_ttl` does so for the TTL.
+`ZoneClient::check` answers for one record set without a request: name, type, TTL, proxy, a `CNAME` at the apex, and the number and form of its values. Before an address is known, `ZoneClient::check_ttl` does so for the TTL. `Ttl::Proxied` puts addresses or a `CNAME` behind the proxy of Cloudflare, which then chooses the TTL.
 
 | [INDEX] | [PROVIDER]   | [TTL_IN_SECONDS]                  | [VALUES_IN_ONE_SET]                | [LIMIT_OF_THE_ZONE]                       |
 | :-----: | :----------- | :-------------------------------- | :--------------------------------- | :---------------------------------------- |
@@ -130,11 +130,13 @@ Cloudflare proxies records of a zone once the parent zone names its servers. Unt
 
 Zones on Cloudflare Enterprise accept 30 seconds, and no request says which zones do. `check` therefore passes 30 to 59 seconds. When the zone refuses such a TTL, the change ends with `DnsError::Unsupported` before Cloudflare takes any of it. A TTL above 2147483647 seconds is invalid for any provider.
 
-`ZoneClient::capacity` reads the limits of the zone, what it uses of them, whether it is signed, and which records Route 53 protects from changes. A limit that no provider states is `None`.
+`ZoneClient::capacity` reads the limits of the zone, what it uses of them, whether it is signed, and which records Route 53 protects from changes. A limit that no provider states is `None`. In `transaction`, the largest request a provider takes, `usize::MAX` stands for no limit.
 
-`ZoneClient::refusals` returns every reason the provider would have to refuse some record sets, and writes nothing: what `check` finds, more records than the quota has left, and more at one name than one request takes. Pass the present records they replace as well, so that the quota counts them once.
+`ZoneClient::refusals` returns every reason the provider would have to refuse some changes, and writes nothing: what `check` finds, more records than the quota has left, more at one name than one request takes, and records it protects. `ZoneClient::changes` calculates them from a publication. Each holds the present records it replaces, so that the quota counts them once.
 
-`ZoneClient::contents` returns the records of a zone without the `NS` and `SOA` records of its apex and without those that sign it.
+`ZoneClient::send` writes such changes without a publication, for programs that decide themselves what is theirs. It checks no owner and waits for no name server.
+
+`ZoneClient::contents` returns the records of a zone without the `NS` and `SOA` records of its apex and without those that sign it. `Publication::holds` tells which of them belong to a publication.
 
 ## [03]-[OTHER_RECORDS]
 
@@ -238,8 +240,8 @@ use std::fs;
 use std::sync::Arc;
 
 use tokio::time::sleep;
-use zirbana_dns::moves::{Copies, Move, MoveClient, Progress};
-use zirbana_dns::{DnsError, ZoneClient, ZoneProvider};
+use zirbana_dns::moves::{Copies, Move, MoveClient};
+use zirbana_dns::{DnsError, Progress, ZoneClient, ZoneProvider};
 
 const FILE: &str = "example.com.move.json";
 
@@ -249,27 +251,27 @@ pub async fn lead(accounts: Copies<Arc<dyn ZoneProvider>>, ids: Copies<&str>, te
         None => {
             let source = ZoneClient::open(Arc::clone(&accounts.source), "example.com", Some(ids.source)).await?;
             let destination = ZoneClient::open(Arc::clone(&accounts.destination), "example.com", Some(ids.destination)).await?;
-            Move::new(&source, &destination).await?
+            Move::new(&source, &destination)?
         }
     };
     let client = MoveClient::new(accounts, None)?;
     loop {
-        let (next, pause) = match client.advance(&current).await? {
-            Progress::Stage(next) => (next, Duration::ZERO),
-            Progress::Wait { record, after, reason, is_blocked } => {
-                tell(&reason, is_blocked);
-                (record, after)
-            }
-            Progress::Left(_) => return Ok(()),
-        };
+        let (next, progress) = client.advance(current).await?;
         fs::write(FILE, serde_json::to_vec(&next)?)?;
-        sleep(pause).await;
+        match progress {
+            Progress::Stage => (),
+            Progress::Wait { after, reason, is_blocked } => {
+                tell(&reason, is_blocked);
+                sleep(after.unwrap_or(Duration::MAX).min(Duration::from_mins(1))).await;
+            }
+            Progress::Done => return Ok(()),
+        }
         current = next;
     }
 }
 ```
 
-`is_blocked` says that a person has to act on `reason`. The usual one is `DnsError::Undelegated`, with the name servers to enter at the registrar. Go on calling `advance` meanwhile, as it carries over what others edit. `after` is a minute or what `with_interval` states, and never longer than the time that is left.
+`is_blocked` says that a person has to act on `reason`. The usual one is `DnsError::Undelegated`, with the name servers to enter at the registrar. Go on calling `advance` meanwhile, as it carries over what others edit. `after` is the time that is left until nobody asks the source any more, once it is known. Look more often than that, as this function does every minute.
 
 Call the function again after any failure. `advance` looks at both copies and at the parent zone before it writes, so an interrupted move goes on where it stopped. It finds the zones by the IDs in the stored `Move`, also when the former provider no longer lists the source under its domain.
 
@@ -316,7 +318,7 @@ Other people can go on editing the zone. Each call of `advance` compares both co
 
 Cloudflare and DigitalOcean change a record without a condition. An edit that somebody makes in the same moment as the move writes that record is lost.
 
-`compare` returns the same without writing. `apply` writes what it found due. Store the record of the comparison before you call it.
+`compare` returns the same without writing: what is `due`, and the `obstacles` that `advance` would name. `apply` writes what it found due. Store the record of the comparison before you call it.
 
 ### [07.4]-[DELETED_ZONES]
 
@@ -334,28 +336,29 @@ One provider can hold the parent zone and the source on the same name servers, a
 
 ### [07.5]-[PUBLICATIONS_DURING_A_MOVE]
 
-Publish through the `MoveClient` while a move is open. It writes each change to both copies, proves it at the name servers of each, and returns an outcome for each:
+Take the client of a zone from the move while it is open. It publishes as any other, writes each change to both copies and proves it at the name servers of each:
 
 ```rust
 use core::time::Duration;
 
-use zirbana_dns::moves::{Copies, Move, MoveClient};
+use zirbana_dns::moves::{Move, MoveClient};
 use zirbana_dns::records::RecordSet;
 use zirbana_dns::{DnsError, Publication};
 
-pub async fn point(client: &MoveClient, current: &Move, publication: &Publication, desired: &[RecordSet]) -> Result<Copies<Publication>, DnsError> {
-    let publications = client.revised(&client.copied(current, publication)?, desired);
-    client.publish(&publications, Duration::from_mins(5), async |_: &Copies<Publication>| Ok(())).await.transpose()
+pub async fn point(client: &MoveClient, current: &Move, publication: Publication, desired: RecordSet) -> Result<Publication, DnsError> {
+    let zone = client.publisher(current, &publication.zone)?;
+    zone.publish(publication.revised([desired]), Duration::from_mins(5), async |_: &Publication| Ok(())).await
 }
 ```
 
-- `copied` makes the publication of one zone into one for each copy. Do this once, and store both. Afterwards, `revised` changes both
+- Publications hold the other copy in `mirror`, with a stage of its own, and `copies` lists both. One from before the move gets it with the first call
 - When one copy fails, the other keeps its change. The next call with the stored value writes the missing one alone
 - What one copy confirmed as yours counts as yours in the other, as the move writes it there without your mark. Until then, an equal record is refused
-- `advance_publications` performs one stage at each copy, for programs with a scheduler of their own
-- `challenge` places the proofs for a certificate in both copies. Ask the authority only after both succeeded, as it can reach either
-- Keep the `destination` of the pair once the move has ended
+- `challenge` gives a proof the longest TTL either copy asks for. Ask the authority once `publish` succeeded, as it can reach either
+- `is_current` is true once both copies hold the records
+- `MoveClient::arrived` gives the publication to go on with at the destination once the move has ended
+- `ZoneClient::carried` gives it without the `Move`, for a publication that neither copy of the opened zone knows
 
 ### [07.6]-[TURNING_BACK]
 
-`withdraw` answers what happens when you want to stay with the source. It returns `None` while nobody was sent to the destination, and you can forget the move. Afterwards it returns a move in the other direction. Lead that one with `MoveClient::reversed`.
+`withdraw` answers what happens when you want to stay with the source. It returns the move in the other direction, which has already `Left` while nobody was sent to the destination. Lead any other one with `MoveClient::reversed`.

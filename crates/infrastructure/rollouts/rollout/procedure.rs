@@ -20,7 +20,6 @@ impl From<Next> for procedure::Next<Rollout, ()> {
 }
 
 impl Rollout {
-    #[must_use]
     pub fn undo_step<E: Error>(self, cause: procedure::Cause<'_, E>) -> Undo<Self> {
         let cause = match cause {
             procedure::Cause::Withdrawn(Withdrawal::Superseded) => return Undo::Nothing,

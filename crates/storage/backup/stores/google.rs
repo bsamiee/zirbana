@@ -10,11 +10,10 @@ use google_cloud_storage::model::{self, object::Retention, object::retention::Mo
 use google_cloud_storage::retry_policy::RetryableErrors;
 use google_cloud_wkt::FieldMask;
 use jiff::Timestamp;
-use tokio_util::task::TaskTracker;
 use zirbana_accounts::google::{items, optional, write_error};
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
-use super::{Backend, Creation, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectLock, ObjectVersion, READ, Removal, Store, UPLOAD, Upload, Versions, write_to};
+use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, write_to};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,7 +30,6 @@ struct Google {
 }
 
 impl Store {
-    #[must_use]
     pub fn google(bucket: &str, storage: Storage, control: StorageControl) -> Self { Self::new(Google { storage, control, bucket: format!("projects/_/buckets/{bucket}") }) }
 }
 
@@ -46,15 +44,12 @@ impl Google {
 impl Backend for Google {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn object_lock(&self) -> Option<&dyn ObjectLock> { Some(self) }
-
     async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError> {
         let objects = self.control.list_objects().set_parent(&self.bucket).set_prefix(prefix).set_versions(versions == Versions::All);
         items(objects.by_item())
-            .map_err(ProviderError::sdk(PROVIDER, LIST))
             .and_then(async |object| {
-                let received = object.create_time.and_then(|date| timestamp(date).ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, prefix))?;
-                Ok(ObjectVersion { key: object.name, version: Some(object.generation.to_string()), received })
+                let received = object.create_time.and_then(|date| timestamp(date).ok());
+                ObjectVersion::new(PROVIDER, prefix, Some(object.name), Some(object.generation.to_string()), received)
             })
             .try_collect()
             .await
@@ -77,14 +72,13 @@ impl Backend for Google {
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until }: Upload<'_>, _: &TaskTracker) -> Result<Creation, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         const ATTEMPTS: u32 = 10;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let upload = self.storage.write_object(&self.bucket, key, file.into_parts().0).with_retry_policy(RetryableErrors.with_attempt_limit(ATTEMPTS));
         let upload = upload.set_if_generation_match(0).set_content_type(content_type).set_metadata(metadata);
         let upload = retain_until.map(|until| retention(LOCKED_IN_JSON.into(), until)).into_iter().fold(upload, WriteObject::set_retention);
-        let stored = Box::pin(upload.send_unbuffered()).await.map_err(write_error(UPLOAD))?;
-        Ok(Creation::Stored { version: Some(stored.generation.to_string()) })
+        Box::pin(upload.send_unbuffered()).await.map(|stored| Some(stored.generation.to_string())).map_err(write_error(UPLOAD))
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
@@ -95,16 +89,13 @@ impl Backend for Google {
         write_to(file, contents.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await.map(|()| true)
     }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<Removal, ProviderError> {
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         let request = self.control.delete_object().set_bucket(&self.bucket).set_object(key);
         let answer = request.set_generation(version.map(generation).transpose()?.unwrap_or_default()).send().await;
-        present(answer.map_err(write_error(DELETE))).map(|_| Removal::Deleted)
+        present(answer.map_err(write_error(DELETE))).map(drop)
     }
-}
 
-#[async_trait]
-impl ObjectLock for Google {
-    async fn is_enabled(&self) -> Result<bool, ProviderError> {
+    async fn has_object_lock(&self) -> Result<bool, ProviderError> {
         let answer = self.control.get_bucket().set_name(&self.bucket).send().await;
         let bucket = answer.map_err(ProviderError::sdk(PROVIDER, "read whether the archive bucket locks single objects"))?;
         Ok(bucket.object_retention.is_some_and(|retention| retention.enabled))

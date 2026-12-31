@@ -4,7 +4,6 @@ use itertools::Itertools;
 use secrecy::SecretString;
 
 use crate::installation::{Fraction, RoleNames};
-use crate::ownership::Principal;
 use crate::roles::{Client, IssuedLogin, LoginSpec, connection_limits::Demand};
 use crate::schema::{Declaration, Desired};
 
@@ -76,92 +75,90 @@ pub enum Retirement {
     Deferred,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ServerSpec<'spec> {
-    pub databases: &'spec [DatabaseSpec<'spec>] = &[],
-    pub logins: &'spec [LoginSpec<'spec>] = &[],
-    pub issued: &'spec [IssuedLogin<'spec>] = &[],
-    pub clients: &'spec [Client<'spec>] = &[],
-    pub credentials: &'spec BTreeMap<String, &'spec SecretString> = const { &BTreeMap::new() },
+    pub databases: Vec<DatabaseSpec<'spec>> = Vec::new(),
+    pub logins: Vec<LoginSpec<'spec>> = Vec::new(),
+    pub issued: Vec<IssuedLogin<'spec>> = Vec::new(),
+    pub clients: Vec<Client<'spec>> = Vec::new(),
+    pub credentials: BTreeMap<&'spec str, &'spec SecretString> = BTreeMap::new(),
     pub recorded: &'spec [(String, RoleNames)] = &[],
-    pub recorded_logins: &'spec [&'spec str] = &[],
+    pub recorded_logins: Vec<&'spec str> = Vec::new(),
     pub revoked: &'spec BTreeSet<String> = const { &BTreeSet::new() },
     pub retirement: Retirement = Retirement::Due,
     pub other_sessions: u32 = 0,
 }
 
 impl<'spec> ServerSpec<'spec> {
-    // --- [DATABASES]
+    fn selected(&self) -> impl Iterator<Item = &DatabaseSpec<'spec>> { self.databases.iter().filter(|database| !database.is_retained()) }
 
-    fn selected(&self) -> impl Iterator<Item = &'spec DatabaseSpec<'spec>> { self.databases.iter().filter(|database| !database.is_retained()) }
-
-    fn manager(&self, database: &str) -> Option<&'spec DatabaseSpec<'spec>> { self.databases.iter().find(|spec| spec.name == database && spec.is_managed()) }
-
-    fn readers(&self, database: &str) -> impl Iterator<Item = &'spec RoleNames> {
-        self.databases.iter().filter(move |spec| spec.name == database && spec.acquisition == Acquisition::Read).map(|spec| spec.roles)
-    }
-
-    fn known(&self) -> impl Iterator<Item = (&'spec str, &'spec RoleNames)> {
+    fn known(&self) -> impl Iterator<Item = (&str, &RoleNames)> {
         let declared = self.databases.iter().map(|database| (database.name, database.roles));
         declared.chain(self.recorded.iter().map(|(name, roles)| (name.as_str(), roles)))
     }
 
-    fn known_databases(&self) -> impl Iterator<Item = &'spec str> { self.known().map(|(name, _)| name).unique() }
+    fn issued_logins(&self) -> impl Iterator<Item = &IssuedLogin<'spec>> { self.issued.iter().chain(self.clients.iter().flat_map(Client::logins)) }
+}
 
-    fn settles(&self, database: &str) -> bool {
-        let mut declared = self.databases.iter().filter(|spec| spec.name == database).peekable();
-        match declared.peek() {
-            Some(_) => declared.any(|spec| !spec.is_retained()),
-            None => self.retirement == Retirement::Due,
+// --- [TENANTS]
+
+#[derive(Debug)]
+struct Tenants<'spec> {
+    manager: Option<&'spec DatabaseSpec<'spec>>,
+    readers: Vec<&'spec RoleNames>,
+    guests: Vec<&'spec RoleNames>,
+    is_settled: bool,
+}
+
+#[derive(Debug)]
+struct Tenancy<'spec> {
+    databases: BTreeMap<&'spec str, Tenants<'spec>>,
+    roles: BTreeMap<&'spec str, BTreeSet<&'spec str>>,
+    preserved: BTreeSet<&'spec str>,
+}
+
+impl<'spec> Tenancy<'spec> {
+    fn new(spec: &'spec ServerSpec<'spec>) -> Self {
+        let ServerSpec { databases, logins, recorded, recorded_logins, revoked, retirement, .. } = spec;
+        let declared = databases.iter().into_group_map_by(|database| database.name);
+        let tenants = |name: &str| {
+            let declared = declared.get(name).map_or(&[][..], Vec::as_slice);
+            let guests = spec.clients.iter().flat_map(Client::logins).filter(|login| login.database == name).filter_map(|login| login.principal.group());
+            Tenants {
+                manager: declared.iter().copied().find(|database| database.is_managed()),
+                readers: declared.iter().filter(|database| database.acquisition == Acquisition::Read).map(|database| database.roles).collect(),
+                guests: guests.collect(),
+                is_settled: if declared.is_empty() { *retirement == Retirement::Due } else { declared.iter().any(|database| !database.is_retained()) },
+            }
+        };
+
+        let retained = databases.iter().filter(|database| database.is_retained()).map(|database| database.roles.writer.as_str()).collect::<BTreeSet<_>>();
+        let preserved = spec.known().filter(|(_, roles)| retained.contains(roles.writer.as_str())).flat_map(|(_, roles)| roles.iter()).collect::<BTreeSet<_>>();
+        let owned = databases.iter().flat_map(|database| database.roles.iter().map(move |role| (role, Some(database.name))));
+        let recorded = recorded.iter().flat_map(|(name, roles)| {
+            let is_withdrawn = revoked.contains(&roles.writer);
+            let left = roles.iter().filter(move |role| !is_withdrawn || roles.additional.iter().any(|further| further == *role));
+            left.map(move |role| (role, Some(name.as_str())))
+        });
+        let pooled = logins.iter().flat_map(|login| login.pooled_clients.keys().map(move |database| (login.role, Some(*database))));
+        let alone = logins.iter().map(|login| login.role).chain(recorded_logins.iter().copied()).map(|role| (role, None));
+        let used = owned.chain(recorded).chain(pooled).chain(alone).filter(|(role, _)| !preserved.contains(role) && !revoked.contains(*role)).into_group_map();
+        Self {
+            databases: spec.known().map(|(name, _)| (name, tenants(name))).collect(),
+            roles: used.into_iter().map(|(role, databases)| (role, databases.into_iter().flatten().collect())).collect(),
+            preserved,
         }
     }
 
-    // --- [ROLES]
+    fn users(&self, role: &str) -> BTreeSet<&'spec str> { self.roles.get(role).cloned().unwrap_or_default() }
 
-    fn preserved_roles(&self) -> BTreeSet<&'spec str> {
-        let writers = self.databases.iter().filter(|database| database.is_retained()).map(|database| database.roles.writer.as_str()).collect::<BTreeSet<_>>();
-        self.known().filter(|(_, roles)| writers.contains(roles.writer.as_str())).flat_map(|(_, roles)| roles.iter()).collect()
-    }
-
-    fn required_roles(&self) -> BTreeSet<&'spec str> {
-        let preserved = self.preserved_roles();
-        let own = self.selected().flat_map(|database| database.roles.runtime().into_iter().chain(database.schema_owner()));
-        own.chain(self.logins.iter().map(|login| login.role)).filter(|role| !preserved.contains(role)).collect()
-    }
-
-    fn known_roles(&self) -> impl Iterator<Item = &'spec str> {
-        let (preserved, revoked) = (self.preserved_roles(), self.revoked);
-        let declared = self.databases.iter().flat_map(|database| database.roles.iter()).chain(self.logins.iter().map(|login| login.role));
-        let recorded = self.recorded.iter().flat_map(move |(_, roles)| {
-            let is_withdrawn = revoked.contains(&roles.writer);
-            roles.iter().filter(move |role| !is_withdrawn || roles.additional.iter().any(|further| further == *role))
-        });
-        declared.chain(recorded).chain(self.recorded_logins.iter().copied()).filter(move |role| !preserved.contains(role) && !revoked.contains(*role)).unique()
-    }
-
-    fn issued_logins(&self) -> impl Iterator<Item = (&'spec IssuedLogin<'spec>, Principal<'spec>)> {
-        let own = self.issued.iter().map(|login| (login, Principal::Assumed(login.principal)));
-        own.chain(self.clients.iter().flat_map(Client::logins).map(|login| (login, Principal::Inherited(login.principal))))
-    }
-
-    fn client_roles(&self, database: &str) -> impl Iterator<Item = &'spec RoleNames> {
-        self.clients.iter().flat_map(Client::logins).filter(move |login| login.database == database).filter_map(|login| self.roles_of_group(login.principal))
-    }
-
-    fn users(&self, role: &str) -> BTreeSet<&'spec str> {
-        let owning = self.known().filter(|(_, roles)| roles.iter().any(|name| name == role)).map(|(name, _)| name);
-        owning.chain(self.logins.iter().filter(|login| login.role == role).flat_map(|login| login.pooled_clients.keys().copied())).collect()
-    }
-
-    fn roles_of_group(&self, group: &str) -> Option<&'spec RoleNames> { self.known().map(|(_, roles)| roles).find(|roles| roles.groups().contains(&group)) }
-
-    fn password(&self, role: &str) -> Option<&'spec SecretString> { self.credentials.get(role).copied() }
+    fn settles(&self, database: &str) -> bool { self.databases.get(database).is_none_or(|tenants| tenants.is_settled) }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use self::execution::Applied;
 pub use self::observation::{Database, LiveState, SchemaState, Subject, TempFileLimit};
-pub use self::planning::{Creation, DatabaseChanges, DatabasePlan, DatabaseRefusal, Effect, ExtensionUpdate, Grant, LoginChange, LoginPlan, Refusal, ServerPlan, TempFileChange};
+pub use self::planning::{DatabaseChange, DatabasePlan, Effect, LoginPlan, Refusal, ServerPlan};
 pub use self::settings::{Settings, UndeclaredSettings};
 pub use crate::ownership::Claim;

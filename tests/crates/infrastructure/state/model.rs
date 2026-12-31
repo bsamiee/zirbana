@@ -107,7 +107,8 @@ impl ClaimModel {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn keeps(environment: &Partition) -> Result<(), Parted> {
-    let (store, folder) = (&*environment.store, environment.root.clone().join("conditions"));
+    let (store, root) = (&*environment.store, environment.root.clone().join("store"));
+    let folder = root.clone().join("conditions");
     let (key, adjacent) = (folder.clone().join("head"), Path::from(format!("{folder}-2")).join("head"));
     let first = store.write(&key, None, "one".into()).await?;
     assert_matches!((&first, store.write(&key, None, "two".into()).await?), (Some(_), None), "{store} creates a key once");
@@ -119,7 +120,7 @@ pub(crate) async fn keeps(environment: &Partition) -> Result<(), Parted> {
     assert_matches!(store.read_since(&key, first.as_ref()).await?, Since::Changed(Some(entry)) if entry.bytes == "two", "{store} answers a former version");
     store.write(&adjacent, None, "beside".into()).await?;
     assert_eq!(store.list(&folder).await?, core::slice::from_ref(&key), "{store} ends a prefix at a separator");
-    let (above, within) = (store.folders(&environment.root).await?, store.folders(&folder).await?);
+    let (above, within) = (store.folders(&root).await?, store.folders(&folder).await?);
     assert_eq!((above, within), (BTreeSet::from([folder.clone(), Path::from(format!("{folder}-2"))]), BTreeSet::new()), "{store} names each folder once");
     store.remove(&key).await?;
     store.remove(&key).await?;
@@ -249,6 +250,11 @@ pub(crate) async fn follows(environment: &Partition, steps: impl IntoIterator<It
         let users = sorted_users(stored.claims.into_iter().map(|(holder, _)| holder.user));
         let expected = model.users(&listed, |_| true);
         assert_eq!((&values(&stored.state), users), (&model.state, expected), "the environment after {step:?}");
+        for within in ADDRESSES {
+            let read = environment.read::<String, u8>(&Scope::write([within])).await?;
+            let written = model.state.iter().filter(|(address, _)| is_within(within, address)).map(|(&address, &value)| (address, value)).collect::<BTreeMap<_, _>>();
+            assert_eq!(values(&read), written, "`{within}` after {step:?}");
+        }
         for (user, claim) in open.values() {
             if let Some(held) = model.claims.get(*user).filter(|held| held.status == ClaimStatus::Active) {
                 assert_eq!(values(&claim.state()), held.visible(&model.state), "claim {user} after {step:?} with {model:?}");

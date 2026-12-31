@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools, chain};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use schemars::JsonSchema;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -14,54 +14,50 @@ use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedName};
 use zirbana_accounts::ObjectReference;
 use zirbana_certificates::acme::AccountKey;
 use zirbana_mesh_networks::Membership;
-use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_placement::postgres::role_names;
+use zirbana_placement::catalog::Generated;
+use zirbana_placement::postgres::{EngineRole, engine_role, role_names};
 use zirbana_placement::services::Share;
 use zirbana_postgres::installation::{ADMINISTRATOR, RoleNames};
 use zirbana_postgres::roles::{self, ClientLogin, ValidLogins};
 use zirbana_provisioning::outputs::Exposed;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::exchange::Stage;
 
-use super::workloads::Generation;
-use super::{Infrastructure, Resource, Rewrite, Secrets, Staged};
-use crate::DeploymentError;
+use super::{Infrastructure, Rewrite, stored};
 use crate::machines::connections::ManagedKey;
 use crate::state::generations::login_roles;
-use crate::state::grants::{Content, Credential};
-use crate::state::record::{Authority, BucketKey, Credentials, Engine, Instance, Login, ShareCredentials, draw};
+use crate::state::grants::{self, Content};
+use crate::state::record::{BucketKey, Credentials, Engine, Instance, InstanceRecord, Login, ShareCredentials, draw};
 use crate::state::{Snapshot, environment_address, is_stored_alike};
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ROTATIONS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Rotation {
-    pub requested: BTreeSet<Address>,
-    pub apps: BTreeSet<Id<{ Kind::App }>>,
-    pub workloads: BTreeSet<Address>,
-    pub lent: BTreeSet<Address>,
+    pub requested: BTreeSet<Address> = BTreeSet::new(),
+    pub apps: BTreeSet<Id<{ Kind::App }>> = BTreeSet::new(),
+    pub workloads: BTreeSet<Address> = BTreeSet::new(),
+    pub lent: BTreeSet<Address> = BTreeSet::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct PhaseProgress {
     pub phase: Phase,
-    pub addresses: BTreeSet<Address>,
-    pub unsupported: BTreeMap<Address, String>,
-    pub interrupted: BTreeSet<Address>,
-    pub moved: BTreeSet<Id<{ Kind::Machine }>>,
-    pub awaited: BTreeSet<Id<{ Kind::Machine }>>,
-    pub consumers: BTreeMap<Address, BTreeSet<EnvironmentAddress>>,
-    pub unrenewed: Vec<String>,
+    pub addresses: BTreeSet<Address> = BTreeSet::new(),
+    pub unsupported: BTreeMap<Address, String> = BTreeMap::new(),
+    pub interrupted: BTreeSet<Address> = BTreeSet::new(),
+    pub moved: BTreeSet<Id<{ Kind::Machine }>> = BTreeSet::new(),
+    pub awaited: BTreeSet<Id<{ Kind::Machine }>> = BTreeSet::new(),
+    pub consumers: BTreeMap<Address, BTreeSet<EnvironmentAddress>> = BTreeMap::new(),
+    pub unrenewed: Vec<String> = Vec::new(),
 }
 
-impl Staged for PhaseProgress {
-    fn stage(&self) -> &'static str { self.phase.into_str() }
+impl PhaseProgress {
+    pub(super) const fn stage(&self) -> &'static str { self.phase.into_str() }
 
-    fn exclusion(&self, environment: &Name) -> Option<String> {
+    pub(super) fn exclusion(&self, environment: &Name) -> Option<String> {
         match self.phase {
             _ if !self.awaited.is_empty() => None,
             Phase::Complete | Phase::Withdrawn => None,
@@ -70,10 +66,9 @@ impl Staged for PhaseProgress {
         }
     }
 
-    fn effect<'request>(&'request self, _: &'request Address, request: &'request Request<Infrastructure>) -> Option<Box<dyn FnOnce(&mut Snapshot) + 'request>> {
+    pub(super) fn effect(&self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let (phase, rotation) = (self.phase, request.id);
-        let Some(Secrets::Rotation(replaced)) = request.secrets.as_ref().filter(|_| phase != Phase::Issuing) else { return None };
-        Some(Box::new(move |state: &mut Snapshot| state.replace_credentials(replaced, phase, rotation)))
+        request.secrets_of::<Rotation>().map(|replaced| move |state: &mut Snapshot| state.replace_credentials(replaced, phase, rotation))
     }
 }
 
@@ -101,6 +96,23 @@ impl Phase {
         }
     }
 
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Issuing => Self::Moving,
+            Self::Moving => Self::Retiring,
+            Self::Retiring | Self::Complete => Self::Complete,
+            Self::Returning => Self::Withdrawing,
+            Self::Withdrawing | Self::Withdrawn => Self::Withdrawn,
+        }
+    }
+
+    const fn current(self) -> Direction {
+        match self {
+            Self::Moving | Self::Retiring | Self::Complete => Direction::Forward,
+            Self::Issuing | Self::Returning | Self::Withdrawing | Self::Withdrawn => Direction::Back,
+        }
+    }
+
     pub(crate) const fn summary(self) -> &'static str {
         match self {
             Self::Issuing => "is open. It issues the new logins, and nobody uses them yet",
@@ -124,16 +136,57 @@ pub(crate) enum Direction {
     Back,
 }
 
-impl Direction {
-    pub(crate) const fn current_and_ending<T>(self, former: T, next: T) -> (T, T) {
-        match self {
-            Self::Forward => (next, former),
-            Self::Back => (former, next),
+// --- [CREDENTIALS]
+
+#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Replacement<T> {
+    pub former: T,
+    pub next: T,
+}
+
+impl<T> Replacement<T> {
+    pub(crate) const fn toward(&self, direction: Direction) -> (&T, &T) {
+        match direction {
+            Direction::Forward => (&self.next, &self.former),
+            Direction::Back => (&self.former, &self.next),
+        }
+    }
+
+    fn at(&self, phase: Phase) -> (&T, Option<&T>) {
+        let (current, ending) = self.toward(phase.current());
+        (current, phase.overlaps().then_some(ending))
+    }
+}
+
+impl Replacement<Login> {
+    fn new(former: Login, object: &str) -> Self { Self { former, next: Login::generate(object) } }
+
+    fn in_place(former: Login) -> Self {
+        let next = Login { password: draw(Generated::Password, &mut UnwrapErr(SysRng)), ..former.clone() };
+        Self { former, next }
+    }
+
+    pub(crate) fn administrator(stored: InstanceRecord<'_>, is_hosted: bool) -> Result<Option<Self>, RecordError> {
+        let Some(bootstrap) = stored.instance.engine().and_then(Engine::administrator) else { return Ok(None) };
+        let (user, password) = stored.administrator(bootstrap)?;
+        let former = Login { user: user.to_owned(), object: String::new(), password: password.clone() };
+        Ok(Some(if is_hosted { Self::in_place(former) } else { Self::new(former, bootstrap) }))
+    }
+
+    pub(crate) fn issued(&self) -> Option<&Login> { Some(&self.next).filter(|next| next.user != self.former.user) }
+
+    fn login(&self, phase: Phase) -> (&Login, Option<&Login>) {
+        match self.issued() {
+            None if !phase.retires() => (&self.former, None),
+            _ => self.at(phase),
         }
     }
 }
 
-// --- [CREDENTIALS]
+impl From<BucketKey> for Replacement<BucketKey> {
+    fn from(former: BucketKey) -> Self { Self { former, next: BucketKey::generate(&mut UnwrapErr(SysRng)) } }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Rewrite)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -156,8 +209,7 @@ pub(crate) struct Service {
     pub instance: RecordedName,
     pub address: Address,
     pub destination: Destination,
-    pub administrator: Option<Administrator>,
-    pub engine: ServiceEngine,
+    pub administrator: Option<Replacement<Login>>,
     pub clients: Vec<Client>,
 }
 
@@ -165,27 +217,14 @@ pub(crate) struct Service {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum Destination {
     Machine(Id<{ Kind::Machine }>),
-    Hosted { server: Box<ObjectReference>, collector: Option<Id<{ Kind::Machine }>>, password: Option<PasswordChange> },
+    Hosted { server: Box<ObjectReference>, collector: Option<Id<{ Kind::Machine }>> },
     Dormant,
 }
 
-#[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct PasswordChange {
-    #[serde_as(serialize_as = "Exposed")]
-    pub former: SecretString,
-    #[serde_as(serialize_as = "Exposed")]
-    pub next: SecretString,
-}
-
 impl Service {
-    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> {
-        let administrator = self.administrator.is_some() || matches!(self.destination, Destination::Hosted { password: Some(_), .. });
-        self.clients.iter().flat_map(|client| &client.owners).chain(administrator.then_some(&self.address))
-    }
+    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.clients.iter().flat_map(|client| &client.owners).chain(self.administrator.as_ref().map(|_| &self.address)) }
 
-    pub(crate) const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> { if let Destination::Machine(machine) = &self.destination { Some(machine) } else { None } }
+    const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> { if let Destination::Machine(machine) = &self.destination { Some(machine) } else { None } }
 
     pub(crate) fn writer<'service>(&'service self, state: &'service Snapshot) -> Option<&'service Id<{ Kind::Machine }>> {
         let issued = self.machine()?;
@@ -195,7 +234,8 @@ impl Service {
     pub(crate) fn hosts<'service>(&'service self, state: &'service Snapshot) -> impl Iterator<Item = &'service Id<{ Kind::Machine }>> {
         let members = self.machine().into_iter().flat_map(|_| state.services.members(&self.instance)).filter_map(|server| server.machine);
         let collector = if let Destination::Hosted { collector, .. } = &self.destination { collector.as_ref() } else { None };
-        chain!(self.writer(state), members, collector, self.relays(state)).unique()
+        let relays = state.relays_to(&self.address).filter(|_| self.clients.iter().any(Client::is_relay));
+        chain!(self.writer(state), members, collector, relays).unique()
     }
 
     pub(crate) const fn is_administered(&self) -> bool { self.administrator.is_some() || matches!(self.destination, Destination::Hosted { .. }) }
@@ -209,32 +249,35 @@ impl Service {
         }
     }
 
-    pub(crate) fn holds(&self, login: &Generation) -> bool { login.instance == self.instance && self.clients.iter().any(|client| client.role == login.role) }
-
-    pub(crate) const fn has_clients(&self) -> bool { !self.clients.is_empty() }
-
-    pub(crate) fn relay_count(&self) -> usize { self.administrator.as_ref().and_then(Administrator::relays).map_or(0, BTreeMap::len) }
-
-    pub(crate) fn relays<'state>(&self, state: &'state Snapshot) -> impl Iterator<Item = &'state Id<{ Kind::Machine }>> { state.relays_to(&self.address).filter(|_| self.relay_count() != 0) }
+    pub(crate) fn is_used(&self) -> bool { self.clients.iter().any(|client| !client.dormant && !client.is_relay()) }
 
     pub(crate) fn renew_generations(&self, held: &mut Instance, direction: Direction, rotation: Uuid) {
+        let generations = &mut held.credentials.generations;
         self.clients.iter().for_each(|Client { role, generation, .. }| {
-            _ = match direction.current_and_ending(*generation, Some(rotation)).0 {
-                Some(generation) => held.credentials.generations.insert(role.clone(), generation),
-                None => held.credentials.generations.remove(role),
+            _ = match (direction, generation) {
+                (Direction::Forward, _) => generations.insert(role.clone(), rotation),
+                (Direction::Back, &Some(former)) => generations.insert(role.clone(), former),
+                (Direction::Back, None) => generations.remove(role),
             };
         });
     }
 
     fn settle(&self, held: &mut Instance, phase: Phase, rotation: Uuid) {
-        self.renew_generations(held, phase.direction(), rotation);
+        self.renew_generations(held, phase.current(), rotation);
         self.clients.iter().for_each(|client| client.settle(held, phase));
-        self.administrator.iter().for_each(|administrator| administrator.settle(held, phase));
-        if let Destination::Hosted { password: Some(PasswordChange { next, .. }), .. } = &self.destination
-            && phase.retires()
-        {
-            drop(held.secrets.insert(Generated::Password, next.clone()));
+        if let Some(login) = &self.administrator {
+            let (current, ending) = login.login(phase);
+            let bootstrap = held.engine().and_then(Engine::administrator);
+            held.credentials.administrator = Some(current.user.clone()).filter(|user| bootstrap != Some(user.as_str()));
+            held.credentials.former_administrator = ending.cloned();
+            held.secrets.insert(Generated::Password, current.password.clone());
         }
+    }
+
+    pub(crate) fn is_settled(&self, held: &Instance, phase: Phase, rotation: Uuid) -> bool {
+        let mut settled = held.clone();
+        self.settle(&mut settled, phase, rotation);
+        settled == *held
     }
 }
 
@@ -245,144 +288,73 @@ pub(crate) struct Client {
     pub object: String,
     pub role: String,
     pub dormant: bool,
-    pub replacement: Replacement,
+    pub credential: Credential,
     pub generation: Option<Uuid>,
 }
 
-#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum Replacement {
-    Postgres(PostgresLogin),
-    Valkey {
-        former: Login,
-        next: Login,
-    },
-    Bucket {
-        former: BucketKey,
-        next: BucketKey,
-    },
-    Migrator {
-        #[serde_as(serialize_as = "Exposed")]
-        former: SecretString,
-        #[serde_as(serialize_as = "Exposed")]
-        next: SecretString,
-    },
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct PostgresLogin {
-    pub former: Login,
-    pub next: Login,
-    #[serde_as(serialize_as = "Exposed")]
-    pub standby: SecretString,
-}
-
-impl PostgresLogin {
-    fn settle(&self, held: &mut Instance, role: &str, (phase, is_issued): (Phase, bool)) {
-        let (current, ending) = phase.direction().current_and_ending(&self.former, &self.next);
-        held.credentials.sign_in_as(role, current);
-        held.overlap(role, Some(ending).filter(|login| phase.overlaps() && is_issued && login.user != role));
-        if phase.retires() {
-            drop(held.shares.insert(role.to_owned(), ShareCredentials::Login { password: self.standby.clone() }));
-        }
-    }
-}
-
-impl Replacement {
-    pub(crate) fn new(held: &Instance, role: &str, object: &str, is_migrator: bool) -> Option<Self> {
-        let mut random = UnwrapErr(SysRng);
-        let logins = || {
-            let (user, password) = held.login(role)?;
-            Some((Login { user: user.to_owned(), object: object.to_owned(), password: password.clone() }, Login::generate(object)))
-        };
-        match held.engine()? {
-            Engine::Postgres(_) if is_migrator => Some(Self::Migrator { former: held.share_secret(role, Generated::Password)?.clone(), next: draw(Generated::Password, &mut random) }),
-            Engine::Postgres(_) => logins().map(|(former, next)| Self::Postgres(PostgresLogin { former, next, standby: draw(Generated::Password, &mut random) })),
-            Engine::KeyValue(_) => logins().map(|(former, next)| Self::Valkey { former, next }),
-            Engine::ObjectStorage(_) => {
-                let former = BucketKey { id: held.share_secret(role, Generated::AccessKeyId)?.clone(), secret: held.share_secret(role, Generated::SecretAccessKey)?.clone() };
-                Some(Self::Bucket { former, next: BucketKey::generate(&mut random) })
-            }
-            Engine::ReverseProxy => None,
-        }
-    }
+pub(crate) enum Credential {
+    Postgres(Replacement<Login>),
+    Valkey(Replacement<Login>),
+    Bucket(Replacement<BucketKey>),
 }
 
 impl Client {
-    const fn postgres_login(&self) -> Option<(&str, &PostgresLogin)> { if let Replacement::Postgres(login) = &self.replacement { Some((self.role.as_str(), login)) } else { None } }
+    pub(crate) fn new(held: &Instance, role: String, object: &str) -> Option<Self> {
+        let login = || {
+            let recorded = || held.login(&role).map(|(user, password)| Login { user: user.to_owned(), object: object.to_owned(), password: password.clone() });
+            held.credentials.logins.get(&role).cloned().or_else(recorded)
+        };
+        let credential = match held.engine()? {
+            Engine::Postgres(_) => {
+                let mut databases = held.ownership.iter().flat_map(|held| held.shares.keys());
+                let changes_in_place = databases.any(|database| role == engine_role(database, EngineRole::Migrator));
+                Credential::Postgres(if changes_in_place { Replacement::in_place(login()?) } else { Replacement::new(login()?, object) })
+            }
+            Engine::KeyValue(_) => Credential::Valkey(Replacement::new(login()?, object)),
+            Engine::ObjectStorage(_) => {
+                let [id, secret] = [Generated::AccessKeyId, Generated::SecretAccessKey].map(|word| held.share_secret(&role, word).cloned());
+                Credential::Bucket(BucketKey { id: id?, secret: secret? }.into())
+            }
+            Engine::ReverseProxy => return None,
+        };
+        let generation = held.credentials.generations.get(&role).copied();
+        Some(Self { owners: BTreeSet::new(), object: object.to_owned(), role, dormant: false, credential, generation })
+    }
+
+    pub(crate) fn is_relay(&self) -> bool { self.role == engine_role(&self.object, EngineRole::Mover) }
+
+    pub(crate) const fn login(&self) -> Option<&Replacement<Login>> { if let Credential::Postgres(login) = &self.credential { Some(login) } else { None } }
 
     fn settle(&self, held: &mut Instance, phase: Phase) {
-        let (role, direction) = (self.role.as_str(), phase.direction());
-        let is_issued = direction == Direction::Forward || !self.dormant;
-        match &self.replacement {
-            Replacement::Postgres(login) => login.settle(held, role, (phase, is_issued)),
-            Replacement::Valkey { former, next } => {
-                let (current, ending) = direction.current_and_ending(former, next);
-                held.credentials.sign_in_as(role, current);
-                held.overlap(role, (phase.overlaps() && is_issued).then_some(ending));
-                drop(held.shares.insert(role.to_owned(), ShareCredentials::Login { password: current.password.clone() }));
-            }
-            Replacement::Bucket { former, next } => {
-                let (current, ending) = direction.current_and_ending(former, next);
-                drop(if phase.overlaps() { held.credentials.overlapping_keys.insert(role.to_owned(), ending.id.clone()) } else { held.credentials.overlapping_keys.remove(role) });
-                drop(held.shares.insert(role.to_owned(), ShareCredentials::Key { id: current.id.clone(), secret: current.secret.clone() }));
-            }
-            Replacement::Migrator { next, .. } if phase.retires() => drop(held.shares.insert(role.to_owned(), ShareCredentials::Login { password: next.clone() })),
-            Replacement::Migrator { .. } => (),
-        }
-    }
-
-    pub(crate) fn is_recorded(&self, stored: &Instance, direction: Direction) -> bool {
-        let has_secret = |field, expected: &SecretString| stored.share_secret(&self.role, field).is_some_and(|secret| secret.expose_secret() == expected.expose_secret());
-        match &self.replacement {
-            Replacement::Postgres(PostgresLogin { former, next, .. }) | Replacement::Valkey { former, next } => {
-                let (current, _) = direction.current_and_ending(former, next);
-                stored.login(&self.role).is_some_and(|(user, password)| user == current.user && password.expose_secret() == current.password.expose_secret())
-            }
-            Replacement::Bucket { former, next } => has_secret(Generated::AccessKeyId, &direction.current_and_ending(former, next).0.id),
-            Replacement::Migrator { former, next } => has_secret(Generated::Password, direction.current_and_ending(former, next).0),
-        }
-    }
-}
-
-// --- [ADMINISTRATORS]
-
-#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum Administrator {
-    Postgres { former: Login, next: Login, relays: BTreeMap<String, PostgresLogin> },
-    Valkey { former: Login, next: Login },
-    Bucket { former: BucketKey, next: BucketKey },
-}
-
-impl Administrator {
-    pub(crate) const fn relays(&self) -> Option<&BTreeMap<String, PostgresLogin>> {
-        match self {
-            Self::Postgres { relays, .. } => Some(relays),
-            Self::Valkey { .. } | Self::Bucket { .. } => None,
-        }
-    }
-
-    fn settle(&self, held: &mut Instance, phase: Phase) {
-        let mut sign_in = |(current, ending): (&Login, &Login), bootstrap: &str| {
-            held.credentials.administrator = Some(current.user.clone()).filter(|user| user != bootstrap);
-            held.secrets.insert(Generated::Password, current.password.clone());
-            Authority::Login(ending.clone())
+        let (role, credentials) = (&self.role, &mut held.credentials);
+        let is_issued = !self.dormant || phase.current() == Direction::Forward;
+        let mut sign_in = |login: &Replacement<Login>| {
+            let (current, ending) = login.login(phase);
+            credentials.sign_in_as(role, current);
+            drop(match ending.filter(|login| is_issued && (login.user != *role || self.login().is_none())) {
+                Some(login) => credentials.overlapping_logins.insert(role.clone(), login.clone()),
+                None => credentials.overlapping_logins.remove(role),
+            });
+            current.password.clone()
         };
-        let former = match self {
-            Self::Postgres { former, next, .. } => sign_in(phase.direction().current_and_ending(former, next), ADMINISTRATOR),
-            Self::Valkey { former, next } => sign_in(phase.direction().current_and_ending(former, next), zirbana_valkey::ADMINISTRATOR),
-            Self::Bucket { former, next } => {
-                let (current, ending) = phase.direction().current_and_ending(former, next);
-                held.secrets.extend([(Generated::AccessKeyId, current.id.clone()), (Generated::SecretAccessKey, current.secret.clone())]);
-                Authority::Bucket(ending.clone())
+        let share = match &self.credential {
+            Credential::Postgres(login) => {
+                sign_in(login);
+                phase.retires().then(|| ShareCredentials::Login { password: login.next.password.clone() })
+            }
+            Credential::Valkey(login) => Some(ShareCredentials::Login { password: sign_in(login) }),
+            Credential::Bucket(key) => {
+                let (current, ending) = key.at(phase);
+                drop(match ending {
+                    Some(key) => credentials.overlapping_keys.insert(role.clone(), key.id.clone()),
+                    None => credentials.overlapping_keys.remove(role),
+                });
+                Some(ShareCredentials::Key { id: current.id.clone(), secret: current.secret.clone() })
             }
         };
-        held.credentials.former_administrator = phase.overlaps().then_some(former);
-        self.relays().into_iter().flatten().for_each(|(role, relay)| relay.settle(held, role, (phase, true)));
+        held.shares.extend(share.map(|share| (role.clone(), share)));
     }
 }
 
@@ -418,7 +390,7 @@ pub(crate) struct KeyLogin {
     pub private: Option<SecretString>,
 }
 
-zirbana::Rewrite! { Infrastructure: Keys }
+zirbana::Rewrite! { Infrastructure: AccountKey, Keys }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -442,9 +414,8 @@ impl Instance {
     fn succeed(&mut self, share: &Share, phase: Phase, generation: impl Fn(&Self, &str) -> Option<Uuid>) {
         let is_database = matches!(self.engine(), Some(Engine::Postgres(_)));
         let succeeding = login_roles(&share.native_name, is_database).filter_map(|role| {
-            let (generation, replacement) = (generation(self, &role)?, Replacement::new(self, &role, share.object(), false)?);
-            let previous = self.credentials.generations.get(&role).copied();
-            Some((generation, Client { owners: BTreeSet::from([share.owner.clone()]), object: share.object().to_owned(), role, dormant: false, replacement, generation: previous }))
+            let generation = generation(self, &role)?;
+            Some((generation, Client { owners: BTreeSet::from([share.owner.clone()]), ..Client::new(self, role, share.object())? }))
         });
         for (generation, client) in succeeding.collect::<Vec<_>>() {
             client.settle(self, phase);
@@ -457,33 +428,25 @@ impl Instance {
         client.settle(self, Phase::Complete);
         self.credentials.passing.remove(&client.role);
     }
-
-    fn overlap(&mut self, role: &str, login: Option<&Login>) {
-        drop(match login {
-            Some(login) => self.credentials.overlapping_logins.insert(role.to_owned(), login.clone()),
-            None => self.credentials.overlapping_logins.remove(role),
-        });
-    }
 }
 
 impl Snapshot {
     fn rotated<'state>(&'state self, instance: &Name) -> Option<&'state Service> {
-        let replaced = self.record(&environment_address()).and_then(|record| Rotation::secrets(record.open()?.secrets.as_ref()?))?;
+        let replaced = self.record(&environment_address()).and_then(|record| record.open()?.secrets_of::<Rotation>())?;
         replaced.services.iter().find(|service| *service.instance == *instance)
     }
 
     pub(crate) fn is_changing_account_key(&self) -> bool {
         let open = self.record(&environment_address()).and_then(Record::open);
-        let is_retiring = open.and_then(|request| Rotation::receipt(request.receipt.as_ref()?)).is_some_and(|progress| progress.phase == Phase::Retiring);
-        is_retiring && open.and_then(|request| Rotation::secrets(request.secrets.as_ref()?)).is_some_and(|replaced| replaced.account_key.is_some())
+        let is_retiring = open.and_then(|request| request.receipt_of::<Rotation>()).is_some_and(|progress| progress.phase == Phase::Retiring);
+        is_retiring && open.and_then(|request| request.secrets_of::<Rotation>()).is_some_and(|replaced| replaced.account_key.is_some())
     }
 
     pub fn valid_clients<'state>(&'state self, instance: &'state Name) -> Result<(Vec<roles::Login<'state>>, Vec<ClientLogin<'state>>), DeploymentError> {
         let (stored, rotated) = (self.services.stored(instance)?, self.rotated(instance));
         let Credentials { overlapping_logins, passing, revoked, .. } = &stored.instance.credentials;
-        let renewed = passing.values().chain(rotated.into_iter().flat_map(|service| &service.clients)).filter_map(Client::postgres_login);
-        let relays = rotated.and_then(|service| service.administrator.as_ref()?.relays()).into_iter().flatten().map(|(role, login)| (role.as_str(), login));
-        let renewed = renewed.chain(relays).flat_map(|(role, PostgresLogin { former, next, .. })| [(role, former), (role, next)]);
+        let renewed = passing.values().chain(rotated.into_iter().flat_map(|service| &service.clients)).filter_map(|client| Some((client.role.as_str(), client.login()?)));
+        let renewed = renewed.flat_map(|(role, Replacement { former, next })| [(role, former), (role, next)]);
         let overlapping = overlapping_logins.iter().map(|(role, login)| (role.as_str(), login));
         let recorded = stored.instance.shares.keys().filter_map(|role| stored.instance.login(role).map(|(user, password)| (role.as_str(), roles::Login { user, password })));
         let revoked = revoked.iter().flat_map(|share| role_names(share).iter().map(str::to_owned).collect::<Vec<_>>()).chain(revoked.iter().cloned()).collect::<BTreeSet<_>>();
@@ -493,8 +456,8 @@ impl Snapshot {
             .into_values()
             .partition_map(|(role, login)| if login.user == role { Either::Left(login) } else { Either::Right(ClientLogin { login, principal: Cow::Borrowed(role), acts_as_principal: true }) });
 
-        let lent = self.lent_logins(instance).filter(|(.., lent)| lent.stage != Stage::Ending).flat_map(|(object, lease, lent)| {
-            let (Content::Database(_), Some(Credential::Database { login, reader, .. })) = (&object.content, &lent.credential) else { return Vec::new() };
+        let lent = self.lent_logins(instance).flat_map(|(object, lease, lent)| {
+            let (Content::Database(_), Some(grants::Credential::Database { login, reader, .. })) = (&object.content, &lent.credential) else { return Vec::new() };
             let RoleNames { viewer, editor, .. } = RoleNames::derived(&object.share);
             let principal = match lease.terms.access {
                 Access::Read => viewer.clone(),
@@ -512,12 +475,11 @@ impl Snapshot {
         let (stored, (roles, clients)) = (self.services.stored(instance)?, self.valid_clients(instance)?);
         let Credentials { former_administrator, replication, router, .. } = &stored.instance.credentials;
         let (user, password) = stored.administrator(ADMINISTRATOR)?;
-        let administrators = self.rotated(instance).and_then(|service| if let Some(Administrator::Postgres { former, next, .. }) = &service.administrator { Some([former, next]) } else { None });
-        let administrators = administrators.into_iter().flatten().map(roles::Login::from);
-        let former = former_administrator.iter().filter_map(Authority::login).map(|(user, password)| roles::Login { user, password });
+        let rotated = self.rotated(instance).and_then(|service| service.administrator.as_ref());
+        let administrators = former_administrator.iter().chain(rotated.into_iter().flat_map(|Replacement { former, next }| [former, next]));
         Ok(ValidLogins {
             administrator: roles::Login { user, password },
-            former_administrator: former.chain(administrators).find(|login| login.user != user),
+            former_administrator: administrators.map(roles::Login::from).find(|login| login.user != user),
             roles,
             clients,
             replication: replication.iter().map(roles::Login::from).collect(),
@@ -528,7 +490,11 @@ impl Snapshot {
     fn replace_credentials(&mut self, ReplacedCredentials { services, machines, .. }: &ReplacedCredentials, phase: Phase, rotation: Uuid) {
         services.iter().for_each(|service| self.services.instances.get_mut(&service.instance).into_iter().for_each(|held| service.settle(held, phase, rotation)));
         for (machine, keys) in machines.iter().filter(|(machine, keys)| keys.are_of(self.hosts.get(*machine))) {
-            drop(match phase.direction().current_and_ending(keys.recorded.as_ref(), Some(&keys.successor)).0 {
+            let current = match phase.current() {
+                Direction::Forward => Some(&keys.successor),
+                Direction::Back => keys.recorded.as_ref(),
+            };
+            drop(match current {
                 Some(key) => self.ssh_keys.insert(machine.clone(), key.clone()),
                 None => self.ssh_keys.remove(machine),
             });

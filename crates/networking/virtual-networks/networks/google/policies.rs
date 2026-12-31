@@ -4,7 +4,7 @@ use futures::future::{join, join_all};
 use google_cloud_compute_v1::client::{Networks, RegionNetworkFirewallPolicies};
 use google_cloud_compute_v1::model::firewall_policy_rule::{Direction, TargetType};
 use google_cloud_compute_v1::model::network::NetworkFirewallPolicyEnforcementOrder;
-use google_cloud_compute_v1::model::{self, FirewallPolicyRule, Subnetwork};
+use google_cloud_compute_v1::model::{self, FirewallPolicyRule, FirewallPolicyRuleMatcher, Subnetwork};
 use itertools::Itertools;
 use zirbana_accounts::google::compute_engine::{Native, resource_path};
 use zirbana_accounts::google::{Project, optional};
@@ -121,22 +121,8 @@ pub(super) async fn effective(project: &Project, request: &FirewallRequest<'_>) 
 
 fn traffic(rule: &FirewallPolicyRule) -> Option<BTreeSet<IngressRule>> {
     let matcher = rule.r#match.as_ref()?;
-    let lists = [
-        &rule.target_service_accounts,
-        &matcher.src_address_groups,
-        &matcher.src_fqdns,
-        &matcher.src_networks,
-        &matcher.src_region_codes,
-        &matcher.src_threat_intelligences,
-        &matcher.dest_address_groups,
-        &matcher.dest_fqdns,
-        &matcher.dest_ip_ranges,
-        &matcher.dest_region_codes,
-        &matcher.dest_threat_intelligences,
-    ];
-    let is_tagged = !(rule.target_secure_tags.is_empty() && matcher.src_secure_tags.is_empty());
-    let is_placed = matcher.src_network_type.is_some() || matcher.src_network_context.is_some() || matcher.dest_network_type.is_some() || matcher.dest_network_context.is_some();
-    (!is_tagged && !is_placed && lists.into_iter().all(Vec::is_empty)).then_some(())?;
+    let understood = FirewallPolicyRuleMatcher::new().set_src_ip_ranges(&matcher.src_ip_ranges).set_layer_4_configs(matcher.layer_4_configs.iter().cloned());
+    (rule.target_service_accounts.is_empty() && rule.target_secure_tags.is_empty() && *matcher == understood).then_some(())?;
     let everywhere = matcher.src_ip_ranges.is_empty().then_some("*");
     let sources = matcher.src_ip_ranges.iter().map(String::as_str).chain(everywhere);
     let rules = matcher.layer_4_configs.iter().map(|layer| IngressRule::read(layer.ip_protocol.as_deref().unwrap_or_default(), layer.ports.iter().map(String::as_str), sources.clone()));

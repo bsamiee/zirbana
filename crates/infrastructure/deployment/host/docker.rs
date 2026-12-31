@@ -3,8 +3,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use zirbana::app::process::Ready;
-use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
-use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
+use zirbana_docker::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
+use zirbana_docker::{Daemon, Docker, DockerError, Host};
 use zirbana_machine::Machine;
 use zirbana_machine::docker::{GROUP, Installation, Membership};
 use zirbana_service_manager::supervision::Manager;
@@ -52,7 +52,6 @@ impl<'home> LocalEngine<'home> {
         }
     }
 
-    #[must_use]
     pub fn at(home: EngineHome<'home>, socket: PathBuf) -> Self {
         let selected = canonical(&socket);
         Self::known(home).find(|engine| canonical(&engine.socket) == selected).unwrap_or(Self { home, provider: Provider::Other, socket })
@@ -84,12 +83,11 @@ impl<'home> LocalEngine<'home> {
         }
     }
 
-    #[must_use]
     pub fn host(&self) -> Host {
-        let socket = canonical(&self.socket).into();
+        let socket = canonical(&self.socket);
         match self.provider {
-            Provider::Guest => Host::VirtualMachine(socket),
-            Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => Host::Socket(socket),
+            Provider::Guest => Host::virtual_machine(&socket),
+            Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => Host::socket(&socket),
         }
     }
 
@@ -132,7 +130,7 @@ fn canonical(socket: &Path) -> PathBuf {
     resolved.as_deref().unwrap_or(socket).components().collect()
 }
 
-pub(crate) fn is_forbidden(refused: &DockerError) -> bool { matches!(refused, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == ErrorKind::PermissionDenied) }
+pub(crate) fn is_forbidden(refused: &DockerError) -> bool { matches!(refused, DockerError::Unreachable(_)) && refused.kind() == ErrorKind::PermissionDenied }
 
 pub(crate) async fn identified(docker: Docker) -> Result<(Docker, Daemon), DockerError> {
     let daemon = docker.clone().with_request_timeout(Ready::within().into()).daemon().await?;

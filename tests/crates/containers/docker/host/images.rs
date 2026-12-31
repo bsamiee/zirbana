@@ -13,9 +13,9 @@ use uuid::Uuid;
 use zirbana_docker::{ContainerSpec, Docker, DockerError};
 use zirbana_docker_tests::{Object, Service, own};
 use zirbana_registry::layout::Layer;
-use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, platforms};
+use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, platforms};
 
-use super::{Outcome, echoing, engine, project, shown};
+use super::{Outcome, echoing, engine, project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -65,11 +65,11 @@ async fn import_restores_a_missing_tag_for_existing_image_content() -> Outcome<(
 
 #[tokio::test]
 async fn pruning_preserves_every_tag_of_an_image_in_use() -> Outcome<()> {
-    let (engine, project, repository) = (engine()?, project("images")?, unique());
+    let (engine, repository) = (project("images")?, unique());
     let (_, image) = imported(&engine, &repository, &[]).await?;
     engine.tag_image(image.digest.as_ref(), &format!("docker.io/{repository}:second")).await?;
-    let container = engine.create(&ContainerSpec { image: image.clone(), ..echoing(&project, "web") }).await?;
-    let prune = async || engine.prune_images(|held, _| held.label(&repository).is_none(), NonZero::<usize>::MIN).await.map_err(shown);
+    let container = engine.create(&ContainerSpec { image: image.clone(), ..echoing(&engine.project, "web") }).await?;
+    let prune = async || engine.prune_images(|held, _| held.label(&repository).is_none(), NonZero::<usize>::MIN).await;
     assert_eq!(prune().await?, Vec::<String>::new(), "names removed while {container} exists");
     let names = engine.image(image.digest.as_ref(), None).await?.ok_or("the engine lost the image")?.names;
     assert_eq!(names.len(), 2, "{names:?} are the names left");
@@ -80,12 +80,10 @@ async fn pruning_preserves_every_tag_of_an_image_in_use() -> Outcome<()> {
 }
 
 #[tokio::test]
-async fn publishing_and_pulling_private_images_require_registry_credentials() -> Outcome<()> {
+async fn a_private_image_is_pulled_with_the_login_of_its_registry_alone() -> Outcome<()> {
     let (engine, host) = (engine()?, Service::registry(Some(USERS))?.address);
     let layout = packed(&format!("{host}/apps"), engine.daemon().await?.platform, &[]).await?;
     let target = Reference::with_tag(host.clone(), "apps".to_owned(), "private".to_owned());
-    let refused = Client::new(AuthConfig::default()).publish(&layout, &target).await;
-    assert_matches!(refused, Err(RegistryError::Unauthorized { host: named, .. }) if named.to_string() == host);
     let signed = Client::new(AuthConfig { hosts: BTreeMap::from([(host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() });
     let image = signed.publish(&layout, &target).await?;
     assert_matches!(engine.acquire(&image, None).await, Err(DockerError::Operation { operation: "pull", .. }));

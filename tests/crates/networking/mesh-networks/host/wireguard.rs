@@ -8,9 +8,9 @@ use ipnet::Ipv4Net;
 use nonempty_collections::nebts;
 use uuid::Uuid;
 use zirbana_docker_tests::{Outage, image};
-use zirbana_mesh_networks::wireguard::{ChangedKey, Member, Network, PublicKey, Settings};
-use zirbana_mesh_networks::{Departure, Enrollment, Membership, Mesh, Presence};
-use zirbana_reachability::networks::{Attachment, Host};
+use zirbana_mesh_networks::wireguard::{KeyChange, Member, Network, PublicKey, Settings};
+use zirbana_mesh_networks::{Departure, Enrollment, Membership, Mesh};
+use zirbana_reachability::networks::Host;
 
 use super::machines::Computer;
 
@@ -23,7 +23,7 @@ fn member(computer: &Computer, memberships: &[Membership]) -> Outcome<Member> {
     let host = Host { id: computer.hostname().to_owned(), addresses: [address].into(), egress: Some([address.into()].into()), interfaces: Vec::new() };
     let recorded = memberships.iter().find(|membership| membership.name == computer.hostname());
     let key = recorded.map(PublicKey::try_from).transpose()?;
-    Ok(Member { host, public: [Attachment { range: address.into(), address: Some(address) }].into(), key, machine: Some(computer.machine.clone()), .. })
+    Ok(Member { host, public: [address].into(), key, machine: Some(computer.machine.clone()), .. })
 }
 
 fn network(members: impl IntoIterator<Item = Outcome<Member>>) -> Outcome<Network> {
@@ -157,13 +157,13 @@ async fn a_new_key_keeps_connections_open_wherever_its_change_stops_and_a_restar
     assert_eq!(interrupted.unheard.len(), 0, "{:?}", interrupted.unheard);
     drop(interrupted);
     connect(&network).await?;
-    let ChangedKey { membership, unheard } = network.change_key(former).await?.complete().await?;
+    let KeyChange { membership, unheard, .. } = network.change_key(former).await?.complete().await?;
     assert_eq!(unheard.len(), 0, "{unheard:?}");
     left.sh("touch /run/switched; for attempt in {1..100}; do [ -s /run/alive ] && exit; sleep 0.1; done; exit 1")?;
     let repeated = network.change_key(former).await?.complete().await?;
     assert_eq!((&repeated.membership, membership != *former), (&membership, true), "one new key, also when the change is repeated with the former membership");
     let request = membership.member.owner.ok_or("a membership without its request")?;
-    assert_eq!(Mesh::from(network.clone()).observe(&left.machine, request).await?, Presence::Attached(membership.clone()), "the machine states the membership with the new key");
+    assert_eq!(Mesh::from(network.clone()).observe(&left.machine, request).await?, membership, "the machine states the membership with the new key");
     assert_eq!(admitted(&network, hub).await?, keys([&membership, other])?, "keys at the hub");
     let reached = || Ok::<_, Box<dyn Error>>([hub.reaches(address(&network, left.hostname())?), right.reaches(address(&network, left.hostname())?)]);
     assert_eq!(reached()?, [true, true], "the machine is reached by its new key, directly and through the relay");
@@ -186,10 +186,10 @@ async fn two_closed_ports_that_dial_each_other_meet_and_one_that_cannot_dial_its
     let joined = join(&sites(&[])?, &[web, data, home]).await?;
     let network = sites(&joined)?;
     let from_home = BTreeSet::from([home.hostname()]);
-    assert_eq!(network.unreached(WITHIN).await, [(data.hostname(), from_home.clone()), (web.hostname(), from_home.clone())].into(), "`home` has no address that the others could dial");
+    assert_eq!(network.evidence(WITHIN).await.unreached, [(data.hostname(), from_home.clone()), (web.hostname(), from_home.clone())].into(), "`home` has no address that the others could dial");
     web.sh("nft delete table inet closed")?;
-    assert_eq!(network.unreached(WITHIN).await, [(data.hostname(), from_home)].into(), "after one port was opened");
+    assert_eq!(network.evidence(WITHIN).await.unreached, [(data.hostname(), from_home)].into(), "after one port was opened");
     data.sh("nft delete table inet closed")?;
-    assert_eq!(network.unreached(WITHIN).await, BTreeMap::new(), "after both were opened");
+    assert_eq!(network.evidence(WITHIN).await.unreached, BTreeMap::new(), "after both were opened");
     Ok(())
 }

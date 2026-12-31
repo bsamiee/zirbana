@@ -1,15 +1,21 @@
-use http::header::{HeaderMap, HeaderName};
+use std::{borrow::Cow, io};
+
+use flate2::Compression;
+use flate2::bufread::{GzEncoder, MultiGzDecoder};
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName};
 use jiff::Timestamp;
-use prost::bytes::Bytes;
+use prost::{Message, bytes::Bytes};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
+use strum::VariantArray;
 use uuid::Uuid;
 
-use crate::{Batch, Signal};
+use super::encoding::{read, read_json};
+use crate::{Batch, Protocol, Signal};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BATCH_ID: HeaderName = HeaderName::from_static("otlp-batch-id");
-const BATCH_TIME: HeaderName = HeaderName::from_static("otlp-batch-time");
-const HISTORY_TIME: HeaderName = HeaderName::from_static("otlp-history-time");
+const PROVENANCE: HeaderName = HeaderName::from_static("otlp-provenance");
 pub(crate) const STORE_ID: HeaderName = HeaderName::from_static("otlp-store-id");
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,13 +38,13 @@ pub struct Acceptance {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub id: Uuid,
     pub recorded: Timestamp,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
     pub identity: Option<Identity>,
     pub history: Option<Timestamp>,
@@ -46,23 +52,87 @@ pub struct Provenance {
 
 impl Provenance {
     #[cfg(feature = "receive")]
-    pub(crate) fn read(headers: &HeaderMap) -> Self {
-        let text = |name| headers.get(name)?.to_str().ok();
-        let time = |name| Timestamp::from_nanosecond(text(name)?.parse().ok()?).ok();
-        let identity = text(BATCH_ID).and_then(|id| id.parse().ok()).zip(time(BATCH_TIME)).map(|(id, recorded)| Identity { id, recorded });
-        Self { identity, history: time(HISTORY_TIME) }
+    pub(crate) fn read(headers: &HeaderMap) -> Result<Self, String> {
+        headers.get(PROVENANCE).map_or(Ok(Self::default()), |stated| read_json(stated.as_bytes()).map_err(|error| format!("{PROVENANCE}: {error}")))
     }
 
     #[cfg(feature = "export")]
     pub(crate) fn write(self, headers: &mut HeaderMap) {
-        let times = [(BATCH_TIME, self.identity.map(|identity| identity.recorded)), (HISTORY_TIME, self.history)];
-        let times = times.into_iter().filter_map(|(name, time)| Some((name, time?.as_nanosecond().to_string())));
-        let entries = self.identity.map(|identity| (BATCH_ID, identity.id.to_string())).into_iter().chain(times);
-        headers.extend(entries.filter_map(|(name, value)| Some((name, http::HeaderValue::try_from(value).ok()?))));
+        let stated = Some(self).filter(|stated| *stated != Self::default()).and_then(|stated| serde_json::to_string(&stated).ok());
+        headers.extend(stated.and_then(|text| Some((PROVENANCE, http::HeaderValue::try_from(text).ok()?))));
     }
+}
+
+#[derive(PartialEq, Message, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ExportResponse {
+    #[prost(message, optional, tag = "1")]
+    pub(crate) partial_success: Option<PartialSuccess>,
+}
+
+#[serde_as]
+#[derive(PartialEq, Message, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PartialSuccess {
+    #[prost(int64, tag = "1")]
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
+    #[serde(rename = "rejectedDataPoints", alias = "rejectedLogRecords", alias = "rejectedSpans")]
+    pub(crate) rejected: i64,
+    #[prost(string, tag = "2")]
+    pub(crate) error_message: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(feature = "export")]
-pub(crate) fn store_id(headers: &HeaderMap) -> Option<Uuid> { headers.get(STORE_ID)?.to_str().ok()?.parse().ok() }
+impl Protocol {
+    pub(crate) const PREFIX_BYTES: usize = 5;
+
+    // --- [HEADERS]
+
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let media = headers.get(CONTENT_TYPE)?.to_str().ok()?.split([';', '+']).next()?.trim();
+        Self::VARIANTS.iter().copied().find(|protocol| media.eq_ignore_ascii_case(protocol.content_type()))
+    }
+
+    pub(crate) const fn encoding(self) -> HeaderName {
+        match self {
+            Self::Grpc => HeaderName::from_static("grpc-encoding"),
+            Self::HttpProtobuf | Self::HttpJson => CONTENT_ENCODING,
+        }
+    }
+
+    pub(crate) fn path(self, signal: Signal) -> Cow<'static, str> {
+        match (self, signal) {
+            (Self::HttpProtobuf | Self::HttpJson, _) => format!("/v1/{signal}").into(),
+            (Self::Grpc, Signal::Metrics) => "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export".into(),
+            (Self::Grpc, Signal::Logs) => "/opentelemetry.proto.collector.logs.v1.LogsService/Export".into(),
+            (Self::Grpc, Signal::Traces) => "/opentelemetry.proto.collector.trace.v1.TraceService/Export".into(),
+        }
+    }
+
+    // --- [BODIES]
+
+    pub(crate) fn pack(self, message: Bytes, is_compressed: bool) -> io::Result<Bytes> {
+        let message = if is_compressed { read(GzEncoder::new(&*message, Compression::default()))?.into() } else { message };
+        match self {
+            Self::Grpc => {
+                let length = u32::try_from(message.len()).map_err(io::Error::other)?;
+                Ok([&[u8::from(is_compressed)][..], &length.to_be_bytes(), &message].concat().into())
+            }
+            Self::HttpProtobuf | Self::HttpJson => Ok(message),
+        }
+    }
+
+    pub(crate) fn unpack(self, body: Bytes, is_compressed: bool, limit: u64) -> io::Result<Option<Bytes>> {
+        let (is_compressed, message) = match self {
+            Self::Grpc => {
+                let framed = body.split_first_chunk::<{ Self::PREFIX_BYTES }>().filter(|&(&[_, length @ ..], message)| message.len() == u32::from_be_bytes(length) as usize);
+                let (&[flag, ..], message) = framed.ok_or_else(|| io::Error::other("expected one gRPC message"))?;
+                (flag == 1, body.slice_ref(message))
+            }
+            Self::HttpProtobuf | Self::HttpJson => (is_compressed, body),
+        };
+        let message = if is_compressed { read(io::Read::take(MultiGzDecoder::new(&*message), limit.saturating_add(1)))?.into() } else { message };
+        Ok((message.len() as u64 <= limit).then_some(message))
+    }
+}

@@ -1,67 +1,48 @@
-use core::{fmt, iter, time::Duration};
+use core::{fmt, future::ready, time::Duration};
 
-use futures::{FutureExt, TryStreamExt, future::join_all, stream};
+use futures::{
+    FutureExt, StreamExt, TryFutureExt, TryStreamExt,
+    future::{BoxFuture, join_all},
+    stream,
+};
 use itertools::Itertools;
-use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, present};
 use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[display("{provider} operation {receipt}")]
-pub struct OperationReceipt {
-    provider: String,
-    receipt: serde_json::Value,
-}
-
-impl OperationReceipt {
-    pub fn decode<T>(&self, provider: Provider) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        (self.provider == provider.to_string()).ok_or_else(|| provider.refuse(self, "the operation belongs to another provider"))?;
-        provider.decode(&self.receipt)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Operation {
-    first: OperationReceipt,
-    others: Vec<OperationReceipt>,
-}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[display("operation {}", _0.iter().format(", "))]
+pub struct Operation(pub(crate) Vec<Value>);
 
 impl Operation {
-    #[must_use]
-    pub fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { first: OperationReceipt { provider: provider.to_string(), receipt }, others: Vec::new() } }
+    pub fn new(receipt: impl Into<Value>) -> Self { Self(vec![receipt.into()]) }
 
-    #[must_use]
-    pub fn collect(operations: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut operations = operations.into_iter();
-        let mut batch = operations.next()?;
-        batch.others.extend(operations.flat_map(|operation| iter::chain([operation.first], operation.others)));
-        Some(batch)
-    }
-
-    pub(crate) fn receipts(&self) -> impl Iterator<Item = &OperationReceipt> { iter::chain([&self.first], &self.others) }
+    pub const fn is_finished(&self) -> bool { self.0.is_empty() }
 }
 
-impl fmt::Display for Operation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}", self.receipts().format(", ")) }
+impl From<()> for Operation {
+    fn from((): ()) -> Self { Self::default() }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl FromIterator<Self> for Operation {
+    fn from_iter<Operations: IntoIterator<Item = Self>>(operations: Operations) -> Self { Self(operations.into_iter().flat_map(|operation| operation.0).collect()) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Progress {
-    Pending { after: Option<Duration> },
-    Awaiting(String),
-    Ending { at: Option<Timestamp> },
-    Failed { reason: String },
     Finished,
     Expired,
+    Ending,
+    Pending { after: Option<Duration> },
+    Awaiting(String),
+    Failed { reason: String },
 }
 
 impl Progress {
-    #[must_use]
     pub fn unrecognized(provider: Provider, operation: impl fmt::Display, status: impl fmt::Display) -> Self {
         Self::Awaiting(format!("{provider} gives {operation} the status {status}, which says neither that it is done nor that it runs. Look at it in the console of the supplier"))
     }
@@ -69,41 +50,55 @@ impl Progress {
     pub(crate) fn combine(self, next: Self) -> Self {
         match (self, next) {
             (Self::Failed { reason }, Self::Failed { reason: other }) => Self::Failed { reason: format!("{reason}, {other}") },
-            (failed @ Self::Failed { .. }, _) | (_, failed @ Self::Failed { .. }) => failed,
-            (step @ Self::Awaiting(_), _) | (_, step @ Self::Awaiting(_)) => step,
-            (Self::Pending { after }, Self::Pending { after: other }) => Self::Pending { after: after.max(other) },
-            (pending @ Self::Pending { .. }, _) | (_, pending @ Self::Pending { .. }) => pending,
-            (ending @ Self::Ending { .. }, _) | (_, ending @ Self::Ending { .. }) => ending,
-            (Self::Expired, _) | (_, Self::Expired) => Self::Expired,
-            (Self::Finished, Self::Finished) => Self::Finished,
+            (progress, next) => progress.max(next),
         }
     }
 }
 
-#[derive(Debug, Default)]
-pub struct MutationBatch {
-    pub is_begun: bool,
-    pub operation: Option<Operation>,
+// --- [MUTATIONS]
+
+#[derive(derive_more::Debug)]
+#[must_use = "nothing is sent before the `await`"]
+pub struct Mutations<'work>(#[debug(skip)] BoxFuture<'work, Result<Option<Operation>, ProviderError>>);
+
+impl Default for Mutations<'_> {
+    fn default() -> Self { Self(ready(Ok(None)).boxed()) }
 }
 
-impl MutationBatch {
-    pub fn then(self, mutations: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> impl Future<Output = Result<Self, ProviderError>> {
-        join_all(mutations).map(move |results| self.complete(results))
+impl<'work> Mutations<'work> {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn then<Answer>(self, mutations: impl IntoIterator<Item: Future<Output = Result<Answer, ProviderError>> + Send + 'work>) -> Self
+    where Answer: Into<Operation> + Send + 'work {
+        let mutations = join_all(mutations);
+        Self(self.0.and_then(move |accepted| mutations.map(move |answers| accept(accepted, answers))).boxed())
     }
 
-    pub async fn then_each(self, mutations: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> Result<Self, ProviderError> {
-        stream::iter(mutations.into_iter().map(Ok)).try_fold(self, |batch, mutation| mutation.map(move |result| batch.complete([result]))).await
+    pub fn then_each<Answer>(self, mutations: impl IntoIterator<Item: Future<Output = Result<Answer, ProviderError>> + Send + 'work>) -> Self
+    where Answer: Into<Operation> + Send + 'work {
+        let mutations = mutations.into_iter().collect::<Vec<_>>();
+        Self(self.0.and_then(move |accepted| stream::iter(mutations).map(Ok).try_fold(accepted, |accepted, mutation| mutation.map(move |answer| accept(accepted, [answer])))).boxed())
     }
+}
 
-    fn complete(self, results: impl IntoIterator<Item = Result<Option<Operation>, ProviderError>>) -> Result<Self, ProviderError> {
-        let (batch, failure) = results.into_iter().fold((self, None), |(batch, failure), result| match result {
-            Ok(operation) => (Self { is_begun: true, operation: Operation::collect(batch.operation.into_iter().chain(operation)) }, failure),
-            Err(error) => (batch, failure.filter(|first: &ProviderError| !first.is_rejected() || error.is_rejected()).or(Some(error))),
-        });
-        match failure {
-            Some(error) if batch.is_begun => Err(error.unconfirmed()),
-            Some(error) => Err(error),
-            None => Ok(batch),
-        }
+impl<'work> IntoFuture for Mutations<'work> {
+    type Output = Result<Operation, ProviderError>;
+
+    type IntoFuture = BoxFuture<'work, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture { self.0.map_ok(Option::unwrap_or_default).boxed() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn gone(answer: Result<impl Into<Operation>, ProviderError>) -> Result<Operation, ProviderError> { present(answer).map(|sent| sent.map_or_default(Into::into)) }
+
+fn accept<Answer: Into<Operation>>(accepted: Option<Operation>, answers: impl IntoIterator<Item = Result<Answer, ProviderError>>) -> Result<Option<Operation>, ProviderError> {
+    let (answers, failures): (Vec<_>, Vec<_>) = answers.into_iter().partition_result();
+    let accepted = accepted.into_iter().chain(answers.into_iter().map(Into::into)).reduce(|sent, next| [sent, next].into_iter().collect());
+    match failures.into_iter().min_by_key(ProviderError::is_rejected) {
+        Some(error) if accepted.is_some() => Err(error.unconfirmed()),
+        Some(error) => Err(error),
+        None => Ok(accepted),
     }
 }

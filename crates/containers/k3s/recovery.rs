@@ -14,10 +14,10 @@ use zirbana_kubernetes::KubernetesError;
 use zirbana_machine::Machine;
 
 use crate::configuration::{NodeName, Phase, Role, Token};
-use crate::convergence::{Members, PAUSE, list, unreached};
+use crate::convergence::{Approval, Members, PAUSE, list, unreached};
 use crate::errors::K3sError;
 use crate::members::{self, BINARY, Database, Host, SNAPSHOTS};
-use crate::membership::{Observation, Reason, Step, Topology};
+use crate::membership::{Reason, Step, Topology};
 use crate::snapshots::{self, Integrity, Snapshot, Storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,7 +48,6 @@ impl From<Snapshot> for Stage {
 }
 
 impl Stage {
-    #[must_use]
     pub const fn undo(&self) -> Undo {
         match self {
             Self::Checking { .. } => Undo::Nothing,
@@ -105,24 +104,34 @@ pub enum Outcome {
 impl Members<'_> {
     // --- [PROCEDURE]
 
-    pub async fn recover<E, Saving>(&self, from: Stage, token: &Token, within: Duration, save: impl Fn(Stage) -> Saving) -> Result<Outcome, E>
+    pub async fn recover<Saving, Answer: Approval>(
+        &self,
+        from: Stage,
+        token: &Token,
+        within: Duration,
+        save: impl Fn(Stage) -> Saving,
+        before: impl AsyncFn(&Step) -> Answer,
+    ) -> Result<Outcome, Answer::Error>
     where
-        E: From<K3sError>,
-        Saving: Future<Output = Result<(), E>>,
+        Saving: Future<Output = Result<(), Answer::Error>>,
     {
         let deadline = Instant::now() + within;
-        let (mut stage, mut first_failure) = (from, None::<K3sError>);
+        let (mut stage, mut first_failure, mut fenced) = (from, None::<K3sError>, self.fenced.clone());
         save(stage.clone()).await?;
         loop {
+            if let Stage::Restoring { first, .. } | Stage::Clearing { first } = &stage {
+                fenced.remove(first);
+            }
             let policy = self.policy.until(deadline);
-            let advanced = Members { policy: &policy, ..*self }.advance(stage.clone(), token).await;
+            let advanced = Members { fenced: &fenced, policy: &policy, ..*self }.advance(stage.clone(), token).await;
             let next = match (advanced, stage.undo()) {
+                (Ok(ControlFlow::Continue(Stage::Rejoining)), _) if stage == Stage::Rejoining => break,
                 (Ok(ControlFlow::Continue(next)), _) => next,
                 (Ok(ControlFlow::Break(Outcome::Waiting(reason))), _) if reason.is_transient() && Instant::now() < deadline => {
                     sleep(PAUSE).await;
                     continue;
                 }
-                (Ok(ControlFlow::Break(outcome)), _) => break first_failure.map_or(Ok(outcome), |failure| Err(failure.into())),
+                (Ok(ControlFlow::Break(outcome)), _) => return first_failure.map_or(Ok(outcome), |failure| Err(failure.into())),
                 (Err(failure), Undo::Irreversible) if failure.is_silence() && Instant::now() < deadline => {
                     sleep(PAUSE).await;
                     continue;
@@ -131,18 +140,29 @@ impl Members<'_> {
                     first_failure = Some(failure);
                     undoing
                 }
-                (Err(failure), _) => break Err(first_failure.unwrap_or(failure).into()),
+                (Err(failure), _) => return Err(first_failure.unwrap_or(failure).into()),
             };
             if next != stage {
                 save(next.clone()).await?;
             }
             stage = next;
         }
+        let policy = self.policy.until(deadline);
+        let members = Members { fenced: &fenced, policy: &policy, ..*self };
+        if let Err(reason) = members.converge(deadline.saturating_duration_since(Instant::now()), before).await? {
+            return Ok(Outcome::Waiting(reason));
+        }
+        loop {
+            match members.volumes().await {
+                Ok(volumes) => break Ok(Outcome::Recovered { volumes }),
+                Err(failure) if failure.is_silence() && Instant::now() < deadline => sleep(PAUSE).await,
+                Err(failure) => break Err(failure.into()),
+            }
+        }
     }
 
-    pub async fn advance(&self, stage: Stage, token: &Token) -> Result<ControlFlow<Outcome, Stage>, K3sError> {
-        let Topology { servers, agents, .. } = self.topology;
-        let unproven = servers.keys().chain(agents.keys()).find(|node| !self.machines.contains_key(*node) && !self.fenced.contains(*node));
+    async fn advance(&self, stage: Stage, token: &Token) -> Result<ControlFlow<Outcome, Stage>, K3sError> {
+        let unproven = self.topology.members.iter().map(|member| &member.node.name).find(|node| !self.machines.contains_key(*node) && !self.fenced.contains(*node));
         match (unproven, stage) {
             (Some(node), _) => Ok(ControlFlow::Break(Outcome::Waiting(Reason::Unfenced(node.clone())))),
             (None, Stage::Checking { snapshot }) => self.check(snapshot, token).await,
@@ -160,12 +180,14 @@ impl Members<'_> {
             }
             (None, Stage::Starting) => {
                 let observation = self.observe().await?;
-                match &observation.control_plane {
-                    Err(_) => self.follow(Stage::Starting, &observation).await,
-                    Ok(_) => self.forget_passwords().await.map(|()| ControlFlow::Continue(Stage::Rejoining)),
+                match (&observation.control_plane, self.topology.next(&observation, self.fenced)) {
+                    (Ok(_), _) => self.forget_passwords().await.map(|()| ControlFlow::Continue(Stage::Rejoining)),
+                    (Err(_), Step::Run(command)) => self.run(command).await.map(|()| ControlFlow::Continue(Stage::Starting)),
+                    (Err(_), Step::Wait(reason)) => Ok(ControlFlow::Break(Outcome::Waiting(reason))),
+                    (Err(_), Step::Settled) => Ok(ControlFlow::Continue(Stage::Starting)),
                 }
             }
-            (None, Stage::Rejoining) => self.follow(Stage::Rejoining, &self.observe().await?).await,
+            (None, Stage::Rejoining) => Ok(ControlFlow::Continue(Stage::Rejoining)),
             (None, Stage::Resuming) => {
                 let resume = async |_: &NodeName, machine: Machine| match Host::observe(&machine).await? {
                     Some(host) => members::resume(&machine, &host, self.policy.start).await,
@@ -184,7 +206,7 @@ impl Members<'_> {
         let hosts = self.machines.keys().map(async |node| Ok::<_, K3sError>((node, Host::observe(&self.reach(node).await?).await?)));
         let hosts = join_all(hosts).await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
         let unproven = hosts.iter().find(|(node, host)| host.is_none() && self.topology.role(node).is_some() && !self.fenced.contains(**node));
-        let servers = self.topology.servers.keys().filter(|node| hosts.get(node).is_some_and(|host| host.as_ref().is_none_or(|host| host.role == Role::Server)));
+        let servers = self.topology.servers().filter(|node| hosts.get(node).is_some_and(|host| host.as_ref().is_none_or(|host| host.role == Role::Server)));
         match unproven {
             Some((node, _)) => Ok(ControlFlow::Break(Outcome::Waiting(Reason::Unfenced((*node).clone())))),
             None => Ok(ControlFlow::Continue(Stage::Stopping { first: self.locate(&servers.collect::<Vec<_>>(), &snapshot, token).await?, snapshot })),
@@ -213,13 +235,12 @@ impl Members<'_> {
 
     async fn restore(&self, first: &NodeName, snapshot: &Snapshot, token: &Token) -> Result<(), K3sError> {
         snapshot.opens_with(token)?;
-        let topology = self.topology.with_token(token.clone())?;
-        let server = topology.servers.get(first).ok_or_else(|| unreached(first))?;
+        let server = self.topology.member(first).ok_or_else(|| unreached(first))?;
         let machine = self.reach(first).await?.root();
         if let Some(Host { database: Database::Tombstone, .. }) = Host::observe(&machine).await? {
             members::clear(&machine).await?;
         }
-        server.install(&machine, &Phase::Voting, self.policy.start).await?;
+        server.install(&machine, &self.topology.release, token, &Phase::Voting, self.policy.start).await?;
         let (limit, path) = (self.policy.start.as_secs().max(1).to_string(), format!("--cluster-reset-restore-path={SNAPSHOTS}/{}", snapshot.name));
         machine.exec(["timeout", &limit, BINARY, "server", "--cluster-reset", "--etcd-s3=false", &path]).await?;
         match Host::observe(&machine).await?.map(|host| host.database) {
@@ -229,9 +250,11 @@ impl Members<'_> {
     }
 
     async fn clear(&self, first: &NodeName, node: &NodeName, machine: &Machine) -> Result<(), K3sError> {
-        match (self.topology.agents.get(node), Host::observe(machine).await?) {
+        let Topology { release, cluster, .. } = self.topology;
+        match (self.topology.member(node), Host::observe(machine).await?) {
             _ if node == first => Ok(()),
-            (Some(agent), Some(host)) if host.role == Role::Agent && !host.is_current(agent) => agent.install(machine, &host.phase, self.policy.start).await,
+            (Some(agent), Some(host)) if [agent.role, host.role] == [Role::Agent; 2] && !self.topology.is_current(node, &host) =>
+                agent.install(machine, release, &cluster.token, &host.phase, self.policy.start).await,
             _ => members::clear(machine).await,
         }
     }
@@ -242,14 +265,8 @@ impl Members<'_> {
         Ok(join_all(deletions).await.into_iter().collect::<Result<(), _>>().map_err(KubernetesError::from)?)
     }
 
-    async fn follow(&self, stage: Stage, observation: &Observation) -> Result<ControlFlow<Outcome, Stage>, K3sError> {
-        match self.topology.next(observation, self.fenced) {
-            Step::Run(command) => self.run(command).await.map(|()| ControlFlow::Continue(stage)),
-            Step::Wait(reason) => Ok(ControlFlow::Break(Outcome::Waiting(reason))),
-            Step::Settled => {
-                let volumes = list::<PersistentVolume>(&self.connect().await?).await?;
-                Ok(ControlFlow::Break(Outcome::Recovered { volumes: volumes.into_iter().map(Volume::from).collect() }))
-            }
-        }
+    async fn volumes(&self) -> Result<Vec<Volume>, K3sError> {
+        let volumes = list::<PersistentVolume>(&self.connect().await?).await?;
+        Ok(volumes.into_iter().map(Volume::from).collect())
     }
 }

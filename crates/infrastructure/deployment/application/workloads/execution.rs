@@ -1,13 +1,12 @@
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use core::slice;
 
 use async_trait::async_trait;
 use itertools::Itertools;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind};
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana::reference::{Address, ComputeTarget};
+use zirbana_docker::{Docker, DockerError};
 use zirbana_machine::{Machine, files::Content};
-use zirbana_service_manager::{Service, ServiceId, ServiceManager};
+use zirbana_service_manager::{ServiceId, ServiceManager};
 
 use self::containers::ContainerExecution;
 use self::daemons::DaemonExecution;
@@ -17,9 +16,8 @@ use crate::DeploymentError;
 use crate::errors::refused;
 use crate::host::docker::LocalEngine;
 use crate::host::paths::{EngineHome, RESOURCE_PREFIX};
-use crate::host::{Host, Run};
-use crate::machines::daemons::manager;
-use crate::operator::Operator;
+use crate::machines::daemons::services_on;
+use crate::operator::Context;
 use crate::state::Snapshot;
 use crate::state::availability::Availability;
 use crate::state::invocations::{Invocation, Status};
@@ -52,22 +50,18 @@ impl Presence {
 
 #[derive(Clone, Copy)]
 pub(super) struct Hosts<'run> {
-    pub(super) operator: Option<&'run Operator<'run>>,
-    pub(super) host: &'run Host,
-    pub(super) project: &'run Project,
+    pub(super) context: &'run Context<'run>,
     pub(super) state: &'run Snapshot,
 }
 
 impl<'run> Hosts<'run> {
-    pub(super) const fn new(operator: &'run Operator<'run>, state: &'run Snapshot) -> Self { Self { operator: Some(operator), host: operator.host, project: &operator.project, state } }
-
     pub(super) fn presence(&self, registration: &Registration) -> Presence {
         let machine = match &registration.target {
             None => return Presence::Available,
             Some(ComputeTarget::Cluster(cluster)) => return self.state.record(&Address::from(cluster)).map_or(Presence::Removed, |_| Presence::Available),
             Some(ComputeTarget::Machine(machine)) => machine,
         };
-        match self.declared(machine).map(|declared| self.state.availability(declared)) {
+        match self.context.declared_machine(machine, self.state).map(|declared| self.state.availability(declared)) {
             _ if !self.state.hosts.contains_key(machine) => Presence::Removed,
             None | Some(Availability::Off { .. } | Availability::Lost { .. } | Availability::Absent | Availability::Ordered { .. }) => Presence::Unreachable,
             Some(Availability::Cordoned { .. }) => Presence::Cordoned,
@@ -82,11 +76,6 @@ impl<'run> Hosts<'run> {
         }
     }
 
-    fn declared(&self, machine: &Id<{ Kind::Machine }>) -> Option<&'run zirbana::machine::Machine> {
-        let named = self.operator?.environment?;
-        named.machines.iter().chain(self.state.declared.iter().flat_map(|recorded| &recorded.machines)).find(|declared| declared.id == *machine)
-    }
-
     async fn machine(&self, target: Option<&ComputeTarget>) -> Result<Machine, DeploymentError> {
         let machine = match target {
             None => return Ok(Machine::LOCAL),
@@ -94,28 +83,24 @@ impl<'run> Hosts<'run> {
             Some(ComputeTarget::Machine(machine)) => machine,
         };
         let absent = || DeploymentError::Unplanned { name: machine.name().clone() };
-        let operator = self.operator.ok_or_else(absent)?;
-        let named = operator.environment.ok_or_else(absent)?;
-        Ok(Machine::from(operator.connections(named).client(self.declared(machine).ok_or_else(absent)?, self.state).await?))
+        let operator = self.context.to_operator().ok_or_else(absent)?;
+        Ok(Machine::from(operator.client(operator.declared_machine(machine, self.state).ok_or_else(absent)?, self.state).await?))
     }
 
     fn engine(&self) -> Result<LocalEngine<'run>, DockerError> {
-        let home = EngineHome::User(&self.host.home);
+        let home = EngineHome::User(&self.context.host.home);
         let bound = self.state.checkout.as_ref().and_then(|checkout| checkout.docker.as_ref());
         bound.map_or_else(|| LocalEngine::find(home), |engine| Ok(LocalEngine::at(home, engine.socket.clone())))
     }
 
     async fn docker(&self, machine: &Machine) -> Result<Docker, DeploymentError> {
         match machine.client() {
-            Some(connection) => {
-                let (docker, registry) = (Docker::connect(connection.into())?, self.operator.map(Operator::registry).transpose()?);
-                Ok(registry.into_iter().fold(docker, Docker::with_registry))
-            }
+            Some(connection) => Ok(self.context.engine(connection)?.docker),
             None => self.engine()?.connect().await,
         }
     }
 
-    pub(super) async fn services(&self, target: Option<&ComputeTarget>) -> Result<ServiceManager, DeploymentError> { supervisor(self.machine(target).await?).await }
+    pub(super) async fn services(&self, target: Option<&ComputeTarget>) -> Result<ServiceManager, DeploymentError> { services_on(self.machine(target).await?).await }
 }
 
 // --- [EXECUTIONS]
@@ -124,9 +109,7 @@ impl<'run> Hosts<'run> {
 pub(super) trait Execution {
     async fn retain(&self, _: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> { Ok(ControlFlow::Continue(())) }
 
-    async fn start(&self, run: &Run, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError>;
-
-    async fn outcome(&self) -> Result<Option<Status>, DeploymentError> { Ok(None) }
+    async fn start(&self, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError>;
 
     async fn observe(&self) -> Result<Observed, DeploymentError>;
 
@@ -143,17 +126,8 @@ impl Invocation {
     pub(super) fn name(&self) -> String { format!("{RESOURCE_PREFIX}run.{}", self.attempt.simple()) }
 }
 
-async fn supervisor(machine: Machine) -> Result<ServiceManager, DeploymentError> {
-    let home = machine.home().await?;
-    Ok(manager(machine, &home))
-}
-
-async fn install(manager: &ServiceManager, service: &Service) -> Result<(), DeploymentError> {
-    Ok(manager.reconcile(&service.id.name, slice::from_ref(service), |_| true, NonZero::<usize>::MIN).await?)
-}
-
 async fn uninstall(manager: &ServiceManager, id: &ServiceId) -> Result<(), DeploymentError> {
-    manager.reconcile(&id.name, &[], |_| true, NonZero::<usize>::MIN).await?;
+    manager.uninstall(&id.name).await?;
     Ok(manager.machine.with_privilege(id.scope.into()).place([(manager.log_path(id), Content::Absent)]).await.map(drop)?)
 }
 

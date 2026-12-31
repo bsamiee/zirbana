@@ -1,13 +1,15 @@
+use core::slice;
+
 use futures::future;
 use itertools::Itertools;
-use nonempty_collections::{NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use tokio::io::duplex;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_registry::{Layout, PinnedImage, platforms};
 
-use super::{Capture, all, collected, distinct};
+use super::{Capture, all, collected, distinct, reference};
 use crate::buildkit::{Build, Output};
 use crate::errors::BuildError;
 
@@ -26,7 +28,7 @@ enum Supply<'build> {
 }
 
 impl<'build> Supply<'build> {
-    fn held(engines: &'build [Engine<'build>], platforms: &NEVec<Platform>) -> Option<Self> {
+    fn held(engines: &'build [Engine<'build>], platforms: &[Platform]) -> Option<Self> {
         let holders = engines.iter().filter_map(|engine| Some((engine.image.clone()?, engine))).into_group_map().into_iter();
         let complete = holders.filter(|(_, holders)| platforms.iter().all(|platform| holders.iter().any(|holder| holder.platform == *platform)));
         let (digest, holders) = complete.max_by_key(|(_, holders)| holders.len())?;
@@ -61,13 +63,14 @@ impl<'build> Supply<'build> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Capture {
-    pub(super) async fn build_for_engines(&self, name: &Reference, engines: &NEVec<(&Docker, &Platform)>, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
-        let platforms = distinct(&engines.nonempty_iter().map(|&(_, platform)| platform.clone()).collect());
-        let target = self.reference(name, &platforms, build.sources);
-        let observing = engines.iter().map(async |&(docker, platform)| {
-            let (daemon, image) = future::join(docker.daemon(), docker.image(&target.whole(), Some(platform))).await;
-            let (daemon, image) = (daemon?, image?);
-            Ok::<_, DockerError>(Engine { docker, daemon: daemon.id, platform: platforms::normalized(platform.clone()), image: image.map(|image| image.id) })
+    pub(super) async fn build_for_engines(&self, name: &Reference, engines: &NEVec<&Docker>, build: &Build<'_>) -> Result<PinnedImage, BuildError> {
+        let daemons = all(engines.iter().map(|docker| docker.daemon())).await?;
+        let platforms = distinct(daemons.iter().map(|daemon| &daemon.platform));
+        let target = reference(&self.digest(), name, &platforms, build.sources);
+        let observing = engines.iter().zip(daemons).map(async |(&docker, Daemon { id, platform, .. })| {
+            let platform = platforms::normalized(platform);
+            let image = docker.image(&target.whole(), Some(&platform)).await?;
+            Ok::<_, DockerError>(Engine { docker, daemon: id, platform, image: image.map(|image| image.id) })
         });
         let engines = all(observing).await?;
 
@@ -82,7 +85,7 @@ impl Capture {
         Ok(PinnedImage::new(&target, supply.digest().clone()))
     }
 
-    async fn supply<'build>(&self, target: &Reference, platforms: &NEVec<Platform>, engines: &'build [Engine<'build>], build: &Build<'_>) -> Result<Supply<'build>, NEVec<BuildError>> {
+    async fn supply<'build>(&self, target: &Reference, platforms: &[Platform], engines: &'build [Engine<'build>], build: &Build<'_>) -> Result<Supply<'build>, BuildError> {
         const TRANSFER_BUFFER: usize = 1024 * 1024;
         let parts = collected(platforms.iter().map(|platform| self.builder(platform, build).map(|builder| (platform, builder))))?;
         let request = self.request(build).await?;
@@ -92,7 +95,7 @@ impl Capture {
             return Ok(Supply::Engines(builder.image(&request, platform, Output::Engine(target)).await?, NEVec::new(own)));
         }
         let layouts = parts.iter().map(async |(platform, builder)| {
-            let part = self.reference(target, &NEVec::new((*platform).clone()), build.sources);
+            let part = reference(&self.digest(), target, slice::from_ref(platform), build.sources);
             let (archive, content) = duplex(TRANSFER_BUFFER);
             let (built, layout) = future::join(builder.image(&request, platform, Output::Layout(&part, Box::new(archive))), Layout::read(content)).await;
             built.and(layout.map_err(BuildError::from))
@@ -101,7 +104,7 @@ impl Capture {
             Ok([layout]) => Ok(Supply::Layout(layout)),
             Err(layouts) => {
                 let joined = Layout::join(layouts, Some(target)).and_then(|layout| layout.annotated(build.annotations(&self.definition)));
-                Ok(Supply::Layout(joined.map_err(BuildError::from)?))
+                Ok(Supply::Layout(joined?))
             }
         }
     }

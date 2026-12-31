@@ -17,6 +17,7 @@ use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tempfile::TempDir;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use zirbana_faults::{Failpoint, Fault, Pause, wire::served};
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::{Alert, AlertState, Delivery, DeliveryError, DeliveryFailure, DeliveryState, Occurrence, Receiver, Resend, Severity, Silence};
@@ -83,19 +84,20 @@ async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() ->
     receiver.state().reason = "evidence is too deep. ".repeat(1_000_000);
     store.observe(SHOP, &availability(AlertState::Firing), at(24), receivers).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("checks.sqlite"))).await?;
-    sqlx::raw_sql(
-        "CREATE TRIGGER failing BEFORE UPDATE OF record ON monitoring_occurrence WHEN NEW.record ->> '$.recipients[0].firing.state.kind' = 'refused' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
-    )
-    .execute(&mut file)
-    .await?;
+    let failing = "
+        CREATE TRIGGER failing BEFORE UPDATE OF record ON monitoring_occurrence
+        WHEN EXISTS (SELECT 1 FROM json_each(NEW.record, '$.recipients') WHERE value ->> '$.firing.state' = 'refused')
+        BEGIN SELECT RAISE(ABORT, 'disk full'); END
+    ";
+    sqlx::raw_sql(failing).execute(&mut file).await?;
     let unrecorded = store.deliver_to(SHOP, receivers, at(25)).await?;
-    assert_matches!(&*unrecorded.failures, [failure] if matches!(&failure.source, DeliveryError::Record { outcome: Err(error), .. }
-        if matches!(&**error, DeliveryError::Http { status: StatusCode::BAD_REQUEST, reason: Some(reason), .. } if reason.len() <= 4_096)), "the refusal survives a recording failure");
-    assert_matches!(&*deliveries(&store).await?, [Delivery { state: DeliveryState::Sending { .. }, .. }]);
+    assert_matches!(&*unrecorded.failures, [failure] if matches!(&failure.source, DeliveryError::Unrecorded { outcome: Err(error), source: Some(_) }
+        if matches!(&**error, DeliveryError::Http { status: StatusCode::BAD_REQUEST, reason, .. } if (1..=4_096).contains(&reason.len()))), "the refusal survives a recording failure");
+    assert_matches!(&*deliveries(&store).await?, [Delivery { state: DeliveryState::Sending, .. }]);
     sqlx::raw_sql("DROP TRIGGER failing").execute(&mut file).await?;
     let refused = store.deliver_to(SHOP, receivers, at(50)).await?;
     assert_matches!(&*refused.failures, [failure] if failure.source.is_refusal());
-    assert_matches!(&*deliveries(&store).await?, [Delivery { state: DeliveryState::Refused { .. }, .. }]);
+    assert_matches!(&*deliveries(&store).await?, [Delivery { state: DeliveryState::Refused, .. }]);
     Ok(())
 }
 
@@ -112,7 +114,7 @@ async fn a_refused_alert_counts_as_unaccepted_and_is_offered_again_until_somebod
     let unaccepted = async |second| Ok::<_, Failure>(store.unaccepted(receivers, Duration::from_mins(5), at(second)).await?.len() == 1);
     receiver.state().answer = StatusCode::UNAUTHORIZED;
     store.observe(SHOP, &availability(AlertState::Firing), at(1), receivers).await?;
-    assert_matches!(&*store.deliver_to(SHOP, receivers, at(2)).await?.failures, [failure] if failure.source.is_refusal() && failure.retry_at.is_some());
+    assert_matches!(&*store.deliver_to(SHOP, receivers, at(2)).await?.failures, [failure] if failure.source.is_refusal() && failure.retry_at().is_some());
     let [occurrence] = <[Occurrence; 1]>::try_from(occurrences(&store, true).await?).map_err(|_| "expected one open alert")?;
     match response {
         Response::Nothing => {}
@@ -207,6 +209,20 @@ async fn a_silence_mutes_what_it_names_and_what_ended_under_it(
 // --- [SLACK]
 
 #[tokio::test]
+async fn slack_gets_no_more_than_one_part_a_second() -> Result<(), Failure> {
+    let arrivals = Arc::<Mutex<Vec<Instant>>>::default();
+    let arrived = Arc::clone(&arrivals);
+    let answer = async move || {
+        arrived.lock().push(Instant::now());
+        "ok"
+    };
+    let Slack { store, receivers, .. } = &Slack::alerted(Router::new().fallback(answer)).await?;
+    assert_eq!(store.deliver_to(SHOP, receivers, at(2)).await?.accepted, 1);
+    assert_matches!(arrivals.lock().as_slice(), [head, tail] if tail.duration_since(*head) >= Duration::from_secs(1));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_silence_between_slack_parts_delays_only_the_unposted_tail() -> Result<(), Failure> {
     let posting = Pause::before(0);
     let requests = Arc::clone(&posting.point);
@@ -234,7 +250,7 @@ async fn acknowledging_an_alert_ends_its_retries_and_keeps_its_recovery() -> Res
     assert_eq!(acknowledged.and_then(|occurrence| occurrence.acknowledged), Some(at(50)));
     let quiet = store.deliver_to(SHOP, receivers, at(100)).await?;
     assert_eq!((requests.calls(), quiet.accepted, quiet.failures.len()), (2, 0, 0));
-    assert_matches!(&*deliveries(store).await?, [firing] if progress(firing) == (1, true) && matches!(firing.state, DeliveryState::Suppressed { .. }));
+    assert_matches!(&*deliveries(store).await?, [firing] if progress(firing) == (1, true) && firing.state == DeliveryState::Suppressed);
     store.observe(SHOP, &availability(AlertState::Clear), at(101), receivers).await?;
     let recovery = store.deliver_to(SHOP, receivers, at(102)).await?;
     assert_eq!((requests.calls(), recovery.accepted), (3, 1));
@@ -251,56 +267,39 @@ async fn a_late_slack_receipt_cannot_advance_another_senders_delivery() -> Resul
     let takeover = slack.reopened().deliver_to(SHOP, &slack.receivers, at(100)).await?;
     posting.resume();
     let displaced = late.await?;
-    assert_matches!(&*displaced.failures, [DeliveryFailure { retry_at: None, source: DeliveryError::Displaced { outcome: Ok(_) }, .. }]);
+    assert_matches!(&*displaced.failures, [failure] if failure.retry_at().is_none() && matches!(failure.source, DeliveryError::Unrecorded { outcome: Ok(_), source: None }));
     assert_eq!((takeover.accepted, takeover.resent.iter().map(|resend| resend.part).collect::<Vec<_>>(), requests.calls()), (1, vec![1], 3));
-    assert_matches!(&*deliveries(&slack.store).await?, [done] if progress(done) == (2, false) && matches!(done.state, DeliveryState::Accepted { .. }));
+    assert_matches!(&*deliveries(&slack.store).await?, [done] if progress(done) == (2, false) && done.state == DeliveryState::Accepted);
     Ok(())
 }
 
 #[rstest]
-#[case::its_tail_was_refused(Fault::LostRequest.at(1), StatusCode::BAD_REQUEST, None, (1, false), 3)]
-#[case::its_first_part_may_have_arrived(Fault::LostReply.at(0), StatusCode::SERVICE_UNAVAILABLE, Some(64), (0, true), 2)]
+#[case::its_tail_was_refused(&[StatusCode::OK, StatusCode::BAD_REQUEST], &[2], None, (1, false))]
+#[case::its_first_part_may_have_arrived(&[StatusCode::SERVICE_UNAVAILABLE], &[2], Some(200), (0, true))]
+#[case::its_first_part_may_have_arrived_before_a_refusal(&[StatusCode::SERVICE_UNAVAILABLE, StatusCode::BAD_REQUEST], &[2, 100], None, (0, true))]
 #[tokio::test]
 async fn whoever_may_have_heard_of_an_alert_hears_of_its_end(
-    #[case] requests: Arc<Failpoint>,
-    #[case] lost: StatusCode,
+    #[case] answers: &'static [StatusCode],
+    #[case] attempts: &[i64],
     #[case] silenced_until: Option<i64>,
     #[case] heard: (u32, bool),
-    #[case] calls: usize,
 ) -> Result<(), Failure> {
-    let Slack { store, receivers, .. } = &Slack::failing(&requests, lost).await?;
-    let attempted = store.deliver_to(SHOP, receivers, at(2)).await?;
-    assert_matches!(&*attempted.failures, [failure] if progress(&failure.delivery) == heard);
-    if let Some(until) = silenced_until {
-        store.silence(&silence("cart", 4, until)).await?;
-    }
-    store.observe(SHOP, &availability(AlertState::Clear), at(6), receivers).await?;
-    let recovery = store.deliver_to(SHOP, receivers, at(7)).await?;
-    assert_matches!(&*deliveries(store).await?, [firing, end]
-        if progress(firing) == heard && matches!((&firing.state, &end.state), (DeliveryState::Suppressed { failure: Some(_), .. }, DeliveryState::Accepted { .. })));
-    assert_eq!((recovery.accepted, requests.calls()), (1, calls), "only the recovery follows an alert that ended");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refused_repeat_leaves_open_whether_the_first_arrived() -> Result<(), Failure> {
     let requests = Arc::new(AtomicUsize::new(0));
     let received = Arc::clone(&requests);
-    let answer = async move || match received.fetch_add(1, Ordering::Relaxed) {
-        0 => Err(StatusCode::SERVICE_UNAVAILABLE),
-        1 => Err(StatusCode::BAD_REQUEST),
-        _ => Ok("ok"),
-    };
+    let answer = async move || (answers.get(received.fetch_add(1, Ordering::Relaxed)).copied().unwrap_or_default(), "ok");
     let Slack { store, receivers, .. } = &Slack::alerted(Router::new().fallback(answer)).await?;
-    for (second, is_refusal) in [(2, false), (100, true)] {
-        let attempted = store.deliver_to(SHOP, receivers, at(second)).await?;
-        assert_matches!(&*attempted.failures, [failure] if failure.source.is_refusal() == is_refusal && progress(&failure.delivery) == (0, true));
+    for second in attempts {
+        let attempted = store.deliver_to(SHOP, receivers, at(*second)).await?;
+        assert_matches!(&*attempted.failures, [failure] if progress(&failure.delivery) == heard);
+    }
+    if let Some(until) = silenced_until {
+        store.silence(&silence("cart", 4, until)).await?;
     }
     store.observe(SHOP, &availability(AlertState::Clear), at(101), receivers).await?;
     let recovery = store.deliver_to(SHOP, receivers, at(102)).await?;
     assert_matches!(&*deliveries(store).await?, [firing, end]
-        if progress(firing) == (0, true) && matches!((&firing.state, &end.state), (DeliveryState::Suppressed { failure: Some(_), .. }, DeliveryState::Accepted { .. })));
-    assert_eq!((recovery.accepted, requests.load(Ordering::Relaxed)), (1, 3), "who may have heard of the alert hears of its end");
+        if progress(firing) == heard && (firing.state, end.state) == (DeliveryState::Suppressed, DeliveryState::Accepted) && firing.outcome.is_some());
+    assert_eq!((recovery.accepted, requests.load(Ordering::Relaxed)), (1, answers.len() + 1), "only the recovery follows an alert that ended");
     Ok(())
 }
 
@@ -331,7 +330,7 @@ async fn an_unconfirmed_slack_part_survives_restart_and_rate_limiting(#[case] lo
         let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(slack.folder.path().join("checks.sqlite"))).await?;
         let failing = "
             CREATE TRIGGER lost BEFORE UPDATE OF record ON monitoring_occurrence
-            WHEN NEW.record ->> '$.recipients[0].firing.completedParts' = 2 AND NEW.record ->> '$.recipients[0].firing.attempts' = 2
+            WHEN EXISTS (SELECT 1 FROM json_each(NEW.record, '$.recipients') WHERE (value ->> '$.firing.completedParts', value ->> '$.firing.attempts') = (2, 2))
             BEGIN SELECT RAISE(ABORT, 'disk full'); END
         ";
         sqlx::raw_sql(failing).execute(&mut db).await?;
@@ -340,7 +339,7 @@ async fn an_unconfirmed_slack_part_survives_restart_and_rate_limiting(#[case] lo
     let failures = first.as_ref().map(|report| report.failures.as_slice());
     match lost {
         Lost::Sender => assert_matches!(failures, None, "the sender stopped while waiting for the reply"),
-        Lost::Receipt => assert_matches!(failures, Some([DeliveryFailure { source: DeliveryError::Record { outcome: Ok(_), .. }, .. }])),
+        Lost::Receipt => assert_matches!(failures, Some([DeliveryFailure { source: DeliveryError::Unrecorded { outcome: Ok(_), source: Some(_) }, .. }])),
         Lost::Reply => assert_matches!(failures, Some([DeliveryFailure { source: DeliveryError::Request(_), .. }])),
     }
     let (reopened, concurrent) = (slack.reopened(), slack.reopened());
@@ -351,7 +350,7 @@ async fn an_unconfirmed_slack_part_survives_restart_and_rate_limiting(#[case] lo
     let (left, right) = tokio::join!(reopened.deliver_to(SHOP, &slack.receivers, at(200)), concurrent.deliver_to(SHOP, &slack.receivers, at(200)));
     let reports = [throttled, left?, right?];
     assert_eq!(reports.iter().map(|report| report.accepted).sum::<u64>(), 1, "only one sender owns the retry");
-    assert_matches!(&*deliveries(&reopened).await?, [done] if progress(done) == (2, false) && matches!(done.state, DeliveryState::Accepted { .. }), "both parts confirmed");
+    assert_matches!(&*deliveries(&reopened).await?, [done] if progress(done) == (2, false) && done.state == DeliveryState::Accepted, "both parts confirmed");
     let occurrence = occurrences(&reopened, false).await?.into_iter().map(|occurrence| occurrence.id).exactly_one().map_err(|_| "expected one occurrence")?;
     let duplicate = Resend { receiver: "oncall".to_owned(), delivery: pending.id, occurrence, part: 2 };
     assert_eq!(reports.into_iter().flat_map(|report| report.resent).collect::<Vec<_>>(), [duplicate.clone(), duplicate], "each repeat of a part that may have arrived is reported");
@@ -396,7 +395,7 @@ async fn a_failing_receiver_is_asked_every_five_minutes_at_the_longest() -> Resu
     let mut waits = Vec::new();
     for _ in 0..12 {
         let report = store.deliver_to(SHOP, receivers, now).await?;
-        let next = report.failures.iter().find_map(|failure| failure.retry_at).ok_or("no retry was planned")?;
+        let next = report.failures.iter().find_map(DeliveryFailure::retry_at).ok_or("no retry was planned")?;
         waits.push(next.duration_since(now).as_secs());
         now = next + SignedDuration::from_secs(1);
     }

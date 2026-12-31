@@ -1,84 +1,60 @@
 use core::mem::discriminant;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use jiff::Timestamp;
-use zirbana::environment::Environment;
 use zirbana::filesystem::{Server, Source};
 use zirbana::reference::{Address, ComputeTarget};
-use zirbana_accounts::{ProviderError, quotas::Quota};
-use zirbana_compute::quotas::{Charge, charges};
-use zirbana_placement::placement::Placement;
+use zirbana_compute::quotas::{QuotaDemand, demands};
 use zirbana_reachability::networks::{Attachment, Host, Interface, Network};
-use zirbana_volumes::offers::Offer;
 
-use super::Inventory;
+use super::Findings;
 use crate::DeploymentError;
 use crate::errors::refused;
-use crate::machines::filesystems::hosted::{self, Reviewed};
+use crate::machines::filesystems::hosted::{self, Observed, Reviewed};
 use crate::network::connectivity::Connectivity;
-use crate::plan::Planner;
+use crate::operator::Operator;
+use crate::plan::Draft;
 use crate::plan::notes::Note;
 use crate::state::Snapshot;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn observe(planner: &Planner<'_>, state: &Snapshot, selected: impl Fn(&Address) -> bool) -> Vec<(Address, Result<Reviewed, DeploymentError>)> {
-    let Planner { operator, named, bound, review, .. } = planner;
-    hosted::observe(named, &operator.accounts, state, *bound, selected, review.shows_prices().then(Timestamp::now)).await
+impl Findings {
+    pub(super) fn of_filesystem(address: Address, reviewed: Result<Reviewed, DeploymentError>) -> (Option<(Address, Observed)>, Self) {
+        let mut findings = Self::default();
+        let Some(Reviewed { observed, estimate, quotas, loses_backups, parts }) = findings.settle(address.clone(), reviewed) else { return (None, findings) };
+        findings.extend([Self::read(parts), Self::offered(&address, estimate, quotas)]);
+        findings.extend(loses_backups.then(|| Note::RemainingBackups { filesystem: address.clone() }));
+        (Some((address, observed)), findings)
+    }
 }
 
-impl Inventory {
-    pub(super) fn supply(&mut self, read: Vec<(Address, Result<Reviewed, DeploymentError>)>) {
-        for (address, reviewed) in read {
-            let Some(Reviewed { observed, estimate, quotas, loses_backups, parts }) = self.settle(address.clone(), reviewed) else { continue };
-            self.filesystems.extend(estimate.map(|estimate| (address.clone(), estimate)));
-            self.limit(&address, quotas);
-            self.notes.extend(loses_backups.then(|| Note::RemainingBackups { filesystem: address.clone() }));
-            parts.into_iter().for_each(|(part, observation)| self.enter(part, observation));
-            self.hosted.insert(address, observed);
-        }
-    }
-
-    fn limit(&mut self, order: &Address, quotas: Option<Vec<Result<Quota, ProviderError>>>) {
-        let Some(quotas) = quotas else { return };
-        let (quotas, unread): (Vec<_>, Vec<_>) = quotas.into_iter().partition_result();
-        self.notes.extend(unread.iter().map(|error| Note::UnreadQuota { order: order.clone(), reason: Report::new(error).to_string() }));
-        self.quotas.insert(order.clone(), quotas);
-    }
-
-    pub(super) async fn review_targets(&mut self, planner: &Planner<'_>, placement: &Placement, state: Option<&Snapshot>) {
-        let Some(state) = state else { return };
-        let (notes, offers) = {
-            let connectivity = Connectivity::new((planner.operator.document, planner.named, &planner.operator.project), (placement, state, self), |_| None);
-            let priced = planner.review.shows_prices().then(async || hosted::target_offers(&connectivity, &self.hosted, Timestamp::now()).await);
-            let plain = planner.named.shared_filesystems.iter().filter(|filesystem| matches!(filesystem.source, Source::GoogleFilestore(_) | Source::NfsExport { .. }));
-            let plain = plain.map(|filesystem| (Address::from(&filesystem.id), connectivity.mounting(&filesystem.id).iter().map(Address::from).collect::<BTreeSet<_>>()));
-            let plain = plain.filter(|(_, machines)| !machines.is_empty()).map(|(filesystem, machines)| Note::UnencryptedMount { filesystem, machines });
-            let open = hosted::open_targets(&connectivity, &self.hosted).into_iter().map(|(target, network)| Note::OpenMountTarget { target, network });
-            (plain.chain(open).collect_vec(), OptionFuture::from(priced).await.unwrap_or_default())
-        };
-        self.notes.extend(notes);
-        let ordered = offers.iter().map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
-        for (address, Offer { estimate, quotas }) in offers {
-            self.limit(&address, Some(quotas).filter(|quotas| !quotas.is_empty()));
-            self.filesystems.insert(address, estimate);
-        }
-        let orders = self.quotas.iter().filter(|(address, _)| ordered.contains(address)).map(|(address, quotas)| (address.clone(), quotas.as_slice(), <&[_]>::default()));
-        let exceeded = charges(orders).into_iter().filter(|charge| charge.required.values().sum::<u64>() > charge.remaining);
-        let refusals = exceeded.flat_map(|Charge { scope, name, remaining, required, .. }| {
-            let needed = required.values().sum::<u64>();
+impl Draft<'_> {
+    pub(super) async fn mount_targets(&self, connectivity: &Connectivity<'_>) -> Findings {
+        let plain = self.environment.shared_filesystems.iter().filter(|filesystem| matches!(filesystem.source, Source::GoogleFilestore(_) | Source::NfsExport { .. }));
+        let plain = plain.map(|filesystem| (Address::from(&filesystem.id), connectivity.mounting(&filesystem.id).iter().map(Address::from).collect::<BTreeSet<_>>()));
+        let plain = plain.filter(|(_, machines)| !machines.is_empty()).map(|(filesystem, machines)| Note::UnencryptedMount { filesystem, machines });
+        let open = hosted::open_targets(connectivity, &self.inventory.hosted).into_iter().map(|(target, network)| Note::OpenMountTarget { target, network });
+        let mut findings = plain.chain(open).collect::<Findings>();
+        let offers = OptionFuture::from(self.priced().map(|at| hosted::target_offers(connectivity, &self.inventory.hosted, at))).await.unwrap_or_default();
+        let offers = offers.into_iter().map(|(address, offer)| Findings::offered(&address, Some(offer.estimate), Some(offer.quotas).filter(|quotas| !quotas.is_empty())));
+        let ordered = offers.collect::<Findings>();
+        let orders = ordered.offers.iter().filter_map(|(address, offer)| Some((address.clone(), offer.quotas.as_deref()?, <&[_]>::default())));
+        let exceeded = demands(orders).into_iter().map(|demand| (demand.units(|_| true), demand)).filter(|(needed, demand)| *needed > demand.remaining);
+        findings.extend(exceeded.flat_map(|(needed, QuotaDemand { scope, name, remaining, required, .. })| {
             let reason = format!("{name} ({scope}) has {remaining} left, and this plan needs {needed}");
             required.into_keys().map(move |order| refused(&order, reason.clone()))
-        });
-        let refusals = refusals.collect_vec();
-        self.fail(refusals);
+        }));
+        findings.extend([ordered]);
+        findings
     }
+}
 
-    pub(super) fn with_filesystems(environment: &Environment, hosts: &BTreeMap<ComputeTarget, Host<Address>>, state: Option<&Snapshot>) -> Vec<Host<Address>> {
+impl Operator<'_> {
+    pub(super) fn with_filesystems(&self, hosts: &BTreeMap<ComputeTarget, Host<Address>>, state: Option<&Snapshot>) -> Vec<Host<Address>> {
+        let environment = self.environment;
         let supplied = environment.shared_filesystems.iter().filter_map(|filesystem| {
             let Server::Supplier(scope) = environment.filesystem_server(&filesystem.id)? else { return None };
             Some((Address::from(&filesystem.id), hosted::networks(filesystem, environment, state), discriminant(&scope.location)))

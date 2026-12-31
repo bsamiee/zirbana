@@ -1,49 +1,45 @@
-use core::{fmt::Display, iter, net::SocketAddr, num::NonZero};
+use core::net::SocketAddr;
+use core::{fmt::Display, iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
-use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana::app::{App, api};
+use zirbana::app::api;
 use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana::route::{Addressed, Edge, Visibility};
-use zirbana_docker::{Docker, containers};
+use zirbana_docker::containers;
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_placement::placement::Placement;
 use zirbana_reverse_proxy::traefik::docker::Container;
-use zirbana_reverse_proxy::traefik::{
-    self, Change, Check, Endpoint, Expected, Failure, HttpBackend, HttpRoute, LoadedConfiguration, Probe, Protocol, Proxies, Proxy, Route, RouteError, RouteState, Routes, SwitchError,
-};
+use zirbana_reverse_proxy::traefik::{self, Check, Endpoint, Expected, Failure, Http, Probe, Protocol, Proxies, Proxy, Route, RouteError, RouteState, Routes, SwitchError};
 use zirbana_state::Scope;
 use zirbana_state::records::Revision;
 
-use super::clusters::Changes;
 use super::exposure::Entry;
-use super::{Entrances, IDLE_WITHIN, LOADS_WITHIN, LedRoute, PROBE_INTERVAL, PROBE_TIMEOUT, dns, former_entries, is_uncertified, readiness};
+use super::{Entrances, IDLE_WITHIN, LOADS_WITHIN, LedRoute, PROBE_INTERVAL, PROBE_TIMEOUT, former_entries, readiness};
 use crate::DeploymentError;
 use crate::clusters::named_version;
 use crate::errors::class::FailureClass;
 use crate::errors::refused;
-use crate::host::Run;
-use crate::machines::configuration;
-use crate::network::connectivity::{Connectivity, PathError};
-use crate::operator::Operator;
+use crate::host::each;
+use crate::network::connectivity::Connectivity;
+use crate::operator::{Claimed, Context, Operator};
 use crate::services::traefik::{entry_point, front};
+use crate::state::Snapshot;
 use crate::state::replicas::Replicas;
-use crate::state::work::routes::{self, Carrier, Exposure, Publication};
-use crate::state::{Claim, Snapshot};
+use crate::state::work::routes::{self, Carrier, Publication, Version};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SPLITS]
+// --- [BACKENDS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Backend {
@@ -89,80 +85,43 @@ impl Backend {
         Ok(Self { identity: version.to_owned(), on: within, endpoints, protocol, .. })
     }
 
-    fn upstream(&self, place: &ComputeTarget, path: Option<&str>, answered: &impl Display) -> Result<Vec<HttpBackend>, DeploymentError> {
+    fn upstream(&self, place: &ComputeTarget, path: Option<&str>, answered: &dyn Display) -> Result<Vec<traefik::Backend>, DeploymentError> {
         let endpoints = self.endpoints.get(place).ok_or_else(|| refused(&place.into(), format!("has no private network to {}, where a copy answers for {answered}", self.on)))?;
         let check = self.ready.clone().unwrap_or_else(|| Check::Http { path: path.unwrap_or("/").to_owned(), expected: Expected::Answer });
         let probe = Probe { check, interval: PROBE_INTERVAL, timeout: PROBE_TIMEOUT };
-        Ok(endpoints.iter().map(|endpoint| HttpBackend { endpoint: endpoint.clone(), protocol: self.protocol, probe: Some(probe.clone()) }).collect())
+        Ok(endpoints.iter().map(|endpoint| traefik::Backend { endpoint: endpoint.clone(), protocol: self.protocol, probe: Some(probe.clone()), .. }).collect())
     }
 }
 
 fn reached(
     places: &BTreeSet<ComputeTarget>,
     connectivity: &Connectivity<'_>,
-    endpoints: impl Fn(&ComputeTarget) -> Result<BTreeSet<Endpoint>, PathError>,
+    endpoints: impl Fn(&ComputeTarget) -> Result<BTreeSet<Endpoint>, DeploymentError>,
 ) -> Result<BTreeMap<ComputeTarget, BTreeSet<Endpoint>>, DeploymentError> {
     let serving = connectivity.state.serving_machines().map(ComputeTarget::from).collect::<BTreeSet<_>>();
     let is_closed = |place: &ComputeTarget| place.try_as_machine_ref().is_some() && !serving.contains(place);
     let reached = places.iter().filter_map(|place| match endpoints(place) {
         Err(_) if is_closed(place) => None,
         Ok(endpoints) if endpoints.is_empty() => None,
-        endpoints => Some(endpoints.map(|endpoints| (place.clone(), endpoints)).map_err(DeploymentError::from)),
+        endpoints => Some(endpoints.map(|endpoints| (place.clone(), endpoints))),
     });
     reached.collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Version {
-    pub weight: NonZero<u32> = NonZero::<u32>::MIN,
-    pub backends: Vec<Backend>,
-    pub routes: routes::Routes,
-}
-
-impl Version {
-    fn revision(&self, place: &ComputeTarget, path: Option<&str>, answered: &impl Display) -> Result<traefik::Revision<HttpBackend>, DeploymentError> {
-        let backends = self.backends.iter().map(|backend| backend.upstream(place, path, answered)).collect::<Result<Vec<_>, _>>()?;
-        Ok(traefik::Revision { weight: self.weight, backends: backends.concat() })
-    }
-}
-
-impl From<&Version> for routes::Version {
-    fn from(Version { weight, backends, routes }: &Version) -> Self {
-        Self { weight: *weight, backends: backends.iter().map(|backend| (backend.identity.clone(), backend.on.clone())).collect(), routes: routes.clone() }
-    }
-}
-
-pub(crate) type Split = BTreeMap<Revision, Version>;
-
-struct Labelled<'split> {
-    front: String,
-    versions: Vec<(String, &'split Version)>,
-}
-
-impl<'split> Labelled<'split> {
-    fn new(workload: &Address, split: &'split Split) -> Self { Self { front: front(workload), versions: split.iter().map(|(revision, version)| (Publication::label(*revision), version)).collect() } }
-
-    fn fronted(&self, port: NonZero<u16>, place: &ComputeTarget, workload: &Address) -> Result<Route<'_>, DeploymentError> {
-        let revisions = self.versions.iter().map(|(label, version)| Ok((label.as_str(), version.revision(place, None, workload)?)));
-        let revisions = revisions.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-        Ok(HttpRoute { entry_point: entry_point(&self.front, port), revisions, .. }.into())
-    }
-}
-
-// --- [CONNECTIONS]
-
-#[derive(Debug, Default)]
-pub(crate) struct Connections {
-    pub open: BTreeMap<String, NonZero<usize>>,
-    pub routed: BTreeSet<String>,
-    pub unobserved: BTreeMap<ComputeTarget, DeploymentError>,
+#[derive(Clone)]
+pub(super) struct SharedRoute<'split> {
+    pub led: LedRoute<'split>,
+    pub timeout: Option<Duration>,
+    pub versions: BTreeMap<Revision, &'split Version>,
 }
 
 // --- [FAILURES]
 
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Unserved {
-    #[display("its host answers, and its proxy does not follow: {_0}")]
+    #[display("no proxy runs on its machine")]
+    Absent,
+    #[display("{_0}")]
     Unserving(String),
     #[display("this computer cannot reach it, and nobody confirmed that it is lost: {}", Report::new(_0))]
     Unreached(DeploymentError),
@@ -173,7 +132,7 @@ pub(crate) enum PublishError {
     #[error("no entrance of this environment serves yet")]
     Unattended,
     #[error(transparent)]
-    Refused(DeploymentError),
+    Refused(#[from] DeploymentError),
     #[error("{}", carriers.iter().format_with("\n", |(carrier, unserved), out| out(&format_args!("{carrier} cannot take new routes. {unserved}"))))]
     Unserved {
         carriers: BTreeMap<Carrier, Unserved>,
@@ -197,7 +156,7 @@ impl From<PublishError> for DeploymentError {
         let class = match &error {
             PublishError::Refused(_) | PublishError::Unattended => FailureClass::Refused,
             PublishError::Unserved { .. } => FailureClass::Unavailable,
-            PublishError::Switch(failure) => failure.kind().into(),
+            PublishError::Switch(error) => error.failure().kind().into(),
             PublishError::Returned(failure) | PublishError::Unreturned { restoring: failure, .. } => failure.class(),
         };
         match error {
@@ -209,190 +168,245 @@ impl From<PublishError> for DeploymentError {
 
 // --- [TRANSITIONS]
 
-struct Transition {
-    workload: Address,
-    file: String,
-    earlier: Option<Publication>,
-    next: BTreeMap<Revision, routes::Version>,
-    clusters: Changes,
+struct Transition<'split> {
+    workload: &'split Address,
+    carriers: BTreeSet<Carrier>,
+    earlier: Publication,
+    next: BTreeMap<Revision, Version>,
+    clusters: RouteState<Id<{ Kind::Cluster }>, Traffic>,
 }
 
-impl Transition {
-    fn new(state: &Snapshot, preview: Option<&str>, workload: &Address, next: BTreeMap<Revision, routes::Version>, clusters: Changes) -> Self {
-        let earlier = state.publication(workload).cloned();
-        let file = earlier.as_ref().map_or_else(|| new_file(state, preview, workload), |publication| publication.file.clone());
-        Self { workload: workload.clone(), file, earlier, next, clusters }
-    }
-
-    fn moves(&self) -> bool { self.clusters.values().any(|change| change.previous != change.next) }
-
-    fn asks_entrances(&self) -> bool { self.earlier.as_ref().is_some_and(Publication::is_entered) || self.next.values().any(|version| !version.routes.is_empty()) }
-
-    fn needs_entrances(&self) -> bool { self.next.values().any(|version| !version.routes.is_empty()) && self.clusters.values().all(|change| change.next.routes.is_empty()) }
-
-    fn publication(&self, routes: RouteState<Carrier>, clusters: RouteState<Id<{ Kind::Cluster }>, Traffic>) -> Publication {
-        let former = || self.earlier.as_ref().map_or_default(|earlier| earlier.split.clone());
-        let (split, former) = match (&routes, &clusters, &self.earlier) {
-            (RouteState::Serving(_), RouteState::Serving(_), _) => (former(), None),
-            (_, _, Some(earlier)) if earlier.routes.changes() == routes.changes() && earlier.clusters.changes() == clusters.changes() => (earlier.split.clone(), earlier.former.clone()),
-            (_, _, Some(_) | None) => (self.next.clone(), Some(former())),
-        };
-        Publication { file: self.file.clone(), split, former, routes, clusters }
-    }
-
-    fn standing(&self) -> RouteState<Id<{ Kind::Cluster }>, Traffic> { self.earlier.as_ref().map_or_else(|| RouteState::Serving(BTreeMap::new()), |earlier| earlier.clusters.clone()) }
-
-    fn switching(&self, routes: &RouteState<Carrier>) -> Publication {
-        let is_kept = self.earlier.as_ref().and_then(|earlier| earlier.routes.changes()) == routes.changes();
-        match (self.moves(), is_kept) {
-            (true, true) => self.publication(routes.clone().settled(), RouteState::Switching(self.clusters.clone())),
-            (true, false) => self.publication(routes.clone(), RouteState::Switching(self.clusters.clone())),
-            (false, true) => self.publication(routes.clone(), self.standing()),
-            (false, false) => self.publication(routes.clone(), self.standing().settled()),
+impl Transition<'_> {
+    fn published(&self, routes: RouteState<Carrier>, is_moving: bool) -> Publication {
+        let is_kept = routes == self.earlier.routes;
+        if is_kept && !self.clusters.is_switching() {
+            return Publication { split: self.next.clone(), ..self.earlier.clone() };
         }
+        let routes = if is_kept { routes.settled() } else { routes };
+        let clusters = if is_moving { self.clusters.clone() } else { self.clusters.clone().completed() };
+        Publication { split: self.next.clone(), former: Some(self.earlier.split.clone()), routes, clusters, ..self.earlier.clone() }
     }
 
     fn saved(&self, routes: &RouteState<Carrier>) -> Publication {
-        match routes {
-            RouteState::Serving(_) => self.publication(routes.clone(), self.standing().settled()),
-            RouteState::Switching(_) | RouteState::Switched(_) => self.switching(routes),
-        }
-    }
-
-    fn served(&self, routes: &RouteState<Carrier>) -> Publication {
-        let switching = self.switching(routes);
-        let clusters = match switching.clusters {
-            RouteState::Switching(changes) => RouteState::Switched(changes),
-            settled => settled,
-        };
-        Publication { split: self.next.clone(), clusters, ..switching }
+        let is_returned = !(routes.is_switching() || routes.is_returnable());
+        if is_returned { Publication { routes: routes.clone(), ..self.earlier.clone().settled() } } else { self.published(routes.clone(), true) }
     }
 }
 
-fn new_file(state: &Snapshot, preview: Option<&str>, workload: &Address) -> String {
-    let stem = iter::chain(preview.map(str::to_owned), [workload.to_string().replace(':', "_").replace('/', ".")]).join(".");
-    let is_taken = state.publications.values().any(|publication| publication.file == stem);
-    iter::chain([stem], is_taken.then(|| Uuid::new_v4().simple().to_string())).join(".")
-}
-
-struct Transitions(BTreeMap<String, Transition>);
-
-impl FromIterator<Transition> for Transitions {
-    fn from_iter<T: IntoIterator<Item = Transition>>(transitions: T) -> Self { Self(transitions.into_iter().map(|transition| (transition.file.clone(), transition)).collect()) }
-}
-
-impl Transitions {
-    fn publications(&self, states: &BTreeMap<String, RouteState<Carrier>>, publication: fn(&Transition, &RouteState<Carrier>) -> Publication) -> BTreeMap<Address, Publication> {
-        states.iter().filter_map(|(file, routes)| self.0.get(file).map(|transition| (transition.workload.clone(), publication(transition, routes)))).collect()
-    }
-}
-
-fn returning(publication: &Publication, routes: &RouteState<Carrier>) -> Publication {
-    match (routes, publication.clusters.clone()) {
-        (RouteState::Serving(_), clusters @ RouteState::Serving(_)) =>
-            Publication { file: publication.file.clone(), split: publication.former.clone().unwrap_or_default(), former: None, routes: routes.clone(), clusters },
-        (_, RouteState::Switching(changes) | RouteState::Switched(changes)) => Publication { routes: routes.clone(), clusters: RouteState::Switching(changes), ..publication.clone() },
-        (_, clusters) => Publication { routes: routes.clone(), clusters, ..publication.clone() },
-    }
-}
-
-fn standing(state: &Snapshot, workload: &Address) -> BTreeMap<Revision, routes::Version> {
-    let serving = state.replicas.get(workload).into_iter().flat_map(Replicas::serving).map(|(name, member)| (member.release, [(member.container(name).to_owned(), member.on.clone())]));
-    let versions = grouped::<_, _, BTreeMap<_, _>>(serving).into_iter().map(|(release, backends)| {
-        let revision = state.releases.find(release).map_or(Revision { at: Timestamp::UNIX_EPOCH, id: release }, |identity| identity.revision);
-        (revision, routes::Version { weight: NonZero::<u32>::MIN, backends, routes: routes::Routes::default() })
-    });
-    versions.collect()
-}
+type Transitions<'split> = BTreeMap<String, Transition<'split>>;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Entrances<'_> {
     // --- [PUBLISHING]
 
-    pub(crate) async fn publish(&self, splits: &BTreeMap<Address, Split>, connectivity: &Connectivity<'_>) -> Result<(), PublishError> {
-        self.in_service(splits.keys(), async |state| self.publish_at(state, splits, connectivity).await).await
-    }
-
-    async fn publish_at(&self, state: &Snapshot, splits: &BTreeMap<Address, Split>, connectivity: &Connectivity<'_>) -> Result<(), PublishError> {
-        let resumed = self.resumed(state, splits.keys()).await?;
-        let state = &*resumed;
-        let building = splits.iter().map(async |(workload, split)| {
-            let clusters = self.traffic(state, (workload, split), connectivity).await.map_err(|error| error.at(workload.clone()))?;
-            Ok((workload, split, clusters))
+    pub(crate) async fn publish(&self, splits: &BTreeMap<Address, BTreeMap<Revision, Version>>, backends: &BTreeMap<String, Backend>, connectivity: &Connectivity<'_>) -> Result<(), PublishError> {
+        let publishing = self.in_service(splits.keys(), async |state| {
+            let building = splits.iter().map(async |(workload, versions)| {
+                let clusters = self.traffic(workload, versions, backends, connectivity).await.map_err(|error| error.at(workload.clone()))?;
+                let is_routed = versions.values().any(|version| !version.routes.is_empty());
+                let is_carried = is_routed || !clusters.serving.is_empty() || !state.fronting(workload).is_empty() || state.publication(workload).is_some();
+                Ok(is_carried.then(|| self.transition(state, workload, versions.clone(), clusters)))
+            });
+            let transitions = DeploymentError::collected(join_all(building).await)?.into_iter().flatten().collect::<Transitions<'_>>();
+            let has_gateway = self.public_ingress().is_some_and(|ingress| ingress.gateways().next().is_some());
+            let routed = transitions.values().filter_map(|transition| self.routes.get(transition.workload)).flatten();
+            let (routed, exposure) = (routed.filter(|routed| !(has_gateway && routed.route.visibility == Visibility::Public)), state.exposure());
+            let refusal = routed.map(LedRoute::from).find_map(|led| exposure.refusal(led)).filter(|_| state.serving().next().is_some());
+            refusal.map_or(Ok(()), Err)?;
+            self.switch(state, transitions, backends).await
         });
-        let built = DeploymentError::collected(join_all(building).await).map_err(PublishError::Refused)?;
-        let is_carried = |(workload, split, clusters): &(&Address, &Split, Changes)| {
-            let is_routed = split.values().any(|version| !version.routes.is_empty());
-            is_routed || !clusters.is_empty() || !state.fronting(workload).is_empty() || state.publication(workload).is_some()
-        };
-        let carried = built.into_iter().filter(is_carried).collect_vec();
-        let versions = carried.iter().map(|(workload, split, _)| (*workload, Labelled::new(workload, split))).collect::<BTreeMap<_, _>>();
-        let transitions = carried.into_iter().map(|(workload, split, clusters)| {
-            let next = split.iter().map(|(revision, version)| (*revision, version.into())).collect();
-            Transition::new(state, self.preview(), workload, next, clusters)
+        publishing.await
+    }
+
+    pub(crate) async fn withdraw(&self, workloads: &BTreeSet<Address>) -> Result<(), PublishError> {
+        let withdrawing = self.in_service(workloads.iter(), async |state| {
+            let published = workloads.iter().filter_map(|workload| Some((workload, state.publication(workload)?)));
+            let transitions = published.map(|(workload, publication)| {
+                let left = publication.clusters.serving.iter().map(|(cluster, traffic)| (cluster.clone(), [traffic.clone(), Traffic::default()]));
+                self.transition(state, workload, BTreeMap::new(), proposed(left))
+            });
+            self.switch(state, transitions.collect(), &BTreeMap::new()).await
         });
-        let transitions = transitions.collect::<Transitions>();
-        let (is_attended, exposure) = (state.serving().next().is_some(), state.exposure());
-        let has_gateway = self.public_ingress().is_some_and(|ingress| ingress.gateways().next().is_some());
-        let routed = versions.keys().filter_map(|workload| self.routes.get(*workload)).flatten().filter(|routed| !(has_gateway && routed.route.visibility == Visibility::Public));
-        let refusal = routed.map(LedRoute::from).find_map(|led| exposure.refusal(led)).filter(|_| is_attended);
-        refusal.map_or(Ok(()), |refusal| Err(PublishError::Refused(refusal)))?;
-        let leaving = dns::former(self.routed(), state);
-        let routes = |carrier: &Carrier, loaded: &LoadedConfiguration, workload: &Address| {
-            let former = former_entries(self.routed(), &leaving, loaded);
-            versions.get(workload).map_or_else(|| Ok(Vec::new()), |versions| self.carried(state, carrier, (workload, versions), (&exposure, &former)))
+        withdrawing.await
+    }
+
+    pub(crate) async fn restore(&self, workloads: &BTreeSet<Address>) -> Result<(), PublishError> { self.in_service(workloads.iter(), async |state| self.go_back(state, workloads).await).await }
+
+    pub(crate) async fn settle(&self, workloads: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+        let state = self.state();
+        let settled = workloads.iter().filter_map(|workload| Some((workload.clone(), state.publication(workload)?.clone().settled())));
+        self.record(&settled.collect()).await
+    }
+
+    async fn record(&self, publications: &BTreeMap<Address, Publication>) -> Result<(), DeploymentError> {
+        let state = self.state();
+        let changed = publications.iter().filter(|(workload, publication)| state.publication(workload) != Some(*publication));
+        let changed = changed.map(|(workload, publication)| (workload.clone(), publication.clone())).collect::<BTreeMap<_, _>>();
+        if changed.is_empty() { Ok(()) } else { Ok(self.claim.record_publications(&changed).await?) }
+    }
+
+    fn transition<'split>(&self, state: &Snapshot, workload: &'split Address, next: BTreeMap<Revision, Version>, clusters: RouteState<Id<{ Kind::Cluster }>, Traffic>) -> (String, Transition<'split>) {
+        let earlier = state.publication(workload).cloned().unwrap_or_else(|| {
+            let stem = iter::chain(self.preview().map(str::to_owned), [workload.to_string().replace(':', "_").replace('/', ".")]).join(".");
+            let is_taken = state.publications.values().any(|publication| publication.file == stem);
+            Publication::new(iter::chain([stem], is_taken.then(|| Uuid::new_v4().simple().to_string())).join("."))
+        });
+        let is_entered = earlier.is_entered() || next.values().any(|version| !version.routes.is_empty());
+        (earlier.file.clone(), Transition { workload, carriers: Self::carriers(state, workload, is_entered), earlier, next, clusters })
+    }
+
+    // --- [SWITCHING]
+
+    async fn switch(&self, state: &Snapshot, transitions: Transitions<'_>, backends: &BTreeMap<String, Backend>) -> Result<(), PublishError> {
+        let leads_to_gateway = |transition: &Transition<'_>| transition.clusters.clone().completed().serving.values().any(|traffic| !traffic.routes.is_empty());
+        let needs_entrances = |transition: &Transition<'_>| transition.next.values().any(|version| !version.routes.is_empty()) && !leads_to_gateway(transition);
+        (state.serving().next().is_some() || !transitions.values().any(needs_entrances)).ok_or(PublishError::Unattended)?;
+        let clusters = self.clusters(transitions.values().flat_map(|transition| moves(&transition.clusters))).await?;
+        let group = self.prepared(transitions.values().flat_map(|transition| &transition.carriers).cloned().collect(), state).await?;
+        let present = |Transition { earlier, .. }: &Transition<'_>| Publication { routes: within(&group, earlier.routes.clone()), ..earlier.clone() };
+        let transitions = transitions.into_iter().map(|(file, transition)| (file, Transition { earlier: present(&transition), ..transition })).collect::<Transitions<'_>>();
+        let desired = group.loaded.iter().map(|(carrier, loaded)| {
+            let former = former_entries(self.routed(), state, loaded);
+            let carried = transitions.iter().filter(|(_, transition)| transition.carriers.contains(carrier));
+            let carried = carried.map(|(file, Transition { workload, next, .. })| Ok((file.clone(), self.carried(state, carrier, workload, next, backends, &former)?)));
+            Ok((carrier.clone(), carried.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?))
+        });
+        let desired = desired.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let save = async |states: &BTreeMap<String, RouteState<Carrier>>| {
+            let saved = states.iter().filter_map(|(file, routes)| transitions.get(file).map(|transition| (transition.workload.clone(), transition.saved(routes))));
+            self.record(&saved.collect()).await.map_err(unsaved)
         };
-        self.switch(state, &transitions, routes).await
+        let earlier = transitions.iter().map(|(file, transition)| (file.clone(), transition.earlier.routes.clone())).collect();
+        let states = match Box::pin(group.switch(|carrier| desired.get(carrier).cloned().unwrap_or_default(), &earlier, save)).await {
+            Ok(states) => states,
+            Err(error) => return Err(explained(&group, error).await),
+        };
+        let published = |is_moving: bool| {
+            let published = transitions.iter().map(|(file, transition)| (transition.workload.clone(), transition.published(states.get(file).cloned().unwrap_or_default(), is_moving)));
+            published.collect::<BTreeMap<_, _>>()
+        };
+        if transitions.values().any(|transition| transition.clusters.is_switching()) {
+            let moving = published(true);
+            self.record(&moving).await?;
+            if let Err(failure) = clusters.publish().await {
+                let moved = transitions.values().filter(|transition| moving.get(transition.workload) != Some(&transition.earlier)).map(|transition| transition.workload);
+                return Err(match Box::pin(self.go_back(&self.state(), moved)).await {
+                    Ok(()) => PublishError::Returned(failure),
+                    Err(PublishError::Unreturned { restoring, .. }) => PublishError::Unreturned { failure: Some(Box::new(failure)), restoring },
+                    Err(error) => error,
+                });
+            }
+        }
+        self.record(&published(false)).await.map_err(|error| PublishError::Switch(SwitchError::Unsaved(Failure::Storage(unsaved(error)))))
     }
 
-    pub(crate) async fn publish_recorded(&self, versions: &BTreeMap<Address, BTreeMap<Revision, routes::Version>>, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
-        let splits = self.located(versions, |workload| connectivity.places(workload), connectivity).await?;
-        Ok(Box::pin(self.publish(&splits, connectivity)).await?)
-    }
+    pub(super) async fn go_back(&self, state: &Snapshot, workloads: impl IntoIterator<Item = &Address>) -> Result<(), PublishError> {
+        let recorded = workloads.into_iter().filter_map(|workload| Some((workload, state.publication(workload)?)));
+        let returning = recorded.filter(|(_, publication)| publication.is_switching() || publication.routes.is_returnable() || publication.clusters.is_returnable());
+        let returning = returning.map(|(workload, publication)| {
+            let clusters = publication.clusters.clone().reversed();
+            (publication.file.clone(), (workload.clone(), Publication { clusters, ..publication.clone() }))
+        });
+        let returning = returning.collect::<BTreeMap<_, _>>();
+        if returning.is_empty() {
+            return Ok(());
+        }
+        let left = returning.values().flat_map(|(_, publication)| moves(&publication.clusters)).map(|(cluster, (previous, next))| (cluster, (next, previous)));
+        let clusters = self.clusters(left).await?;
+        self.record(&returning.values().cloned().collect()).await?;
 
-    async fn located(
-        &self,
-        versions: &BTreeMap<Address, BTreeMap<Revision, routes::Version>>,
-        places: impl Fn(&Address) -> BTreeSet<ComputeTarget>,
-        connectivity: &Connectivity<'_>,
-    ) -> Result<BTreeMap<Address, Split>, DeploymentError> {
-        let (state, project, apps) = (self.claim.state(), self.connections.project, &self.connections.operator.document.apps);
-        let copies = versions.values().flat_map(BTreeMap::values).flat_map(|version| version.backends.values());
-        let (engines, unreached) = self.engines(&copies.filter_map(ComputeTarget::try_as_machine_ref).cloned().collect(), &state).await;
-        DeploymentError::all(unreached.into_iter().map(|(machine, error)| error.at(&machine)))?;
-        let locate = async |workload: &Address, (identity, on): (&String, &ComputeTarget)| {
-            let (served, places) = (listener(apps, connectivity.placement, workload)?, places(workload));
-            let gone = || refused(workload, format!("has a copy {identity} on {on} that no longer runs"));
-            let recorded = state.replicas.get(workload).into_iter().flat_map(|replicas| &replicas.members).find(|(name, member)| member.container(name) == identity);
-            let served = (recorded.and_then(|(_, member)| member.ports.keys().next().copied()).unwrap_or(served.0), served.1);
-            match on {
-                ComputeTarget::Machine(machine) => {
-                    let docker = engines.get(machine).ok_or_else(gone)?;
-                    let container = docker.container(identity).await?.filter(|container| project.owns(container.labels()) && container.is_running());
-                    Backend::located(&container.ok_or_else(gone)?, machine, served, &places, connectivity)
-                }
-                ComputeTarget::Cluster(cluster) => {
-                    let namespace = self.connections.namespace_on(cluster, &state, Some(self.claim)).await?;
-                    let backends = named_version(&namespace, identity).ok_or_else(gone)?.backends().await?.ok_or_else(gone)?;
-                    Backend::clustered(identity, cluster, served, &backends.nodes, &places, connectivity)
-                }
+        let restoring = async {
+            let changed = || returning.iter().filter(|(_, (_, publication))| publication.routes.is_switching() || publication.routes.is_returnable());
+            let carriers = changed().flat_map(|(_, (workload, publication))| Self::carriers(state, workload, publication.routes.serving.keys().any(Carrier::is_entrance)));
+            let group = self.group(carriers.collect(), state).await?;
+            let earlier = changed().map(|(file, (_, publication))| (file.clone(), within(&group, publication.routes.clone()))).collect();
+            let save = async |states: &BTreeMap<String, RouteState<Carrier>>| {
+                let restored =
+                    states.iter().filter_map(|(file, routes)| returning.get(file).map(|(workload, publication)| (workload.clone(), Publication { routes: routes.clone(), ..publication.clone() })));
+                self.record(&restored.collect()).await.map_err(unsaved)
+            };
+            match Box::pin(group.restore(&earlier, save)).await {
+                Ok(states) => Ok(states),
+                Err(restoring) => Err(explained(&group, SwitchError::Unrestored { failure: None, restoring }).await),
             }
         };
-        let locating = versions.iter().map(async |(workload, versions)| {
-            let split = versions.iter().map(async |(revision, version)| {
-                let backends = DeploymentError::collected(join_all(version.backends.iter().map(|copy| locate(workload, copy))).await)?;
-                Ok::<_, DeploymentError>((*revision, Version { weight: version.weight, backends, routes: version.routes.clone() }))
-            });
-            let split = DeploymentError::collected(join_all(split).await)?.into_iter().collect::<Split>();
-            Ok::<_, DeploymentError>((workload.clone(), split))
+        let (restored, led) = (restoring.await, clusters.publish().await);
+        let restored = restored?;
+        led.map_err(|restoring| PublishError::Unreturned { failure: None, restoring })?;
+        let returned = returning.iter().map(|(file, (workload, publication))| {
+            let routes = restored.get(file).unwrap_or(&publication.routes).clone();
+            (workload.clone(), Publication { routes, ..publication.clone() }.returned())
+        });
+        Ok(self.record(&returned.collect()).await?)
+    }
+
+    async fn prepared(&self, carriers: BTreeSet<Carrier>, state: &Snapshot) -> Result<Proxies<'_, Carrier, Container>, PublishError> {
+        let group = self.group(carriers, state).await?;
+        let certifying = at_each(&group, async |carrier, proxy| match carrier {
+            Carrier::Entrance(_) => self.install_certificates(carrier, proxy, state).await,
+            Carrier::ServiceProxy(_) => Ok(()),
+        });
+        certifying.await.map(|()| group)
+    }
+
+    // --- [COMPLETION]
+
+    pub(crate) async fn publish_recorded(&self, splits: &BTreeMap<Address, BTreeMap<Revision, Version>>, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
+        let locating = splits.iter().map(async |(workload, versions)| {
+            let copies = versions.values().flat_map(|version| &version.backends);
+            self.locate(workload, copies, &connectivity.places(workload), connectivity).await
+        });
+        let backends = DeploymentError::collected(join_all(locating).await)?.into_iter().flatten().collect();
+        Ok(Box::pin(self.publish(splits, &backends, connectivity)).await?)
+    }
+
+    async fn locate<'split>(
+        &self,
+        workload: &Address,
+        copies: impl IntoIterator<Item = (&'split String, &'split ComputeTarget)>,
+        places: &BTreeSet<ComputeTarget>,
+        connectivity: &Connectivity<'_>,
+    ) -> Result<BTreeMap<String, Backend>, DeploymentError> {
+        let (state, copies) = (self.state(), copies.into_iter().collect::<BTreeMap<_, _>>());
+        let hosts = copies.values().filter_map(|on| on.try_as_machine_ref()).cloned().collect::<BTreeSet<_>>();
+        let engines = self.on_engines(hosts, &state, async |machine, docker| Ok((machine.clone(), docker.clone()))).await;
+        let engines = DeploymentError::collected(engines)?.into_iter().collect::<BTreeMap<_, _>>();
+        let locating = copies.into_iter().map(async |(identity, on)| {
+            let (port, protocol) = self.listener(connectivity.placement, workload)?;
+            let gone = || refused(workload, format!("has a copy {identity} on {on} that no longer runs"));
+            let recorded = state.replicas.get(workload).into_iter().flat_map(|replicas| &replicas.members).find(|(name, member)| member.container(name) == identity);
+            let served = (recorded.and_then(|(_, member)| member.ports.keys().next().copied()).unwrap_or(port), protocol);
+            let backend = match on {
+                ComputeTarget::Machine(machine) => {
+                    let container = engines.get(machine).ok_or_else(gone)?.container(identity).await?;
+                    let container = container.filter(|container| self.project.owns(container.labels()) && container.is_running()).ok_or_else(gone)?;
+                    Backend::located(&container, machine, served, places, connectivity)?
+                }
+                ComputeTarget::Cluster(cluster) => {
+                    let namespace = self.namespace(cluster).await?;
+                    let backends = named_version(&namespace, identity).ok_or_else(gone)?.backends().await?.ok_or_else(gone)?;
+                    Backend::clustered(identity, cluster, served, &backends.nodes, places, connectivity)?
+                }
+            };
+            Ok((identity.clone(), backend))
         });
         Ok(DeploymentError::collected(join_all(locating).await)?.into_iter().collect())
     }
 
+    fn listener(&self, placement: &Placement, workload: &Address) -> Result<(NonZero<u16>, Protocol), DeploymentError> {
+        let process = placement.run(workload).and_then(|run| Some((run.port?, self.find(&run.process.app)?.process(&run.process.process)?.protocol())));
+        let (port, protocol) = process.or_else(|| Some((placement.container(workload)?.port?, api::Protocol::Http1))).ok_or_else(|| refused(workload, "listens on no port a route could lead to"))?;
+        let protocol = match protocol {
+            api::Protocol::Http1 => Protocol::Http1,
+            api::Protocol::Http2 => Protocol::Http2,
+        };
+        Ok((port, protocol))
+    }
+
     async fn complete(&self, workload: &Address, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
         self.join(workload, connectivity).await?;
-        let state = self.claim.state();
+        let state = self.state();
         let publication = state.publication(workload);
         if connectivity.names(workload) == publication.map_or_default(Publication::names) && !state.lacks_fronts(workload) {
             return Ok(());
@@ -402,7 +416,7 @@ impl Entrances<'_> {
     }
 
     async fn join(&self, workload: &Address, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
-        let state = self.claim.state();
+        let state = self.state();
         let Some(publication) = state.publication(workload) else { return Ok(()) };
         (!publication.is_switching()).ok_or_else(|| refused(workload, "changes its routes, and an entrance that joins gets them once that is over"))?;
         let exposure = state.exposure();
@@ -414,368 +428,226 @@ impl Entrances<'_> {
         if joining.is_empty() {
             return Ok(());
         }
-        let is_unshared = |routed: &&Addressed| publication.leads(&routed.hostname) && is_uncertified(self.connections.environment, &state, routed);
+        let is_unshared = |routed: &&Addressed| publication.leads(&routed.hostname) && self.is_uncertified(&state, routed);
         let unshared = self.routes.get(workload).into_iter().flatten().filter(|_| joining.iter().any(Carrier::is_entrance)).find(is_unshared);
         unshared.map_or(Ok(()), |routed| Err(refused(workload, format!("answers at {}, which has no certificate yet that several entrances share", routed.hostname))))?;
-        let places = || joining.iter().map(Carrier::place).collect();
-        let locate = async |split: &BTreeMap<_, _>| self.located(&BTreeMap::from([(workload.clone(), split.clone())]), |_| places(), connectivity).await;
-        let present = locate(&publication.split).await?.remove(workload).unwrap_or_default();
-        let former = match publication.former.as_ref().filter(|_| publication.is_returnable()) {
-            Some(former) => locate(former).await?.remove(workload),
-            None => None,
-        };
+        let places = joining.iter().map(Carrier::place).collect();
+        let former = publication.former.as_ref().filter(|_| publication.is_returnable());
+        let copies = iter::chain(publication.split.values(), former.into_iter().flat_map(BTreeMap::values)).flat_map(|version| &version.backends);
+        let backends = self.locate(workload, copies, &places, connectivity).await?;
 
-        let (engines, unreached) = self.engines(&machines(&joining), &state).await;
-        let group = self.prepared(&joining, &engines, unreached, &state).await?;
-        let (leaving, present, former) = (dns::former(self.routed(), &state), Labelled::new(workload, &present), former.as_ref().map(|former| Labelled::new(workload, former)));
+        let group = self.prepared(joining, &state).await?;
         let sides = group.loaded.iter().map(|(carrier, loaded)| {
-            let entries = former_entries(self.routed(), &leaving, loaded);
-            let side = |versions| self.carried(&state, carrier, (workload, versions), (&exposure, &entries));
-            let previous = former.as_ref().map(|former| Ok::<_, DeploymentError>(Routes::new(side(former)?)?)).transpose()?;
-            Ok::<_, DeploymentError>((carrier, (previous.unwrap_or_default(), side(&present)?)))
+            let entries = former_entries(self.routed(), &state, loaded);
+            let side = |versions| self.carried(&state, carrier, workload, versions, &backends, &entries);
+            let previous = publication.routes.is_returnable().then(|| former.map_or_else(|| Ok(Routes::default()), side)).transpose()?;
+            Ok((carrier.clone(), (side(&publication.split)?, previous)))
         });
-        let sides = sides.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let next = |carrier: &Carrier| sides.get(carrier).map(|(_, next)| (publication.file.clone(), next.clone())).into_iter().collect::<BTreeMap<_, _>>();
+        let sides = sides.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let next = |carrier: &Carrier| sides.get(carrier).map(|(next, _)| (publication.file.clone(), next.clone())).into_iter().collect::<BTreeMap<_, _>>();
         let installed = match Box::pin(group.switch(next, &BTreeMap::new(), async |_| Ok(()))).await {
-            Ok(mut states) => states.remove(&publication.file),
+            Ok(mut states) => states.remove(&publication.file).unwrap_or_default().serving,
             Err(error) => return Err(explained(&group, error).await.into()),
         };
-        let joined = sides.iter().filter_map(|(carrier, (previous, _))| Some(((*carrier).clone(), Change { previous: previous.clone(), next: installed.as_ref()?.routes(carrier)?.clone() })));
-        self.record(&BTreeMap::from([(workload.clone(), publication.clone().joined(joined))])).await
-    }
-
-    pub(crate) async fn withdraw(&self, workloads: &BTreeSet<Address>) -> Result<(), PublishError> {
-        let withdrawing = self.in_service(workloads.iter(), async |state| {
-            let resumed = self.resumed(state, workloads.iter()).await?;
-            let state = &*resumed;
-            let published = workloads.iter().filter_map(|workload| Some((workload, state.publication(workload)?)));
-            let transitions = published.map(|(workload, publication)| {
-                let clusters = publication.clusters.served().map(|(cluster, traffic)| (cluster.clone(), Change { previous: traffic.clone(), next: Traffic::default() }));
-                Transition::new(state, self.preview(), workload, BTreeMap::new(), clusters.collect())
-            });
-            self.switch(state, &transitions.collect(), |_, _, _| Ok(Vec::new())).await
-        });
-        withdrawing.await
-    }
-
-    pub(crate) async fn restore(&self, workloads: &BTreeSet<Address>) -> Result<(), PublishError> { self.in_service(workloads.iter(), async |state| self.go_back(state, workloads).await).await }
-
-    async fn resumed<'subjects>(&self, state: &Snapshot, workloads: impl Iterator<Item = &'subjects Address>) -> Result<Arc<Snapshot>, PublishError> {
-        let interrupted = workloads.filter(|workload| state.publication(workload).is_some_and(Publication::is_switching)).cloned().collect();
-        Box::pin(self.go_back(state, &interrupted)).await?;
-        Ok(self.claim.state())
-    }
-
-    async fn go_back(&self, state: &Snapshot, workloads: &BTreeSet<Address>) -> Result<(), PublishError> {
-        let recorded = workloads.iter().filter_map(|workload| Some((workload.clone(), state.publication(workload)?.clone())));
-        let changed = recorded.filter(|(_, publication)| publication.routes.changes().is_some() || publication.clusters.changes().is_some()).collect::<BTreeMap<_, _>>();
-        if changed.is_empty() {
-            return Ok(());
-        }
-        let clusters = self.clusters(state, changed.values().filter_map(|publication| publication.clusters.changes())).await.map_err(PublishError::Refused)?;
-        self.renew(&changed.iter().map(|(workload, publication)| (workload.clone(), returning(publication, &publication.routes))).collect()).await.map_err(PublishError::Refused)?;
-
-        let files = changed.iter().map(|(workload, publication)| (publication.file.as_str(), (workload, publication))).collect::<BTreeMap<_, _>>();
-        let earlier = changed.values().filter(|publication| publication.routes.changes().is_some_and(|changes| !changes.is_empty()));
-        let earlier = earlier.map(|publication| (publication.file.clone(), publication.routes.clone())).collect::<BTreeMap<_, _>>();
-        let save = async |states: &BTreeMap<String, RouteState<Carrier>>| {
-            let returned = states.iter().filter_map(|(file, routes)| files.get(file.as_str()).map(|(workload, publication)| ((*workload).clone(), returning(publication, routes))));
-            self.record(&returned.collect()).await.map_err(unsaved)
-        };
-        let restoring = async {
-            if earlier.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            let carriers = changed.iter().flat_map(|(workload, publication)| Self::carriers(state, workload, publication.routes.served().any(|(carrier, _)| carrier.is_entrance()))).collect();
-            let (engines, unreached) = self.engines(&machines(&carriers), state).await;
-            let group = self.group(&carriers, &engines, unreached).await?;
-            let earlier = earlier.into_iter().map(|(file, routes)| (file, within(&group, routes))).collect();
-            match Box::pin(group.restore(&earlier, save)).await {
-                Ok(states) => Ok(states),
-                Err(restoring) => Err(explained(&group, SwitchError::Unrestored { failure: None, restoring }).await),
-            }
-        };
-        let (restored, led) = (restoring.await, clusters.go_back().await);
-        let restored = restored?;
-        led.map_err(|restoring| PublishError::Unreturned { failure: None, restoring })?;
-        let returned = changed.iter().map(|(workload, publication)| {
-            let routes = restored.get(&publication.file).unwrap_or(&publication.routes).clone().returned();
-            let split = publication.former.clone().unwrap_or_default();
-            (workload.clone(), Publication { file: publication.file.clone(), split, former: None, routes, clusters: publication.clusters.clone().returned() })
-        });
-        self.renew(&returned.collect()).await.map_err(PublishError::Refused)
-    }
-
-    pub(crate) async fn settle(&self, workloads: &BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let state = self.claim.state();
-        let unsettled = workloads.iter().filter_map(|workload| Some((workload, state.publication(workload)?))).filter(|(_, publication)| publication.former.is_some());
-        let settled = unsettled.map(|(workload, publication)| (workload.clone(), publication.clone().settled())).collect::<BTreeMap<_, _>>();
-        if settled.is_empty() { Ok(()) } else { self.record(&settled).await }
-    }
-
-    pub(crate) async fn record(&self, publications: &BTreeMap<Address, Publication>) -> Result<(), DeploymentError> { Ok(self.claim.record_publications(publications).await?) }
-
-    async fn renew(&self, publications: &BTreeMap<Address, Publication>) -> Result<(), DeploymentError> {
-        let state = self.claim.state();
-        let renewed = publications.iter().filter(|(workload, publication)| state.publication(workload) != Some(*publication));
-        let renewed = renewed.map(|(workload, publication)| (workload.clone(), publication.clone())).collect::<BTreeMap<_, _>>();
-        if renewed.is_empty() { Ok(()) } else { self.record(&renewed).await }
-    }
-
-    async fn switch<'routes>(
-        &self,
-        state: &Snapshot,
-        transitions: &Transitions,
-        routes: impl Fn(&Carrier, &LoadedConfiguration, &Address) -> Result<Vec<Route<'routes>>, DeploymentError>,
-    ) -> Result<(), PublishError> {
-        let clusters = self.clusters(state, transitions.0.values().map(|transition| &transition.clusters)).await.map_err(PublishError::Refused)?;
-        let states = self.install(state, transitions, routes).await?;
-        if transitions.0.values().any(Transition::moves) {
-            let switching = transitions.publications(&states, Transition::switching);
-            self.renew(&switching).await.map_err(PublishError::Refused)?;
-            if let Err(failure) = clusters.lead().await {
-                let moved = transitions.0.values().filter(|transition| transition.earlier.as_ref() != switching.get(&transition.workload)).map(|transition| transition.workload.clone());
-                return Err(match Box::pin(self.go_back(&self.claim.state(), &moved.collect())).await {
-                    Ok(()) => PublishError::Returned(failure),
-                    Err(PublishError::Unreturned { restoring, .. }) => PublishError::Unreturned { failure: Some(Box::new(failure)), restoring },
-                    Err(error) => error,
-                });
-            }
-        }
-        self.renew(&transitions.publications(&states, Transition::served)).await.map_err(|error| PublishError::Switch(SwitchError::Unsaved(unsaved(error))))
-    }
-
-    async fn install<'routes>(
-        &self,
-        state: &Snapshot,
-        transitions: &Transitions,
-        routes: impl Fn(&Carrier, &LoadedConfiguration, &Address) -> Result<Vec<Route<'routes>>, DeploymentError>,
-    ) -> Result<BTreeMap<String, RouteState<Carrier>>, PublishError> {
-        let is_attended = state.serving().next().is_some() || !transitions.0.values().any(Transition::needs_entrances);
-        is_attended.ok_or(PublishError::Unattended)?;
-        let asking = transitions.0.iter().map(|(file, transition)| (file, (transition, Self::carriers(state, &transition.workload, transition.asks_entrances()))));
-        let asking = asking.filter(|(_, (_, carriers))| !carriers.is_empty()).collect::<BTreeMap<_, _>>();
-        let vacant = transitions.0.keys().map(|file| (file.clone(), RouteState::Serving(BTreeMap::new())));
-        if asking.is_empty() {
-            return Ok(vacant.collect());
-        }
-        let carriers = asking.values().flat_map(|(_, carriers)| carriers).cloned().collect();
-        let (engines, unreached) = self.engines(&machines(&carriers), state).await;
-        let group = self.prepared(&carriers, &engines, unreached, state).await?;
-        let desired = group.loaded.iter().map(|(carrier, loaded)| {
-            let asked = asking.iter().filter(|(_, (_, carriers))| carriers.contains(carrier));
-            let files = asked.map(|(file, (transition, _))| Ok(((*file).clone(), routes(carrier, loaded, &transition.workload)?)));
-            files.collect::<Result<BTreeMap<_, _>, DeploymentError>>().map(|files| (carrier.clone(), files))
-        });
-        let desired = desired.collect::<Result<BTreeMap<_, _>, _>>().map_err(PublishError::Refused)?;
-        let save = async |states: &BTreeMap<_, _>| self.record(&transitions.publications(states, Transition::saved)).await.map_err(unsaved);
-        let earlier = asking.iter().filter_map(|(file, (transition, _))| Some(((*file).clone(), within(&group, transition.earlier.as_ref()?.routes.clone())))).collect();
-        let switching = Box::pin(group.switch(|carrier| desired.get(carrier).cloned().unwrap_or_default(), &earlier, save));
-        match switching.await {
-            Ok(states) => Ok(vacant.chain(states).collect()),
-            Err(error) => Err(explained(&group, error).await),
-        }
-    }
-
-    async fn prepared<'group, 'engines>(
-        &'group self,
-        carriers: &BTreeSet<Carrier>,
-        engines: &'engines BTreeMap<Id<{ Kind::Machine }>, Docker>,
-        unreached: BTreeMap<Id<{ Kind::Machine }>, DeploymentError>,
-        state: &Snapshot,
-    ) -> Result<Proxies<'group, Carrier, Container<'engines>>, PublishError> {
-        let group = self.group(carriers, engines, unreached).await?;
-        let (loaded, silent) = group.answering(LOADS_WITHIN).await;
-        if !silent.is_empty() {
-            return Err(explained(&group, SwitchError::Refused(Failure::Proxies(silent))).await);
-        }
-        let certifying = at_each(&group, async |carrier, proxy| match carrier {
-            Carrier::Entrance(_) => self.install_certificates(carrier, proxy, state).await,
-            Carrier::ServiceProxy(_) => Ok(()),
-        });
-        certifying.await?;
-        Ok(Proxies { loaded, ..group })
+        let former = sides.into_iter().filter(|(carrier, _)| installed.contains_key(carrier)).filter_map(|(carrier, (_, previous))| Some((carrier, previous?))).collect();
+        let joined = publication.clone().joined(RouteState { serving: installed, former, ..RouteState::default() });
+        self.record(&BTreeMap::from([(workload.clone(), joined)])).await
     }
 
     pub(crate) async fn install_fronts(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let (state, carrier) = (self.claim.state(), Carrier::ServiceProxy(machine.clone()));
-        let recorded = state.publications.values().filter_map(|publication| Some((publication.file.as_str(), publication.routes.routes(&carrier)?))).filter(|(_, routes)| !routes.is_empty());
+        let (state, carrier) = (self.state(), Carrier::ServiceProxy(machine.clone()));
+        let recorded = state.publications.values().filter_map(|publication| Some((publication.file.as_str(), publication.routes.serving.get(&carrier).filter(|routes| !routes.is_empty())?)));
         let recorded = recorded.collect_vec();
         if recorded.is_empty() {
             return Ok(());
         }
-        let docker = self.engine(machine, &state).await?;
-        let Some(proxy) = self.running(&carrier, &docker, &state).await? else { return Ok(()) };
-        let loaded = proxy.answering(LOADS_WITHIN).await?;
-        proxy.install(recorded.into_iter().filter(|(file, routes)| !loaded.serves(file, routes)), LOADS_WITHIN).await?;
-        Ok(())
+        let Some(proxy) = self.proxy(&carrier, &state).await? else { return Ok(()) };
+        Ok(proxy.install(recorded, LOADS_WITHIN).await?)
     }
 
     // --- [ROUTES]
 
-    pub(super) fn edge<'route>(&'route self, led: LedRoute<'route>) -> Option<&'route Edge> {
+    fn edge<'route>(&'route self, led: LedRoute<'route>) -> Option<&'route Edge> {
         let declared = self.routed().find(|routed| routed.route.visibility == Visibility::Public && routed.hostname == *led.hostname);
         declared.map_or(led.edge, |routed| routed.route.edge.as_ref()).filter(|_| led.route.visibility == Visibility::Public)
     }
 
-    fn carried<'split>(
-        &'split self,
+    pub(super) fn shared<'split>(&'split self, versions: &'split BTreeMap<Revision, Version>) -> impl Iterator<Item = SharedRoute<'split>> {
+        let led = versions.iter().flat_map(|(revision, version)| version.routes.led().map(move |led| (led.address(), [(led, (*revision, version))])));
+        grouped::<_, _, Vec<_>>(led).into_values().filter_map(|routes| {
+            let (led, versions): (Vec<_>, BTreeMap<_, _>) = routes.into_iter().unzip();
+            let limits = led.iter().map(|led| led.route.timeout).collect::<Option<Vec<_>>>();
+            let led = *led.first()?;
+            Some(SharedRoute { led: LedRoute { edge: self.edge(led), ..led }, timeout: limits.into_iter().flatten().max().map(Into::into), versions })
+        })
+    }
+
+    fn carried(
+        &self,
         state: &Snapshot,
         carrier: &Carrier,
-        (workload, labelled): (&Address, &'split Labelled<'_>),
-        (exposure, former): (&Exposure, &BTreeMap<&Hostname, Vec<Entry>>),
-    ) -> Result<Vec<Route<'split>>, DeploymentError> {
-        let place = match carrier {
-            Carrier::Entrance(_) => carrier.place(),
+        workload: &Address,
+        versions: &BTreeMap<Revision, Version>,
+        backends: &BTreeMap<String, Backend>,
+        former: &BTreeMap<&Hostname, Vec<Entry>>,
+    ) -> Result<Routes, DeploymentError> {
+        let (place, exposure) = (carrier.place(), state.exposure());
+        let revisions = |versions: &BTreeMap<Revision, &Version>, path: Option<&str>, answered: &dyn Display| {
+            let revisions = versions.iter().map(|(revision, version)| {
+                let upstreams = version.backends.keys().filter_map(|identity| backends.get(identity)).map(|backend| backend.upstream(&place, path, answered));
+                Ok((Publication::label(*revision), traefik::Revision { weight: version.weight, backends: upstreams.flatten_ok().collect::<Result<_, DeploymentError>>()? }))
+            });
+            revisions.collect::<Result<BTreeMap<_, _>, DeploymentError>>()
+        };
+        let routes = match carrier {
             Carrier::ServiceProxy(machine) => {
-                let front = state.fronting(workload).remove(machine).map(|port| labelled.fronted(port, &carrier.place(), workload));
-                return Ok(front.transpose()?.into_iter().collect());
+                let port = state.fronting(workload).remove(machine).filter(|_| !versions.is_empty());
+                let versions = versions.iter().map(|(revision, version)| (*revision, version)).collect();
+                let fronting =
+                    port.map(|port| Ok::<_, DeploymentError>(Route { entry_point: entry_point(&front(port), port).into(), http: Some(Http { .. }), revisions: revisions(&versions, None, workload)? }));
+                fronting.transpose()?.into_iter().collect()
+            }
+            Carrier::Entrance(_) => {
+                let entered = self.shared(versions).filter(|shared| exposure.refusal(shared.led).is_none()).map(|SharedRoute { led, timeout, versions }| {
+                    let revisions = revisions(&versions, led.path(), led.hostname)?;
+                    Ok(led.routes(self.environment.ingress.as_ref(), former, timeout).map(|route| Route { revisions: revisions.clone(), ..route }).collect_vec())
+                });
+                entered.collect::<Result<Vec<_>, DeploymentError>>()?.concat()
             }
         };
-        let ingress = self.connections.environment.ingress.as_ref();
-        let is_certified = ingress.is_some_and(|ingress| ingress.certificates.is_some());
-        let led = labelled.versions.iter().flat_map(|(label, version)| version.routes.led().map(move |led| (label, version, LedRoute { edge: self.edge(led), ..led })));
-        let reached = led.filter(|(.., led)| exposure.refusal(*led).is_none());
-        let entered = reached.map(|(label, version, led)| {
-            let revisions = BTreeMap::from([(label.as_str(), version.revision(&place, led.path(), led.hostname)?)]);
-            Ok(led.entries(is_certified, former).map(|entry| led.http(entry.opened(ingress), revisions.clone())).collect_vec())
-        });
-        let entered = entered.collect::<Result<Vec<_>, DeploymentError>>()?;
-        let shared = entered.into_iter().flatten().into_grouping_map_by(HttpRoute::name).reduce(|own, _, other| HttpRoute {
-            response_timeout: own.response_timeout.zip(other.response_timeout).map(|(limit, longer)| limit.max(longer)),
-            revisions: own.revisions.into_iter().chain(other.revisions).collect(),
-            ..own
-        });
-        Ok(shared.into_values().map(Route::from).collect())
+        Ok(Routes::new(routes)?)
     }
 
-    // --- [CONNECTIONS]
+    // --- [VISITORS]
 
-    pub(crate) async fn connections(&self, copies: &BTreeMap<String, ComputeTarget>) -> Connections {
-        let (state, namespace) = (self.claim.state(), &self.connections.project.namespace);
-        let (machines, clusters): (BTreeSet<_>, BTreeSet<_>) = copies.values().partition_map(|place| match place {
-            ComputeTarget::Machine(machine) => Either::Left(machine.clone()),
-            ComputeTarget::Cluster(_) => Either::Right(place.clone()),
-        });
-        let (engines, unreached) = self.engines(&machines, &state).await;
-        let reached = copies.iter().filter_map(|(identity, place)| Some((identity, place, engines.get(place.try_as_machine_ref()?)?)));
-        let counting = reached.map(async |(identity, place, docker)| (identity, place, docker.drain(namespace, identity, IDLE_WITHIN).await));
-        let counted = stream::iter(counting).buffer_unordered(self.connections.operator.parallel.get()).collect::<Vec<_>>().await;
-        let (open, failed): (Vec<_>, Vec<_>) = counted.into_iter().partition_map(|(identity, place, connections)| match connections {
-            Ok(connections) => Either::Left(NonZero::new(connections.len()).map(|count| (identity.clone(), count))),
-            Err(error) => Either::Right((place.clone(), [DeploymentError::from(error).at(Address::from(place))])),
-        });
-        let failed = grouped::<_, _, Vec<_>>(failed).into_iter().filter_map(|(place, errors)| Some((place, DeploymentError::all(errors).err()?)));
-        let uncounted = clusters.into_iter().map(|cluster| (cluster.clone(), refused(&(&cluster).into(), "runs copies whose open connections Kubernetes does not count")));
-        let unreached = unreached.into_iter().map(|(machine, error)| (machine.into(), error));
+    pub(crate) async fn idle(&self, copies: &BTreeMap<String, ComputeTarget>) -> BTreeSet<String> {
+        let state = self.state();
         let routed = state.routed(Timestamp::now());
-        Connections {
-            open: open.into_iter().flatten().collect(),
-            routed: copies.keys().filter(|identity| routed.contains(identity.as_str())).cloned().collect(),
-            unobserved: failed.chain(uncounted).chain(unreached).collect(),
-        }
+        let unrouted = copies.iter().filter(|(identity, _)| !routed.contains(identity.as_str())).filter_map(|(identity, place)| Some((place.try_as_machine_ref()?.clone(), [identity])));
+        let unrouted = grouped::<_, _, Vec<_>>(unrouted);
+        let looking = self.on_engines(unrouted.keys().cloned(), &state, async |machine, docker| {
+            let copies = unrouted.get(machine).into_iter().flatten();
+            let looking = each(copies, docker.concurrency, async |identity| {
+                let connections = docker.drain(identity, IDLE_WITHIN).await;
+                connections.is_ok_and(|connections| connections.is_empty()).then(|| (*identity).clone())
+            });
+            Ok(looking.await)
+        });
+        looking.await.into_iter().flatten().flatten().flatten().collect()
     }
 }
 
-pub(crate) async fn complete(run: &Run, operator: &Operator<'_>, claim: Option<&Claim>, connectivity: &Connectivity<'_>, is_asked: impl Fn(&Address) -> bool) -> Result<(), DeploymentError> {
-    let (state, connections) = (run.bounded(async || operator.state().await).await?, operator.connections(connectivity.environment));
+impl Claimed<'_> {
+    pub(crate) async fn complete_routes_of(&self, workloads: &BTreeSet<&Address>, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
+        let incomplete = incomplete(&Context::state(self).await?, connectivity).into_iter().filter(|workload| workloads.contains(workload));
+        let completing = stream::iter(incomplete).then(async |workload| {
+            let completing =
+                self.briefly([workload.operation()], format!("lead every entrance and every cluster to {workload}"), async |claimed| claimed.complete_route(&workload, connectivity).await);
+            Box::pin(completing).await.err().map(|error| error.at(workload.clone()))
+        });
+        DeploymentError::all(completing.collect::<Vec<_>>().await.into_iter().flatten())
+    }
+
+    async fn complete_route(&self, workload: &Address, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
+        let refused = self.rule_copies(connectivity, workload, zirbana_firewall::Change::Open, |_| true).await;
+        DeploymentError::all(refused.into_iter().map(|(_, error)| error))?;
+        Box::pin(Entrances::new(self).complete(workload, connectivity)).await
+    }
+}
+
+impl Operator<'_> {
+    pub(crate) async fn complete_routes(&self, connectivity: &Connectivity<'_>) -> Result<(), DeploymentError> {
+        let incomplete = incomplete(&self.state().await?, connectivity);
+        self.lead_each(incomplete, "every cluster", async |claimed, workload| claimed.complete_route(workload, connectivity).await).await
+    }
+
+    pub(crate) async fn republish(&self, connectivity: &Connectivity<'_>, cluster: &Id<{ Kind::Cluster }>) -> Result<(), DeploymentError> {
+        let (state, place) = (self.state().await?, ComputeTarget::from(cluster.clone()));
+        let led = state.published().filter(|(_, publication)| publication.runs_on(&place)).map(|(workload, _)| workload);
+        let renewing = self.lead_each(led, format!("the nodes of {cluster}"), async |claimed, workload| {
+            let splits = claimed.state().publication(workload).map(|publication| (workload.clone(), publication.split.clone())).into_iter().collect();
+            Box::pin(Entrances::new(claimed).publish_recorded(&splits, connectivity)).await
+        });
+        renewing.await
+    }
+
+    async fn lead_each(
+        &self,
+        workloads: impl IntoIterator<Item = Address>,
+        others: impl Display,
+        work: impl AsyncFn(&Claimed<'_>, &Address) -> Result<(), DeploymentError>,
+    ) -> Result<(), DeploymentError> {
+        let leading = stream::iter(workloads).then(async |workload| {
+            let (scope, command) = (Scope::write([&workload.operation()]), format!("lead every entrance and {others} to {workload}"));
+            Box::pin(self.claimed(scope, command, async |claimed| work(claimed, &workload).await)).await.err().map(|error| error.at(workload.clone()))
+        });
+        DeploymentError::all(leading.collect::<Vec<_>>().await.into_iter().flatten())
+    }
+}
+
+fn incomplete(state: &Snapshot, connectivity: &Connectivity<'_>) -> BTreeSet<Address> {
     let known = connectivity.placement.processes.iter().map(|run| Address::from(&run.process)).chain(state.published().map(|(workload, _)| workload));
     let renamed = known.filter(|workload| state.lacks_fronts(workload) || connectivity.names(workload) != state.publication(workload).map_or_default(Publication::names));
-    let incomplete = renamed.chain(state.incomplete()).filter(|workload| is_asked(workload)).collect::<BTreeSet<_>>();
-    let completing = stream::iter(incomplete).then(async |workload| {
-        let (address, command) = (workload.operation(), format!("lead every entrance and every cluster to {workload}"));
-        let work = async |claim: &Claim| {
-            let unopened = configuration::unopened(connectivity, &workload);
-            let refused = configuration::rule((&connections, claim, connectivity), (&workload, &unopened), configuration::open_copies).await;
-            DeploymentError::all(refused.into_iter().map(|(_, error)| error))?;
-            Box::pin(Entrances::new(&connections, claim).complete(&workload, connectivity)).await
-        };
-        let completed = match claim {
-            Some(claim) => Box::pin(operator.briefly(claim, &address, command, work)).await,
-            None => Box::pin(operator.claimed(run, Scope::write([&address]), command, work)).await,
-        };
-        completed.err().map(|error| error.at(workload.clone()))
+    renamed.chain(state.incomplete()).collect()
+}
+
+fn standing(state: &Snapshot, workload: &Address) -> BTreeMap<Revision, Version> {
+    let serving = state.replicas.get(workload).into_iter().flat_map(Replicas::serving).map(|(name, member)| (member.release, [(member.container(name).to_owned(), member.on.clone())]));
+    let versions = grouped::<_, _, BTreeMap<_, _>>(serving).into_iter().map(|(release, backends)| {
+        let revision = state.releases.find(release).map_or(Revision { at: Timestamp::UNIX_EPOCH, id: release }, |identity| identity.revision);
+        (revision, Version { weight: NonZero::<u32>::MIN, backends, routes: routes::Routes::default() })
     });
-    DeploymentError::all(completing.collect::<Vec<_>>().await.into_iter().flatten())
+    versions.collect()
 }
 
-pub(crate) async fn republish(run: &Run, operator: &Operator<'_>, connectivity: &Connectivity<'_>, cluster: &Id<{ Kind::Cluster }>) -> Result<(), DeploymentError> {
-    let (state, connections, place) = (run.bounded(async || operator.state().await).await?, operator.connections(connectivity.environment), ComputeTarget::from(cluster.clone()));
-    let led = state.published().filter(|(_, publication)| publication.backends().any(|(_, on)| *on == place)).map(|(workload, _)| workload).collect_vec();
-    let renewing = stream::iter(led).then(async |workload| {
-        let renewing = operator.claimed(run, Scope::write([&workload.operation()]), format!("lead every entrance to the nodes of {cluster} for {workload}"), async |claim| {
-            let versions = claim.state().publication(&workload).map(|publication| (workload.clone(), publication.split.clone())).into_iter().collect::<BTreeMap<_, _>>();
-            Box::pin(Entrances::new(&connections, claim).publish_recorded(&versions, connectivity)).await
-        });
-        Box::pin(renewing).await.err().map(|error| error.at(workload.clone()))
-    });
-    DeploymentError::all(renewing.collect::<Vec<_>>().await.into_iter().flatten())
+fn within(group: &Proxies<'_, Carrier, Container>, routes: RouteState<Carrier>) -> RouteState<Carrier> { routes.filter(|carrier| carrier.is_entrance() || group.members.contains_key(carrier)) }
+
+pub(super) fn proposed(sides: impl IntoIterator<Item = (Id<{ Kind::Cluster }>, [Traffic; 2])>) -> RouteState<Id<{ Kind::Cluster }>, Traffic> {
+    let sides = sides.into_iter().map(|(cluster, [previous, next])| (Some((cluster.clone(), next)).filter(|(_, next)| *next != previous), (cluster, previous)));
+    let (next, serving): (Vec<_>, BTreeMap<_, _>) = sides.unzip();
+    RouteState { serving, next: next.into_iter().flatten().collect(), ..RouteState::default() }
 }
 
-fn machines(carriers: &BTreeSet<Carrier>) -> BTreeSet<Id<{ Kind::Machine }>> { carriers.iter().map(|carrier| carrier.machine().clone()).collect() }
-
-fn within(group: &Proxies<'_, Carrier, Container<'_>>, routes: RouteState<Carrier>) -> RouteState<Carrier> {
-    let absent = routes.served().map(|(carrier, _)| carrier).filter(|carrier| !carrier.is_entrance() && !group.members.contains_key(*carrier)).cloned().collect::<Vec<_>>();
-    absent.iter().fold(routes, RouteState::without)
-}
-
-fn listener(apps: &[App], placement: &Placement, workload: &Address) -> Result<(NonZero<u16>, Protocol), DeploymentError> {
-    let run = placement.processes.iter().find(|run| Address::from(&run.process) == *workload);
-    let process = run.and_then(|run| Some((run.port?, apps.iter().find(|app| app.id == run.process.app)?.process(&run.process.process)?.protocol())));
-    let container = placement.resources.containers.iter().find(|container| Address::from(&container.id) == *workload);
-    let (port, protocol) = process.or_else(|| Some((container?.port?, api::Protocol::Http1))).ok_or_else(|| refused(workload, "listens on no port a route could lead to"))?;
-    let protocol = match protocol {
-        api::Protocol::Http1 => Protocol::Http1,
-        api::Protocol::Http2 => Protocol::Http2,
-    };
-    Ok((port, protocol))
+fn moves(clusters: &RouteState<Id<{ Kind::Cluster }>, Traffic>) -> impl Iterator<Item = (Id<{ Kind::Cluster }>, (Traffic, Traffic))> {
+    clusters.next.iter().filter_map(|(cluster, next)| Some((cluster.clone(), (clusters.serving.get(cluster)?.clone(), next.clone()))))
 }
 
 // --- [EVIDENCE]
 
-pub(super) async fn at_each<'docker>(group: &Proxies<'_, Carrier, Container<'docker>>, work: impl AsyncFn(&Carrier, &Proxy<Container<'docker>>) -> Result<(), RouteError>) -> Result<(), PublishError> {
-    let working = group.members.iter().map(async |(carrier, proxy)| (carrier.clone(), work(carrier, proxy).await.err()));
-    let failed = join_all(working).await.into_iter().filter_map(|(carrier, failure)| Some((carrier, failure?))).collect::<BTreeMap<_, _>>();
+pub(super) async fn at_each(group: &Proxies<'_, Carrier, Container>, work: impl AsyncFn(&Carrier, &Proxy<Container>) -> Result<(), RouteError>) -> Result<(), PublishError> {
+    let (_, failed) = group.each(work).await;
     if failed.is_empty() { Ok(()) } else { Err(explained(group, SwitchError::Refused(Failure::Proxies(failed))).await) }
 }
 
-async fn explained(group: &Proxies<'_, Carrier, Container<'_>>, error: SwitchError<Carrier>) -> PublishError {
-    let failures = match &error {
-        SwitchError::Refused(Failure::Proxies(failures))
-        | SwitchError::Returned { failure: Failure::Proxies(failures), .. }
-        | SwitchError::Unrestored { restoring: Failure::Proxies(failures), .. } => Some(failures),
-        SwitchError::Refused(Failure::Storage(_))
-        | SwitchError::Returned { failure: Failure::Storage(_), .. }
-        | SwitchError::Unrestored { restoring: Failure::Storage(_), .. }
-        | SwitchError::Unsaved(_) => None,
-    };
-    let blamed = failures.into_iter().flatten().filter(|(_, failure)| is_unserving(failure));
-    let seeing = blamed.map(async |(carrier, failure)| match group.members.get(carrier) {
-        Some(proxy) if is_cut_off(failure) && proxy.answering(LOADS_WITHIN).await.is_ok() => None,
-        Some(proxy) => Some((carrier.clone(), seen(proxy, failure).await)),
-        None => Some((carrier.clone(), Unserved::Unserving(failure.to_string()))),
+async fn explained(group: &Proxies<'_, Carrier, Container>, error: SwitchError<Carrier>) -> PublishError {
+    let failures = if let Failure::Proxies(failures) = error.failure() { Some(failures) } else { None };
+    let seeing = failures.into_iter().flatten().filter(|(_, failure)| is_unserving(failure)).map(async |(carrier, failure)| {
+        let is_cut_off = matches!(failure, RouteError::Host(_) | RouteError::Docker(_));
+        let unserved = match group.members.get(carrier) {
+            Some(proxy) if is_cut_off && proxy.answering(LOADS_WITHIN).await.is_ok() => return None,
+            Some(proxy) => seen(proxy, failure).await,
+            None => Unserved::Unserving(failure.to_string()),
+        };
+        Some((carrier.clone(), unserved))
     });
     let carriers = join_all(seeing).await.into_iter().flatten().collect::<BTreeMap<_, _>>();
     if carriers.is_empty() { PublishError::Switch(error) } else { PublishError::Unserved { carriers, outcome: Some(error) } }
 }
 
-const fn is_cut_off(failure: &RouteError) -> bool { matches!(failure, RouteError::Host(_) | RouteError::Docker(_) | RouteError::Interrupted(_)) }
-
 const fn is_unserving(failure: &RouteError) -> bool {
     match failure {
-        RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Unanswered { .. } | RouteError::Host(_) | RouteError::Docker(_) | RouteError::Interrupted(_) | RouteError::LeftOut => true,
+        RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Unanswered { .. } | RouteError::Host(_) | RouteError::Docker(_) | RouteError::LeftOut => true,
         RouteError::Path { .. }
         | RouteError::Duplicate { .. }
         | RouteError::Revision { .. }
         | RouteError::Unready(_)
-        | RouteError::Encode(_)
         | RouteError::Uncertified { .. }
         | RouteError::Overlapping { .. }
         | RouteError::ResolverAbsent => false,
     }
 }
 
-pub(super) async fn seen(proxy: &Proxy<Container<'_>>, failure: &RouteError) -> Unserved {
+pub(super) async fn seen(proxy: &Proxy<Container>, failure: &RouteError) -> Unserved {
     match proxy.host.docker.container(&proxy.host.id).await {
         Ok(Some(container)) if container.is_running() => Unserved::Unserving(Report::new(failure).to_string()),
         Ok(_) => Unserved::Unserving("its container does not run".to_owned()),

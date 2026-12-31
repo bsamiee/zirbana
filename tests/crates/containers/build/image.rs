@@ -285,11 +285,25 @@ async fn a_platform_goes_to_the_builder_that_runs_it_best(
 #[case::stage_no_other_reads("FROM $BASE AS unused\nFROM scratch\n", None)]
 #[case::image_by_digest("FROM node@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n", None)]
 #[case::line_after_the_directives("# note=1\n# syntax=$SYNTAX\nFROM scratch\n", None)]
+#[case::frontend_of_somebody_else("# syntax=example.org/frontend\nFROM scratch\n", Some("example.org/frontend"))]
+#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are an argument of the Dockerfile")]
+#[case::default_of_a_platform("ARG TARGETARCH\nFROM words:${TARGETARCH:-amd64}\n", Some("words:${TARGETARCH:-amd64}"))]
+#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are an argument of the Dockerfile")]
+#[case::other_expression("ARG BASE=words\nFROM ${BASE:+scratch}\n", Some("${BASE:+scratch}"))]
+#[case::escaped_argument("ARG BASE=words\nFROM \\$BASE\n", Some("\\words"))]
+#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are an argument of the Dockerfile")]
+#[case::second_argument_of_a_line("ARG TAG=1 BASE=words\nARG BASE\nFROM ${BASE:-scratch}\n", Some("$BASE"))]
+#[case::argument_of_words_that_no_stage_reads("ARG TITLE=\"my app\"\nFROM scratch\n", None)]
+#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are an argument of the Dockerfile")]
+#[case::argument_stated_again_without_a_value("ARG BASE=words:$TARGETARCH\nARG BASE\nFROM ${BASE:-scratch}\n", Some("words:$TARGETARCH"))]
+#[case::mount_with_options_in_capitals("FROM scratch\nRUN --mount=\"FROM=$WORDS\",TARGET=/x true\n", Some("$WORDS"))]
+#[case::trigger_of_an_earlier_stage("FROM scratch AS base\nONBUILD COPY --from=words /x /x\nFROM base\n", Some("ONBUILD"))]
+#[case::image_a_context_replaces("FROM words AS shared\nFROM shared\nCOPY --from=shared:latest /x /x\n", None)]
 #[tokio::test]
 async fn a_plan_without_a_builder_says_which_input_only_a_builder_can_resolve(#[case] text: &str, #[case] unresolved: Option<&str>) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     fs_err::write(home.path().join("Dockerfile"), text)?;
-    let capture = captured(home.path(), |_| dockerfile(BTreeMap::new())).await?;
+    let capture = captured(home.path(), |_| dockerfile([("shared".to_owned(), BuildContext::Folder("./".into()))].into())).await?;
     let answer = match capture.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &Client::new(AuthConfig::default()), .. }).await {
         Err(BuildError::Unresolved { input }) => Err(input),
         Err(failure) => return Err(failure.into()),

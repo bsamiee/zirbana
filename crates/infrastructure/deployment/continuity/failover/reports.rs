@@ -1,4 +1,5 @@
-use core::fmt;
+use core::{fmt, iter};
+use std::borrow::Cow;
 use std::error::Report;
 
 use bytesize::ByteSize;
@@ -9,17 +10,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana_postgres::docker::{Commit, Divergence};
+use zirbana_postgres::docker::Commit;
 use zirbana_postgres::replication::{LastPosition, Loss, Member, Position, Quorum, Role, Standby};
 use zirbana_provisioning::record::{Record, Waiting};
 use zirbana_state::{Document, StateFailure};
 
 use super::messages::Messages;
-use super::{automatic, sample, standbys};
+use super::{MemberServer, automatic, standbys};
 use crate::DeploymentError;
 use crate::operator::Operator;
+use crate::state::Snapshot;
 use crate::state::replication::{Failover, Replication};
-use crate::state::work::Staged;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,24 +42,9 @@ pub struct Diverged {
     pub messages: Vec<Messages>,
 }
 
-impl Diverged {
-    pub(super) fn new(machine: &Id<{ Kind::Machine }>, Divergence { fork, end, commits, .. }: &Divergence, messages: Vec<Messages>) -> Self {
-        Self { machine: machine.clone(), at: Timestamp::now(), fork: *fork, end: *end, commits: commits.clone(), messages }
-    }
-
-    pub(super) async fn keep(self, operator: &Operator<'_>, instance: &Name) -> Result<(), DeploymentError> {
-        let keeping = kept(operator, instance).await?;
-        let keeping = keeping.revise(|kept| {
-            let others = kept.unwrap_or_default().into_iter().filter(|known| (&known.machine, known.end) != (&self.machine, self.end));
-            Ok::<_, StateFailure>((others.chain([self.clone()]).collect(), ()))
-        });
-        Ok(keeping.await?)
-    }
-}
-
 // --- [STATUS]
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DatabaseServers")]
 pub struct ClusterStatus {
@@ -69,67 +55,38 @@ pub struct ClusterStatus {
     pub members: Vec<MemberStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failover: Option<OpenFailover>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub divergences: Vec<Diverged>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DatabaseServer")]
 pub struct MemberStatus {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine: Option<Id<{ Kind::Machine }>>,
+    pub machine: Id<{ Kind::Machine }>,
     pub writes: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub position: Option<Position>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lag_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silent: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenFailover {
-    pub stage: &'static str,
+    pub stage: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
 }
 
-impl ClusterStatus {
-    pub(crate) async fn read(operator: &Operator<'_>, instance: &Name) -> Result<Self, DeploymentError> {
-        let (state, container) = (operator.state().await?, operator.project.container_name(instance));
-        let (stored, address) = (state.services.stored(instance)?, state.services.address(instance));
-        let writer = state.writer(stored.name).ok().and_then(|writer| writer.machine);
-        let reading = state.services.members(instance).map(async |server| {
-            let sampling = async { sample::<Member>(&operator.docker(server.machine.map(Id::name), &state).await?, &container).await };
-            (server.machine.cloned(), sampling.await)
-        });
-        let answers = join_all(reading).await;
-        let writes = |machine: &Option<Id<{ Kind::Machine }>>| machine.as_ref() == writer;
-        let written = answers.iter().find(|(machine, _)| writes(machine)).and_then(|(_, answer)| answer.as_ref().ok()).map(|member| member.position);
-        let heard = || LastPosition::latest(answers.iter().filter_map(|(_, answer)| LastPosition::heard_by(answer.as_ref().ok()?))).map(|last| last.position());
-        let known = written.or_else(heard);
-        let members = answers.iter().map(|(machine, answer)| {
-            let (writes, sampled) = (writes(machine), answer.as_ref().ok());
-            let position = sampled.map(|Member { position, .. }| *position);
-            let lag_bytes = known.zip(position).map(|(known, position)| known.lsn.bytes_since(position.lsn));
-            let paused = sampled.is_some_and(|member| matches!(member.role, Role::Standby(Standby { is_paused: true, .. })));
-            MemberStatus { machine: machine.clone(), writes, position, lag_bytes, paused, silent: answer.as_ref().err().map(|silent| Report::new(silent).to_string()) }
-        });
-        let open = state.record(&address.operation()).and_then(Record::open);
-        let failover = open.and_then(|open| Some(OpenFailover { stage: open.receipt.as_ref()?.stage(), waiting: open.waiting.clone() }));
-        let divergences = kept(operator, instance).await?.read().await?.unwrap_or_default();
-        Ok(Self { environment: operator.name(), instance: instance.clone(), replication: state.replication(instance).cloned(), members: members.collect(), failover, divergences })
-    }
-}
-
 // --- [PROMOTION]
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DatabaseSwitchover")]
 pub struct Switchover {
@@ -142,22 +99,56 @@ pub struct Switchover {
     pub applied: bool,
 }
 
-impl Switchover {
-    pub(crate) async fn read(operator: &Operator<'_>, instance: &Name, (to, max_lag, applied): (Option<&Id<{ Kind::Machine }>>, Option<u64>, bool)) -> Result<Self, DeploymentError> {
-        let (status, address) = (ClusterStatus::read(operator, instance).await?, operator.state().await?.services.address(instance));
-        let planned = status.members.iter().any(|member| member.writes && member.silent.is_none());
-        let declared = operator.environment.and_then(|named| automatic(standbys(named, &address)?));
-        let standing = status.members.iter().filter(|member| !member.writes && !member.paused && to.is_none_or(|to| member.machine.as_ref() == Some(to)));
-        let successor = standing.filter(|member| member.position.is_some()).min_by_key(|member| member.lag_bytes).and_then(|member| member.machine.clone());
-        let successor = if applied { None } else { successor };
-        Ok(Self { status, successor, planned, max_lag: if planned { 0 } else { max_lag.or(declared).unwrap_or_default() }, applied })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn kept(operator: &Operator<'_>, instance: &Name) -> Result<Document<Vec<Diverged>>, DeploymentError> {
-    Ok(operator.store().await?.environment(&operator.name()).child("divergences").document(instance.as_ref()))
+impl Operator<'_> {
+    pub async fn database_servers(&self, instance: &Name) -> Result<ClusterStatus, DeploymentError> { self.run.bounded(async || self.read_servers(&self.state().await?, instance).await).await }
+
+    pub async fn switch_over(&self, instance: &Name, to: Option<&Id<{ Kind::Machine }>>, max_lag: Option<u64>, is_applied: bool) -> Result<(Switchover, Option<DeploymentError>), DeploymentError> {
+        let failure = if is_applied { Box::pin(self.promote(instance, to.cloned(), max_lag)).await.err() } else { None };
+        let reading = async || {
+            let state = self.state().await?;
+            let (status, declared) = (self.read_servers(&state, instance).await?, standbys(self.environment, &state.services.address(instance)).and_then(automatic));
+            let planned = status.members.iter().any(|member| member.writes && member.silent.is_none());
+            let following = status.members.iter().filter(|member| !is_applied && !member.writes && !member.paused && to.is_none_or(|to| member.machine == *to));
+            let successor = following.filter(|member| member.position.is_some()).min_by_key(|member| member.lag_bytes).map(|member| member.machine.clone());
+            Ok::<_, DeploymentError>(Switchover { status, successor, planned, max_lag: if planned { 0 } else { max_lag.or(declared).unwrap_or_default() }, applied: is_applied })
+        };
+        Ok((self.run.bounded(reading).await?, failure))
+    }
+
+    async fn read_servers(&self, state: &Snapshot, instance: &Name) -> Result<ClusterStatus, DeploymentError> {
+        let address = state.services.stored(instance)?.instance.address(instance);
+        let servers = self.member_servers(state, state.services.members(instance)).await;
+        let answers = join_all(servers.iter().map(MemberServer::sample::<Member>)).await;
+        let written = iter::zip(&servers, &answers).find(|(server, _)| server.stored.writes(state)).and_then(|(_, answer)| Some(answer.as_ref().ok()?.position));
+        let heard = || LastPosition::latest(answers.iter().flatten().filter_map(LastPosition::heard_by)).map(|last| last.position());
+        let known = written.or_else(heard);
+        let members = iter::zip(&servers, &answers).map(|(server, answer)| {
+            let sampled = answer.as_ref().ok();
+            let position = sampled.map(|member| member.position);
+            let lag_bytes = known.zip(position).map(|(known, position)| known.lsn.bytes_since(position.lsn));
+            let paused = sampled.is_some_and(|member| matches!(member.role, Role::Standby(Standby { is_paused: true, .. })));
+            MemberStatus { machine: server.on.clone(), writes: server.stored.writes(state), position, lag_bytes, paused, silent: answer.as_ref().err().map(|silent| Report::new(silent).to_string()) }
+        });
+        let open = state.record(&address.operation()).and_then(Record::open);
+        let failover = open.and_then(|open| Some(OpenFailover { stage: open.receipt.as_ref()?.stage().into(), waiting: open.waiting() }));
+        let divergences = self.divergences(instance).await?.read().await?.unwrap_or_default();
+        Ok(ClusterStatus { environment: self.name().clone(), instance: instance.clone(), replication: state.replication(instance).cloned(), members: members.collect(), failover, divergences })
+    }
+
+    // --- [DIVERGENCE]
+
+    async fn divergences(&self, instance: &Name) -> Result<Document<Vec<Diverged>>, DeploymentError> { Ok(self.partition().await?.child("divergences").document(instance.as_ref())) }
+
+    pub(super) async fn record_divergence(&self, instance: &Name, diverged: Diverged) -> Result<(), DeploymentError> {
+        let divergences = self.divergences(instance).await?;
+        let recording = divergences.revise(|recorded| {
+            let others = recorded.unwrap_or_default().into_iter().filter(|known| (&known.machine, known.end) != (&diverged.machine, diverged.end));
+            Ok::<_, StateFailure>((others.chain([diverged.clone()]).collect(), ()))
+        });
+        Ok(recording.await?)
+    }
 }
 
 // --- [TEXT]
@@ -165,7 +156,6 @@ async fn kept(operator: &Operator<'_>, instance: &Name) -> Result<Document<Vec<D
 impl fmt::Display for MemberStatus {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { machine, writes, position, lag_bytes, paused, silent } = self;
-        let machine = machine.as_ref().map_or_else(|| "this computer".to_owned(), ToString::to_string);
         write!(out, "{machine} {}", if *writes { "writes" } else { "follows" })?;
         position.iter().try_for_each(|position| write!(out, ", at {}", position.lsn))?;
         lag_bytes.iter().filter(|_| !writes).try_for_each(|&bytes| write!(out, ", {} behind", ByteSize(bytes)))?;

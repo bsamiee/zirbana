@@ -28,7 +28,6 @@ pub enum Tls {
 }
 
 impl Tls {
-    #[must_use]
     pub fn authority(&self) -> Option<&str> {
         match self {
             Self::Authority(certificates) | Self::Server(certificates) => Some(certificates),
@@ -111,10 +110,8 @@ impl Access {
         }
     }
 
-    #[must_use]
     pub fn name(self, database: &str) -> String { format!("{database}{}", self.suffix()) }
 
-    #[must_use]
     pub fn parse(name: &str) -> (&str, Self) {
         let suffixed = [Self::Transaction, Self::Reading].into_iter().find_map(|access| Some((name.strip_suffix(access.suffix())?, access)));
         suffixed.unwrap_or((name, Self::Session))
@@ -136,7 +133,6 @@ pub struct NamedPool {
 }
 
 impl Pool {
-    #[must_use]
     pub fn connection<'connection>(&'connection self, direct: Connection<'connection>, principal: &str) -> Option<Connection<'connection>> {
         match self {
             Self::PgBouncer { host, port } => Some(Connection { host, address: None, port: *port, ..direct }),

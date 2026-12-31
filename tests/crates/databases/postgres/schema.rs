@@ -3,45 +3,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use proptest::collection::{btree_map, btree_set};
-use proptest::{prelude::prop_assert_eq, property_test, sample::select, strategy::Strategy};
+use proptest::{collection::btree_map, prelude::prop_assert_eq, property_test, sample::select, strategy::Strategy};
 use rstest::rstest;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::hazards::{Hazard, HazardKind, Renames};
+use zirbana_postgres::hazards::{HazardKind, InvalidRenames, Renamed};
 use zirbana_postgres::schema::{Declaration, read};
 
-use super::fixtures::sql_files;
+use super::fixtures::{hazards, renames, same, sql_files};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const NOTES: &str = "notes.md";
 
-type Files = BTreeMap<PathBuf, Vec<u8>>;
-
-fn folder() -> impl Strategy<Value = Files> { btree_map(select(vec!["a.sql", "B.SQL", "nested/a.sql", NOTES]).prop_map(PathBuf::from), select(vec!["", "a", "B.SQL"]).prop_map(Vec::from), 0..=3) }
-
-fn hazards() -> impl Strategy<Value = BTreeSet<Hazard>> {
-    btree_set(select(vec!["public.note.body", "public.note.size"]).prop_map(|path| Hazard { kind: HazardKind::DropColumn, path: path.to_owned() }), 0..=2)
+fn folder() -> impl Strategy<Value = BTreeMap<PathBuf, Vec<u8>>> {
+    btree_map(select(vec!["a.sql", "B.SQL", "nested/a.sql", NOTES]).prop_map(PathBuf::from), select(vec!["", "a", "B.SQL"]).prop_map(Vec::from), 0..=3)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_digest_changes_with_the_sql_and_with_nothing_else(#[strategy = [folder(), folder()]] folders: [Files; 2], #[strategy = [hazards(), hazards()]] allowances: [BTreeSet<Hazard>; 2]) {
-    let ([files, others], [allowed, other_allowed]) = (&folders, &allowances);
-    let (first, second) = (Declaration { files, allowed_hazards: allowed, .. }, Declaration { files: others, allowed_hazards: other_allowed, .. });
+fn a_digest_changes_with_the_sql_and_with_nothing_else(#[strategy = [folder(), folder()]] folders: [BTreeMap<PathBuf, Vec<u8>>; 2]) {
+    let ([files, others], allowed) = (&folders, hazards(&[(HazardKind::DropColumn, "public.note.body")]));
+    let (first, second) = (Declaration { files, allowed_hazards: &allowed, .. }, Declaration { files: others, allowed_hazards: const { &BTreeSet::new() }, .. });
     let [sql, other_sql] = folders.each_ref().map(|held| held.iter().filter(|(path, _)| *path != Path::new(NOTES)).collect::<Vec<_>>());
     prop_assert_eq!(first.digest() == second.digest(), sql == other_sql);
 }
 
 #[rstest]
-#[case::two_former_names_of_one_column(r#"{ "public.sale.note": "entry", "public.sale.remark": "entry" }"#, true)]
-#[case::two_former_names_of_one_table(r#"{ "public.customer": "crm.client", "public.account": "crm.client" }"#, true)]
-#[case::chain(r#"{ "public.sale.note": "remark", "public.sale.remark": "entry" }"#, false)]
-#[case::swap(r#"{ "public.sale": "refund", "public.refund": "sale" }"#, false)]
-#[case::name_without_a_schema(r#"{ "sale": "refund" }"#, false)]
-fn renames_lead_to_the_last_name(#[case] declared: &str, #[case] is_valid: bool) {
-    assert_eq!(serde_path_to_error::deserialize::<_, Renames>(&mut serde_json::Deserializer::from_str(declared)).is_ok(), is_valid, "{declared}");
+#[case::chain(
+    &[("public.sale.note", same("remark")), ("public.sale.remark", same("entry"))],
+    InvalidRenames::Chained { former: "public.sale.note".to_owned(), target: "public.sale.remark".to_owned() }
+)]
+#[case::swap(&[("public.sale", same("refund")), ("public.refund", same("sale"))], InvalidRenames::Chained { former: "public.refund".to_owned(), target: "public.sale".to_owned() })]
+#[case::name_without_a_schema(&[("sale", same("refund"))], InvalidRenames::Unqualified("sale".to_owned()))]
+fn renames_that_do_not_lead_to_a_last_name_are_refused(#[case] entries: &[(&str, Renamed)], #[case] refusal: InvalidRenames) {
+    assert_eq!(renames(entries), Err(refusal), "{entries:?}");
 }
 
 #[tokio::test]

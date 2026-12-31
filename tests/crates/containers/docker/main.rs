@@ -1,4 +1,4 @@
-#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

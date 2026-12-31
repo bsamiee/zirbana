@@ -5,24 +5,24 @@ use jiff::{SignedDuration, Timestamp};
 use zirbana::monitoring::{Indicator, Objective};
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_monitoring::alerts::Rule;
-use zirbana_monitoring::comparison::Traffic;
 use zirbana_monitoring::objectives::BurnRate;
-use zirbana_monitoring::probes::{CheckResult, ProbeIdentity, Target};
+use zirbana_monitoring::probes::{Check, CheckResult, ProbeIdentity, Target};
 use zirbana_monitoring::{InvalidSetting, Probe, ServiceLevelObjective};
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_telemetry::storage::{Query, ReleaseFilter};
 
-use super::evaluation::{repeated, ticks};
-use super::turns::{Turn, Turns};
+use super::evaluation::repeated;
+use super::roles::Turn;
+use super::turns::Turns;
 use super::{Monitor, heartbeat};
 use crate::DeploymentError;
 use crate::errors::both;
-use crate::observation::FRESH_PERIODS;
+use crate::observation::{FRESH_PERIODS, before, ticks};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 enum Source<'settings> {
-    Probe { probe: Probe<'settings>, turn: Turn },
+    Probe { probe: Probe<'settings>, is_pinned: bool },
     Requests { origin: ServiceIdentity, target: String, within: Option<Duration> },
 }
 
@@ -37,8 +37,10 @@ pub(super) struct Watched<'settings> {
 impl Watched<'_> {
     pub(super) async fn watch(self, monitor: &Monitor<'_>, turns: &Turns) {
         match &self.source {
-            Source::Probe { probe, turn } =>
-                repeated(turns.during(*turn, || probe.clone().checks()), async |check| self.judge(monitor, Ok(vec![CheckResult::from(&check)]), Duration::ZERO).await).await,
+            Source::Probe { probe, is_pinned } => {
+                let judge = async |check: Check<'_>| self.judge(monitor, Ok(vec![CheckResult::from(&check)]), Duration::ZERO).await;
+                if *is_pinned { repeated(probe.clone().checks(), judge).await } else { repeated(turns.during(Turn::Probing, || probe.clone().checks()), judge).await }
+            }
             Source::Requests { origin, target, within } => {
                 let (period, mut recorded) = (monitor.settings.period, None);
                 repeated(turns.during(Turn::Judging, || ticks(period).enumerate()), async |(look, _)| {
@@ -61,13 +63,13 @@ impl Watched<'_> {
             Some(recorded) => recorded,
             None => monitor.alerts.results(self.identity, start..end).await?.last().map_or(start, |latest| latest.started),
         };
-        let open = end.saturating_sub(monitor.settings.period.saturating_mul(FRESH_PERIODS)).unwrap_or(Timestamp::MIN);
+        let open = before(end, monitor.settings.period, FRESH_PERIODS);
         Ok(self.objective.range(recorded.min(open).max(start)).end..end)
     }
 
     async fn judge(&self, monitor: &Monitor<'_>, results: Result<Vec<CheckResult>, DeploymentError>, open: Duration) -> Result<(), DeploymentError> {
         let evaluated = async {
-            monitor.alerts.record_checks(self.identity, &results?).await?;
+            monitor.alerts.record_checks(self.identity, results?).await?;
             let now = Timestamp::now();
             let report = monitor.alerts.evaluate(self.identity, &self.objective, now.saturating_sub(open).unwrap_or(Timestamp::MIN), now).await?;
             monitor.conclude(&self.category, &report.evaluation(), now).await
@@ -100,7 +102,7 @@ impl<'settings> Monitor<'settings> {
             let source = match &declared.of {
                 Indicator::Probe { endpoint, every, timeout, on } => {
                     let probe = Probe::new(identity, Target::try_from(endpoint.clone())?, &[], (*every).into())?;
-                    Source::Probe { probe: probe.timeout(timeout.unwrap_or(*every).into()), turn: if on.is_some() { Turn::Always } else { Turn::Probing } }
+                    Source::Probe { probe: probe.timeout(timeout.unwrap_or(*every).into()), is_pinned: on.is_some() }
                 }
                 Indicator::Requests { to, within } => Source::Requests { origin: self.program(to), target: to.to_string(), within: within.map(Into::into) },
             };
@@ -119,9 +121,9 @@ impl<'settings> Monitor<'settings> {
     }
 
     async fn counted(&self, query: Query<ReleaseFilter>, Range { start, end }: Range<Timestamp>, within: Option<Duration>) -> Result<Vec<CheckResult>, DeploymentError> {
-        let (before, now) = (start.saturating_sub(self.settings.period).unwrap_or(Timestamp::MIN), Timestamp::now());
-        let read = self.observations.read(&Query { since: Some(before), until: Some(now), ..query }, now).await?.records;
-        let periods = read.iter().flat_map(|counted| &counted.periods).filter(|period| (start..end).contains(&period.since));
-        Ok(periods.filter_map(|period| CheckResult::requests(period.since, &Traffic::from(period), within)).collect())
+        let now = Timestamp::now();
+        let read = self.observations.read(&Query { since: Some(before(start, self.settings.period, 1)), until: Some(now), ..query }, now).await?.records;
+        let periods = read.iter().flat_map(|counted| counted.periods.range(start..end));
+        Ok(periods.filter_map(|(since, period)| CheckResult::requests(*since, &period.traffic, within)).collect())
     }
 }

@@ -36,7 +36,6 @@ impl PackageManager {
 
     // --- [INSTALLS]
 
-    #[must_use]
     pub const fn frozen_install(self) -> &'static [&'static str] {
         match self {
             Self::Pnpm | Self::Bun => &["install", "--frozen-lockfile"],
@@ -52,7 +51,6 @@ impl PackageManager {
         }
     }
 
-    #[must_use]
     pub fn install_state(folders: &[&Path]) -> Vec<PathBuf> {
         const WRITTEN_LAST: [&str; 5] = ["node_modules/.package-lock.json", "node_modules/.modules.yaml", ".yarn/install-state.gz", ".yarn/ignore/install", "node_modules/.yarn-integrity"];
         const LINKED_INTO: [&str; 2] = ["node_modules", "node_modules/.bun"];
@@ -61,7 +59,6 @@ impl PackageManager {
         named.map(|(folder, name)| folder.join(name)).collect()
     }
 
-    #[must_use]
     pub fn install_locks(folders: &[&Path]) -> Vec<PathBuf> {
         let is_nested = env::var_os("YARN_INSTALL_LOCK_HOLDER").is_some();
         let locks = iter::chain(["node_modules"], (!is_nested).then_some(".yarn/ignore/install.lock"));

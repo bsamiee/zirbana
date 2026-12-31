@@ -19,7 +19,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    #[must_use]
     pub const fn new(folder: PathBuf, owner: PathBuf) -> Self { Self { folder, owner } }
 
     fn owner_link(&self, owner: &Path) -> PathBuf { links(&self.folder).join(hash_name(owner.as_os_str().as_encoded_bytes())) }
@@ -61,7 +60,7 @@ impl Cache {
         let purpose_link = owner_link.with_added_extension(purpose);
         let folder = links(&self.folder);
         fs_err::create_dir_all(&folder)?;
-        allow_existing(symlink(owner, owner_link))?;
+        symlink(owner, owner_link).or_else(|error| (error.kind() == ErrorKind::AlreadyExists).ok_or(error))?;
         let staged = tempfile::Builder::new().suffix(".pending").make_in(folder, |path| fs_err::hard_link(entry, path))?;
         fs_err::rename(staged.path(), purpose_link)
     }
@@ -100,8 +99,6 @@ fn locks(folder: &Path) -> PathBuf { folder.with_added_extension("locks") }
 fn lock_cache(folder: &Path, access: Access) -> io::Result<Lock> { LockFile::new(folder.with_added_extension("lock")).lock(access) }
 
 fn revalidate_names(folder: &Path) { drop(fs_err::File::open(folder)); }
-
-fn allow_existing(result: io::Result<()>) -> io::Result<()> { result.or_else(|error| (error.kind() == ErrorKind::AlreadyExists).ok_or(error)) }
 
 fn remove_entries<T>(folder: &Path, select: impl Fn(&Path) -> io::Result<Option<T>>) -> io::Result<usize> {
     let remove = |(path, _): (PathBuf, Metadata)| Ok(select(&path)?.map(|_guard| existing(fs_err::remove_file(path))).transpose()?.flatten().is_some());

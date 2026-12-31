@@ -19,24 +19,6 @@ pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum Directory {
-    Engine,
-    Controllers,
-    Daemons,
-    Logs,
-    Deadlines,
-    Session,
-    Fixture,
-    Store,
-    Readings,
-    Checkouts,
-    Lima,
-    Volumes,
-    Workloads,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineHome<'home> {
     User(&'home Path),
@@ -44,7 +26,6 @@ pub enum EngineHome<'home> {
 }
 
 impl<'home> EngineHome<'home> {
-    #[must_use]
     pub const fn new(scope: Scope, home: &'home Path) -> Self {
         match scope {
             Scope::User => Self::User(home),
@@ -52,7 +33,6 @@ impl<'home> EngineHome<'home> {
         }
     }
 
-    #[must_use]
     pub const fn scope(self) -> Scope {
         match self {
             Self::User(_) => Scope::User,
@@ -72,7 +52,7 @@ pub enum Location<'name> {
     Daemons,
     Data,
     Deadlines,
-    Directory(Directory),
+    Descriptions,
     DockerLock,
     DockerReceipt,
     Engine { version: &'name str },
@@ -97,30 +77,9 @@ pub enum Location<'name> {
     Workloads,
 }
 
-impl From<Directory> for Location<'_> {
-    fn from(directory: Directory) -> Self {
-        match directory {
-            Directory::Engine => Self::Engines,
-            Directory::Controllers => Self::Controllers,
-            Directory::Daemons => Self::Daemons,
-            Directory::Logs => Self::Logs,
-            Directory::Deadlines => Self::Deadlines,
-            Directory::Session => Self::Sessions,
-            Directory::Fixture => Self::Fixtures,
-            Directory::Store => Self::Store,
-            Directory::Readings => Self::Readings,
-            Directory::Checkouts => Self::Checkouts,
-            Directory::Lima => Self::Lima,
-            Directory::Volumes => Self::Volumes,
-            Directory::Workloads => Self::Workloads,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl EngineHome<'_> {
-    #[must_use]
     pub fn path(self, location: Location<'_>) -> PathBuf {
         let data = |name: &str| self.path(Location::Data).join(name);
         let program = |name: &str| match self {
@@ -144,7 +103,7 @@ impl EngineHome<'_> {
                 Self::System => PathBuf::from(concat!("/var/lib/", product!())),
             },
             Location::Deadlines => data("deadlines"),
-            Location::Directory(directory) => self.path(directory.into()),
+            Location::Descriptions => data("descriptions"),
             Location::DockerLock => data("docker.lock"),
             Location::DockerReceipt => data("docker"),
             Location::Engine { version } => self.path(Location::Engines).join(version).join(product!()),
@@ -171,5 +130,4 @@ impl EngineHome<'_> {
     }
 }
 
-#[must_use]
 pub fn path_digest(path: &Path) -> String { hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()).0[..6]) }

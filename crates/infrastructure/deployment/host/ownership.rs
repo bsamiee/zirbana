@@ -22,7 +22,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::POOLER;
 use zirbana_telemetry::TelemetryServer;
 
-use crate::host::paths::{EngineHome, Location, path_digest};
+use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX, path_digest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,7 +39,6 @@ pub(crate) const TELEMETRY_ALIAS: &str = "telemetry.internal";
 pub enum WorkloadLabel {
     Backend,
     Component,
-    Liveness,
     ServiceEngine,
     Release,
     Claim,
@@ -64,16 +63,15 @@ pub enum ServiceRole {
 }
 
 impl Component {
-    #[must_use]
     pub fn read<S>(labels: Option<&HashMap<String, String, S>>) -> Option<Self>
     where S: BuildHasher {
         labelled(labels, WorkloadLabel::Component)?.parse().ok()
     }
 
-    #[must_use]
     pub fn label(&self) -> (String, String) { (NAMESPACE.key(WorkloadLabel::Component), self.to_string()) }
 
-    #[must_use]
+    pub const fn app(&self) -> Option<&Name> { if let Self::Process { process, .. } = self { Some(process.app.name()) } else { None } }
+
     pub const fn is_copy(&self) -> bool { matches!(self, Self::Process { replica: Some(_), .. }) }
 }
 
@@ -103,7 +101,7 @@ impl TryFrom<&Address> for Component {
             [Segment::Instance(instance), Segment::Container(name)] if name.as_ref() == POOLER => service(instance, ServiceRole::Pooler),
             [Segment::Instance(instance), Segment::Container(name)] if name.as_ref() == ROUTER => service(instance, ServiceRole::Router),
             [Segment::Ingress] => Ok(Self::Ingress),
-            [Segment::Zone(domain), Segment::Tunnel] => domain.clone().try_into().map(Self::Tunnel),
+            [Segment::Zone(domain), Segment::Tunnel] => Ok(Self::Tunnel(domain.clone().into())),
             _ => Err(InvalidValue::new("the address of what a container runs, such as `app:shop/process:web/replica:1`", value.to_string())),
         }
     }
@@ -120,7 +118,6 @@ impl fmt::Display for Component {
 }
 
 impl ServiceRole {
-    #[must_use]
     pub const fn of(engine: ServiceEngine) -> &'static [Self] {
         match engine {
             ServiceEngine::Postgres => &[Self::Server, Self::Pooler],
@@ -129,7 +126,6 @@ impl ServiceRole {
         }
     }
 
-    #[must_use]
     pub fn alias(self, instance: &Name) -> String {
         match self {
             Self::Server => instance.to_string(),
@@ -138,7 +134,6 @@ impl ServiceRole {
         }
     }
 
-    #[must_use]
     pub fn container_name(self, project: &Project, instance: &Name) -> String { project.container_name(self.alias(instance)) }
 
     fn segment(self) -> Option<Segment> {
@@ -154,7 +149,6 @@ impl ServiceRole {
 
 // --- [PROJECTS]
 
-#[must_use]
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
 
 pub(crate) fn declared_project(backend: &Name, environment: &Environment) -> Project {
@@ -184,16 +178,13 @@ pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_O
 
 pub(crate) fn forwarding(project: &Project) -> String { Uuid::new_v5(&owner(project), b"forwarding").simple().to_string() }
 
-#[must_use]
 pub fn checkout(backend: &Name, root: &Path) -> Project { Project { folder: Some(root.display().to_string()), ..project(backend, &checkout_environment(root)) } }
 
-#[must_use]
 pub fn checkout_name(project: &Project) -> &str {
     let environment = project.name.split_once('.').map_or(project.name.as_str(), |(_, environment)| environment);
     environment.strip_prefix(LOCAL).and_then(|name| name.strip_prefix('-')).unwrap_or(environment)
 }
 
-#[must_use]
 pub fn network_alias(project: &Project, workload: impl fmt::Display) -> String {
     match project.external_network {
         Some(_) => format!("{workload}.{}", checkout_name(project)),
@@ -213,7 +204,12 @@ fn checkout_environment(root: &Path) -> Name {
 #[expect(clippy::expect_used, reason = "a host and a port form a URL")]
 pub(crate) fn telemetry_endpoint() -> Url { format!("http://{TELEMETRY_ALIAS}:{}", TelemetryServer::PORT).parse().expect("the URL of the receiver of a session") }
 
-// --- [SERVICES]
+// --- [CONTAINERS]
+
+pub(crate) fn process_name(project: &Project, ProcessReference { app, process }: &ProcessReference, replica: Option<NonZero<usize>>) -> String {
+    let replica = replica.map_or_default(|replica| format!(".{replica}"));
+    format!("{RESOURCE_PREFIX}{project}.app.{}.{process}{replica}", app.name())
+}
 
 pub(crate) fn router(instance: &Name) -> String { format!("{instance}-{ROUTER}") }
 
@@ -224,13 +220,11 @@ where S: BuildHasher {
     NAMESPACE.value(labels, label)
 }
 
-#[must_use]
 pub fn service_engine<S>(labels: Option<&HashMap<String, String, S>>) -> Option<ServiceEngine>
 where S: BuildHasher {
     labelled(labels, WorkloadLabel::ServiceEngine)?.parse().ok()
 }
 
-#[must_use]
 pub fn has_same_owner<S>(left: Option<&HashMap<String, String, S>>, right: Option<&HashMap<String, String, S>>) -> bool
 where S: BuildHasher {
     [Label::Session, Label::Home, Label::Engine].into_iter().all(|label| labelled(left, label) == labelled(right, label))

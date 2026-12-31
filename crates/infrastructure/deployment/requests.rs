@@ -1,18 +1,22 @@
-use core::str::FromStr;
+use core::fmt::Display;
 use std::path::{Path, PathBuf};
 
-use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_with::DeserializeFromStr;
+use zirbana::declaration::Lookup;
+use zirbana::diagnostics::SourceMap;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana_terminal::process::ExitStatus;
 
-use crate::DeploymentError;
+use crate::definition::disclosure::Printable;
+use crate::definition::target::Target;
 use crate::definition::{Definition, EvaluationError};
 use crate::errors::Surrounding;
 use crate::host::{DefinitionSource, Host, Run};
+use crate::operator::{Context, Operator};
+use crate::plan::report::PartialPlan;
+use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -52,7 +56,7 @@ pub const PROGRESS_PREFIX: &str = "\u{1e}";
 
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no line in the table of an `operations!`",
-    note = "an operation takes one line in its request module, `state inspect: Read Inspect, \"Read stored …\";`"
+    note = "an operation takes one line in its request module, `state inspect: Read Inspect(environment) = context.inspect(&environment) => Inspection, \"Read stored …\";`"
 )]
 pub trait Declaration {
     const NAME: &'static str;
@@ -62,12 +66,31 @@ pub trait Declaration {
 }
 
 #[expect(async_fn_in_trait, reason = "Callers await an operation on the thread that started it, as its reply borrows their writer")]
-pub trait Operation: Declaration + clap::Args + DeserializeOwned + JsonSchema + 'static {
-    type Answer<'answer>: Answer;
+pub trait Operation: Declaration + Arguments {
+    type Report<'answer>: Serialize + JsonSchema + Display + Printable;
+    type Output: JsonSchema;
 
-    fn project(&self) -> Project { Project::Required }
+    const KIND: Kind = Kind::Single;
 
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError>;
+    async fn perform(self, at: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
+}
+
+#[expect(async_fn_in_trait, reason = "Callers await an operation on the thread that started it, as its reply borrows their writer")]
+pub trait Unary: Declaration + Arguments {
+    type Answer: Answer;
+
+    async fn answer(self, at: At<'_, Self>) -> Result<Self::Answer, DeploymentError>;
+}
+
+impl<O: Unary> Operation for O {
+    type Report<'answer> = <O::Answer as Answer>::Report;
+    type Output = <O::Answer as Answer>::Report;
+
+    async fn perform(self, at: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let answer = self.answer(at).await?.into_partial();
+        let sent = reply.send(&answer.report);
+        DeploymentError::all(sent.err().into_iter().chain(answer.failures)).map(|()| Ok(ExitStatus::Exited(0)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +102,41 @@ pub enum Effect {
     Run,
 }
 
+// --- [PLACES]
+
+pub type At<'at, Input> = <<Input as Arguments>::On as Open>::Opened<'at>;
+
+#[expect(async_fn_in_trait, reason = "What is opened borrows the definition, and work on it stays on the thread that opened it")]
+pub impl(crate) trait Open {
+    type Opened<'run>;
+
+    fn project(&self) -> Project { Project::Required }
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError>;
+}
+
+impl Open for Name {
+    type Opened<'run> = &'run Operator<'run>;
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        Definition::load(run, host).await?.operate(run, host, self, async |operator| work(operator).await).await
+    }
+}
+
+impl Open for Target {
+    type Opened<'run> = &'run Context<'run>;
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        Definition::load(run, host).await?.open(run, host, self, async |context| work(context).await).await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Folder<'run> {
+    pub run: &'run Run,
+    pub host: &'run Host,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Project {
     Required,
@@ -86,8 +144,16 @@ pub enum Project {
     Directory,
 }
 
+impl Open for Project {
+    type Opened<'run> = Folder<'run>;
+
+    fn project(&self) -> Project { *self }
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { work(Folder { run, host }).await }
+}
+
 impl Project {
-    pub async fn resolve(self, directory: &Path, definition: &DefinitionSource) -> Result<PathBuf, DeploymentError> {
+    async fn resolve(self, directory: &Path, definition: &DefinitionSource) -> Result<PathBuf, DeploymentError> {
         let folder = fs_err::tokio::canonicalize(directory).await.map_err(|source| DeploymentError::from(source).during("resolve the project directory"))?;
         match self {
             Self::Required => definition.root(&folder).await?.ok_or_else(|| EvaluationError::Missing.into()),
@@ -97,59 +163,96 @@ impl Project {
     }
 }
 
+// --- [VISITORS]
+
 pub trait Visitor {
     fn operation<O: Operation>(&mut self);
 }
 
-#[derive(Debug, Clone, Copy, Serialize, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = "An RFC 3339 timestamp or Unix seconds")]
-pub struct Moment(pub Timestamp);
-
-impl FromStr for Moment {
-    type Err = jiff::Error;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> { text.parse::<i64>().map_or_else(|_| text.parse(), Timestamp::from_second).map(Self) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn defined<T>(run: &Run, host: &Host, environment: Option<&Name>, work: impl AsyncFnOnce(&Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let definition = Definition::load(run, host).await?;
-    let worked = run.within(definition.document().timeout).connected(async |lifetime| work(lifetime, &definition).await).await;
-    worked.map_err(|error| definition.with_source_in(error, environment).within(environment.map(|name| Surrounding::of(definition.document(), name))))
+impl Context<'_> {
+    pub(crate) fn located(&self, error: DeploymentError) -> DeploymentError {
+        let environment = self.environment.map(|environment| environment.id.name());
+        let located = match self.positions {
+            Some(positions) => locate(error, self.document, positions, environment),
+            None => error,
+        };
+        located.within(environment.map(|name| Surrounding::of(self.document, name)))
+    }
 }
 
-async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, work: impl AsyncFnOnce(&Run, &Document) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    defined(lifetime, host, environment, async |run, definition| work(run, definition.document()).await).await
+impl Definition {
+    pub fn context<'run>(&'run self, run: &'run Run, host: &'run Host) -> Context<'run> { Context::new(run, host, self.document()).with_positions(Some(self.positions())) }
+
+    pub async fn open<T>(&self, run: &Run, host: &Host, target: &Target, work: impl AsyncFnOnce(&Context<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let opening = async |run: &Run| {
+            let context = self.context(run, host).at(target)?;
+            work(&context).await.map_err(|error| context.located(error))
+        };
+        run.within(self.document().timeout).connected(opening).await
+    }
+
+    pub async fn operate<T>(&self, run: &Run, host: &Host, environment: &Name, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let opening = async |run: &Run| {
+            let operator = self.context(run, host).operator(environment)?;
+            work(&operator).await.map_err(|error| operator.located(error))
+        };
+        run.within(self.document().timeout).connected(opening).await
+    }
+}
+
+fn locate(error: DeploymentError, document: &Document, positions: &SourceMap, within: Option<&Name>) -> DeploymentError {
+    error.map_leaves(within, &|leaf, within| match leaf.into_source::<PartialPlan>() {
+        Ok(PartialPlan(mut plan)) => {
+            plan.map_failures(|failure, environment| locate(failure, document, positions, Some(environment)));
+            PartialPlan(plan).into()
+        }
+        Err(DeploymentError::Refused { refusals, environment }) => {
+            let environment = environment.as_ref().or(within).and_then(|name| document.environments.find(name));
+            EvaluationError::Refused(positions.locate(document, environment, refusals)).into()
+        }
+        Err(leaf) => leaf,
+    })
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-macro_rules! report_variants {
-    ($name:ident { $($(#[$attr:meta])* $variant:ident($output:ty)),+ $(,)? } $($recorded:ident)?) => {
-        #[derive(Debug, serde::Serialize, schemars::JsonSchema, derive_more::Display, derive_more::From)]
-        #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-        pub enum $name<'answer> {
-            $($(#[$attr])* $variant(&'answer $output),)+
-            $(
-                #[serde(untagged)]
-                #[schemars(skip)]
-                $recorded(&'answer crate::releases::runs::Rendered),
-            )?
+macro_rules! operations {
+    (@answer [$($operation:tt)+] ($($field:ident),*) = $at:ident.$method:ident($($value:expr),*) => $answer:ty) => {
+        impl $crate::requests::Unary for $($operation)+ {
+            type Answer = $answer;
+
+            async fn answer(self, $at: $crate::requests::At<'_, Self>) -> Result<$answer, $crate::DeploymentError> {
+                $(let $field = self.$field;)*
+                Box::pin($at.$method($($value),*)).await.map(Into::into)
+            }
         }
     };
-}
+    (@answer [$($operation:tt)+]) => {};
+    ($($first:ident $($word:ident)*: $effect:ident $operation:ident $(<{ $variant:path }>)? $(<$call:ident>)?
+       $(($($field:ident),*) = $at:ident.$called:ident($($value:expr),*) => $report:ty)? $(= $method:path => $answer:ty)?, $about:literal;)+) => {
+        $($crate::requests::operations! { @answer [$operation $(<{ $variant }>)? $(<$call>)?] $(($($field),*) = $at.$called($($value),*) => $report)? })+
 
-macro_rules! operations {
-    ($($first:ident $($word:ident)*: $effect:ident $operation:ty, $about:literal;)+) => {
-        $(impl $crate::requests::Declaration for $operation {
+        $(impl $crate::requests::Declaration for $operation $(<{ $variant }>)? $(<$call>)? {
             const NAME: &'static str = concat!(stringify!($first) $(, " ", stringify!($word))*);
             const ID: &'static str = concat!(stringify!($first) $(, "-", stringify!($word))*);
             const ABOUT: &'static str = $about;
             const EFFECT: $crate::requests::Effect = $crate::requests::Effect::$effect;
         })+
 
-        pub(super) fn each(visitor: &mut impl $crate::requests::Visitor) { $(visitor.operation::<$operation>();)+ }
+        $($(
+            #[$crate::requests::request(environment)]
+            pub struct $operation {}
+
+            impl $crate::requests::Unary for $operation {
+                type Answer = $answer;
+
+                async fn answer(self, operator: $crate::requests::At<'_, Self>) -> Result<$answer, $crate::DeploymentError> { Box::pin($method(operator)).await.map(Into::into) }
+            }
+        )?)+
+
+        pub(super) fn each(visitor: &mut impl $crate::requests::Visitor) { $(visitor.operation::<$operation $(<{ $variant }>)? $(<$call>)?>();)+ }
     };
 }
 
@@ -183,9 +286,7 @@ pub fn each(visitor: &mut impl Visitor) {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use answers::{
-    Answer, Answered, CapturedStream, CapturedText, Execution, Followed, Interruption, Invocation, Kind, List, OperationResult, Process, Repeated, Reply, Single, Streams, Surface, Watch, Watched,
-    invoke, perform,
-};
-pub use arguments::{Place, Request};
-pub(crate) use {operations, report_variants};
+pub use answers::{Answer, CapturedStream, CapturedText, Execution, Interruption, Invocation, Kind, OperationResult, Partial, Reply, Surface};
+pub use arguments::{Arguments, Assignment, Call, Moment, Place, Request};
+pub(crate) use arguments::{decoded, request};
+pub(crate) use operations;

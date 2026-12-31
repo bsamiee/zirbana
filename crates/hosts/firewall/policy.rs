@@ -1,12 +1,11 @@
-use core::cmp::Ordering;
 use core::fmt::{self, Display};
 use core::iter;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
-use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
+use core::ops::BitOr;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
@@ -14,20 +13,50 @@ use crate::ruleset::{Family, Table};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
-    pub published: BTreeSet<Published>,
+    pub published: BTreeMap<SocketAddr, BTreeSet<Source>>,
     pub host: Option<HostPolicy>,
 }
 
-// --- [PUBLISHED_PORTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Published {
-    pub address: IpAddr,
-    pub port: NonZero<u16>,
-    pub sources: BTreeSet<Source>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPolicy {
+    pub ssh: BTreeSet<NonZero<u16>>,
+    pub public: BTreeSet<NonZero<u16>>,
+    pub admissions: BTreeSet<Admission>,
+    pub forwarded: BTreeSet<Forwarding>,
 }
+
+impl Policy {
+    pub const NONE: Self = Self { published: BTreeMap::new(), host: None };
+}
+
+impl BitOr for &Policy {
+    type Output = Policy;
+
+    fn bitor(self, other: Self) -> Policy {
+        let sources = |address: &SocketAddr| [self, other].into_iter().filter_map(|policy| policy.published.get(address)).flatten().cloned().collect::<BTreeSet<_>>();
+        let published = iter::chain(self.published.keys(), other.published.keys()).map(|address| (*address, sources(address))).collect();
+        Policy { published, host: iter::chain(&self.host, &other.host).cloned().reduce(|one, next| &one | &next) }
+    }
+}
+
+impl BitOr for &HostPolicy {
+    type Output = HostPolicy;
+
+    fn bitor(self, other: Self) -> HostPolicy {
+        HostPolicy { ssh: &self.ssh | &other.ssh, public: &self.public | &other.public, admissions: &self.admissions | &other.admissions, forwarded: &self.forwarded | &other.forwarded }
+    }
+}
+
+impl HostPolicy {
+    pub(crate) fn admits(&self, caller: IpAddr, port: u16) -> bool {
+        let is_admitting = |&Admission { source, protocol, first_port, last_port }: &Admission| protocol == Protocol::Tcp && (first_port..=last_port).contains(&port) && source.contains(&caller);
+        caller.is_loopback() || self.public.iter().any(|public| public.get() == port) || self.admissions.iter().any(is_admitting)
+    }
+}
+
+// --- [CALLERS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Source {
@@ -35,47 +64,12 @@ pub struct Source {
     pub interface: Option<String>,
 }
 
-impl Published {
-    fn arrivals(&self) -> impl Iterator<Item = impl Display> { self.sources.iter().filter(|source| source.range.addr().is_ipv4() == self.address.is_ipv4()).map(Source::arrival) }
-
-    fn local(&self) -> String { format!("{} tcp dport {}", self.destination(""), self.port) }
-
-    fn translated(&self) -> String { format!("ct status dnat {} {}", self.destination("ct original "), original_port(self.port)) }
-
-    fn destination(&self, direction: &str) -> impl Display {
-        fmt::from_fn(move |out| match self.address {
-            IpAddr::V4(address) if address.is_unspecified() => out.write_str("meta nfproto ipv4"),
-            IpAddr::V6(address) if address.is_unspecified() => out.write_str("meta nfproto ipv6"),
-            address => write!(out, "{direction}{} daddr {address}", family(address)),
-        })
-    }
-}
-
-impl Source {
-    fn arrival(&self) -> impl Display {
-        fmt::from_fn(|out| {
-            self.interface.iter().try_for_each(|interface| write!(out, "iifname \"{interface}\" "))?;
-            sender(&self.range).fmt(out)
-        })
-    }
-}
-
-// --- [HOSTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct HostPolicy {
-    pub ssh: NonZero<u16>,
-    pub operators: BTreeSet<IpNet>,
-    pub public: BTreeSet<NonZero<u16>>,
-    pub admissions: BTreeSet<Admission>,
-    pub forwarded: BTreeSet<Forwarding>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Admission {
     pub source: IpNet,
     pub protocol: Protocol,
-    pub ports: RangeInclusive<u16>,
+    pub first_port: u16,
+    pub last_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -93,52 +87,12 @@ pub enum Protocol {
 }
 
 impl Admission {
-    const fn tcp(source: IpNet, port: NonZero<u16>) -> Self { Self { source, protocol: Protocol::Tcp, ports: port.get()..=port.get() } }
-
-    const fn key(&self) -> (IpNet, Protocol, u16, u16) { (self.source, self.protocol, *self.ports.start(), *self.ports.end()) }
-
-    fn rule(&self) -> String {
-        let (source, protocol, first, last) = self.key();
-        format!("{} {protocol} dport {} accept", sender(&source), [first, last].iter().dedup().format("-"))
-    }
-}
-
-impl Ord for Admission {
-    fn cmp(&self, other: &Self) -> Ordering { self.key().cmp(&other.key()) }
-}
-
-impl PartialOrd for Admission {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
-}
-
-impl Forwarding {
-    fn rule(&self) -> String {
-        let Self { source, destination } = self;
-        format!("ct status dnat {} ct original {} daddr {destination} accept", sender(source), family(destination.addr()))
-    }
-}
-
-impl HostPolicy {
-    fn admissions(&self) -> impl Iterator<Item = Admission> {
-        let everybody = [IpNet::V4(Ipv4Net::default()), IpNet::V6(Ipv6Net::default())];
-        let operators = self.operators.iter().map(|&range| Admission::tcp(range, self.ssh));
-        let public = self.public.iter().cartesian_product(everybody).map(|(&port, everybody)| Admission::tcp(everybody, port));
-        operators.chain(public).chain(self.admissions.iter().cloned())
-    }
-
-    pub(crate) fn admits(&self, caller: IpAddr, port: u16) -> bool {
-        caller.is_loopback() || self.admissions().any(|admission| admission.protocol == Protocol::Tcp && admission.ports.contains(&port) && admission.source.contains(&caller))
-    }
-
-    fn input(&self) -> impl Iterator<Item = String> {
-        let sessions = format!("tcp dport {} tcp flags ack accept", self.ssh);
-        iter::once(sessions).chain(self.admissions().map(|admission| admission.rule()))
-    }
-
-    fn entrances(&self) -> impl Iterator<Item = String> { self.public.iter().map(|&port| format!("ct status dnat {} accept", original_port(port))) }
+    pub const fn new(source: IpNet, protocol: Protocol, port: NonZero<u16>) -> Self { Self { source, protocol, first_port: port.get(), last_port: port.get() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [MATCHES]
 
 const fn family(address: IpAddr) -> &'static str {
     match address {
@@ -149,28 +103,50 @@ const fn family(address: IpAddr) -> &'static str {
 
 fn sender(range: &IpNet) -> impl Display { fmt::from_fn(move |out| write!(out, "{} saddr {range}", family(range.addr()))) }
 
-fn original_port(port: NonZero<u16>) -> impl Display { fmt::from_fn(move |out| write!(out, "meta l4proto tcp ct original proto-dst {port}")) }
+fn original_port(port: u16) -> impl Display { fmt::from_fn(move |out| write!(out, "meta l4proto tcp ct original proto-dst {port}")) }
 
-fn chain(name: &str, hook: impl Display, groups: impl IntoIterator<Item = BTreeSet<String>>) -> String {
-    let rules = iter::once("ct state established,related accept".to_owned()).chain(groups.into_iter().flatten());
-    format!("chain {name} {{\n{hook}\n{}\n}}", rules.format("\n"))
+fn receiver(address: IpAddr, direction: &str) -> impl Display {
+    fmt::from_fn(move |out| match address {
+        IpAddr::V4(address) if address.is_unspecified() => out.write_str("meta nfproto ipv4"),
+        IpAddr::V6(address) if address.is_unspecified() => out.write_str("meta nfproto ipv6"),
+        address => write!(out, "{direction}{} daddr {address}", family(address)),
+    })
 }
 
-pub(crate) fn table<'policy>(name: &str, policies: impl Iterator<Item = &'policy Policy> + Clone) -> Table {
+fn local(address: &SocketAddr) -> String { format!("{} tcp dport {}", receiver(address.ip(), ""), address.port()) }
+
+fn translated(address: &SocketAddr) -> String { format!("ct status dnat {} {}", receiver(address.ip(), "ct original "), original_port(address.port())) }
+
+// --- [TABLES]
+
+fn chain(name: &str, hook: impl Display, rules: impl IntoIterator<Item = String>) -> String {
+    format!("chain {name} {{\n{hook}\nct state established,related accept\n{}\n}}", rules.into_iter().format("\n"))
+}
+
+pub(crate) fn table(name: &str, Policy { published, host }: &Policy) -> Table {
     const LOCAL: [&str; 4] =
         [r#"iifname "lo" accept"#, "meta l4proto { icmp, icmpv6 } accept", "meta nfproto ipv4 udp sport 67 udp dport 68 accept", "meta nfproto ipv6 udp sport 547 udp dport 546 accept"];
-    let hosts = policies.clone().filter_map(|policy| policy.host.as_ref());
-    let published = policies.flat_map(|policy| &policy.published);
-    let accepting = |destination: fn(&Published) -> String| published.clone().flat_map(move |port| port.arrivals().map(move |arrival| format!("{arrival} {} accept", destination(port))));
-    let closing = |destination: fn(&Published) -> String| -> BTreeSet<String> { published.clone().map(|port| format!("{} drop", destination(port))).collect() };
-    let (default, translated) = hosts.clone().next().map_or(("accept", None), |_| ("drop", Some("ct status dnat drop".to_owned())));
-    let input = [LOCAL.map(str::to_owned).into(), hosts.clone().flat_map(HostPolicy::input).chain(accepting(Published::local)).collect(), closing(Published::local)];
-    let forward = [
-        hosts.clone().flat_map(HostPolicy::entrances).chain(accepting(Published::translated)).collect(),
-        closing(Published::translated),
-        hosts.flat_map(|host| &host.forwarded).map(Forwarding::rule).collect(),
-        translated.into_iter().collect(),
-    ];
+    let accepting = |destination: fn(&SocketAddr) -> String| {
+        let callers = published.iter().flat_map(|(address, sources)| sources.iter().map(move |source| (address, source)));
+        callers.filter(|(address, source)| source.range.addr().is_ipv4() == address.is_ipv4()).map(move |(address, Source { range, interface })| {
+            let interface = interface.iter().format_with("", |name, write| write(&format_args!("iifname \"{name}\" ")));
+            format!("{interface}{} {} accept", sender(range), destination(address))
+        })
+    };
+    let closing = |destination: fn(&SocketAddr) -> String| published.keys().map(move |address| format!("{} drop", destination(address)));
+    let hosts = || host.iter();
+    let sessions = hosts().flat_map(|host| &host.ssh).map(|port| format!("tcp dport {port} tcp flags ack accept"));
+    let public = hosts().flat_map(|host| &host.public).map(|port| format!("tcp dport {port} accept"));
+    let admissions = hosts()
+        .flat_map(|host| &host.admissions)
+        .map(|Admission { source, protocol, first_port, last_port }| format!("{} {protocol} dport {} accept", sender(source), [first_port, last_port].iter().dedup().format("-")));
+    let entrances = hosts().flat_map(|host| &host.public).map(|port| format!("ct status dnat {} accept", original_port(port.get())));
+    let forwarded = hosts()
+        .flat_map(|host| &host.forwarded)
+        .map(|Forwarding { source, destination }| format!("ct status dnat {} ct original {} daddr {destination} accept", sender(source), family(destination.addr())));
+    let (default, unasked) = host.as_ref().map_or(("accept", None), |_| ("drop", Some("ct status dnat drop".to_owned())));
+    let input = LOCAL.map(str::to_owned).into_iter().chain(sessions).chain(public).chain(admissions).chain(accepting(local)).chain(closing(local));
+    let forward = entrances.chain(accepting(translated)).chain(closing(translated)).chain(forwarded).chain(unasked);
     let input = chain("input", format_args!("type filter hook input priority filter; policy {default};"), input);
     let forward = chain("forward", "type filter hook forward priority filter - 1; policy accept;", forward);
     Table { family: Family::Inet, name: name.to_owned(), body: format!("{input}\n{forward}") }

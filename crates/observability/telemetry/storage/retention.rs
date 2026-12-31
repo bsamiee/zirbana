@@ -2,12 +2,11 @@ use core::{num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
-use sqlx::Transaction;
-use sqlx::types::{Json, Text};
+use sqlx::{Transaction, types::Json};
 use sqlx_sqlite::Sqlite;
-use strum::VariantArray;
 
-use super::{StoreError, TelemetryStore, database::UnixNanos};
+use super::database::{Database, UnixNanos};
+use super::{StoreError, TelemetryStore};
 use crate::Signal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,29 +20,31 @@ pub struct Retention {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Database {
+    pub async fn retention(&self) -> Result<BTreeMap<String, Retention>, StoreError> {
+        let limits = sqlx::query_as::<_, (String, u64, Option<NonZero<u64>>, Option<NonZero<u64>>)>("SELECT subject, age, bytes, backlog FROM retention").fetch_all(&self.reader().await?).await?;
+        Ok(limits.into_iter().map(|(subject, age, bytes, backlog)| (subject, Retention { age: Duration::from_nanos(age), bytes, backlog })).collect())
+    }
+}
+
 impl TelemetryStore {
     pub async fn retention(&self) -> Result<BTreeMap<Signal, Retention>, StoreError> {
-        let limits = sqlx::query_as::<_, (Text<Signal>, u64, Option<u64>, Option<u64>)>("SELECT subject, age, bytes, backlog FROM retention WHERE subject IN (SELECT value FROM json_each(?))");
-        let limits = limits.bind(Json(Signal::VARIANTS)).fetch_all(&self.database.reader().await?).await?;
-        let limits = limits.into_iter().map(|(Text(signal), age, bytes, backlog)| {
-            let [bytes, backlog] = [bytes, backlog].map(|limit| limit.and_then(NonZero::new));
-            (signal, Retention { age: Duration::from_nanos(age), bytes, backlog })
-        });
-        Ok(limits.collect())
+        Ok(self.database.retention().await?.into_iter().filter_map(|(subject, limits)| Some((subject.parse().ok()?, limits))).collect())
     }
 
     pub async fn apply_retention(&self, policy: impl IntoIterator<Item = (Signal, Retention)>, now: Timestamp) -> Result<(), StoreError> {
-        let mut transaction = self.indexed_writer().await?;
-        let count = |value: Option<NonZero<u64>>| value.map(|limit| i64::try_from(limit.get()).unwrap_or(i64::MAX));
-        for (signal, Retention { age, bytes, backlog }) in policy {
-            let age = i64::try_from(age.as_nanos()).unwrap_or(i64::MAX);
-            let limits = sqlx::query("UPDATE retention SET age = ?2, bytes = ?3, backlog = ?4 WHERE subject = ?1");
-            limits.bind(Text(signal)).bind(age).bind(count(bytes)).bind(count(backlog)).execute(&mut *transaction).await?;
-        }
+        let policy = policy.into_iter().map(|(signal, Retention { age, bytes, backlog })| {
+            let [bytes, backlog] = [bytes, backlog].map(|limit| limit.map(|limit| limit.get().min(i64::MAX.cast_unsigned())));
+            (signal, i64::try_from(age.as_nanos()).unwrap_or(i64::MAX), bytes, backlog)
+        });
+        let policy = policy.collect::<Vec<_>>();
+        let mut transaction = self.begin().await?;
+        let upsert = "INSERT OR REPLACE INTO retention (subject, age, bytes, backlog) SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3 FROM json_each(?)";
+        sqlx::query(upsert).bind(Json(policy)).execute(&mut *transaction).await?;
         Ok(expire_and_commit(transaction, now).await?)
     }
 
-    pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> { Ok(expire_and_commit(self.indexed_writer().await?, now).await?) }
+    pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> { Ok(expire_and_commit(self.begin().await?, now).await?) }
 }
 
 pub(super) async fn expire_and_commit(mut transaction: Transaction<'_, Sqlite>, now: Timestamp) -> sqlx::Result<()> {

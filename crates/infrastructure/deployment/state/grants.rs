@@ -12,6 +12,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::grant::{Access, Terms};
+use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Kind, RecordedName, Segment};
 use zirbana_accounts::Identity;
@@ -67,26 +68,15 @@ impl ServedObject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(crate) enum Supply {
-    Database { name: String, topology: Topology },
-    KeyValue { namespace: String, server: Server<String, EnvironmentAddress> },
-    Bucket { name: String, server: Server<String, EnvironmentAddress> },
+    Service { kind: ServiceKind, name: String, writer: Server<String, EnvironmentAddress>, standbys: Vec<Server<String, EnvironmentAddress>>, is_hosted: bool },
     PublicUrl(Url),
     Host(Host<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Topology {
-    Cluster { writer: Server<String, EnvironmentAddress>, standbys: Vec<Server<String, EnvironmentAddress>> },
-    Hosted(Server<String, EnvironmentAddress>),
-}
-
 impl Supply {
     fn fingerprint(&self) -> Result<Fingerprint, serde_json::Error> {
-        let reached = |server: &Server<String, EnvironmentAddress>| (server.host.clone(), server.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>());
         match self {
-            Self::Database { name, topology: Topology::Cluster { writer: server, .. } | Topology::Hosted(server) } | Self::KeyValue { namespace: name, server } | Self::Bucket { name, server } =>
-                Fingerprint::of(&(name, reached(server))),
+            Self::Service { name, writer, .. } => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
             Self::PublicUrl(_) | Self::Host(_) => Fingerprint::of(self),
         }
     }
@@ -96,12 +86,12 @@ impl Supply {
     fn written_by(self, writing: Option<&str>) -> Option<Self> {
         let is_writing = |server: &Server<String, EnvironmentAddress>| server.host.as_deref() == writing;
         match self {
-            Self::Database { name, topology: Topology::Cluster { writer, standbys } } => {
+            Self::Service { kind, name, writer, standbys, is_hosted } => {
                 let (next, standbys): (Vec<_>, Vec<_>) = iter::once(writer).chain(standbys).partition(is_writing);
                 let [writer] = <[_; 1]>::try_from(next).ok()?;
-                Some(Self::Database { name, topology: Topology::Cluster { writer, standbys } })
+                Some(Self::Service { kind, name, writer, standbys, is_hosted })
             }
-            supply => supply.server().is_none_or(is_writing).then_some(supply),
+            Self::PublicUrl(_) | Self::Host(_) => Some(self),
         }
     }
 
@@ -113,11 +103,9 @@ impl Supply {
         let listener = |listener: Listener<EnvironmentAddress>| Listener { ports: listener.ports.into_nonempty_iter().map(|(name, port)| (name, trusted(port))).collect(), ..listener };
         let server = |Server { host, listeners }: Server<String, EnvironmentAddress>| Server { host, listeners: listeners.into_iter().map(listener).collect() };
         match self {
-            Self::Database { name, topology: Topology::Cluster { writer, standbys } } =>
-                Self::Database { name, topology: Topology::Cluster { writer: server(writer), standbys: standbys.into_iter().map(server).collect() } },
-            Self::KeyValue { namespace, server: held } => Self::KeyValue { namespace, server: server(held) },
-            Self::Bucket { name, server: held } => Self::Bucket { name, server: server(held) },
-            hosted @ (Self::Database { topology: Topology::Hosted(_), .. } | Self::PublicUrl(_) | Self::Host(_)) => hosted,
+            Self::Service { kind, name, writer, standbys, is_hosted: false } =>
+                Self::Service { kind, name, writer: server(writer), standbys: standbys.into_iter().map(server).collect(), is_hosted: false },
+            Self::Service { .. } | Self::PublicUrl(_) | Self::Host(_) => self,
         }
     }
 }
@@ -239,6 +227,10 @@ zirbana::Rewrite! { Infrastructure: Grant<Backends> }
 
 pub(crate) fn ends_with_its_program(object: &Address) -> bool { matches!(object.kind(), Kind::Process | Kind::Container) }
 
+pub(crate) fn leases(grants: &BTreeMap<Address, Grant<Backends>>) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> {
+    grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
+}
+
 fn program(address: &Address) -> Option<Address> { matches!(address.root(), Segment::App(_) | Segment::Container(_) | Segment::Daemon(_)).then(|| address.root().clone().into()) }
 
 impl Snapshot {
@@ -253,9 +245,7 @@ impl Snapshot {
 
     pub(crate) fn ledger(&self) -> Ledger<Backends> { Ledger { grants: self.grants.clone() } }
 
-    pub(crate) fn leases(&self) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> {
-        self.grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
-    }
+    pub(crate) fn leases(&self) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> { leases(&self.grants) }
 
     pub(crate) fn leases_on(&self, instance: &Name) -> impl Iterator<Item = (&EnvironmentAddress, &Lease<Backends>)> {
         let is_here = |login: &exchange::Login<Backends>| login.server.as_ref().is_some_and(|served| *served.instance == *instance);
@@ -264,11 +254,11 @@ impl Snapshot {
 
     pub(crate) fn lent_logins(&self, instance: &Name) -> impl Iterator<Item = (&ServedObject, &Lease<Backends>, &exchange::Login<Backends>)> {
         let logins = self.leases().flat_map(|(.., lease)| lease.logins.iter().filter_map(move |login| Some((login.server.as_ref()?, lease, login))));
-        logins.filter(move |(served, ..)| *served.instance == *instance)
+        logins.filter(move |(served, _, login)| *served.instance == *instance && login.stage != exchange::Stage::Ending)
     }
 
     pub(crate) fn lent_users(&self, instance: &Name, server: &Identity) -> BTreeSet<&str> {
-        let held = self.lent_logins(instance).filter(|(served, _, login)| served.hosted.as_ref() == Some(server) && login.stage != exchange::Stage::Ending);
+        let held = self.lent_logins(instance).filter(|(served, ..)| served.hosted.as_ref() == Some(server));
         held.flat_map(|(.., login)| login.credential.iter().flat_map(Credential::users)).collect()
     }
 
@@ -292,7 +282,7 @@ impl Snapshot {
     pub(crate) fn resupplied(&self, object: &Address, published: &Supply) -> Option<Supply> {
         match published {
             Supply::PublicUrl(_) | Supply::Host(_) => Some(published.clone()),
-            Supply::Database { .. } | Supply::KeyValue { .. } | Supply::Bucket { .. } => {
+            Supply::Service { .. } => {
                 let (instance, _) = self.services.home(object)?;
                 let writing = self.writer(instance).ok().and_then(|server| self.hosts.get(server.machine?));
                 let supply = published.clone().written_by(writing.map(String::as_str))?;

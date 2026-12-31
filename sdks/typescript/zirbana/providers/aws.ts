@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** Image and network of an EC2 instance to create. */
 export type Launch = {
@@ -20,7 +21,7 @@ export type Launch = {
 };
 
 /** Throughput mode of an EFS filesystem. */
-export type Throughput = "elastic" | "bursting" | { readonly provisioned: number };
+export type Throughput = { readonly provisioned: number } | "elastic" | "bursting";
 
 export type Ec2Options = {
     /** The EC2 instance type, such as `c8g.large`. */
@@ -36,7 +37,7 @@ export type Ec2Options = {
 };
 
 /** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
-export interface Ec2 extends Declared<"aws.ec2"> {}
+export interface Ec2 extends values.Declared<"aws.ec2"> {}
 
 /** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
 function ec2(options: Ec2Options): Ec2;
@@ -68,7 +69,7 @@ export type EfsOptions = {
 };
 
 /** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
-export interface Efs extends Declared<"aws.efs"> {}
+export interface Efs extends values.Declared<"aws.efs"> {}
 
 /** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
 function efs(options: EfsOptions): Efs;
@@ -87,7 +88,7 @@ export type RdsOptions = {
 };
 
 /** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
-export interface Rds extends Declared<"aws.rds"> {}
+export interface Rds extends values.Declared<"aws.rds"> {}
 
 /** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
 function rds(options: RdsOptions): Rds;
@@ -103,7 +104,7 @@ export type ObjectStorageOptions = {
 };
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
-export interface ObjectStorage extends Declared<"aws.objectStorage"> {}
+export interface ObjectStorage extends values.Declared<"aws.objectStorage"> {}
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
 function objectStorage(options: ObjectStorageOptions): ObjectStorage;
@@ -114,7 +115,7 @@ function objectStorage(...stated: unknown[]): unknown {
 export type VpcOptions = { readonly credential?: string };
 
 /** Amazon VPC in one region. */
-export interface Vpc extends Declared<"aws.vpc"> {}
+export interface Vpc extends values.Declared<"aws.vpc"> {}
 
 /** Amazon VPC in one region. */
 function vpc(region: string, options?: VpcOptions): Vpc;
@@ -132,7 +133,7 @@ export type SecretsManagerOptions = {
 };
 
 /** An AWS Secrets Manager secret holding a JSON object of string values. */
-export interface SecretsManager extends Declared<"aws.secretsManager"> {}
+export interface SecretsManager extends values.Declared<"aws.secretsManager"> {}
 
 /**
  * An AWS Secrets Manager secret holding a JSON object of string values.
@@ -152,7 +153,7 @@ export type S3Options = {
 };
 
 /** An existing Amazon S3 bucket. */
-export interface S3 extends Declared<"aws.s3"> {}
+export interface S3 extends values.Declared<"aws.s3"> {}
 
 /** An existing Amazon S3 bucket. */
 function s3(bucket: string, options?: S3Options): S3;
@@ -177,7 +178,7 @@ export type Route53Options = {
 };
 
 /** Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain. */
-export interface Route53 extends Declared<"aws.route53"> {}
+export interface Route53 extends values.Declared<"aws.route53"> {}
 
 /**
  * Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.

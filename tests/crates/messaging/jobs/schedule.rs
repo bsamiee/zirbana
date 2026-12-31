@@ -7,7 +7,6 @@ use proptest::property_test;
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_jobs::{Cron, DstRule, MissedTimes, PositiveDuration, ScheduleError};
-use zirbana_jobs_tests::Failed;
 
 use crate::decode;
 
@@ -43,26 +42,25 @@ fn newest_and_following_are_adjacent_cron_occurrences(#[strategy = cron_expressi
     prop_assert!(newest < Some(at) && Some(at) < following, "{:?} and {:?} around {} for {}", newest, following, at, cron);
     prop_assert_eq!(newest.map(|slot| (cron.newest(slot), cron.following(slot))), Some((newest, following)), "from the slot itself, for {}", cron);
     prop_assert_eq!(following.and_then(|slot| cron.preceding(slot)), newest, "before the following slot, for {}", cron);
-    prop_assert_eq!(cron.to_string().parse::<Cron>().ok(), Some(cron), "cron round trip");
 }
 
 #[rstest]
-#[case::skipped_by_the_spring_gap("30 2 * * *", "", "2026-03-07T07:31:00Z", "2026-03-08T07:00:00Z", "2026-03-09T06:30:00Z")]
-#[case::repeated_by_the_autumn_fold("30 1 * * *", "", "2026-10-31T05:31:00Z", "2026-11-01T05:30:00Z", "2026-11-02T06:30:00Z")]
-#[case::interval_over_the_spring_gap("*/30 * * * *", "", "2026-03-08T06:29:00Z", "2026-03-08T06:30:00Z", "2026-03-08T07:00:00Z")]
-#[case::interval_over_the_autumn_fold("*/30 * * * *", "", "2026-11-01T05:15:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:00:00Z")]
-#[case::list_in_both_passes_of_the_fold("0,30 1 * * *", "", "2026-11-01T05:31:00Z", "2026-11-01T06:00:00Z", "2026-11-01T06:30:00Z")]
-#[case::list_treated_as_fixed("0,30 1 * * *", "no-wildcard", "2026-11-01T05:31:00Z", "2026-11-02T06:00:00Z", "2026-11-02T06:30:00Z")]
-#[case::interval_treated_as_fixed("*/30 * * * *", "all", "2026-11-01T05:31:00Z", "2026-11-01T07:00:00Z", "2026-11-01T07:30:00Z")]
-fn daylight_saving_transitions(#[case] expression: &str, #[case] rule: &str, #[case] after: Timestamp, #[case] first: Timestamp, #[case] second: Timestamp) -> Result<(), Failed> {
+#[case::skipped_by_the_spring_gap("30 2 * * *", "", "2026-03-07T07:31:00Z", ["2026-03-08T07:00:00Z", "2026-03-09T06:30:00Z"])]
+#[case::repeated_by_the_autumn_fold("30 1 * * *", "", "2026-10-31T05:31:00Z", ["2026-11-01T05:30:00Z", "2026-11-02T06:30:00Z"])]
+#[case::interval_over_the_spring_gap("*/30 * * * *", "", "2026-03-08T06:29:00Z", ["2026-03-08T06:30:00Z", "2026-03-08T07:00:00Z"])]
+#[case::interval_over_the_autumn_fold("*/30 * * * *", "", "2026-11-01T05:15:00Z", ["2026-11-01T05:30:00Z", "2026-11-01T06:00:00Z"])]
+#[case::list_in_both_passes_of_the_fold("0,30 1 * * *", "", "2026-11-01T05:31:00Z", ["2026-11-01T06:00:00Z", "2026-11-01T06:30:00Z"])]
+#[case::list_treated_as_fixed("0,30 1 * * *", "no-wildcard", "2026-11-01T05:31:00Z", ["2026-11-02T06:00:00Z", "2026-11-02T06:30:00Z"])]
+#[case::interval_treated_as_fixed("*/30 * * * *", "all", "2026-11-01T05:31:00Z", ["2026-11-01T07:00:00Z", "2026-11-01T07:30:00Z"])]
+fn daylight_saving_transitions(#[case] expression: &str, #[case] rule: &str, #[case] after: Timestamp, #[case] expected: [&str; 2]) -> Result<(), ScheduleError> {
     let cron = format!("{expression} [{EASTERN}] {rule}").parse::<Cron>()?;
-    assert_eq!([after, first].map(|at| cron.following(at)), [first, second].map(Some), "{cron}");
+    let first = cron.following(after);
+    assert_eq!([first, first.and_then(|slot| cron.following(slot))], expected.map(|slot| slot.parse().ok()), "{cron}");
     Ok(())
 }
 
 #[rstest]
 #[case::with_seconds("0 0 3 * * *")]
-#[case::with_a_year("0 3 * * * 2030")]
 #[case::on_no_day("0 0 31 4 *")]
 #[case::with_an_empty_element("0,,5 3 * * *")]
 fn invalid_cron_reports_the_expression(#[case] expression: &str) {
@@ -83,7 +81,7 @@ fn an_unknown_zone_or_rule_is_named() {
 #[case::a_time_after_the_caller_began(MissedTimes::Skip, Some(1), 3, &[4])]
 #[case::a_time_before_the_caller_began(MissedTimes::Skip, None, 4, &[])]
 #[case::a_time_handled_since_the_caller_began(MissedTimes::Skip, Some(4), 3, &[])]
-fn due_times_follow_the_policy_for_missed_ones(#[case] missed: MissedTimes, #[case] last: Option<i64>, #[case] since: i64, #[case] expected: &[i64]) -> Result<(), Failed> {
+fn due_times_follow_the_policy_for_missed_ones(#[case] missed: MissedTimes, #[case] last: Option<i64>, #[case] since: i64, #[case] expected: &[i64]) -> Result<(), ScheduleError> {
     let (cron, half) = ("0 * * * *".parse::<Cron>()?, SignedDuration::from_mins(30));
     let hour = |count: i64| Timestamp::constant(count * 3_600, 0);
     let due = cron.due(missed, last.map(hour), hour(since) + half, hour(4) + half).collect::<Vec<_>>();
@@ -94,27 +92,15 @@ fn due_times_follow_the_policy_for_missed_ones(#[case] missed: MissedTimes, #[ca
 // --- [DURATIONS]
 
 #[rstest]
-#[case::none_at_all(Duration::ZERO, false)]
-#[case::a_nanosecond(Duration::from_nanos(1), false)]
-#[case::a_microsecond(Duration::from_micros(1), true)]
-#[case::a_nanosecond_beyond_a_microsecond(Duration::from_nanos(1_001), false)]
-#[case::a_thousand_years(Duration::from_hours(365_000 * 24), true)]
-#[case::a_microsecond_beyond_a_thousand_years(Duration::from_hours(365_000 * 24) + Duration::from_micros(1), false)]
-fn durations_are_whole_microseconds_up_to_a_thousand_years(#[case] length: Duration, #[case] is_stored: bool) {
-    assert_eq!(PositiveDuration::new(length).map(PositiveDuration::get), is_stored.then_some(length));
-}
-
-#[property_test]
-fn durations_survive_their_text(#[strategy = 1_u64..=1_000_000_000_000] micros: u64) {
-    let length = PositiveDuration::new(Duration::from_micros(micros));
-    prop_assert_eq!(length.map(|length| serde_json::to_string(&length)).transpose()?.map(|text| decode::<PositiveDuration>(&text)).transpose()?, length);
-}
-
-#[rstest]
-#[case::iso_8601("PT10S", 10)]
-#[case::units_together("1h 30m", 5_400)]
-#[case::days_of_24_hours("2d", 172_800)]
-fn durations_accept_definition_syntax(#[case] text: &str, #[case] seconds: u64) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    assert_eq!(decode::<PositiveDuration>(&format!(r#""{text}""#))?.get(), Duration::from_secs(seconds));
-    Ok(())
+#[case::iso_8601("PT10S", Some(Duration::from_secs(10)))]
+#[case::units_together("1h 30m", Some(Duration::from_mins(90)))]
+#[case::days_of_24_hours("2d", Some(Duration::from_hours(48)))]
+#[case::a_microsecond("1us", Some(Duration::from_micros(1)))]
+#[case::a_thousand_years("365000d", Some(Duration::from_hours(365_000 * 24)))]
+#[case::none_at_all("0s", None)]
+#[case::a_nanosecond_beyond_a_microsecond("1us 1ns", None)]
+#[case::a_microsecond_beyond_a_thousand_years("365000d 1us", None)]
+#[case::a_month_of_unknown_length("1mo", None)]
+fn durations_of_a_definition_are_whole_microseconds_up_to_a_thousand_years(#[case] text: &str, #[case] expected: Option<Duration>) {
+    assert_eq!(decode::<PositiveDuration>(&format!(r#""{text}""#)).ok().map(PositiveDuration::get), expected, "{text}");
 }

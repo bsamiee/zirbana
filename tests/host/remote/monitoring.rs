@@ -10,23 +10,28 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::StatusCode;
 use jiff::Timestamp;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::sync::{mpsc::unbounded_channel, watch};
 use tokio::time::{error::Elapsed, sleep, timeout};
 use uuid::Uuid;
+use zirbana::decoding::read;
+use zirbana::literal;
+use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana_deployment::controller::{MachineStatus, Status};
+use zirbana_deployment::controller::{ControllerReport, Status};
 use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
+use zirbana_deployment::inspection::ClaimRemoval;
+use zirbana_deployment::requests::alerts::AlertListReport;
 use zirbana_docker_tests::Outage;
 use zirbana_faults::wire::served;
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::storage::{Page, StoredBatch, StoredSeries};
 
 use super::tasks::UNTIL_FINISHED;
-use crate::support::deployment::{Deployment, WITHIN, app, eventually};
-use crate::support::variant;
+use crate::support::WITHIN;
+use crate::support::deployment::{Deployment, app, eventually};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,7 +51,7 @@ pub(super) fn telemetry(shop: &Deployment, operation: &str, arguments: &[&str]) 
     Ok(web.exec(&[command.as_slice(), arguments].concat())?)
 }
 
-pub(super) fn query<T: DeserializeOwned>(shop: &Deployment, arguments: &[&str]) -> Result<Vec<T>, Box<dyn Error>> { Ok(variant::<Page<T>>(telemetry(shop, "query", arguments)?.as_bytes())?.records) }
+pub(super) fn query<T: DeserializeOwned>(shop: &Deployment, arguments: &[&str]) -> Result<Vec<T>, Box<dyn Error>> { Ok(read::<Page<T>>(telemetry(shop, "query", arguments)?.as_bytes())?.records) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -59,7 +64,7 @@ async fn the_heartbeat_ends_when_no_controller_works_and_goes_on_while_one_deplo
     let endpoint = get(async move || probes.send_modify(|seen| seen.probes += 1)).post(async move || pings.send_modify(|seen| seen.pings += 1));
     let (url, _server) = served(Router::new().route("/", endpoint)).await?;
     let published = web.publish(url.trim_start_matches("http://").parse::<SocketAddr>()?).await?;
-    let url = format!("http://{}", published.address());
+    let url = format!("http://{}", published.address);
     let environment = json!({
         "collection": { "every": "3s" },
         "objectives": [{ "name": "uptime", "of": { "probe": { "endpoint": url, "every": "3s" } }, "target": 0.999, "window": "1m" }],
@@ -83,18 +88,18 @@ async fn the_heartbeat_ends_when_no_controller_works_and_goes_on_while_one_deplo
     let unannounced = timeout(WITHIN, shop.engine(&install).output()).await??;
     assert_eq!(ExitCode::try_from(unannounced.status), Ok(ExitCode::Unavailable), "the installation of a controller that lacks its credentials: {unannounced:?}");
     let enrolled = shop.controllers().await?;
-    assert_matches!(enrolled.machines.get(web.name()), Some(MachineStatus::Enrolled { .. }), "{enrolled:?}");
+    assert_matches!(enrolled.machines.get(web.name()).map(|status| &status.report), Some(ControllerReport::Enrolled), "{enrolled:?}");
     let silent = next("the first whole interval with a controller that never announced itself", |seen| seen.probes, 2).await?;
     let accepts_logins = |signal: &str| web.exec(&["systemctl", "kill", "--kill-whom=main", signal, "ssh.service"]);
     accepts_logins("--signal=STOP")?;
     let removing = shop.engine(&remove).arg("--json").spawn()?;
     shop.controllers_until(|status| status.machines.is_empty()).await?;
-    let unlocked: Value = shop.answer(&["state", "unlock", "production"]).await?;
-    assert_matches!(unlocked.pointer("/removed").and_then(Value::as_array).map(Vec::as_slice), Some([_, ..]), "the removal holds no claim while SSH hangs: {unlocked}");
+    let ClaimRemoval { removed, .. } = shop.answer(&["state", "unlock", "production"]).await?;
+    assert_matches!(removed.as_slice(), [_, ..], "the removal holds no claim while SSH hangs");
     accepts_logins("--signal=CONT")?;
     let displaced = timeout(WITHIN, removing.wait_with_output()).await??;
     assert_eq!(ExitCode::try_from(displaced.status), Ok(ExitCode::TempFail), "a removal that lost its claim while SSH hung: {displaced:?}");
-    let withdrawn: Status = zirbana::decoding::read(&displaced.stdout)?;
+    let withdrawn: Status = read(&displaced.stdout)?;
     assert!(withdrawn.machines.is_empty(), "{withdrawn:?}");
     let still = next("two more intervals", |seen| seen.probes, 2).await?;
     assert_eq!(still.pings, silent.pings, "the monitor reported a healthy environment without a leader");
@@ -160,7 +165,7 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
     let (url, _server) = served(Router::new().route("/alerts", alerts).route("/ping", post(async move || pings.send_modify(|count| *count += 1)))).await?;
     let listener = url.trim_start_matches("http://").parse::<SocketAddr>()?;
     let published = west.publish(listener).await?;
-    let reached = format!("http://{}", published.address());
+    let reached = format!("http://{}", published.address);
     let stores = [east, west].map(|machine| {
         let listen = SocketAddr::from((machine.address(), 4318));
         json!({ "on": format!("machine:{}", machine.name()), "listen": listen, "endpoint": format!("http://{listen}") })
@@ -175,7 +180,7 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
     let late = |phase: &str, elapsed: Elapsed| format!("{phase}: {elapsed}\n{}", shop.journals(""));
     let hosts = async || -> Result<BTreeSet<String>, Box<dyn Error>> {
         let mut asking = shop.engine(&["telemetry", "query", "series", "--shared", "production", "--metric", "collection.success", "--json"]);
-        let page: Page<StoredSeries> = variant(&timeout(WITHIN, asking.output()).await.map_err(|elapsed| late("the shared history", elapsed))??.stdout)?;
+        let page: Page<StoredSeries> = read(&timeout(WITHIN, asking.output()).await.map_err(|elapsed| late("the shared history", elapsed))??.stdout)?;
         Ok(page.records.iter().filter_map(|series| Some(series.resource.get("host.name")?.as_str()?.to_owned())).collect())
     };
     let both = BTreeSet::from(["east", "west"].map(str::to_owned));
@@ -202,18 +207,14 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
     let earlier = *heard.borrow_and_update();
     timeout(WITHIN, heard.wait_for(|count| *count > earlier)).await.map_err(|elapsed| late("a heartbeat of the second store", elapsed))??;
     assert_eq!(hosts().await?, both, "the second store has the history of both");
-    let open = async || -> Result<Vec<(String, Value)>, Box<dyn Error>> {
-        let listed: Value = shop.answer(&["alert", "list", "production", "--active"]).await?;
-        let monitors = Vec::<(String, Value)>::deserialize(&listed["machines"])?;
-        Ok(monitors
-            .into_iter()
-            .flat_map(|(monitor, history)| history["alerts"].as_array().cloned().unwrap_or_default().into_iter().map(move |alert| (monitor.clone(), alert["alert"]["rule"].clone())))
-            .collect())
+    let open = async || -> Result<Vec<(Name, String)>, Box<dyn Error>> {
+        let AlertListReport { machines } = shop.answer(&["alert", "list", "production", "--active"]).await?;
+        Ok(machines.into_iter().flat_map(|(monitor, history)| history.alerts.into_iter().map(move |open| (monitor.clone(), open.alert.rule))).collect())
     };
-    assert_eq!(open().await?, [("west".to_owned(), json!("machine-silent"))]);
+    assert_eq!(open().await?, [(literal!(Name, "west"), "machine-silent".to_owned())]);
 
     outage.end().await?;
-    let _again = eventually(async || Ok(east.connect().await?.listen(published.address().clone()).await?.forward(listener.into()))).await?;
+    let _again = eventually(async || Ok(east.connect().await?.listen(published.address.into()).await?.forward(listener.into()))).await?;
     let returned = async || {
         let open = open().await?;
         open.is_empty().ok_or_else(|| format!("open after the first store is back: {open:?}").into())

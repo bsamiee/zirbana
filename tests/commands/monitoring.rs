@@ -15,16 +15,18 @@ use rstest::rstest;
 use rustix::process::{Pid, kill_process};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use strum::VariantArray;
 use sysexits::ExitCode;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use zirbana::monitoring::DefaultAlert;
 use zirbana_faults::wire::served;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryState, Evaluation, Notification, Occurrence, Severity};
-use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity, RequestFailure};
+use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryState, Evaluation, Notification, Occurrence, Recipient, Severity};
+use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
 use zirbana_telemetry::storage::{Database, Query, Sample, SeriesFilter, StoreError, StoredSeries};
 use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
@@ -45,7 +47,7 @@ async fn failed_probe(project: &Project, endpoint: &str) -> Result<MonitoringSto
     let store = MonitoringStore::new(&project.path(HISTORY));
     let recorded = store.results(PROBE, Timestamp::UNIX_EPOCH..Timestamp::MAX).await?.into_iter().exactly_one().map_err(|_| "expected one probe result")?;
     assert_eq!((probed.status, recorded.failure), (Ok(ExitCode::Unavailable), Some(FailureKind::Status(StatusCode::METHOD_NOT_ALLOWED))), "{probed:?}");
-    store.record_checks(PROBE, &[CheckResult { started: recorded.started - SignedDuration::from_secs(1), ..recorded }]).await?;
+    store.record_checks(PROBE, [CheckResult { started: recorded.started - SignedDuration::from_secs(1), ..recorded }]).await?;
     Ok(store)
 }
 
@@ -93,8 +95,8 @@ fn answers(counted: impl IntoIterator<Item = (Timestamp, u64, u64)>) -> Result<B
 fn paging(endpoint: &str, webhook: &str, window: &str, ahead: &[&str]) -> Value {
     let alert = json!({ "name": "fast", "budget": 0.1, "short": window, "long": window });
     json!({
-        "judging": ahead, "probing": ahead,
-        "receivers": [{ "name": "ops", "minimum": "info", "transport": { "Webhook": { "endpoint": webhook, "headers": {} } }, "timeout": Duration::from_secs(5) }],
+        "turns": { "judging": ahead, "probing": ahead },
+        "receivers": { "declaration": [{ "name": "ops", "transport": { "alertWebhook": { "endpoint": webhook } }, "timeout": "5s" }], "secrets": {} },
         "objectives": [{ "name": "uptime", "of": { "probe": { "endpoint": endpoint, "every": "1s" } }, "target": 0.9, "window": "1m", "alerts": [alert] }]
     })
 }
@@ -107,7 +109,10 @@ fn sharing(host: &str, stores: &[(&str, SocketAddr)], project: &Project) -> Valu
 
 fn monitor(project: &Project, period: Duration, shared: &Value, alerting: &Value) -> io::Result<Child> {
     let merged = |base: &Value, changes: &Value| [base, changes].into_iter().filter_map(Value::as_object).flatten().map(|(name, value)| (name.clone(), value.clone())).collect::<Value>();
-    let idle = json!({ "judging": [], "probing": [], "definitions": ["metrics", "machines"], "measurements": null, "accept_within": period, "retain": period, "disabled": [], "rules": [], "receivers": [], "routes": [], "objectives": [], "report": null });
+    let idle = json!({
+        "turns": { "judging": [], "probing": [] }, "definitions": ["metrics", "machines"], "measurements": null, "accept_within": period, "retain": period, "defaults": DefaultAlert::VARIANTS,
+        "rules": [], "receivers": { "declaration": [], "secrets": {} }, "routes": [], "objectives": [], "report": null
+    });
     let alone = json!({
         "backend": PROBE.namespace, "environment": PROBE.environment, "host": MACHINE, "database": project.path(HISTORY), "period": period, "stores": [], "collecting": null,
         "alerting": merged(&idle, alerting)
@@ -175,8 +180,8 @@ async fn a_webhook_failure_reports_whether_delivery_will_retry(#[case] status: S
     let answer = evaluate(&project, "pages", &endpoint, Some(FAST)).await?;
     let sent = calls.try_iter().exactly_one().map_err(|_| "expected one notification")?;
     let alerts = store.history(false, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts;
-    let delivery = alerts.into_iter().flat_map(|alert| alert.recipients).exactly_one().map_err(|_| "expected one webhook delivery")?.firing;
-    let will_retry = matches!(delivery.state, DeliveryState::Pending { .. });
+    let Recipient { firing: delivery, .. } = alerts.into_iter().flat_map(|alert| alert.recipients.into_values()).exactly_one().map_err(|_| "expected one webhook delivery")?;
+    let will_retry = delivery.state == DeliveryState::Pending;
     assert_eq!((delivery.id, answer.status, will_retry), (sent.delivery, Ok(exit), retry), "{answer:?} {delivery:?}");
     Ok(())
 }
@@ -341,7 +346,7 @@ async fn an_alert_of_a_lost_monitor_is_ended_by_the_next_one_and_told_once() -> 
     let opened = told().await?;
     let known = MonitoringStore::new(&next.path(HISTORY));
     let taught = async {
-        let is_told = |alert: &Occurrence| alert.recipients.iter().any(|recipient| matches!(recipient.firing.state, DeliveryState::Accepted { .. }));
+        let is_told = |alert: &Occurrence| alert.recipients.values().any(|recipient| recipient.firing.state == DeliveryState::Accepted);
         while !known.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts.iter().any(is_told) {
             sleep(Duration::from_millis(100)).await;
         }
@@ -381,7 +386,7 @@ async fn an_objective_over_requests_counts_the_slow_ones_of_each_period() -> Res
     let identity = ProbeIdentity { name: "answers", location: MACHINE, ..PROBE };
     let recorded = MonitoringStore::new(&project.path(HISTORY)).results(identity, minute - SignedDuration::from_mins(7)..minute - SignedDuration::from_mins(3)).await?;
     let recorded = recorded.into_iter().map(|result| (result.requests, result.failed, result.failure)).collect::<Vec<_>>();
-    let late = Some(FailureKind::Request(RequestFailure::Late));
+    let late = Some(FailureKind::Late);
     assert_eq!((told.alert.rule.as_str(), told.firing), ("slow", true));
     assert_eq!(recorded, [(100, 0, None), (100, 0, None), (100, 50, late), (100, 50, late)]);
     Ok(())
@@ -423,13 +428,13 @@ async fn a_store_ends_the_alert_of_a_lost_machine_that_probed_the_routes() -> Re
     drop(reserved);
     let routes = json!([{ "endpoint": site, "target": "app:shop/process:web", "question": "Page" }]);
     let judging = json!({
-        "probing": ["outside"], "measurements": { "hosts": ["east", "outside"], "scrapes": [] }, "definitions": ["metrics", "machines", "routes"], "routes": routes,
+        "turns": { "judging": [], "probing": ["outside"] }, "measurements": { "hosts": ["east", "outside"], "scrapes": [] }, "definitions": ["metrics", "machines", "routes"], "routes": routes,
         "receivers": paging(&site, &format!("{site}/alerts"), "1m", &[])["receivers"]
     });
     let (period, now) = (Duration::from_secs(5), Timestamp::now());
     TelemetryStore::new(&store.path(HISTORY)).record(&collection("outside", now, "app", true)?, now, None, &[]).await?;
     let _store = monitor(&store, period, &sharing("east", &stores, &store), &judging)?;
-    let mut lost = monitor(&outside, period, &sharing("outside", &stores, &outside), &json!({ "judging": null, "routes": routes }))?;
+    let mut lost = monitor(&outside, period, &sharing("outside", &stores, &outside), &json!({ "turns": { "probing": [] }, "routes": routes }))?;
     let opened = told().await?;
     assert_eq!(opened.notice.evidence.pointer("/probe/location"), Some(&json!("outside")), "{opened:?}");
     lost.kill().await?;

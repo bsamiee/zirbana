@@ -1,4 +1,4 @@
-use core::pin::{Pin, pin};
+use core::pin::Pin;
 use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeSet, HashMap};
 use std::{error::Report, io};
@@ -8,17 +8,16 @@ use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, Network};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions};
 use futures::{Stream, StreamExt, future};
-use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
 use tokio::time::sleep;
 use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
-use validated::Validated;
 use zirbana_registry::sha256;
 
-use crate::client::{Docker, filters, joined, pauses, run_bounded, within};
+use crate::client::{Docker, ProjectClient, filters, joined, pauses, run_bounded, within};
 use crate::containers::{Container, attachment::Attached, summary_id};
-use crate::errors::{DockerError, NotReady, combine_failures};
-use crate::ownership::{Conflict, ConflictOwner, Label, Namespace, Project};
+use crate::errors::{DockerError, NotReady};
+use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Resource};
+use crate::projects::{plan::Removal, replacement::outside};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,43 +66,6 @@ impl Reaper {
     }
 }
 
-struct Heartbeat {
-    docker: Docker,
-    container: String,
-    interval: Duration,
-}
-
-impl Heartbeat {
-    async fn keep(self, mut connection: Connection) -> Result<!, DockerError> {
-        loop {
-            sleep(self.interval).await;
-            connection = match within(self.interval, &self.container, connection.renew()).await {
-                Err(failure) if failure.is_disconnected() => {
-                    tracing::debug!(error = %Report::new(failure), "lost the connection to a reaper, connecting again");
-                    self.reconnect().await?
-                }
-                renewed => renewed?,
-            };
-        }
-    }
-
-    async fn reconnect(&self) -> Result<Connection, DockerError> {
-        let mut retry = pin!(pauses(self.interval));
-        loop {
-            let connecting = async {
-                self.docker.container(&self.container).await?.filter(Container::is_active).ok_or_else(|| DockerError::missing(&self.container))?;
-                let AttachContainerResults { input, output } = self.docker.attach(&self.container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
-                Connection::new(input, output).renew().await
-            };
-            match within(self.interval, &self.container, connecting).await {
-                Err(failure) if failure.is_disconnected() => tracing::debug!(error = %Report::new(failure), "could not connect to a reaper again yet"),
-                connected => break connected,
-            }
-            retry.next().await;
-        }
-    }
-}
-
 struct Connection {
     input: Pin<Box<dyn AsyncWrite + Send>>,
     answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
@@ -142,6 +104,34 @@ impl Connection {
             None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
         }
     }
+
+    async fn keep(self, docker: Docker, container: String, interval: Duration) -> Result<!, DockerError> {
+        let (mut held, mut retry) = (Some(self), Box::pin(pauses(interval)));
+        loop {
+            let renewing = async {
+                let connection = match held.take() {
+                    Some(connection) => connection,
+                    None => {
+                        docker.container(&container).await?.filter(Container::is_active).ok_or_else(|| DockerError::missing(&container))?;
+                        let AttachContainerResults { input, output } = docker.attach(&container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                        Self::new(input, output)
+                    }
+                };
+                connection.renew().await
+            };
+            match within(interval, &container, renewing).await {
+                Err(failure) if failure.is_disconnected() => {
+                    tracing::debug!(error = %Report::new(failure), "lost the connection to a reaper, connecting again");
+                    retry.next().await;
+                }
+                renewed => {
+                    held = Some(renewed?);
+                    retry.set(pauses(interval));
+                    sleep(interval).await;
+                }
+            }
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -161,8 +151,8 @@ impl Docker {
         let registered = |Attached { input, output, .. }: Attached| Connection::new(input, output).register(&name, scope.dependents_first());
         let options = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
         let (container, connection) = self.start_with_engine(options, program, registered).await?;
-        let heartbeat = Heartbeat { docker: self.unfenced(), container, interval: reconnection_timeout / 5 };
-        Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat.keep(connection))), loss: None })
+        let heartbeat = connection.keep(self.unfenced(), container, reconnection_timeout / 5);
+        Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat)), loss: None })
     }
 }
 
@@ -171,48 +161,42 @@ impl Docker {
 impl Docker {
     async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> { Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?) }
 
-    pub async fn engines(&self, namespace: &Namespace, home: &str) -> Result<BTreeSet<String>, NEVec<DockerError>> {
+    pub async fn engines(&self, namespace: &Namespace, home: &str) -> Result<BTreeSet<String>, DockerError> {
         let held = filters("label", vec![format!("{}={home}", namespace.key(Label::Home)), namespace.key(Label::Engine), namespace.key(Label::Session)]);
         let (containers, networks, volumes) = future::join3(self.containers(held.clone()), self.networks(held.clone()), self.volumes(held)).await;
-        let listed = Validated::from(containers).map3(Validated::from(networks), Validated::from(volumes), |containers, networks, volumes| {
-            let labels =
-                containers.iter().map(|container| container.labels.as_ref()).chain(networks.iter().map(|network| network.labels.as_ref())).chain(volumes.iter().map(|volume| Some(&volume.labels)));
-            labels.filter_map(|labels| namespace.value(labels, Label::Engine)).map(str::to_owned).collect()
-        });
-        listed.ok()
+        let labels = [
+            containers.map(|listed| listed.into_iter().filter_map(|container| container.labels).collect::<Vec<_>>()),
+            networks.map(|listed| listed.into_iter().filter_map(|network| network.labels).collect()),
+            volumes.map(|listed| listed.into_iter().map(|volume| volume.labels).collect()),
+        ];
+        Ok(DockerError::gather(labels)?.iter().flatten().filter_map(|labels| namespace.value(Some(labels), Label::Engine)).map(str::to_owned).collect())
     }
 
-    pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+    pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), DockerError> {
         let name = scope.reaper_name()?;
         if let Some(reaper) = self.container(&name).await?
-            && scope.labels().all(|(label, value)| scope.namespace.value(reaper.labels(), label) == Some(value))
-            && scope.namespace.value(reaper.labels(), Label::Session) == Some(scope.session.unwrap_or(&name))
+            && (Scope { session: scope.session.or(Some(&name)), ..scope }).labels().all(|(label, value)| scope.namespace.value(reaper.labels(), label) == Some(value))
         {
             self.stop_and_remove(&reaper.id).await?;
         }
         let [managed, every] = scope.dependents_first();
-        self.remove_containers(managed, bound).await.unwrap_or_else(|failures| {
-            tracing::warn!(error = %Report::new(failures.first()), "a dependent container did not end first, so it ends with the others");
-        });
-        let containers = self.remove_containers(every.clone(), bound).await;
-        let (networks, volumes) = future::join(self.remove_networks(every.clone(), bound), self.remove_volumes(every, bound)).await;
-        combine_failures([containers, networks, volumes].into_iter().filter_map(Result::err).flatten().collect())
-    }
-
-    async fn remove_containers(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let listed = self.containers(filter).await?;
-        run_bounded(listed.iter().map(async |held| self.stop_and_remove(summary_id(held)?).await).collect(), bound).await.map(drop)
-    }
-
-    async fn remove_networks(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let listed = self.networks(filter).await?;
-        let named = listed.iter().filter_map(|held| held.name.as_deref().zip(held.id.as_deref()));
-        run_bounded(named.map(async |(name, id)| unless_used(name, self.remove_network(name, id).await)).collect(), bound).await.map(drop)
-    }
-
-    async fn remove_volumes(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        let listed = self.volumes(filter).await?;
-        run_bounded(listed.iter().map(async |held| unless_used(&held.name, self.remove_observed_volume(held).await)).collect(), bound).await.map(drop)
+        let removing = async |filter| {
+            let listed = self.containers(filter).await?;
+            run_bounded(listed.iter().map(async |held| self.stop_and_remove(summary_id(held)?).await).collect(), bound).await.map(drop)
+        };
+        removing(managed).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "a dependent container did not end first, so it ends with the others"));
+        let containers = removing(every.clone()).await;
+        let networks = async {
+            let listed = self.networks(every.clone()).await?;
+            let named = listed.iter().filter_map(|held| held.name.as_deref().zip(held.id.as_deref()));
+            run_bounded(named.map(async |(name, id)| unless_used(name, self.remove_network(name, id).await)).collect(), bound).await.map(drop)
+        };
+        let volumes = async {
+            let listed = self.volumes(every.clone()).await?;
+            run_bounded(listed.iter().map(async |held| unless_used(&held.name, self.remove_observed_volume(held).await)).collect(), bound).await.map(drop)
+        };
+        let (networks, volumes) = future::join(networks, volumes).await;
+        DockerError::gather([containers, networks, volumes]).map(drop)
     }
 }
 
@@ -228,26 +212,34 @@ fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), Docke
 
 // --- [PROJECTS]
 
-impl Docker {
-    pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        match self.container(id).await? {
+impl ProjectClient {
+    pub async fn remove_owned<'id>(&self, containers: impl IntoIterator<Item = &'id str>) -> Result<(), DockerError> {
+        let removing = containers.into_iter().map(async |id| match self.container(id).await? {
             None => Ok(()),
-            Some(container) if is_durable(project, container.labels()) => self.stop_and_remove(&container.id).await,
-            Some(foreign) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(Some(foreign.id)) }.into()),
-        }
+            Some(held) if self.is_durable(held.labels()) => self.stop_and_remove(&held.id).await,
+            Some(foreign) => Err(outside(id, foreign)),
+        });
+        run_bounded(removing.collect(), self.concurrency).await.map(drop)
     }
 
-    pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {
+    pub async fn remove_owned_network(&self, id: &str) -> Result<(), DockerError> {
         match self.network(id).await? {
             None => Ok(()),
-            Some(held) if is_durable(project, held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), held.id.as_deref().ok_or_else(|| DockerError::missing(id))?).await,
-            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) }.into()),
+            Some(held) if self.is_durable(held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), held.id.as_deref().ok_or_else(|| DockerError::missing(id))?).await,
+            Some(held) => Err(Conflict { resource: Resource::Network(id.to_owned()), reason: ConflictReason::Outside(held.id) }.into()),
         }
     }
 
-    pub async fn remove_each(&self, project: &Project, ids: impl IntoIterator<Item = &str>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-        run_bounded(ids.into_iter().map(|id| self.remove_owned(project, id)).collect(), bound).await.map(drop)
+    fn is_durable(&self, labels: Option<&HashMap<String, String>>) -> bool { self.project.owner.is_none() && self.project.matches(labels) }
+
+    pub(super) async fn remove_object(&self, removal: Removal) -> Result<String, DockerError> {
+        match removal {
+            Removal::Container(container) => {
+                self.drain_and_stop(&container.id, Duration::MAX).await?;
+                self.stop_and_remove(&container.id).await.map(|()| container.id)
+            }
+            Removal::Network { name, id } => self.remove_network(&name, &id).await.map(|()| id),
+            Removal::Volume(volume) => self.remove_observed_volume(&volume).await.map(|()| volume.name),
+        }
     }
 }
-
-fn is_durable(project: &Project, labels: Option<&HashMap<String, String>>) -> bool { project.owner.is_none() && project.matches(labels) }

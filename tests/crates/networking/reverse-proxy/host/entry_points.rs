@@ -5,7 +5,7 @@ use ipnet::IpNet;
 use rstest::rstest;
 use zirbana_docker_tests::image;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{HttpBackend, HttpRoute, Revision, Routes};
+use zirbana_reverse_proxy::traefik::{Backend, Http, Revision, Route, Routes};
 
 use super::fixtures::{DIRECTORY, WITHIN, connect, create_network, exchange, start_container, start_proxy};
 
@@ -30,8 +30,8 @@ async fn a_backend_believes_the_visitor_that_a_declared_proxy_names_and_nobody_e
     let startup = Startup { directory: DIRECTORY, entry_points: &[web, balanced, tunnel], .. };
     let proxy = start_proxy(&engine, &network, &[], startup.arguments()).await?;
     let backend = format!("{address}:8080").parse::<SocketAddr>()?;
-    let revisions = BTreeMap::from([("v1", Revision { backends: vec![HttpBackend { endpoint: backend.into(), .. }], .. })]);
-    let routes = Routes::new([web, balanced, tunnel].map(|entry_point| HttpRoute { entry_point, revisions: revisions.clone(), .. }.into()))?;
+    let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint: backend.into(), .. }].into(), .. })]);
+    let routes = Routes::new([web, balanced, tunnel].map(|entry_point| Route { entry_point: entry_point.into(), http: Some(Http { .. }), revisions: revisions.clone() }))?;
     proxy.install([("shop", &routes)], WITHIN).await?;
 
     let received = |port: u16, sent: &str| -> Result<BTreeMap<String, String>, Box<dyn Error>> {

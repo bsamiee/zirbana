@@ -10,16 +10,15 @@ use reqwest::StatusCode;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_faults::block_on;
-use zirbana_monitoring::alerts::{Alert, AlertState, Occurrence, Peers, Receiver, Severity, Silence};
+use zirbana_monitoring::alerts::{Alert, AlertState, Occurrence, Peers, Receiver, Recipient, Severity, Silence};
 use zirbana_monitoring::objectives::Availability;
-use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity, TransportFailure};
-use zirbana_monitoring::thresholds::MetricRule;
+use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
 use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::storage::{BatchFilter, Query};
 use zirbana_telemetry::{Batch, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::storage::gauge;
-use crate::{Failure, Inbox, PROBE, SHOP, alert, at, evaluation, folder, occurrences, subject};
+use crate::{Failure, Inbox, PROBE, SHOP, alert, at, evaluated, evaluation, folder, metric, occurrences, subject};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -69,9 +68,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 
 fn known(alerts: Vec<Occurrence>) -> impl Debug + PartialEq {
     let known = alerts.into_iter().map(|occurrence| {
-        let deliveries = occurrence.recipients.iter().flat_map(|recipient| {
-            recipient.deliveries().map(|(firing, delivery)| (recipient.route.receiver.clone(), firing, delivery.completed_parts, delivery.in_doubt, <&str>::from(&delivery.state)))
-        });
+        let deliveries = occurrence.recipients.values().flat_map(Recipient::deliveries).map(|delivery| (delivery.id, delivery.completed_parts, delivery.in_doubt, delivery.state));
         (occurrence.id, (occurrence.severity, occurrence.is_open(), occurrence.opened, occurrence.acknowledged, deliveries.collect::<BTreeSet<_>>()))
     });
     known.collect::<BTreeMap<_, _>>()
@@ -110,12 +107,11 @@ async fn a_new_monitor_knows_the_series_and_the_checks_of_the_last_hour_behind_a
     let site = Site::open()?;
     let (first, next, hour) = (site.monitor("first"), site.monitor("next"), 3_600);
     let [office, home] = ["office", "home"].map(|location| ProbeIdentity { location, ..PROBE });
-    let metric = MetricRule { rule: "silent=absent:6h".parse()?, metric: "jobs".to_owned(), .. };
-    gauge(&site.telemetry, 1, &[(hour, 3.0)]).await?;
-    let seen = first.evaluate_metric(SHOP, &metric, &site.telemetry, &ServiceIdentity::default(), at(hour), at(hour)).await?;
-    first.observe(SHOP, &evaluation("silent", seen), at(hour), &[]).await?;
-    let timeout = FailureKind::Transport(TransportFailure::Timeout);
-    let check = async |second, is_failed: bool| first.record_checks(office, &[CheckResult::probe(at(second), is_failed.then_some(timeout))]).await;
+    let silent = metric("silent=absent:6h", "jobs")?;
+    gauge(&site.telemetry, 1, &[(hour, 3)]).await?;
+    first.observe(SHOP, &evaluated(&first, &silent, &site.telemetry, hour).await?, at(hour), &[]).await?;
+    let timeout = FailureKind::Timeout;
+    let check = async |second, is_failed: bool| first.record_checks(office, [CheckResult::probe(at(second), is_failed.then_some(timeout))]).await;
     for (second, is_failed) in [(hour, false), (hour + 60, false), (hour + 120, true)] {
         check(second, is_failed).await?;
     }
@@ -128,8 +124,9 @@ async fn a_new_monitor_knows_the_series_and_the_checks_of_the_last_hour_behind_a
     }
 
     site.exchange(&next, "next", &[home], 3 * hour).await?;
+    assert_eq!(site.batches().await?.len(), written, "what a monitor took from a peer is no fact of its own");
     let elsewhere = TelemetryStore::new(&site.folder.path().join("elsewhere.sqlite"));
-    let alerts = next.evaluate_metric(SHOP, &metric, &elsewhere, &ServiceIdentity::default(), at(9 * hour), at(9 * hour)).await?;
+    let alerts = evaluated(&next, &silent, &elsewhere, 9 * hour).await?.alerts;
     assert_eq!(alerts.iter().map(|alert| (alert.state, alert.since)).collect::<Vec<_>>(), [(AlertState::Firing, Some(at(hour)))], "the series is known and has gone silent");
     let results = next.results(home, at(0)..at(3 * hour)).await?;
     let expected = [(at(hour), None), (at(hour + 60), None), (at(hour + 120), Some(timeout)), (at(2 * hour + 60), None)];
@@ -143,32 +140,20 @@ async fn a_monitor_takes_the_checks_it_lacks_as_they_were_and_keeps_its_own() ->
     let (first, back, new) = (site.monitor("first"), site.monitor("back"), site.monitor("new"));
     let [office, home, cellar] = ["office", "home", "cellar"].map(|location| ProbeIdentity { location, ..PROBE });
     let check = |minute: i64, millisecond, failure| CheckResult::probe(at(60 * minute) + SignedDuration::from_millis(millisecond), failure);
-    let timeout = Some(FailureKind::Transport(TransportFailure::Timeout));
-    first.record_checks(office, &[check(0, 3, None), check(1, 1, timeout), check(2, 4, timeout), check(60, 2, None)]).await?;
-    back.record_checks(home, &[check(0, 5, None), check(1, 2, None), check(61, 3, None)]).await?;
+    let timeout = Some(FailureKind::Timeout);
+    first.record_checks(office, [check(0, 3, None), check(1, 1, timeout), check(2, 4, timeout), check(60, 2, None)]).await?;
+    back.record_checks(home, [check(0, 5, None), check(1, 2, None), check(61, 3, None)]).await?;
     site.exchange(&first, "first", &[office], 3_700).await?;
     site.exchange(&new, "new", &[cellar], 3_700).await?;
     site.exchange(&back, "back", &[home], 3_700).await?;
 
     let everything = at(0)..at(7_200);
-    assert_eq!(new.results(cellar, everything.clone()).await?, first.results(office, everything).await?);
+    let expected = first.results(office, everything.clone()).await?.into_iter().map(|check| CheckResult { is_imported: true, ..check }).collect::<Vec<_>>();
+    assert_eq!(new.results(cellar, everything).await?, expected);
     let minute = Duration::from_mins(1);
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.5".parse()?, 62 * minute, minute, [])?;
     let report = back.evaluate(home, &objective, at(62 * 60), at(62 * 60)).await?;
     assert_eq!(report.measured, Availability { available: 4, failed: 1, unobserved: 57 }, "its own check of the second minute decides");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_monitor_passes_on_what_it_checked_itself() -> Result<(), Failure> {
-    let site = Site::open()?;
-    let (first, next) = (site.monitor("first"), site.monitor("next"));
-    let [office, home] = ["office", "home"].map(|location| ProbeIdentity { location, ..PROBE });
-    first.record_checks(office, &[CheckResult::probe(at(10), None)]).await?;
-    site.exchange(&first, "first", &[office], 20).await?;
-    let told = site.batches().await?.len();
-    site.exchange(&next, "next", &[home], 30).await?;
-    assert_eq!((next.results(home, at(0)..at(60)).await?.len(), site.batches().await?.len()), (1, told), "what it took from a peer is no fact of its own");
     Ok(())
 }
 
@@ -178,9 +163,9 @@ async fn a_monitor_without_its_file_gets_its_own_checks_back() -> Result<(), Fai
     let (lost, again, next) = (site.monitor("lost"), site.monitor("again"), site.monitor("next"));
     let [office, home] = ["office", "home"].map(|location| ProbeIdentity { location, ..PROBE });
     let check = |second, requests| CheckResult { requests, ..CheckResult::probe(at(second), None) };
-    lost.record_checks(office, &[check(10, 5), check(20, 5)]).await?;
+    lost.record_checks(office, [check(10, 5), check(20, 5)]).await?;
     site.exchange(&lost, "first", &[office], 30).await?;
-    again.record_checks(office, &[check(20, 9), check(40, 5)]).await?;
+    again.record_checks(office, [check(20, 9), check(40, 5)]).await?;
     site.exchange(&again, "first", &[office], 50).await?;
     site.exchange(&next, "next", &[home], 60).await?;
     let counted = async |monitor: &MonitoringStore, probe| Ok::<_, Failure>(monitor.results(probe, at(0)..at(60)).await?.iter().map(|check| (check.started, check.requests)).collect::<Vec<_>>());
@@ -218,6 +203,27 @@ async fn of_two_monitors_one_tells_the_receiver(#[case] is_first_alive: bool, #[
 }
 
 #[tokio::test]
+async fn an_alert_heard_of_waits_its_time_while_this_monitor_evaluates_and_sends_its_own_at_once() -> Result<(), Failure> {
+    let (site, inbox) = (Site::open()?, Inbox::default());
+    let (receivers, _serving) = inbox.served().await?;
+    let (first, second) = (site.monitor("first"), site.monitor("second"));
+    observe(&first, AlertState::Firing, Some(10), 20, &receivers).await?;
+    site.exchange(&first, "first", &[], 21).await?;
+    site.exchange(&second.clone().with_peer_position(1, Duration::from_mins(1)), "second", &[], 22).await?;
+    let both = ["cart", "mail"].map(|name| Alert { since: Some(at(10)), ..alert("depth", name, AlertState::Firing) });
+    second.observe(SHOP, &evaluation("depth", both), at(30), &receivers).await?;
+    let mut told = Vec::new();
+    for now in [31, 79, 80] {
+        second.deliver_to(SHOP, &receivers, at(now)).await?;
+        told.push(["cart", "mail"].map(|asked| inbox.told().iter().filter(|(name, _)| name == asked).count()));
+    }
+    assert_eq!(told, [[0, 2], [0, 2], [2, 2]], "each time to both receivers");
+    let unaccepted = async |now| Ok::<_, Failure>(first.unaccepted(&receivers, Duration::from_mins(1), at(now)).await?.len());
+    assert_eq!([unaccepted(79).await?, unaccepted(80).await?], [0, 1], "the monitor that found it counts from the start");
+    Ok(())
+}
+
+#[tokio::test]
 async fn monitors_that_cannot_see_each_other_send_one_notification_twice() -> Result<(), Failure> {
     let (site, inbox) = (Site::open()?, Inbox::default());
     let (receivers, _serving) = inbox.served().await?;
@@ -235,34 +241,26 @@ async fn monitors_that_cannot_see_each_other_send_one_notification_twice() -> Re
 // --- [ORDER]
 
 #[tokio::test]
-async fn a_severity_that_returns_is_told_again() -> Result<(), Failure> {
+async fn each_state_is_told_once_also_when_a_former_one_arrives_late_or_returns() -> Result<(), Failure> {
     let site = Site::open()?;
     let (source, copy) = (site.monitor("source"), site.monitor("copy"));
-    for (second, severity) in (1..).zip([Severity::Warning, Severity::Critical, Severity::Warning]) {
+    let change = async |severity, second| {
         source.observe(SHOP, &evaluation("depth", [Alert { severity, ..alert("depth", "cart", AlertState::Firing) }]), at(second), &[]).await?;
-        site.exchange(&source, "source", &[], second).await?;
-    }
-    site.exchange(&copy, "copy", &[], 4).await?;
-    assert_eq!(occurrences(&copy, true).await?.iter().map(|occurrence| occurrence.severity).collect::<Vec<_>>(), [Severity::Warning]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_state_is_told_once_though_a_former_one_arrives_after_it() -> Result<(), Failure> {
-    let site = Site::open()?;
-    let source = site.monitor("source");
-    source.observe(SHOP, &evaluation("depth", [Alert { severity: Severity::Warning, ..alert("depth", "cart", AlertState::Firing) }]), at(1), &[]).await?;
-    site.exchange(&source, "source", &[], 1).await?;
+        site.exchange(&source, "source", &[], second).await
+    };
+    let severities = async |monitor: &MonitoringStore| Ok::<_, Failure>(occurrences(monitor, true).await?.iter().map(|occurrence| occurrence.severity).collect::<Vec<_>>());
+    change(Severity::Warning, 1).await?;
     let former = site.batches().await?;
-    source.observe(SHOP, &evaluation("depth", [Alert { severity: Severity::Critical, ..alert("depth", "cart", AlertState::Firing) }]), at(2), &[]).await?;
-    site.exchange(&source, "source", &[], 2).await?;
+    change(Severity::Critical, 2).await?;
     for batch in &former {
         site.telemetry.record(batch, at(3), None, &[]).await?;
     }
     let told = site.batches().await?.len();
     site.exchange(&source, "source", &[], 4).await?;
-    assert_eq!(site.batches().await?.len(), told, "the critical state is in the history already");
-    assert_eq!(occurrences(&source, true).await?.iter().map(|occurrence| occurrence.severity).collect::<Vec<_>>(), [Severity::Critical]);
+    assert_eq!((site.batches().await?.len(), severities(&source).await?), (told, vec![Severity::Critical]), "the critical state is in the history already");
+    change(Severity::Warning, 5).await?;
+    site.exchange(&copy, "copy", &[], 6).await?;
+    assert_eq!(severities(&copy).await?, [Severity::Warning], "a severity that returns is told again");
     Ok(())
 }
 

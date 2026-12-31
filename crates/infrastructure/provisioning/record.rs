@@ -1,44 +1,33 @@
-use core::ops::ControlFlow;
+use core::{mem, ops::ControlFlow};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+#[cfg(feature = "suppliers")]
+use zirbana_accounts::reconciliation::Order;
 
 use crate::errors::{ChangeError, Fault};
 use crate::graph::{Action, Change, Hold, Reason};
 use crate::outputs::Outputs;
 use crate::procedure::Withdrawal;
-use crate::resources::Resources;
+use crate::resources::{Resource, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REQUESTS]
+// --- [ORDERS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Orders(#[cfg(feature = "suppliers")] pub(crate) Vec<crate::supplier::OrderRecord>, #[cfg(not(feature = "suppliers"))] Vec<serde_json::Value>);
+#[cfg(not(feature = "suppliers"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Order {}
 
-impl Orders {
-    #[must_use]
-    pub const fn is_empty(&self) -> bool { self.0.is_empty() }
-
-    pub(crate) fn is_sent(&self) -> bool {
-        cfg_select! {
-            feature = "suppliers" => self.0.iter().any(crate::supplier::OrderRecord::is_sent),
-            _ => !self.0.is_empty(),
-        }
-    }
-
-    #[must_use]
-    pub fn is_answered(&self) -> bool {
-        cfg_select! {
-            feature = "suppliers" => self.0.iter().all(crate::supplier::OrderRecord::is_answered),
-            _ => self.0.is_empty(),
-        }
-    }
+#[cfg(not(feature = "suppliers"))]
+impl Order {
+    const fn is_open(&self) -> bool { match *self {} }
 }
+
+// --- [REQUESTS]
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, bound = "")]
@@ -67,7 +56,6 @@ pub struct Waiting {
 }
 
 impl Waiting {
-    #[must_use]
     pub const fn requires_action(&self) -> bool { matches!(self.awaited, Awaited::Action) }
 }
 
@@ -92,9 +80,9 @@ pub struct Request<R: Resources> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub secrets: Option<R::Secrets> = None,
-    #[serde(default, skip_serializing_if = "Orders::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<serde_json::Value>")]
-    pub orders: Orders = Orders(Vec::new()),
+    pub orders: Vec<Order> = Vec::new(),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting> = None,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
@@ -105,7 +93,27 @@ pub struct Request<R: Resources> {
 }
 
 impl<R: Resources> Request<R> {
-    #[must_use]
+    pub fn new(action: Action, work: impl Into<R::Work>) -> Self { Self { id: Uuid::new_v4(), at: Timestamp::now(), action, work: work.into(), basis: None, .. } }
+
+    // --- [KINDS]
+
+    pub fn open<K: Resource<R>>(work: K, receipt: K::Receipt) -> Self { Self { receipt: K::into_receipt(receipt), ..Self::new(Action::Run, work) } }
+
+    pub fn completed<K: Resource<R>>(work: K, outputs: K::Outputs) -> Self {
+        let request = Self::new(Action::Create, work);
+        Self { outcome: Some(Outcome { at: request.at, result: Ok(Outputs::of::<K>(outputs)) }), ..request }
+    }
+
+    pub fn work_of<K: Resource<R>>(&self) -> Option<&K> { K::work(&self.work) }
+
+    pub fn receipt_of<K: Resource<R>>(&self) -> Option<&K::Receipt> { K::receipt(self.receipt.as_ref()?) }
+
+    pub fn outputs_of<K: Resource<R>>(&self) -> Option<&K::Outputs> { self.outputs()?.values_of::<K>() }
+
+    pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { K::secrets(self.secrets.as_ref()?) }
+
+    // --- [STATES]
+
     pub fn resumed(&self, address: R::Address) -> Change<R> {
         let Self { action, work, scope, protected, basis, .. } = self;
         Change { address, action: *action, reason: Reason::Unfinished, work: work.clone(), basis: *basis, scope: scope.clone(), protected: *protected, .. }
@@ -116,13 +124,20 @@ impl<R: Resources> Request<R> {
         (Box::new(former), Box::new(Self { withdrawal: Some(Withdrawal::Superseded), ..self.clone() }))
     }
 
-    #[must_use]
-    pub fn is_sent(&self) -> bool { self.receipt.is_some() || self.orders.is_sent() }
+    pub const fn is_sent(&self) -> bool { self.receipt.is_some() || self.has_ordered || self.outcome.is_some() }
 
-    #[must_use]
+    pub fn has_open_order(&self) -> bool { self.orders.iter().any(Order::is_open) }
+
+    pub fn waiting(&self) -> Option<Waiting> {
+        let ordered = cfg_select! {
+            feature = "suppliers" => self.orders.iter().find_map(Order::awaiting).map(Waiting::from),
+            _ => None,
+        };
+        ordered.or_else(|| self.waiting.clone())
+    }
+
     pub fn is_rejected(&self) -> bool { self.outcome.as_ref().is_some_and(|outcome| outcome.result.is_err()) }
 
-    #[must_use]
     pub fn outputs(&self) -> Option<&Outputs<R>> { self.outcome.as_ref()?.result.as_ref().ok() }
 
     pub fn holds(&self) -> impl Iterator<Item = (&R::Address, Hold)> {
@@ -130,17 +145,17 @@ impl<R: Resources> Request<R> {
         self.dependencies.iter().map(|address| (address, Hold::Dependency)).chain(named)
     }
 
-    #[must_use]
     pub fn redacted(self) -> Self { Self { secrets: None, outcome: self.outcome.map(|outcome| Outcome { result: outcome.result.map(Outputs::redacted), ..outcome }), ..self } }
 
-    #[must_use]
-    pub fn has_edges_of(&self, change: &Change<R>) -> bool { self.references == change.references && self.dependencies.iter().eq(change.needs()) }
+    // --- [COMPARISON]
 
-    pub(crate) fn is_of(&self, change: &Change<R>) -> bool { self.has_work_of(change) && self.has_edges_of(change) && self.protected == change.protected }
+    pub(crate) fn has_work_of(&self, other: &Self) -> bool { (self.action, self.basis, &self.scope, &self.work) == (other.action, other.basis, &other.scope, &other.work) }
 
-    pub(crate) fn has_work_of(&self, change: &Change<R>) -> bool { (self.action, self.basis, &self.scope, &self.work) == (change.action, change.basis, &change.scope, &change.work) }
+    pub(crate) fn has_edges_of(&self, other: &Self) -> bool { (&self.dependencies, &self.references, self.protected) == (&other.dependencies, &other.references, other.protected) }
 
-    pub(crate) fn planned(change: &Change<R>, inputs: BTreeMap<R::Address, R::Supplied>, release: Option<Uuid>) -> Self {
+    // --- [ADMISSION]
+
+    pub fn planned(change: &Change<R>, inputs: BTreeMap<R::Address, R::Supplied>, release: Option<Uuid>) -> Self {
         Self {
             id: Uuid::new_v4(),
             at: Timestamp::now(),
@@ -157,22 +172,27 @@ impl<R: Resources> Request<R> {
         }
     }
 
-    fn continued(&self, change: &Change<R>, planned: Self) -> Option<Self> {
+    fn continued(&self, change: &Change<R>, planned: &Self) -> Option<Self> {
         let is_resumed = change.reason == Reason::Unfinished;
         let is_intended = is_resumed || self.release.is_some() && self.release == planned.release;
-        let has_inputs = self.inputs == planned.inputs || change.supersedes && self.orders.is_answered();
+        let has_inputs = self.inputs == planned.inputs || change.supersedes && !self.has_open_order();
         match (&self.dependencies, &planned.dependencies) {
-            _ if !self.has_work_of(change) => None,
+            _ if !self.has_work_of(planned) => None,
             (_, stated) if is_resumed && stated.is_empty() => Some(self.clone()),
             (recorded, stated) if has_inputs && (recorded == stated || change.supersedes || is_intended && recorded.is_empty()) => {
-                let Self { inputs, dependencies, references, protected, release, .. } = planned;
-                Some(Self { release: self.release.or(release), inputs, dependencies, references, protected, ..self.clone() })
+                let (inputs, dependencies, references) = (planned.inputs.clone(), planned.dependencies.clone(), planned.references.clone());
+                Some(Self { release: self.release.or(planned.release), inputs, dependencies, references, protected: planned.protected, ..self.clone() })
             }
             _ => None,
         }
     }
 
     fn gives_way(&self, change: &Change<R>) -> bool { !self.is_sent() && (self.secrets.is_some() || change.supersedes && self.action != Action::Remove) }
+
+    #[cfg(not(feature = "suppliers"))]
+    const fn left(&self, order: Order) -> Option<Self> { match order {} }
+
+    pub(crate) fn leave(&mut self) -> Vec<Self> { mem::take(&mut self.orders).into_iter().filter_map(|order| self.left(order)).collect() }
 
     pub(crate) fn wait(&mut self, reason: &str, awaited: Awaited) {
         let known = self.waiting.take().filter(|waiting| waiting.reason == reason);
@@ -204,57 +224,65 @@ impl<R: Resources> Default for Record<R> {
 impl<R: Resources> Record<R> {
     // --- [STATES]
 
-    #[must_use]
     pub fn open(&self) -> Option<&Request<R>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
 
     pub(crate) fn is_open(&self, request: Uuid) -> bool { self.open().is_some_and(|open| open.id == request) }
 
-    #[must_use]
     pub fn removed(&self) -> Option<&Request<R>> { self.latest.as_ref().filter(|request| request.outputs().is_some()) }
 
-    #[must_use]
-    pub fn last(&self) -> Option<&Request<R>> { self.open().or_else(|| self.concluded()) }
+    pub fn last(&self) -> Option<&Request<R>> { self.history().next() }
 
-    fn concluded(&self) -> Option<&Request<R>> {
-        let ended = self.latest.as_ref().filter(|request| request.outcome.is_some());
-        ended.or_else(|| self.abandoned.last().filter(|request| request.basis == self.basis())).or(self.current.as_ref())
+    fn history(&self) -> impl Iterator<Item = &Request<R>> {
+        let left = self.abandoned.last().filter(|request| request.basis == self.basis());
+        self.latest.iter().chain(left).chain(&self.current)
     }
 
     pub fn live(&self) -> impl Iterator<Item = &Request<R>> { self.current.iter().chain(&self.abandoned).chain(self.open()) }
 
     pub fn requests(&self) -> impl Iterator<Item = &Request<R>> { self.current.iter().chain(&self.abandoned).chain(&self.latest) }
 
-    #[must_use]
     pub fn is_vacant(&self) -> bool { self.live().next().is_none() }
 
-    #[must_use]
     pub fn is_protected(&self) -> bool { self.current.as_ref().is_some_and(|request| request.protected) }
 
-    #[must_use]
     pub fn basis(&self) -> Option<Uuid> { self.current.as_ref().map(|request| request.id) }
 
-    #[must_use]
     pub fn outputs(&self) -> Option<&Outputs<R>> { self.current.as_ref()?.outputs() }
 
     pub fn outputs_mut(&mut self) -> Option<&mut Outputs<R>> { self.current.as_mut()?.outcome.as_mut()?.result.as_mut().ok() }
 
+    // --- [KINDS]
+
+    pub fn work_of<K: Resource<R>>(&self) -> Option<&K> { self.current.as_ref()?.work_of::<K>() }
+
+    pub fn outputs_of<K: Resource<R>>(&self) -> Option<&K::Outputs> { self.outputs()?.values_of::<K>() }
+
+    pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { self.outputs()?.secrets_of::<K>() }
+
     // --- [TRANSITIONS]
 
-    #[must_use]
     pub fn map<S: Resources>(self, mut describe: impl FnMut(Request<R>) -> Request<S>) -> Record<S> {
         Record { current: self.current.map(&mut describe), abandoned: self.abandoned.into_iter().map(&mut describe).collect(), latest: self.latest.map(describe) }
     }
 
     pub fn protect(&mut self, protected: bool) { self.current.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
 
-    pub fn intend(&mut self, address: &R::Address, action: Action, work: R::Work, receipt: Option<R::Receipt>, release: Option<Uuid>) -> Result<Uuid, ChangeError<R::Address>> {
-        let continued = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
+    pub fn intend(&mut self, address: &R::Address, request: Request<R>) -> Result<Uuid, ChangeError<R::Address>> {
+        let continued = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (request.action, &request.work));
         self.open().map_or(Ok(()), |open| Err(ChangeError { address: address.clone(), request: Some(open.id), fault: Fault::Open }))?;
-        let (protected, basis) = (self.is_protected(), self.basis());
-        let request = continued.unwrap_or_else(|| Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, protected, basis, .. });
+        let request = match continued {
+            Some(open) => Request { release: open.release.or(request.release), receipt: request.receipt.or(open.receipt), ..open },
+            None => Request { protected: self.is_protected(), basis: self.basis(), ..request },
+        };
         let id = request.id;
-        self.latest = Some(Request { release: request.release.or(release), receipt: receipt.or(request.receipt), ..request });
+        self.latest = Some(request);
         Ok(id)
+    }
+
+    pub fn amend<K: Resource<R>>(&mut self, work: K) -> Result<&Request<R>, Fault> {
+        let open = self.latest.as_mut().filter(|request| request.outcome.is_none() && request.work_of::<K>().is_some()).ok_or(Fault::Stale)?;
+        open.work = work.into();
+        Ok(open)
     }
 
     pub fn complete(&mut self, outputs: Outputs<R>) { self.end(Ok(outputs)); }
@@ -268,24 +296,28 @@ impl<R: Resources> Record<R> {
         }
     }
 
-    pub(crate) fn place(&mut self, request: Request<R>) {
+    pub fn place(&mut self, mut request: Request<R>) {
+        if request.is_rejected() {
+            self.abandoned.extend(request.leave());
+        }
+        let is_left = request.is_rejected() && self.abandoned.iter().any(|left| left.id == request.id);
         (self.current, self.latest) = match (request.outputs(), request.action) {
             (Some(_), Action::Remove) => (None, Some(request)),
             (Some(_), _) => (Some(request), None),
-            (None, _) => (self.current.take(), Some(request)),
+            (None, _) => (self.current.take(), (!is_left).then_some(request)),
         };
     }
 
-    pub(crate) fn admit(&self, change: &Change<R>, planned: Request<R>) -> Result<ControlFlow<Outputs<R>, Box<Request<R>>>, ChangeError<R::Address>> {
-        let is_repeated = |last: &&Request<R>| change.action != Action::Check && last.is_of(change) && last.inputs == planned.inputs;
-        let repeated = || self.concluded().filter(is_repeated).and_then(Request::outputs);
+    pub(crate) fn admit(&self, change: &Change<R>, planned: Box<Request<R>>) -> Result<ControlFlow<Outputs<R>, Box<Request<R>>>, ChangeError<R::Address>> {
+        let is_repeated = |last: &&Request<R>| planned.action != Action::Check && last.has_work_of(&planned) && last.has_edges_of(&planned) && last.inputs == planned.inputs;
+        let repeated = self.history().find(|last| last.outcome.is_some()).filter(is_repeated).and_then(Request::outputs);
         match self.open() {
-            Some(open) if let Some(continued) = open.continued(change, planned.clone()) => Ok(ControlFlow::Continue(Box::new(continued))),
+            Some(open) if let Some(continued) = open.continued(change, &planned) => Ok(ControlFlow::Continue(Box::new(continued))),
             Some(open) if !open.gives_way(change) => Err(change.refused(Some(open.id), Fault::Open)),
-            _ if let Some(outputs) = repeated() => Ok(ControlFlow::Break(outputs.clone())),
-            _ if self.basis() != change.basis => Err(change.refused(self.basis(), Fault::Stale)),
-            _ if change.action == Action::Keep => Ok(ControlFlow::Break(self.outputs().cloned().unwrap_or_default())),
-            _ => Ok(ControlFlow::Continue(Box::new(planned))),
+            _ if let Some(outputs) = repeated => Ok(ControlFlow::Break(outputs.clone())),
+            _ if self.basis() != planned.basis => Err(change.refused(self.basis(), Fault::Stale)),
+            _ if planned.action == Action::Keep => Ok(ControlFlow::Break(self.outputs().cloned().unwrap_or_default())),
+            _ => Ok(ControlFlow::Continue(planned)),
         }
     }
 }

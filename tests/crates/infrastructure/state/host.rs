@@ -9,7 +9,7 @@ use object_store::path::Path;
 use object_store::{ClientOptions, ObjectStore};
 use rstest::rstest;
 use zirbana_docker_tests::{Service, azurite};
-use zirbana_postgres_tests::SharedServer;
+use zirbana_postgres_tests::{Database, SharedServer};
 use zirbana_state::{Partition, Postgres, Store};
 use zirbana_state_tests::over;
 
@@ -43,13 +43,10 @@ async fn an_object_store_keeps_state(#[case] open: impl AsyncFn(&str) -> Result<
 
 #[tokio::test]
 async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
-    let server = SharedServer::of_this_run()?;
-    let keeping = async |database: &str| {
-        let store = Postgres::open(server.login(database)).await?;
-        notifies(&over(store.clone())).await?;
-        keeps_sealed_state(store).await
-    };
-    server.with_database("state", keeping).await
+    let Database { name, server, .. } = &SharedServer::of_this_run()?.database("state").await?;
+    let store = Postgres::open(server.login(name)).await?;
+    notifies(&over(store.clone())).await?;
+    keeps_sealed_state(store).await
 }
 
 #[tokio::test]
@@ -62,27 +59,21 @@ async fn postgresql_answers_a_request_whose_connection_it_ended() -> Result<(), 
             RETURN NEW;
         END $$;
         CREATE TRIGGER end_first BEFORE INSERT ON public.state_records FOR EACH ROW EXECUTE FUNCTION public.end_first();";
-    let server = SharedServer::of_this_run()?;
-    let ending = async |database: &str| {
-        let (store, key) = (Postgres::open(server.login(database)).await?, Path::from("record"));
-        server.output(database, &["psql", "--command", ENDING]).await?;
-        let version = store.write(&key, None, "contents".into()).await?;
-        let stored = store.read(&key).await?.map(|stored| (stored.version, stored.bytes));
-        assert_eq!(stored, version.map(|version| (version, "contents".into())));
-        assert!(stored.is_some(), "the write was given up with its first connection");
-        Ok::<_, Box<dyn Error>>(())
-    };
-    server.with_database("ended", ending).await
+    let database = SharedServer::of_this_run()?.database("ended").await?;
+    let (store, key) = (Postgres::open(database.server.login(&database.name)).await?, Path::from("record"));
+    database.execute(ENDING).await?;
+    let version = store.write(&key, None, "contents".into()).await?;
+    let stored = store.read(&key).await?.map(|stored| (stored.version, stored.bytes));
+    assert_eq!(stored, version.map(|version| (version, "contents".into())));
+    assert!(stored.is_some(), "the write was given up with its first connection");
+    Ok(())
 }
 
 #[tokio::test]
 async fn postgresql_refuses_a_value_larger_than_it_keeps() -> Result<(), Box<dyn Error>> {
-    let server = SharedServer::of_this_run()?;
-    let refusing = async |database: &str| {
-        let (store, key) = (Postgres::open(server.login(database)).await?, Path::from("record"));
-        assert_matches!(store.write(&key, None, vec![0; 1 << 30].into()).await, Err(object_store::Error::NotSupported { .. }));
-        assert_matches!(store.read(&key).await, Ok(None));
-        Ok::<_, Box<dyn Error>>(())
-    };
-    server.with_database("refused", refusing).await
+    let Database { name, server, .. } = &SharedServer::of_this_run()?.database("refused").await?;
+    let (store, key) = (Postgres::open(server.login(name)).await?, Path::from("record"));
+    assert_matches!(store.write(&key, None, vec![0; 1 << 30].into()).await, Err(object_store::Error::NotSupported { .. }));
+    assert_matches!(store.read(&key).await, Ok(None));
+    Ok(())
 }

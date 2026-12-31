@@ -1,5 +1,3 @@
-use crate::decoding::is_undeclared;
-use crate::errors::{Refusal, Site};
 use crate::file::{FileMode, FileOwner};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, ResourceOptions};
@@ -9,7 +7,7 @@ use crate::schema::{builder, record};
 
 #[record]
 #[schemars(rename = "Volume", description = "Named storage that outlives the workloads mounting it.", transform = builder(&["id"]))]
-#[serde(bound(deserialize = "M: Default", serialize = "M: serde::Serialize"))]
+#[serde(bound(deserialize = "M: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Defaults are independent of the assignment type")]
 pub struct Volume<M = ()> {
     pub id: Id<{ Kind::Volume }>,
@@ -26,22 +24,14 @@ pub struct Volume<M = ()> {
     pub mode: Option<FileMode> = None,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
-    #[schemars(default = "<()>::default")]
-    #[serde(skip_deserializing, skip_serializing_if = "is_undeclared")]
+    #[serde(skip)]
     pub on: M,
 }
 
 impl<M> Volume<M> {
-    #[must_use]
     pub fn disk(&self) -> Option<&Id<{ Kind::Disk }>> { self.storage.as_ref()?.try_as_disk_ref() }
 
-    #[must_use]
     pub fn shared_filesystem(&self) -> Option<&Id<{ Kind::SharedFilesystem }>> { self.storage.as_ref()?.try_as_filesystem_ref() }
-
-    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
-        let storage = self.size.and(self.storage.as_ref())?;
-        Some(at.key("size").refuse(format!("`{storage}` says how much fits into `{}`. Leave out `size`", self.id)))
-    }
 }
 
 #[record(strum::EnumTryAs, derive_more::Display, derive_more::From)]

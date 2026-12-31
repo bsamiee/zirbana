@@ -58,6 +58,13 @@ async fn a_finished_command_leaves_running_what_it_started() -> Result<(), Box<d
 }
 
 #[tokio::test]
+async fn a_stream_of_a_command_ends_with_the_kind_its_machine_gives_the_failure() -> Result<(), Box<dyn Error>> {
+    let refused = Machine::LOCAL.open(shell("echo 'sudo: a password is required' >&2; exit 1")).await?.read_to_end(&mut Vec::new()).await;
+    assert_eq!(refused.map_err(|failure| failure.kind()), Err(io::ErrorKind::PermissionDenied));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_detached_script_ends_its_work_after_its_caller_has_left() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
     let (path, mut steps, _writer) = fifo(folder.path(), "steps")?;

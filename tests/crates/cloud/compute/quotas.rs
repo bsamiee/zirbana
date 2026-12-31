@@ -3,29 +3,28 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use bytesize::GIB;
-use futures::TryStreamExt;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_accounts::digitalocean::{Client, Team};
 use zirbana_accounts::quotas::{Quota, QuotaScope};
-use zirbana_accounts::{Location, Provider, Refusal, aws, aws_sdk::AccessKey, azure};
-use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, google_key, online};
+use zirbana_accounts::{Location, Provider, Refusal};
+use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, accounts, online};
 use zirbana_compute::addresses::AddressFamily;
-use zirbana_compute::hardware::DiskKind;
+use zirbana_compute::hardware::{DiskKind, Hardware};
 use zirbana_compute::machines::{self, Size};
-use zirbana_compute::offers::{Catalog, Headroom};
-use zirbana_compute::quotas::{Allowance, CurrentDisk, DiskOrder, MachineOrder, Order, Reservation, charges};
+use zirbana_compute::offers::{Availability, Catalog, CurrentDisk, DiskOrder, Headroom, MachineOrder, Offer, Offering, Order, Place};
+use zirbana_compute::quotas::{Reservation, demands};
+use zirbana_costs::Gap;
 
-use crate::google::project;
+use crate::accounts::google;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const TEN_GIBIBYTES: NonZero<u64> = NonZero::new(10 << 30).unwrap();
 
-pub(crate) fn slots(available: u32) -> Reservation { Reservation { id: "web".to_owned(), account: "1".to_owned(), zone: "a".to_owned(), available, observed: Timestamp::UNIX_EPOCH } }
+fn slots(available: u32) -> Reservation { Reservation { id: "web".to_owned(), account: "1".to_owned(), zone: "a".to_owned(), available, observed: Timestamp::UNIX_EPOCH } }
 
-pub(crate) fn vcpus(used: u64, required: u64) -> Quota {
+fn vcpus(used: u64, required: u64) -> Quota {
     let scope = QuotaScope { provider: Provider::Aws, account: "1".to_owned(), region: None };
     Quota { scope, name: "vCPUs".to_owned(), used, limit: 16, required, observed: Timestamp::UNIX_EPOCH, counts_reservations: true }
 }
@@ -87,11 +86,6 @@ fn amazon(request: &Request<Bytes>) -> Option<Value> {
     }
 }
 
-pub(crate) async fn frankfurt(address: &str) -> aws::Account {
-    let config = aws::connect(aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("eu-central-1")).await;
-    aws::Account::new(&config.into_builder().endpoint_url(address).build(), Location::default())
-}
-
 fn microsoft(request: &Request<Bytes>) -> Option<Value> {
     let usage = |name: &str, used: u32| json!({ "name": { "value": name }, "currentValue": used, "limit": 50_000 });
     match request.uri().path() {
@@ -141,7 +135,7 @@ fn compute_engine(request: &Request<Bytes>) -> Option<Value> {
         "/v3/projects/shop/timeSeries" => Some(json!({ "timeSeries": [] })),
         path => {
             let name = path.strip_prefix("/compute/v1/projects/shop/zones/us-central1-a/machineTypes/")?;
-            Some(json!({ "name": name, "guestCpus": name.rsplit('-').next()?.trim_end_matches('t').parse::<u32>().ok()?, "memoryMb": 16_384 }))
+            Some(json!({ "name": name, "selfLink": path, "guestCpus": name.rsplit('-').next()?.trim_end_matches('t').parse::<u32>().ok()?, "memoryMb": 16_384 }))
         }
     }
 }
@@ -159,21 +153,21 @@ fn compute_engine(request: &Request<Bytes>) -> Option<Value> {
 fn machines_take_free_slots_before_the_quota(#[case] machines: &[u64], #[case] available: Option<u32>, #[case] ordered: &[usize], #[case] want: u64) {
     let quotas = machines.iter().map(|required| [vcpus(4, *required)]).collect::<Vec<_>>();
     let reservations = available.map(slots);
-    let charges = charges(quotas.iter().enumerate().map(|(machine, quota)| (machine, quota.as_slice(), reservations.as_slice())));
-    assert_eq!(charges.iter().map(|charge| charge.units(|machine| ordered.contains(machine))).collect::<Vec<_>>(), [want], "{ordered:?} of {machines:?} with {available:?} free");
+    let demands = demands(quotas.iter().enumerate().map(|(machine, quota)| (machine, quota.as_slice(), reservations.as_slice())));
+    assert_eq!(demands.iter().map(|demand| demand.units(|machine| ordered.contains(machine))).collect::<Vec<_>>(), [want], "{ordered:?} of {machines:?} with {available:?} free");
 }
 
 #[test]
 fn a_quota_that_no_reservation_fills_is_charged_beside_a_free_slot() {
     let (quota, slots) = ([Quota { counts_reservations: false, ..vcpus(4, 1) }], [slots(1)]);
-    assert_eq!(charges([("web", quota.as_slice(), slots.as_slice())]).iter().map(|charge| charge.units(|_| true)).collect::<Vec<_>>(), [1]);
+    assert_eq!(demands([("web", quota.as_slice(), slots.as_slice())]).iter().map(|demand| demand.units(|_| true)).collect::<Vec<_>>(), [1]);
 }
 
 #[test]
 fn the_lowest_of_two_readings_counts_and_is_called_unsteady() {
     let (earlier, later) = ([vcpus(4, 2)], [vcpus(6, 2)]);
-    let charges = charges([("web", earlier.as_slice(), <&[_]>::default()), ("api", later.as_slice(), <&[_]>::default())]);
-    assert_eq!(charges.iter().map(|charge| (charge.remaining, charge.is_steady)).collect::<Vec<_>>(), [(10, false)]);
+    let demands = demands([("web", earlier.as_slice(), <&[_]>::default()), ("api", later.as_slice(), <&[_]>::default())]);
+    assert_eq!(demands.iter().map(|demand| (demand.remaining, demand.is_steady)).collect::<Vec<_>>(), [(10, false)]);
 }
 
 // --- [DIGITALOCEAN]
@@ -186,8 +180,7 @@ fn the_lowest_of_two_readings_counts_and_is_called_unsteady() {
 #[case::snapshot_without_a_published_limit(Order::Snapshot, &[])]
 fn an_order_reads_the_quotas_it_takes_from(#[case] order: Order<'static>, #[case] want: &[(&str, u64, u64, u64)]) -> Outcome {
     online(Answers(team), async |_| {
-        let team = Team::new(Client::connect("token")?, Some("nyc3".to_owned()));
-        let quotas = team.quotas(order, Timestamp::UNIX_EPOCH).try_collect::<Vec<_>>().await?;
+        let quotas = accounts::digitalocean(Some("nyc3"))?.quotas(&order, Timestamp::UNIX_EPOCH).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(quotas.iter().map(|quota| (quota.name.as_str(), quota.used, quota.limit, quota.required)).collect::<Vec<_>>(), want, "{order}");
         Ok(())
     })
@@ -204,8 +197,8 @@ fn an_ebs_volume_counts_against_the_quotas_aws_names_for_its_kind(#[case] name: 
     online(Answers(amazon), async |internet| {
         let kind = DiskKind { name: name.to_owned(), iops, throughput: None };
         let current = current.map(|gibibytes| CurrentDisk { id: "vol-1", bytes: gibibytes * GIB });
-        let order = Order::Disk(DiskOrder { bytes: TEN_GIBIBYTES, kind: Some(&kind), current });
-        let quotas = frankfurt(&internet.address).await.quotas(order, Timestamp::UNIX_EPOCH).try_collect::<Vec<_>>().await?;
+        let order = Order::Disk(DiskOrder { bytes: TEN_GIBIBYTES, kind: Some(kind), current });
+        let quotas = accounts::aws(internet, "eu-central-1").await.quotas(&order, Timestamp::UNIX_EPOCH).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(quotas.iter().map(|quota| (quota.used, quota.limit, quota.required)).collect::<Vec<_>>(), want, "10 GiB of {name}");
         Ok(())
     })
@@ -217,9 +210,9 @@ fn an_ebs_volume_counts_against_the_quotas_aws_names_for_its_kind(#[case] name: 
 #[case::zone_that_ec2_picks("ami-1", None, None)]
 fn an_ec2_machine_counts_the_free_slots_for_its_system_in_the_zone_it_starts_in(#[case] image: &str, #[case] subnet: Option<&str>, #[case] want: Option<&[(&str, u32)]>) -> Outcome {
     let size = Size::Named("c8g.large".to_owned());
-    let launch = machines::aws::Launch { image: image.to_owned(), subnet: subnet.map(str::to_owned), security_groups: Vec::new(), ssh_key: None, public_ip: None, user: "admin".to_owned() };
+    let launch = machines::aws::Launch { image: image.to_owned(), subnet: subnet.map(str::to_owned), security_groups: Vec::new(), ssh_key: None, public_ip: None };
     online(Answers(amazon), async |internet| {
-        let slots = match frankfurt(&internet.address).await.reservations(&MachineOrder { size: &size, launch: Some(&launch), .. }, Timestamp::UNIX_EPOCH).await {
+        let slots = match accounts::aws(internet, "eu-central-1").await.reservations(&MachineOrder { size: &size, launch: Some(&launch), .. }, Timestamp::UNIX_EPOCH).await {
             Err(error) if matches!(error.refusal(), Some(Refusal::Unsupported(_))) => None,
             slots => Some(slots?),
         };
@@ -236,9 +229,7 @@ fn an_ec2_machine_counts_the_free_slots_for_its_system_in_the_zone_it_starts_in(
 #[case::in_a_region_without_zones("westus", "StandardSnapshotCount", 3)]
 fn an_azure_snapshot_counts_with_the_redundancy_its_region_gives_it(#[case] region: &str, #[case] name: &str, #[case] used: u64) -> Outcome {
     online(Answers(microsoft), async |_| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = azure::Subscription { client, id: "prod".to_owned(), group: None, location: Location { region: Some(region.to_owned()), zone: None } };
-        let quotas = subscription.quotas(Order::Snapshot, "2026-12-24T00:00:00Z".parse()?).try_collect::<Vec<_>>().await?;
+        let quotas = accounts::azure(None, Some(region))?.quotas(&Order::Snapshot, "2026-12-24T00:00:00Z".parse()?).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(quotas.iter().map(|quota| (quota.name.as_str(), quota.used)).collect::<Vec<_>>(), [(name, used)], "{region}");
         Ok(())
     })
@@ -253,7 +244,7 @@ fn an_azure_snapshot_counts_with_the_redundancy_its_region_gives_it(#[case] regi
 #[case::family_with_the_default_limit("n4-standard-2", &[(8, 32, 2), (1, 24, 1), (0, 12, 2)])]
 #[case::tpu_with_a_quota_of_its_version("ct5p-hightpu-4t", &[(1, 24, 1), (4, 16, 4)])]
 fn a_compute_engine_machine_counts_against_the_quota_of_its_family(#[case] name: &str, #[case] want: &[(u64, u64, u64)]) -> Outcome {
-    assert_compute_engine(Order::Server(&MachineOrder { size: &Size::Named(name.to_owned()), .. }), want)
+    assert_compute_engine(&Order::Server(&MachineOrder { size: &Size::Named(name.to_owned()), .. }), want)
 }
 
 #[rstest]
@@ -264,14 +255,14 @@ fn a_compute_engine_machine_counts_against_the_quota_of_its_family(#[case] name:
 fn a_compute_engine_disk_counts_each_of_its_copies(#[case] name: &str, #[case] iops: Option<NonZero<u32>>, #[case] current: Option<&str>, #[case] want: &[(u64, u64, u64)]) -> Outcome {
     let kind = DiskKind { name: name.to_owned(), iops, throughput: None };
     let current = current.map(|id| CurrentDisk { id, bytes: 4 * GIB });
-    assert_compute_engine(Order::Disk(DiskOrder { bytes: TEN_GIBIBYTES, kind: Some(&kind), current }), want)
+    assert_compute_engine(&Order::Disk(DiskOrder { bytes: TEN_GIBIBYTES, kind: Some(kind), current }), want)
 }
 
 #[rstest]
 #[case::of_a_server(Order::PublicAddress, &[(2, 8, 1)])]
 #[case::reserved(Order::Address(AddressFamily::Ipv4), &[(3, 8, 1)])]
 #[case::range(Order::Address(AddressFamily::Ipv6(None)), &[(4, 8, 1)])]
-fn compute_engine_counts_each_kind_of_address_by_itself(#[case] order: Order<'static>, #[case] want: &[(u64, u64, u64)]) -> Outcome { assert_compute_engine(order, want) }
+fn compute_engine_counts_each_kind_of_address_by_itself(#[case] order: Order<'static>, #[case] want: &[(u64, u64, u64)]) -> Outcome { assert_compute_engine(&order, want) }
 
 #[rstest]
 #[case::with_a_persistent_disk("e2-standard-4", &[("CPUS", 4), ("CPUS_ALL_REGIONS", 4), ("DISKS_TOTAL_GB", 10)], (5, "CPUS"))]
@@ -283,9 +274,9 @@ fn compute_engine_counts_each_kind_of_address_by_itself(#[case] order: Order<'st
 fn an_offering_counts_the_boot_disk_of_its_image_and_the_address_beside_the_server(#[case] name: &str, #[case] own: &[(&str, u64)], #[case] first: (u64, &str)) -> Outcome {
     let size = Size::Named(name.to_owned());
     let image = "projects/debian-cloud/global/images/family/debian-13".to_owned();
-    let launch = machines::google::Launch { image, network: None, subnetwork: None, external_ip: true, user: "deploy".to_owned() };
-    project(Answers(compute_engine), &google_key("shop")?, async |project| {
-        let offering = project.offering(&MachineOrder { size: &size, launch: Some(&launch), .. }, "2026-12-24T00:00:00Z".parse()?).await?;
+    let launch = machines::google::Launch { image, network: None, subnetwork: None, external_ip: true };
+    online(Answers(compute_engine), async |_| {
+        let offering = google()?.offering(&MachineOrder { size: &size, launch: Some(&launch), .. }, "2026-12-24T00:00:00Z".parse()?).await?;
         let required = offering.quotas.iter().map(|quota| (quota.name.as_str(), quota.required)).collect::<BTreeMap<_, _>>();
         assert_eq!(required, own.iter().copied().chain([("INSTANCES", 1), ("IN_USE_ADDRESSES", 1)]).collect::<BTreeMap<_, _>>(), "{offering}");
         assert_matches!(offering.headroom(), Headroom::Limited { machines, quota, is_complete: true } if (machines, quota.name.as_str()) == first, "{offering}");
@@ -293,10 +284,29 @@ fn an_offering_counts_the_boot_disk_of_its_image_and_the_address_beside_the_serv
     })
 }
 
-fn assert_compute_engine(order: Order<'_>, want: &[(u64, u64, u64)]) -> Outcome {
-    project(Answers(compute_engine), &google_key("shop")?, async |project| {
-        let quotas = project.quotas(order, "2026-12-24T00:00:00Z".parse()?).try_collect::<Vec<_>>().await?;
+fn assert_compute_engine(order: &Order<'_>, want: &[(u64, u64, u64)]) -> Outcome {
+    online(Answers(compute_engine), async |_| {
+        let quotas = google()?.quotas(order, "2026-12-24T00:00:00Z".parse()?).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(quotas.iter().map(|quota| (quota.used, quota.limit, quota.required)).collect::<Vec<_>>(), want, "{order}");
         Ok(())
     })
+}
+
+// --- [HEADROOM]
+
+#[rstest]
+#[case::nowhere_sold(Availability::Unavailable, &[(16, 4)], None, |headroom: Headroom<'_>| matches!(headroom, Headroom::Unavailable))]
+#[case::quota_that_ends_first(Availability::Offered, &[(16, 4), (3, 1)], None, |headroom: Headroom<'_>| matches!(headroom, Headroom::Limited { machines: 3, is_complete: true, .. }))]
+#[case::quota_beside_one_nobody_read(Availability::Offered, &[(16, 4)], Some(Gap::Unread("addresses".to_owned())),
+    |headroom: Headroom<'_>| matches!(headroom, Headroom::Limited { machines: 6, is_complete: false, .. }))]
+#[case::quota_beside_one_nobody_publishes(Availability::Offered, &[(16, 4)], Some(Gap::Omitted("addresses".to_owned())),
+    |headroom: Headroom<'_>| matches!(headroom, Headroom::Limited { machines: 6, is_complete: false, .. }))]
+#[case::quota_the_machine_takes_nothing_of(Availability::Offered, &[(16, 0)], None, |headroom: Headroom<'_>| matches!(headroom, Headroom::Unlimited))]
+#[case::nothing_read(Availability::Offered, &[], Some(Gap::Unread("quotas".to_owned())), |headroom: Headroom<'_>| matches!(headroom, Headroom::Unknown))]
+fn headroom_tells_an_unknown_limit_from_none(#[case] availability: Availability, #[case] quotas: &[(u64, u64)], #[case] gap: Option<Gap>, #[case] is_expected: fn(Headroom<'_>) -> bool) {
+    let place = Place { location: Location { region: Some("fra1".to_owned()), zone: None }, availability, .. };
+    let offer = Offer { provider: Provider::Aws, name: "small".to_owned(), hardware: Hardware::default(), storage: None, locations: [place].into(), .. };
+    let quotas = quotas.iter().map(|&(remaining, required)| Quota { limit: 20, used: 20 - remaining, counts_reservations: required > 1, ..vcpus(0, required) });
+    let offering = Offering { offer, quotas: quotas.collect(), reservations: vec![slots(2)], gaps: gap.into_iter().collect() };
+    assert!(is_expected(offering.headroom()), "{:?} of {offering}", offering.headroom());
 }

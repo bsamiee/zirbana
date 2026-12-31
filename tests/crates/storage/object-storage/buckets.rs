@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{assert_matches, num::NonZero};
 use std::collections::BTreeSet;
 
 use http::StatusCode;
@@ -10,11 +10,13 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Lookup, Observation, ProviderError, Refusal, Resource, Scope, Supplier, SyncStatus, cloudflare::Client, http::parse};
-use zirbana_accounts_tests::{Outcome, online};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, online, reply};
 use zirbana_faults::block_on;
-use zirbana_object_storage::buckets::{Bucket, BucketSpec, Versions, backblaze, cloudflare};
+use zirbana_object_storage::buckets::{Bucket, BucketSpec, PublicAccessBlock, Versions, backblaze, cloudflare};
+use zirbana_object_storage::{Endpoint, REGION};
 
-use crate::documents::{BUCKET, BucketStore, KEY, NATIVE};
+use crate::documents::{BucketStore, NATIVE};
+use crate::{B2, BUCKET, KEY, R2};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,13 +28,13 @@ const LONGEST: u16 = 36_500;
 
 // --- [DOCUMENTS]
 
-fn statement(sid: &str, effect: &str, principal: &Value, prefix: &str) -> Value {
-    json!({ "Sid": sid, "Effect": effect, "Principal": principal, "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::files/{prefix}*") })
+fn statement(sid: &str, effect: &str, field: &str, principal: &Value) -> Value {
+    json!({ "Sid": sid, "Effect": effect, (field): principal, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::files/a/*" })
 }
 
 fn policy(statements: &[Value]) -> String { json!({ "Version": "2012-10-17", "Statement": statements }).to_string() }
 
-fn private() -> Value { statement("Analytics", "Allow", &json!({ "AWS": "arn:aws:iam::111122223333:role/analytics" }), "a/") }
+fn analytics() -> Value { json!({ "AWS": "arn:aws:iam::111122223333:role/analytics" }) }
 
 fn access_block(is_closed: bool) -> String {
     let flags = [("BlockPublicAcls", true), ("BlockPublicPolicy", is_closed), ("RestrictPublicBuckets", is_closed)];
@@ -45,6 +47,12 @@ fn lifecycle(rules: &[(&str, &str, u16)]) -> String {
     let rules =
         rules.iter().map(|(id, prefix, days)| format!("<Rule><ID>{id}</ID><Filter><Prefix>{prefix}</Prefix></Filter><Status>Enabled</Status><Expiration><Days>{days}</Days></Expiration></Rule>"));
     format!("<LifecycleConfiguration>{}</LifecycleConfiguration>", rules.collect::<String>())
+}
+
+fn ending_uploads(days: u16) -> (&'static str, String) {
+    let action = format!("<AbortIncompleteMultipartUpload><DaysAfterInitiation>{days}</DaysAfterInitiation></AbortIncompleteMultipartUpload>");
+    let rule = format!("<Rule><ID>uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status>{action}</Rule>");
+    ("lifecycle", format!("<LifecycleConfiguration>{rule}</LifecycleConfiguration>"))
 }
 
 fn cors(rules: &[(&str, &str)]) -> String {
@@ -65,8 +73,8 @@ fn tags(tags: &[(&str, &str)]) -> String {
 // --- [BUCKETS]
 
 fn drawn_documents() -> impl Strategy<Value = Vec<(&'static str, String)>> {
-    let former = statement("PublicRead", "Allow", &json!("*"), "old/");
-    let policies = option::of(subsequence(vec![private(), former], 1..=2).prop_map(|statements| ("policy", policy(&statements))));
+    let [private, former] = [statement("Analytics", "Allow", "Principal", &analytics()), statement("PublicRead", "Allow", "Principal", &json!("*"))];
+    let policies = option::of(subsequence(vec![private, former], 1..=2).prop_map(|statements| ("policy", policy(&statements))));
     let blocks = option::of(any::<bool>().prop_map(|is_closed| ("publicAccessBlock", access_block(is_closed))));
     let lifecycles = option::of(subsequence(vec![("archive", "archive/", 90), ("expiration", "", 30)], 1..=2).prop_map(|rules| ("lifecycle", lifecycle(&rules))));
     let pages = option::of(subsequence(vec![("partner", PARTNER), ("browser-access", SHOP)], 1..=2).prop_map(|rules| ("cors", cors(&rules))));
@@ -89,25 +97,38 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
     let days = option::of(select(vec![1, 30, 366, LONGEST, u16::MAX]).prop_map(NonZero::new)).prop_map(Option::flatten);
     let origins = subsequence(vec![SHOP, "http://localhost:5173"], 0..=2).prop_map(|origins| origins.into_iter().map(str::to_owned).collect::<BTreeSet<_>>());
     let versions = select(vec![Versions::Unchanged, Versions::Enabled, Versions::Suspended, Versions::Locked]);
-    (any::<bool>(), versions, days, origins).prop_map(|(public, versions, expiration_days, origins)| BucketSpec { public, versions, expiration_days, origins })
+    let unfinished = select(vec![None, NonZero::new(7)]);
+    (any::<bool>(), versions, days, unfinished, origins).prop_map(|(public, versions, expiration_days, unfinished_upload_days, origins)| BucketSpec {
+        public,
+        versions,
+        expiration_days,
+        unfinished_upload_days,
+        origins,
+    })
 }
 
 async fn observed(supplier: &dyn Supplier<Bucket>) -> Result<Observation<Bucket>, ProviderError> {
     supplier.read(Lookup::Id(BUCKET)).await?.ok_or_else(|| supplier.provider().refuse(BUCKET, Refusal::Absent))
 }
 
-fn native(changes: &Value) -> String {
-    let mut native = json!({
+fn native() -> Value {
+    json!({
         "bucketId": "b1", "bucketName": BUCKET, "bucketType": "allPrivate", "bucketInfo": { "team": "media" }, "revision": 1,
         "lifecycleRules": [{ "fileNamePrefix": "archive/", "daysFromUploadingToHiding": 90, "daysFromHidingToDeleting": null, "daysFromStartingToCancelingUnfinishedLargeFiles": null }],
         "corsRules": [], "defaultServerSideEncryption": { "value": { "algorithm": null } },
         "fileLockConfiguration": { "value": { "isFileLockEnabled": false, "defaultRetention": { "mode": null, "period": null } } }
-    });
-    native.as_object_mut().into_iter().for_each(|fields| fields.extend(changes.as_object().cloned().unwrap_or_default()));
-    native.to_string()
+    })
 }
 
-async fn r2() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Client::connect("token")?, "https://0a1b.r2.cloudflarestorage.com", KEY).await }
+async fn r2() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Client::connect("token")?, R2, KEY).await }
+
+async fn assert_refused(store: &BucketStore, supplier: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
+    let (before, bucket) = (store.documents(), observed(supplier).await?);
+    let refused = supplier.apply(&bucket, spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
+    assert_matches!(refused, Some(Refusal::State(_)), "{spec:?} over {before:?}");
+    assert_eq!(store.documents(), before, "nothing is written");
+    Ok(bucket)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -121,25 +142,24 @@ fn a_bucket_ends_as_declared_beside_what_others_put_there(
 ) {
     let store = BucketStore::with_documents(documents);
     let (before, storage) = (store.documents(), store.storage());
-    let find = async || storage.bucket(BUCKET).await.map_err(|error| TestCaseError::fail(format!("{error:?}")))?.ok_or_else(|| TestCaseError::fail("the bucket is gone"));
+    let find = async || observed(&storage).await.map_err(|error| TestCaseError::fail(format!("{error:?}")));
     let reconciled = async {
         let bucket = find().await?;
-        let refusal = Bucket::compare(&bucket, &spec, storage.provider(), Supplier::<Bucket>::capabilities(&storage)).refusal;
         store.stop_after(stop);
         let interrupted = storage.apply(&bucket, &spec, Uuid::nil()).await;
         store.stop_after(None);
-        if refusal.is_some() {
-            prop_assert_eq!((interrupted.is_err(), store.documents()), (true, before.clone()), "{:?} is refused before anything is written", refusal);
+        if spec.versions == Versions::Suspended && before.contains_key("object-lock") {
+            prop_assert_eq!((interrupted.is_err(), store.documents()), (true, before.clone()), "a lock keeps its versions, and nothing is written");
             return Ok(());
         }
         storage.apply(&find().await?, &spec, Uuid::nil()).await.map_err(|error| TestCaseError::fail(format!("{error:?} after {interrupted:?}")))?;
         let done = find().await?;
-        let left = Bucket::compare(&done, &spec, storage.provider(), Supplier::<Bucket>::capabilities(&storage));
+        let left = Bucket::compare(&done, &spec, Supplier::<Bucket>::capabilities(&storage));
         prop_assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
 
         let settings = done.observed.settings();
         prop_assert_eq!(settings.public, Some(spec.public));
-        let acls = settings.public_access_block.map(|block| (block.acls.ignore_public_acls, block.acls.block_public_acls));
+        let acls = settings.public_access_block.map(|block| (block.contains(&PublicAccessBlock::IgnorePublicAcls), block.contains(&PublicAccessBlock::BlockPublicAcls)));
         prop_assert_eq!(acls, Some((true, before.contains_key("publicAccessBlock"))), "the policy alone decides who reads, and an upload with a public ACL is still taken");
         let days = spec.expiration_days.map(|days| NonZero::<u32>::from(days).get()).into_iter().collect::<BTreeSet<_>>();
         prop_assert_eq!(settings.expiration_days.as_ref(), Some(&days), "objects of the whole bucket expire as declared");
@@ -168,56 +188,77 @@ fn a_bucket_ends_as_declared_beside_what_others_put_there(
 }
 
 #[rstest]
-#[case::another_public_statement([("policy", policy(&[statement("ForeignRead", "Allow", &json!({ "AWS": ["*"] }), "b/")]))], BucketSpec::default())]
-#[case::a_denial_for_everybody([("policy", policy(&[statement("ForeignDenial", "Deny", &json!("*"), "c/")]))], BucketSpec { public: true, ..BucketSpec::default() })]
-#[case::versions_a_lock_needs([("object-lock", object_lock(""))], BucketSpec { versions: Versions::Suspended, ..BucketSpec::default() })]
+#[case::another_public_statement(("policy", policy(&[statement("Partners", "Allow", "Principal", &json!({ "AWS": ["*"] }))])), BucketSpec::default())]
+#[case::a_denial_for_everybody(("policy", policy(&[statement("Closed", "Deny", "Principal", &json!("*"))])), BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::a_denial_for_all_but_one_role(("policy", policy(&[statement("Closed", "Deny", "NotPrincipal", &analytics())])), BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::versions_a_lock_needs(("object-lock", object_lock("")), BucketSpec { versions: Versions::Suspended, ..BucketSpec::default() })]
 #[tokio::test]
-async fn a_bucket_somebody_else_decides_about_is_refused(#[case] documents: [(&'static str, String); 1], #[case] spec: BucketSpec) -> Result<(), ProviderError> {
-    let store = BucketStore::with_documents(documents);
-    let (before, storage) = (store.documents(), store.storage());
-    let bucket = storage.bucket(BUCKET).await?.ok_or_else(|| storage.provider().refuse(BUCKET, Refusal::Absent))?;
-    let refused = storage.apply(&bucket, &spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-    assert!(matches!(refused, Some(Refusal::State(_))), "{refused:?} for {spec:?}");
-    assert_eq!(store.documents(), before, "nothing is written");
-    Ok(())
+async fn a_bucket_somebody_else_decides_about_is_refused(#[case] document: (&'static str, String), #[case] spec: BucketSpec) -> Result<(), ProviderError> {
+    let store = BucketStore::with_documents([document]);
+    assert_refused(&store, &store.storage(), &spec).await.map(drop)
 }
 
 #[rstest]
 #[case::policy("policy", BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::access_block_of_a_private_bucket("publicAccessBlock", BucketSpec::default())]
 #[case::expiry("lifecycle", BucketSpec { expiration_days: NonZero::new(30), ..BucketSpec::default() })]
 #[case::origins("cors", BucketSpec { origins: [SHOP.to_owned()].into(), ..BucketSpec::default() })]
 #[case::lock("object-lock", BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
 #[case::recorded_retention("tagging", BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
 #[case::versions("versioning", BucketSpec { versions: Versions::Enabled, ..BucketSpec::default() })]
 #[tokio::test]
-async fn a_setting_that_was_not_read_is_named_and_only_blocks_what_needs_it(
-    #[case] document: &str,
-    #[case] spec: BucketSpec,
-    #[values((StatusCode::FORBIDDEN, "AccessDenied"), (StatusCode::NOT_IMPLEMENTED, "NotImplemented"))] (status, code): (StatusCode, &'static str),
-) -> Result<(), ProviderError> {
+async fn a_setting_nobody_could_read_is_named_and_not_overwritten(#[case] document: &str, #[case] spec: BucketSpec) -> Result<(), ProviderError> {
     let store = BucketStore::with_documents([("versioning", versioning("Enabled"))]);
-    store.refuse(document, status, code);
-    let (before, storage) = (store.documents(), store.storage());
-    let bucket = storage.bucket(BUCKET).await?.ok_or_else(|| storage.provider().refuse(BUCKET, Refusal::Absent))?;
-    let is_lacking = status == StatusCode::NOT_IMPLEMENTED;
-    assert_eq!(bucket.observed.settings().unresolved.is_empty(), is_lacking, "a setting the store does not have is no failed read");
-    let refused = storage.apply(&bucket, &spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-    let is_expected = if is_lacking { matches!(refused, Some(Refusal::Unsupported(_))) } else { matches!(refused, Some(Refusal::State(_))) };
-    assert!(is_expected, "{refused:?} without {document}, answered with {status}");
-    assert_eq!(store.documents(), before, "an unread setting is not overwritten");
+    store.refuse(document, StatusCode::FORBIDDEN, "AccessDenied");
+    let bucket = assert_refused(&store, &store.storage(), &spec).await?;
+    assert_eq!(bucket.observed.settings().unresolved.len(), 1, "{:?}", bucket.observed.settings().unresolved);
+    Ok(())
+}
+
+#[rstest]
+#[case::nothing_ends_them(None, Some(Value::Null))]
+#[case::the_rule_of_another_owner_ends_them_later(Some(ending_uploads(30)), Some(Value::Null))]
+#[case::the_rule_of_another_owner_ends_them_in_time(Some(ending_uploads(7)), None)]
+#[tokio::test]
+async fn unfinished_uploads_end_where_that_is_stated_and_no_object_with_them(#[case] document: Option<(&'static str, String)>, #[case] observed_days: Option<Value>) -> Result<(), ProviderError> {
+    let store = BucketStore::with_documents(document);
+    let (before, storage) = (store.document("lifecycle"), store.storage());
+    let compared = async |spec: &BucketSpec| Ok::<_, ProviderError>(Bucket::compare(&observed(&storage).await?, spec, Supplier::<Bucket>::capabilities(&storage)));
+    assert!(compared(&BucketSpec::default()).await?.differences.iter().all(|difference| difference.field != "unfinishedUploadDays"), "a bucket somebody adopts keeps its rules");
+    let spec = BucketSpec { unfinished_upload_days: NonZero::new(7), ..BucketSpec::default() };
+    let days = compared(&spec)
+        .await?
+        .differences
+        .into_iter()
+        .filter(|difference| difference.field.ends_with("Days"))
+        .map(|difference| (difference.field.into_owned(), difference.desired, difference.observed));
+    assert_eq!(days.collect::<Vec<_>>(), observed_days.map(|days| ("unfinishedUploadDays".to_owned(), json!(7), days)).into_iter().collect::<Vec<_>>());
+    storage.apply(&observed(&storage).await?, &spec, Uuid::nil()).await?;
+    assert_eq!(compared(&spec).await?.status(), SyncStatus::Synced);
+    assert_eq!(store.document("lifecycle").contains("<ID>uploads</ID>"), before.contains("<ID>uploads</ID>"), "the rule of another owner stays");
+    storage.apply(&observed(&storage).await?, &BucketSpec::default(), Uuid::nil()).await?;
+    assert!(!store.document("lifecycle").contains("<ID>expiration</ID>"), "our rule goes with its statement");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_private_bucket_whose_access_block_was_not_read_is_refused() -> Result<(), ProviderError> {
-    let store = BucketStore::with_documents([("versioning", versioning("Enabled"))]);
-    store.refuse("publicAccessBlock", StatusCode::FORBIDDEN, "AccessDenied");
-    let (before, storage) = (store.documents(), store.storage());
-    let bucket = storage.bucket(BUCKET).await?.ok_or_else(|| storage.provider().refuse(BUCKET, Refusal::Absent))?;
-    let refused = storage.apply(&bucket, &BucketSpec::default(), Uuid::nil()).await.err().and_then(|error| error.refusal());
-    assert!(matches!(refused, Some(Refusal::State(_))), "{refused:?}, while a public ACL may still open it");
-    assert_eq!(store.documents(), before, "nothing is written");
+async fn a_store_that_does_not_show_its_rules_refuses_no_bucket_for_unfinished_uploads() -> Result<(), ProviderError> {
+    let store = BucketStore::default();
+    store.refuse("lifecycle", StatusCode::FORBIDDEN, "AccessDenied");
+    let (storage, spec) = (store.storage(), BucketSpec { unfinished_upload_days: NonZero::new(7), ..BucketSpec::default() });
+    storage.apply(&observed(&storage).await?, &spec, Uuid::nil()).await?;
+    assert_eq!(store.document("lifecycle"), "", "a rule nobody could read is not written over");
     Ok(())
+}
+
+#[rstest]
+#[case::versions_at_r2(R2, Versions::Enabled)]
+#[case::one_version_at_b2(B2, Versions::Suspended)]
+#[case::a_lock_at_spaces("https://fra1.digitaloceanspaces.com", Versions::Locked)]
+fn a_bucket_its_store_cannot_provide_is_refused_before_it_is_ordered(#[case] url: &str, #[case] versions: Versions) {
+    let storage = Endpoint::new(url, REGION).open(KEY);
+    let refused = Supplier::<Bucket>::check(&storage, &(BUCKET, &BucketSpec { versions, ..BucketSpec::default() }));
+    assert_matches!(refused.err().and_then(|error| error.refusal()), Some(Refusal::Unsupported(_)));
 }
 
 // --- [R2]
@@ -232,7 +273,7 @@ fn an_r2_bucket_is_locked_opened_and_released_beside_the_rules_of_others() -> Ou
         let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), ..BucketSpec::default() };
         buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await?;
         let bucket = observed(&buckets).await?;
-        assert_eq!(Bucket::compare(&bucket, &spec, buckets.provider(), Supplier::<Bucket>::capabilities(&buckets)).status(), SyncStatus::Synced);
+        assert_eq!(Bucket::compare(&bucket, &spec, Supplier::<Bucket>::capabilities(&buckets)).status(), SyncStatus::Synced);
         let settings = bucket.observed.settings();
         assert_eq!((settings.public, settings.object_lock.and_then(|lock| lock.days)), (Some(true), Some(30)));
         buckets.apply(&bucket, &BucketSpec::default(), Uuid::nil()).await?;
@@ -250,13 +291,7 @@ fn an_r2_bucket_is_locked_opened_and_released_beside_the_rules_of_others() -> Ou
 #[case::custom_domain("domains/custom", json!({ "domains": [{ "domain": "media.example.com", "enabled": true }] }), BucketSpec::default())]
 fn an_r2_bucket_somebody_else_decides_about_is_refused(#[case] document: &'static str, #[case] contents: Value, #[case] spec: BucketSpec) -> Outcome {
     let store = BucketStore::with_documents([(document, contents.to_string())]);
-    online(store.clone(), async |_| {
-        let (before, buckets) = (store.documents(), r2().await?);
-        let refused = buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-        assert!(matches!(refused, Some(Refusal::State(_))), "{refused:?} beside {document}");
-        assert_eq!(store.documents(), before, "nothing is written");
-        Ok(())
-    })
+    online(store.clone(), async |_| Ok(assert_refused(&store, &r2().await?, &spec).await.map(drop)?))
 }
 
 #[test]
@@ -269,48 +304,29 @@ fn a_lock_rule_of_r2_that_ended_holds_nothing() -> Outcome {
     })
 }
 
-#[rstest]
-#[case::no_known_jurisdiction("https://0a1b.moon.r2.cloudflarestorage.com")]
-#[case::another_store("https://0a1b.example.com")]
-#[tokio::test]
-async fn an_endpoint_without_an_r2_account_is_refused(#[case] endpoint: &str) -> Result<(), ProviderError> {
-    let refused = cloudflare::Buckets::at(Client::connect("token")?, endpoint, KEY).await.err().and_then(|error| error.refusal());
-    assert!(matches!(refused, Some(Refusal::Invalid(_))), "{refused:?} for {endpoint}");
-    Ok(())
-}
-
 // --- [B2]
 
 #[test]
 fn a_b2_bucket_ends_as_declared_after_other_writers_and_keeps_their_rules() -> Outcome {
-    let store = BucketStore::with_documents([(NATIVE, native(&json!({})))]);
-    online(store.clone(), async |_| {
+    let store = BucketStore::with_documents([(NATIVE, native().to_string())]);
+    let refusal = json!({ "code": "conflict", "status": 409, "message": "another revision" }).to_string();
+    let contested = move |request: &Request<Bytes>| request.uri().path().ends_with("b2_update_bucket").then(|| reply(StatusCode::CONFLICT, refusal.clone()));
+    online(store.clone().answering(3, contested), async |_| {
         let buckets = backblaze::Buckets::open(KEY).await?;
-        let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), origins: [SHOP.to_owned()].into() };
-        store.conflict(3);
+        let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), origins: [SHOP.to_owned()].into(), ..BucketSpec::default() };
         buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await?;
         let bucket = observed(&buckets).await?;
-        let left = Bucket::compare(&bucket, &spec, buckets.provider(), Supplier::<Bucket>::capabilities(&buckets));
+        let left = Bucket::compare(&bucket, &spec, Supplier::<Bucket>::capabilities(&buckets));
         assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
         let settings = bucket.observed.settings();
         assert_eq!((settings.public, settings.expiration_days, settings.object_lock.and_then(|lock| lock.days)), (Some(true), Some([30].into()), Some(30)));
 
-        buckets.apply(&bucket, &BucketSpec::default(), Uuid::nil()).await?;
+        buckets.apply(&bucket, &BucketSpec { unfinished_upload_days: NonZero::new(5), ..BucketSpec::default() }, Uuid::nil()).await?;
         let native = store.native();
+        assert_eq!(native.pointer("/lifecycleRules/1/daysFromStartingToCancelingUnfinishedLargeFiles"), Some(&json!(5)), "{native}");
         assert_eq!((native.get("bucketType"), native.get("corsRules")), (Some(&json!("allPrivate")), Some(&json!([]))));
         assert_eq!((native.pointer("/bucketInfo/team"), native.pointer("/bucketInfo/object-lock-default-days")), (Some(&json!("media")), None), "{native}");
         assert_eq!(native.pointer("/lifecycleRules/0/fileNamePrefix"), Some(&json!("archive/")), "the rule of another owner stays: {native}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_b2_bucket_cannot_stop_keeping_versions() -> Outcome {
-    online(BucketStore::with_documents([(NATIVE, native(&json!({})))]), async |_| {
-        let buckets = backblaze::Buckets::open(KEY).await?;
-        let spec = BucketSpec { versions: Versions::Suspended, ..BucketSpec::default() };
-        let refused = buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-        assert!(matches!(refused, Some(Refusal::Unsupported(_))), "{refused:?}");
         Ok(())
     })
 }

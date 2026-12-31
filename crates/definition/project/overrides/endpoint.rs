@@ -38,7 +38,7 @@ pub struct ExternalEndpoint {
 impl ExternalEndpoint {
     pub(crate) fn supply(&self, interface: Interface, property: Property) -> Option<(Property, &Expression)> {
         let field = |held: Property| self.fields.get(&held).map(|value| (held, value));
-        field(property).or_else(|| field(source(interface, property)?))
+        field(property).or_else(|| field(DERIVED.iter().find(|(held, _)| *held == property).map(|_| interface.facts().address)?))
     }
 }
 
@@ -100,13 +100,10 @@ impl<'document> EndpointAuthority<'document> {
 }
 
 impl<'document> EndpointField<'document> {
-    #[must_use]
     pub fn content(&self) -> &Content<'document> { &self.value }
 
-    #[must_use]
     pub const fn encoding(&self) -> Encoding { self.interface.encoding(self.property) }
 
-    #[must_use]
     pub fn authority(&self) -> Option<&EndpointAuthority<'document>> { self.authority.as_deref() }
 
     pub(crate) fn is_public(&self) -> bool { self.value.is_public() && self.authority.as_ref().is_none_or(|authority| authority.certificate.is_public()) }
@@ -127,10 +124,10 @@ impl<'document> EndpointField<'document> {
     fn supplied<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
         let Self { interface, property, from, value, computer, .. } = self;
         let Some(supplied) = value.text(read)? else { return Ok(None) };
-        let text = if property == from || matches!(property, Property::PoolUrl | Property::ReadUrl) {
-            Some(supplied)
-        } else {
-            derived(*interface, *property, &supplied).map_err(|reason| value.at.clone().refuse(format!("{reason}. State `{}` beside it", property.member())))?
+        let derivation = DERIVED.iter().find(|(held, _)| held == property && property != from).and_then(|(_, derive)| *derive);
+        let text = match derivation.map(|derive| Location::new(*interface, *property, &supplied).and_then(|location| location.derived(derive))) {
+            Some(derived) => derived.map_err(|reason| value.at.clone().refuse(format!("{reason}. State `{}` beside it", property.member())))?,
+            None => Some(supplied),
         };
         let elsewhere = || computer.as_ref().map(|computer| read(&value.at, computer)).transpose().map(|host| host.flatten().filter(|host| !is_loopback(host)));
         text.map(|text| match property {
@@ -150,6 +147,76 @@ impl fmt::Display for EndpointField<'_> {
     }
 }
 
+// --- [DERIVED_FIELDS]
+
+struct Location<'text> {
+    text: &'text str,
+    url: Url,
+    parameters: BTreeMap<String, String>,
+    names_several: bool,
+    interface: Interface,
+    property: Property,
+}
+
+impl<'text> Location<'text> {
+    fn new(interface: Interface, property: Property, text: &'text str) -> Result<Self, String> {
+        let is_relational = interface == Interface::RelationalDatabase;
+        let first = first_server(text).filter(|_| is_relational);
+        let url = Url::parse(first.as_deref().unwrap_or(text)).map_err(|reason| format!("is no URL of one server ({reason})"))?;
+        let pairs = url.query().filter(|_| is_relational).into_iter().flat_map(|query| query.split('&')).filter_map(|pair| pair.split_once('='));
+        let parameters = pairs.map(|(name, value)| (name.to_owned(), value.to_owned())).collect();
+        Ok(Self { text, url, parameters, names_several: first.is_some(), interface, property })
+    }
+
+    fn derived(&self, derive: fn(&Location<'_>) -> Result<Option<String>, String>) -> Result<Option<String>, String> {
+        let text = derive(self)?;
+        if text.is_some() || self.property.is_nullable() { Ok(text) } else { Err(format!("names no `{}`", self.property.member())) }
+    }
+
+    fn read(&self, parameter: &str, component: &str) -> Result<Option<String>, String> {
+        let text = self.parameters.get(parameter).map_or(component, String::as_str);
+        let decoded = percent_decode_str(text).decode_utf8().map_err(|_| format!("holds a `{}` that is not UTF-8", self.property.member()))?;
+        Ok((!decoded.is_empty()).then(|| decoded.into_owned()))
+    }
+
+    fn single(&self) -> Result<&Self, String> {
+        let is_single = !self.names_several && self.read("host", "")?.is_none_or(|hosts| !hosts.contains(','));
+        is_single.then_some(self).ok_or_else(|| "names more than one server".to_owned())
+    }
+}
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DERIVED: &[(Property, Option<fn(&Location<'_>) -> Result<Option<String>, String>>)] = &[
+    (Property::PoolUrl, None),
+    (Property::ReadUrl, None),
+    (Property::Host, Some(|at| at.single()?.read("host", at.url.host_str().unwrap_or_default().trim_matches(['[', ']'])))),
+    (
+        Property::Port,
+        Some(|at| {
+            let stated = at.single()?.read("port", &at.url.port_or_known_default().or(at.interface.facts().port).map_or_default(|port| port.to_string()))?;
+            let port = stated.map(|port| port.parse::<NonZero<u16>>().map_err(|_| format!("holds a `port` outside 1 to {}", u16::MAX))).transpose()?;
+            Ok(port.map(|port| port.to_string()))
+        }),
+    ),
+    (Property::User, Some(login)),
+    (Property::Password, Some(|at| at.read("password", at.url.password().unwrap_or_default()).map(|password| Some(password.unwrap_or_default())))),
+    (Property::Database, Some(|at| at.read("dbname", at.url.path().trim_start_matches('/'))?.map_or_else(|| login(at), |database| Ok(Some(database))))),
+    (
+        Property::Tls,
+        Some(|at| {
+            let verified = at.parameters.get("sslrootcert").filter(|roots| *roots == "system").map(|_| "verify-full");
+            let mode = ["sslmode", "ssl"].into_iter().find_map(|parameter| at.parameters.get(parameter).map(String::as_str)).or(verified).unwrap_or_else(|| at.url.scheme());
+            Ok(Some(matches!(mode, "require" | "verify-ca" | "verify-full" | "true" | "https" | "rediss" | "valkeys").to_string()))
+        }),
+    ),
+    (Property::Authority, Some(|at| Ok(at.read("sslrootcert", "")?.filter(|file| file != "system")))),
+    (Property::Prefix, Some(|_| Ok(Some(String::new())))),
+    (Property::ForcePathStyle, Some(|_| Ok(Some(true.to_string())))),
+    (Property::RequestChecksumCalculation, Some(|_| Ok(Some("WHEN_REQUIRED".to_owned())))),
+    (Property::DiscoveryUrl, Some(|at| Ok(Some(format!("{}/.well-known/openid-configuration", at.text.trim_end_matches('/')))))),
+];
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<Property, Expression>, D::Error> {
@@ -157,95 +224,7 @@ fn fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<Propert
     stated.into_iter().map(|(name, value)| Property::deserialize(name.into_deserializer()).map(|property| (property, value))).collect()
 }
 
-fn source(interface: Interface, property: Property) -> Option<Property> {
-    use Property::{Authority, Database, DiscoveryUrl, Endpoint, ForcePathStyle, Host, Issuer, Password, PoolUrl, Port, Prefix, ReadUrl, RequestChecksumCalculation, Tls, Url, User};
-    let address = match interface {
-        Interface::ObjectStorage => Endpoint,
-        Interface::Identity | Interface::IdentityPublicClient | Interface::IdentityConfidentialClient => Issuer,
-        Interface::RelationalDatabase
-        | Interface::Cache
-        | Interface::KeyValue
-        | Interface::Process
-        | Interface::Endpoint
-        | Interface::Queue
-        | Interface::QueueSender
-        | Interface::QueueReceiver
-        | Interface::Stream => Url,
-    };
-    matches!(property, Host | Port | User | Password | Database | PoolUrl | ReadUrl | Tls | Authority | Prefix | ForcePathStyle | RequestChecksumCalculation | DiscoveryUrl).then_some(address)
-}
-
-fn derived(interface: Interface, property: Property, address: &str) -> Result<Option<String>, String> {
-    let first = (interface == Interface::RelationalDatabase).then(|| first_server(address)).flatten();
-    let url = Url::parse(first.as_deref().unwrap_or(address)).map_err(|reason| format!("is no URL of one server ({reason})"))?;
-    let parameters = url.query().filter(|_| interface == Interface::RelationalDatabase).into_iter().flat_map(|query| query.split('&')).filter_map(|pair| pair.split_once('='));
-    let parameters = parameters.collect::<BTreeMap<_, _>>();
-    let read = |parameter: &str, component: &str| {
-        let text = parameters.get(parameter).copied().unwrap_or(component);
-        let decoded = percent_decode_str(text).decode_utf8().map_err(|_| format!("holds a `{}` that is not UTF-8", property.member()))?;
-        Ok::<_, String>((!decoded.is_empty()).then(|| decoded.into_owned()))
-    };
-    if matches!(property, Property::Host | Property::Port) && (first.is_some() || read("host", "")?.is_some_and(|hosts| hosts.contains(','))) {
-        return Err("names more than one server".to_owned());
-    }
-    let (port, user) = match interface {
-        Interface::RelationalDatabase => (Some(zirbana_postgres::installation::PORT.get()), None),
-        Interface::Cache | Interface::KeyValue => (Some(zirbana_valkey::PORT.get()), Some("default")),
-        Interface::ObjectStorage
-        | Interface::Queue
-        | Interface::QueueSender
-        | Interface::QueueReceiver
-        | Interface::Stream
-        | Interface::Identity
-        | Interface::IdentityPublicClient
-        | Interface::IdentityConfidentialClient
-        | Interface::Process
-        | Interface::Endpoint => (None, None),
-    };
-    let login = || Ok::<_, String>(read("user", url.username())?.or_else(|| user.map(str::to_owned)));
-    let text = match property {
-        Property::Host => read("host", url.host_str().unwrap_or_default().trim_matches(['[', ']']))?,
-        Property::Port => {
-            let stated = read("port", &url.port_or_known_default().or(port).map_or_default(|port| port.to_string()))?;
-            let port = stated.map(|port| port.parse::<NonZero<u16>>().map_err(|_| format!("holds a `port` outside 1 to {}", u16::MAX))).transpose()?;
-            port.map(|port| port.to_string())
-        }
-        Property::User => login()?,
-        Property::Password => read("password", url.password().unwrap_or_default())?.or_else(|| Some(String::new())),
-        Property::Database => read("dbname", url.path().trim_start_matches('/'))?.map_or_else(login, |database| Ok(Some(database)))?,
-        Property::Tls => {
-            let verified = parameters.get("sslrootcert").filter(|roots| **roots == "system").map(|_| "verify-full");
-            let mode = ["sslmode", "ssl"].into_iter().find_map(|parameter| parameters.get(parameter).copied()).or(verified).unwrap_or_else(|| url.scheme());
-            Some(matches!(mode, "require" | "verify-ca" | "verify-full" | "true" | "https" | "rediss" | "valkeys").to_string())
-        }
-        Property::Authority => return Ok(read("sslrootcert", "")?.filter(|file| file != "system")),
-        Property::Prefix => Some(String::new()),
-        Property::ForcePathStyle => Some(true.to_string()),
-        Property::RequestChecksumCalculation => Some("WHEN_REQUIRED".to_owned()),
-        Property::DiscoveryUrl => Some(format!("{}/.well-known/openid-configuration", address.trim_end_matches('/'))),
-        Property::Url
-        | Property::PoolUrl
-        | Property::ReadUrl
-        | Property::PublicUrl
-        | Property::Endpoint
-        | Property::Region
-        | Property::Bucket
-        | Property::AccessKeyId
-        | Property::SecretAccessKey
-        | Property::Store
-        | Property::Name
-        | Property::App
-        | Property::Issuer
-        | Property::JwksUrl
-        | Property::Audience
-        | Property::ClientId
-        | Property::ClientSecret
-        | Property::Callback
-        | Property::Scopes
-        | Property::Value => None,
-    };
-    text.map(Some).ok_or_else(|| format!("names no `{}`", property.member()))
-}
+fn login(at: &Location<'_>) -> Result<Option<String>, String> { Ok(at.read("user", at.url.username())?.or_else(|| at.interface.facts().user.map(str::to_owned))) }
 
 fn first_server(address: &str) -> Option<String> {
     let (scheme, rest) = address.split_once("://")?;

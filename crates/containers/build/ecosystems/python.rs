@@ -357,11 +357,11 @@ impl<'files> Environment<'files> {
         let referenced = reachable_from([self.lock.path.to_owned()], |file| {
             let lines = files.get(file).filter(|_| is_requirements(Path::new(file))).and_then(|bytes| str::from_utf8(text(bytes)).ok()).unwrap_or_default().lines();
             let paths = lines.filter_map(reference).filter_map(|path| [folder(file), root.as_str()].into_iter().filter_map(|base| join_within(base, path).ok()).find(exists));
-            Ok::<_, !>(paths.collect())
+            paths.collect()
         });
         let restored = self.groups.option(Some("uv pip sync --allow-empty-requirements requirements.txt".to_owned()), None);
         Ok(Packages {
-            inputs: self.inputs(referenced.into_ok().into_keys(), [])?,
+            inputs: self.inputs(referenced.into_keys(), [])?,
             third_party: self.pip_environment(None, " --require-hashes -r requirements.txt")?,
             local: self.local_packages(BTreeSet::new(), self.manifest.build_system.is_some(), BTreeMap::new()),
             editable: self.project_install("--editable")?.unwrap_or_default(),

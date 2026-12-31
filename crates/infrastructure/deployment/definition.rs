@@ -23,13 +23,15 @@ use zirbana::{Document, DocumentError, Project};
 use zirbana_build::Edit;
 use zirbana_filesystem::existing;
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{self, ExitStatus, Streams};
+use zirbana_terminal::console::Console;
+use zirbana_terminal::process::{self, ExitStatus};
 
 use self::reads::Reads;
 use crate::errors::Recovery;
 use crate::host::ownership::checkout;
 use crate::host::paths::EngineHome;
 use crate::host::{DefinitionSource, Host, Run};
+use crate::state::Snapshot;
 use crate::state::checkouts::{BranchedDatabase, recorded};
 use crate::{DeploymentError, FailureClass};
 
@@ -38,7 +40,7 @@ use crate::{DeploymentError, FailureClass};
 pub mod disclosure;
 mod language;
 mod reads;
-pub(crate) mod starter;
+pub mod starter;
 pub mod target;
 pub(crate) mod values;
 
@@ -92,8 +94,8 @@ impl Definition {
         evaluator.current_dir(&host.root).env("PATH", &host.path);
         let faults = Mutex::new(Capture::default());
         let record = |bytes: &[u8]| faults.lock().push(bytes);
-        let streams = Streams::Copied { input: None, stdout: &mut InspectWriter::new(stderr(), record), stderr: &mut InspectWriter::new(stderr(), record) };
-        let status = process::run(evaluator, streams, Duration::ZERO, run.interrupted())
+        let console = Console::new(InspectWriter::new(stderr(), record), InspectWriter::new(stderr(), record));
+        let status = process::run(evaluator, Some(console), Duration::ZERO, run.interrupted())
             .await
             .map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?
             .map_err(|cancel| run.ended(cancel))?;
@@ -120,13 +122,10 @@ impl Definition {
 
     // --- [CONTENT]
 
-    #[must_use]
     pub const fn document(&self) -> &Document { self.project.document() }
 
-    #[must_use]
     pub fn into_document(self) -> Document { self.project.into_document() }
 
-    #[must_use]
     pub fn bytes(&self) -> &[u8] { &self.bytes }
 
     pub fn value(&self) -> Result<Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
@@ -134,38 +133,16 @@ impl Definition {
     // --- [CHECKOUTS]
 
     pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
-        let backend = &self.document().backend;
-        let state = recorded(EngineHome::User(&host.home), &checkout(backend, &host.root).name).await?;
-        let now = Timestamp::now();
-        let (current, ended): (Vec<_>, Vec<_>) = state.branched_databases().partition(|(_, database)| database.expires.is_none_or(|expires| expires > now));
-        ended.into_iter().for_each(|(owner, BranchedDatabase { environment, .. })| {
-            tracing::warn!(%owner, "its branch has ended, so a server of this checkout holds it. `zirbana copy {environment} --replace` starts it from another");
-        });
-        (!current.is_empty()).then(|| self.binding(current)).transpose()
-    }
-
-    pub(crate) fn binding<'bound>(&self, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Result<Self, DeploymentError> {
         let document = self.document();
-        let bind = |overrides: Vec<Override>, (owner, BranchedDatabase { url, environment, .. }): (&Address, &BranchedDatabase)| {
-            let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return Ok(overrides) };
-            let (app, environment) = (Id::<{ Kind::App }>::try_from(app.clone())?, Id::try_from(environment.0.clone())?);
-            let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment });
-            let endpoint = ExternalEndpoint { fields: BTreeMap::from([(Property::Url, url.clone().into())]), owner, schema: SchemaAuthority::Reconcile, .. };
-            let (own, others) = overrides.into_iter().partition::<Vec<_>, _>(|stated| stated.app == app);
-            let own = own.into_iter().next().unwrap_or(Override { app, .. });
-            let resources = own.resources.into_iter().chain([(key.clone(), Binding::Endpoint(endpoint))]).collect();
-            Ok::<_, DeploymentError>(others.into_iter().chain([Override { resources, ..own }]).collect())
-        };
-        let overrides = databases.into_iter().try_fold(document.local.overrides.clone(), bind)?;
-        let bound = Document { local: Local { overrides, ..document.local.clone() }, ..document.clone() };
-        Ok(Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone())?)
+        let state = recorded(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).await?;
+        let Some(bound) = branched(document, &state)? else { return Ok(None) };
+        Ok(Some(Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone())?))
     }
 
     // --- [EDITS]
 
     pub fn reads(&self) -> impl Iterator<Item = &Path> { self.reads.iter().flat_map(|reads| &reads.paths).map(PathBuf::as_path) }
 
-    #[must_use]
     pub fn is_affected_by<'edits>(&self, edits: &'edits BTreeMap<PathBuf, Edit>) -> Option<&'edits Path> {
         let reads = self.reads.as_ref()?;
         edits.iter().find(|&(path, edit)| reads.is_affected_by(path, *edit)).map(|(path, _)| path.as_path())
@@ -210,6 +187,30 @@ impl From<EvaluationError> for DeploymentError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn branched(document: &Document, state: &Snapshot) -> Result<Option<Document>, DeploymentError> {
+    let now = Timestamp::now();
+    let (current, ended): (Vec<_>, Vec<_>) = state.branched_databases().partition(|(_, database)| database.expires.is_none_or(|expires| expires > now));
+    ended.into_iter().for_each(|(owner, BranchedDatabase { environment, .. })| {
+        tracing::warn!(%owner, "its branch has ended, so a server of this checkout holds it. `zirbana copy {environment} --replace` starts it from another");
+    });
+    (!current.is_empty()).then(|| bind(document, current)).transpose()
+}
+
+pub(crate) fn bind<'bound>(document: &Document, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Result<Document, DeploymentError> {
+    let extended = |overrides: Vec<Override>, (owner, BranchedDatabase { url, environment, .. }): (&Address, &BranchedDatabase)| {
+        let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return Ok(overrides) };
+        let (app, environment) = (Id::<{ Kind::App }>::try_from(app.clone())?, Id::try_from(environment.0.clone())?);
+        let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment });
+        let endpoint = ExternalEndpoint { fields: BTreeMap::from([(Property::Url, url.clone().into())]), owner, schema: SchemaAuthority::Reconcile, .. };
+        let (own, others) = overrides.into_iter().partition::<Vec<_>, _>(|stated| stated.app == app);
+        let own = own.into_iter().next().unwrap_or(Override { app, .. });
+        let resources = own.resources.into_iter().chain([(key.clone(), Binding::Endpoint(endpoint))]).collect();
+        Ok::<_, DeploymentError>(others.into_iter().chain([Override { resources, ..own }]).collect())
+    };
+    let overrides = databases.into_iter().try_fold(document.local.overrides.clone(), extended)?;
+    Ok(Document { local: Local { overrides, ..document.local.clone() }, ..document.clone() })
+}
 
 fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }
 

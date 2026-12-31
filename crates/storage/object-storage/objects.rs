@@ -6,11 +6,14 @@ use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{ChecksumMode, DeleteMarkerEntry, MultipartUpload, Object, ObjectLockEventHold, ObjectLockRetention, ObjectLockRetentionMode, ObjectVersion};
+use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Either;
+use jiff::Timestamp;
+use zirbana_accounts::aws_sdk::{read_error, write_error};
 use zirbana_accounts::{ProviderError, Refusal, present};
 
-use crate::s3::{ObjectStorage, with_subject};
+use crate::s3::ObjectStorage;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -19,7 +22,7 @@ use crate::s3::{ObjectStorage, with_subject};
 impl ObjectStorage {
     pub fn list_objects<'storage>(&'storage self, bucket: &str, prefix: &str) -> impl Stream<Item = Result<Object, ProviderError>> + Send + use<'storage> {
         let request = self.s3.list_objects_v2().bucket(bucket).prefix(prefix);
-        self.paginate("list the objects of the bucket", move |[token, _]| {
+        self.paginate(move |[token, _]| {
             let answer = request.clone().set_continuation_token(token).send();
             answer.map_ok(|page| {
                 let is_whole = page.common_prefixes().is_empty() && page.key_count.is_none_or(|count| usize::try_from(count) == Ok(page.contents().len()));
@@ -30,7 +33,7 @@ impl ObjectStorage {
 
     pub fn list_object_versions<'storage>(&'storage self, bucket: &str, prefix: &str) -> impl Stream<Item = Result<Either<ObjectVersion, DeleteMarkerEntry>, ProviderError>> + Send + use<'storage> {
         let request = self.s3.list_object_versions().bucket(bucket).prefix(prefix);
-        let versions = self.paginate("list the bucket's object versions", move |[key, version]| {
+        let versions = self.paginate(move |[key, version]| {
             let answer = request.clone().set_key_marker(key).set_version_id_marker(version).send();
             answer.map_ok(|page| {
                 let versions = page.versions.into_iter().flatten().map(Either::Left);
@@ -44,7 +47,7 @@ impl ObjectStorage {
 
     pub fn list_uploads<'storage>(&'storage self, bucket: &str, prefix: &str) -> impl Stream<Item = Result<MultipartUpload, ProviderError>> + Send + use<'storage> {
         let request = self.s3.list_multipart_uploads().bucket(bucket).prefix(prefix);
-        self.paginate("list the unfinished uploads of the bucket", move |[key, upload]| {
+        self.paginate(move |[key, upload]| {
             let answer = request.clone().set_key_marker(key).set_upload_id_marker(upload).send();
             answer.map_ok(|page| (page.uploads.unwrap_or_default(), page.is_truncated, [page.next_key_marker, page.next_upload_id_marker]))
         })
@@ -58,7 +61,7 @@ impl ObjectStorage {
         &self,
         bucket: &str,
         prefix: &str,
-        select: impl Fn(&str, DateTime) -> bool,
+        select: impl Fn(&str, Timestamp) -> bool,
         concurrency: NonZero<usize>,
     ) -> Result<Vec<(MultipartUpload, ProviderError)>, ProviderError> {
         let uploads = self.list_uploads(bucket, prefix).try_collect::<Vec<_>>().await?;
@@ -66,24 +69,25 @@ impl ObjectStorage {
         Ok(aborted.buffer_unordered(concurrency.get()).filter_map(ready).collect().await)
     }
 
-    async fn abort_upload(&self, bucket: &str, upload: &MultipartUpload, select: impl Fn(&str, DateTime) -> bool) -> Result<(), ProviderError> {
+    async fn abort_upload(&self, bucket: &str, upload: &MultipartUpload, select: impl Fn(&str, Timestamp) -> bool) -> Result<(), ProviderError> {
         let incomplete = || ProviderError::incomplete(self.provider, format_args!("the unfinished upload of {bucket}/{}", upload.key().unwrap_or_default()));
         let ((key, id), begun) = upload.key().zip(upload.upload_id()).filter(|(key, id)| !key.is_empty() && !id.is_empty()).zip(upload.initiated()).ok_or_else(incomplete)?;
-        if !select(key, *begun) {
+        let is_selected = |received: DateTime| received.to_jiff().is_ok_and(|received| select(key, received));
+        if !is_selected(*begun) {
             return Ok(());
         }
         let request = self.s3.list_parts().bucket(bucket).key(key).upload_id(id);
-        let parts = self.paginate("list the parts of the unfinished upload", move |[marker, _]| {
-            request.clone().set_part_number_marker(marker).send().map_err(move |error| with_subject(key, error)).map_ok(|page| {
+        let parts = self.paginate(move |[marker, _]| {
+            request.clone().set_part_number_marker(marker).send().map_ok(|page| {
                 let next = page.next_part_number_marker.filter(|_| page.is_truncated == Some(true));
                 (page.parts.unwrap_or_default(), page.is_truncated, [next, None])
             })
         });
         let received = parts.try_fold(*begun, |latest, part| ready(part.last_modified.map(|time| latest.max(time)).ok_or_else(incomplete))).await;
-        match present(received)? {
-            Some(latest) if select(key, latest) => {
-                let answer = self.s3.abort_multipart_upload().bucket(bucket).key(key).upload_id(id).send().await;
-                present(answer.map_err(|error| self.write_error("abort the unfinished upload")(with_subject(key, error)))).map(drop)
+        match present(received.map_err(ProviderError::about(key)))? {
+            Some(latest) if is_selected(latest) => {
+                let answer = self.write(self.s3.abort_multipart_upload().bucket(bucket).key(key).upload_id(id).send()).await;
+                present(answer.map_err(ProviderError::about(key))).map(drop)
             }
             Some(_) | None => Ok(()),
         }
@@ -98,8 +102,8 @@ impl ObjectStorage {
     pub(crate) async fn head(&self, bucket: &str, key: &str, version: Option<&str>, checksums: Option<ChecksumMode>) -> Result<Option<HeadObjectOutput>, ProviderError> {
         let request = self.s3.head_object().bucket(bucket).key(key).set_version_id(self.object_version(key, version)?).set_checksum_mode(checksums);
         let head = match Box::pin(request.send()).await {
-            Err(error) if error.code() == Some("NoSuchBucket") => Err(self.read_error("read the object's metadata")(with_subject(bucket, error))),
-            answer => present(answer.map_err(self.read_error("read the object's metadata"))),
+            Err(error) if error.code() == Some("NoSuchBucket") => Err(ProviderError::about(bucket)(read_error(self.provider)(error))),
+            answer => present(answer.map_err(read_error(self.provider))),
         }?;
         head.map(|mut head| {
             self.require_version(key, version, head.version_id())?;
@@ -110,9 +114,8 @@ impl ObjectStorage {
     }
 
     pub async fn signed_address(&self, bucket: &str, key: &str, valid: Duration) -> Result<(String, Vec<(String, String)>), ProviderError> {
-        const OPERATION: &str = "sign the address of the object";
-        let validity = PresigningConfig::expires_in(valid.max(Duration::from_secs(1))).map_err(ProviderError::sdk(self.provider, OPERATION))?;
-        let request = self.s3.get_object().bucket(bucket).key(key).presigned(validity).await.map_err(self.read_error(OPERATION))?;
+        let validity = PresigningConfig::expires_in(valid.max(Duration::from_secs(1))).map_err(ProviderError::sdk(self.provider, "sign the address of the object"))?;
+        let request = self.s3.get_object().bucket(bucket).key(key).presigned(validity).await.map_err(read_error(self.provider))?;
         Ok((request.uri().to_owned(), request.headers().map(|(header, value)| (header.to_owned(), value.to_owned())).collect()))
     }
 
@@ -137,7 +140,7 @@ impl ObjectStorage {
             },
             Err(error) if is_missing_object(error.code()) => Ok(()),
             Err(error) if error.code() == Some("ObjectLockedByBucketPolicy") => Err(self.provider.refuse(key, Refusal::State("a lock rule of the bucket keeps it"))),
-            Err(error) => Err(self.write_error("delete the object")(with_subject(key, error))),
+            Err(error) => Err(ProviderError::about(key)(write_error(self.provider)(error))),
         }
     }
 
@@ -157,6 +160,8 @@ impl ObjectStorage {
     }
 }
 
+pub(crate) fn comparable_etag(etag: Option<String>) -> Option<String> { etag.filter(|etag| !matches!(etag.as_str(), "" | "*")) }
+
 pub(crate) fn unique_version(id: Option<&str>) -> Option<&str> { id.filter(|id| !matches!(*id, "" | "null")) }
 
 pub(crate) fn is_missing_object(code: Option<&str>) -> bool { matches!(code, Some("NoSuchKey" | "NoSuchVersion")) }
@@ -164,14 +169,14 @@ pub(crate) fn is_missing_object(code: Option<&str>) -> bool { matches!(code, Som
 // --- [HOLDS]
 
 impl ObjectStorage {
-    pub async fn retain_until(&self, bucket: &str, key: &str, version: &str, until: DateTime, mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
+    pub async fn retain_until(&self, bucket: &str, key: &str, version: &str, until: Timestamp, mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
         self.require(bucket, self.capabilities.require_retention())?;
         let selected = self.object_version(key, Some(version))?;
-        if Some(until) <= self.now() {
+        if until <= Timestamp::now() {
             return Ok(());
         }
-        let subject = format!("{bucket}/{key}@{version}");
-        let answer = self.read("read the retention of an object version", self.s3.get_object_retention().bucket(bucket).key(key).set_version_id(selected).send()).await;
+        let (subject, until) = (format!("{bucket}/{key}@{version}"), DateTime::from_jiff(until));
+        let answer = self.read(self.s3.get_object_retention().bucket(bucket).key(key).set_version_id(selected).send()).await;
         let current = answer.map_err(ProviderError::unread(&subject))?.and_then(|answer| answer.retention);
         let is_retained = |current: &ObjectLockRetention| {
             let has_mode = [Some(&ObjectLockRetentionMode::Compliance), Some(mode)].contains(&current.mode());
@@ -186,7 +191,7 @@ impl ObjectStorage {
         extended.retain_until_date = fixed.max(Some(until));
         match self.s3.put_object_retention().bucket(bucket).key(key).version_id(version).retention(extended).send().await {
             Err(error) if is_missing_object(error.code()) => Err(self.provider.refuse(subject, Refusal::Absent)),
-            answer => answer.map(drop).map_err(|error| self.write_error("extend the retention of an object version")(with_subject(subject, error))),
+            answer => answer.map(drop).map_err(write_error(self.provider)).map_err(ProviderError::about(subject)),
         }
     }
 }

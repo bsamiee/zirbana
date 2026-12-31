@@ -1,192 +1,156 @@
-use core::{num::NonZero, time::Duration};
+use core::iter;
+use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use secrecy::SecretString;
-use tokio_util::task::TaskTracker;
-use zirbana::reference::Address;
-use zirbana_accounts::{ObjectReference, Observation, Supplier};
+use zirbana::names::Name;
+use zirbana::reference::{Address, Segment};
+use zirbana_accounts::ObjectReference;
 use zirbana_jobs::postgres::restoration::RelayProgress;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_managed_databases::admission::Opening;
 use zirbana_managed_databases::copies::{Copied, CopyOrder, Cutoff};
-use zirbana_managed_databases::pools::{Allotment, PooledDatabase, Pooler, Pooling, Tenant};
-use zirbana_managed_databases::servers::{Access, Administrator, AdministratorSource, Connection, Endpoint, Point, Route, Server, Trust};
+use zirbana_managed_databases::pools::{Allotment, PooledDatabase, Pooler, Request};
+use zirbana_managed_databases::servers::{AdministratorSource, Endpoint, Point, Route};
+use zirbana_managed_databases::{Administrator, ServerClient, Trust};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::services::Instance;
-use zirbana_postgres::connection::{self, NamedPool, Tls};
+use zirbana_postgres::connection::{Connection, NamedPool, Tls};
+use zirbana_postgres::{Hosting, Server};
 use zirbana_provisioning::execution::Step;
 
 use crate::DeploymentError;
-use crate::accounts::providers::Databases;
 use crate::errors::refused;
 use crate::host::Run;
 use crate::operator::Operator;
+use crate::services::Administration;
 use crate::services::postgres::queues::{self, exchange::MessageExchange};
-use crate::services::postgres::{self, DatabaseRequest};
+use crate::services::postgres::{self, ServerRequest};
 use crate::state::Snapshot;
+use crate::state::record::InstanceRecord;
 use crate::state::work::Infrastructure;
 use crate::state::work::servers::HostedServer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DEADLINES]
-
-#[derive(derive_more::From)]
-pub(crate) enum Deadline<'run, 'step> {
-    Command(Option<&'run Run>),
-    Provisioning(&'run Step<'step, Infrastructure, DeploymentError>),
+#[derive(derive_more::Deref)]
+pub(crate) struct HostedClient<'run> {
+    pub(super) run: &'run Run,
+    pub(crate) configuration: HostedServer,
+    #[deref]
+    pub(crate) client: ServerClient,
 }
 
-impl Deadline<'_, '_> {
-    async fn admit(&self) -> Result<(), DeploymentError> {
-        match self {
-            Self::Command(Some(run)) => run.interrupted().now_or_never().map_or(Ok(()), |cancel| Err(run.ended(cancel))),
-            Self::Command(None) => Ok(()),
-            Self::Provisioning(step) => Ok(step.admit().await.map(drop)?),
-        }
-    }
-
-    async fn bounded<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        match self {
-            Self::Command(Some(run)) => run.bounded(work).await,
-            Self::Command(None) => work().await,
-            Self::Provisioning(step) => step.bounded(work()).await?,
-        }
-    }
-}
-
-// --- [SERVERS]
-
-pub(crate) struct Opened {
-    pub configuration: HostedServer,
-    pub account: Arc<dyn Databases>,
-    pub held: ObjectReference,
-    pub firewall: ObjectReference,
-    pub server: Observation<Server>,
-    pub(super) cleanups: TaskTracker,
-}
-
-impl Opened {
-    pub(crate) async fn of(operator: &Operator<'_>, state: &Snapshot, address: &Address, object: Option<&ObjectReference>) -> Result<Option<Self>, DeploymentError> {
-        let Some((configuration, object)) = state.hosted_server(address).zip(object) else { return Ok(None) };
-        let account = configuration.account(operator.supplier_accounts().await?).await?;
-        let server = (&*account as &dyn Supplier<Server>).recorded(object).await?;
-        Ok(server.map(|server| Self { configuration: configuration.clone(), account, held: object.clone(), firewall: object.clone(), server, cleanups: operator.cleanups.clone() }))
-    }
-
+impl HostedClient<'_> {
     // --- [COPIES]
 
     pub(crate) async fn order_copy(&self, address: &Address, point: Point, state: &Snapshot) -> Result<CopyOrder, DeploymentError> {
-        let Self { configuration, account, held, server, .. } = self;
-        match account.capabilities().administrator {
-            AdministratorSource::Caller => state.services.stored(configuration.name())?.secret(Generated::Password).map(drop)?,
+        match self.service.capabilities().administrator {
+            AdministratorSource::Caller => state.services.stored(self.configuration.name())?.secret(Generated::Password).map(drop)?,
             AdministratorSource::SecretStore | AdministratorSource::Supplier => (),
         }
-        server.observed.endpoint(Route::Public).ok_or_else(|| refused(address, "has no public endpoint, by which this computer could sign in to a copy of it"))?;
-        Ok(CopyOrder::prepare(&**account, held, point).await?)
+        self.server.observed.endpoint(Route::Public).ok_or_else(|| refused(address, "has no public endpoint, by which this computer could sign in to a copy of it"))?;
+        Ok(CopyOrder::prepare(&self.client, point).await?)
     }
 
-    pub(crate) async fn copy(operator: &Operator<'_>, state: &Snapshot, address: &Address, order: &CopyOrder, copy: &ObjectReference) -> Result<Self, DeploymentError> {
-        let opened = Self::of(operator, state, address, Some(copy)).await?;
-        let opened = opened.ok_or_else(|| refused(address, format!("has lost its copy {}, which is gone at the supplier", copy.identity.id)))?;
-        Ok(Self { firewall: order.firewall(copy).clone(), ..opened })
-    }
-
-    pub(crate) async fn complete_copy(self, address: &Address, order: &CopyOrder, state: &Snapshot, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(Self, Cutoff), DeploymentError> {
+    pub(crate) async fn complete_copy(
+        self,
+        address: &Address,
+        order: &CopyOrder,
+        state: &Snapshot,
+        step: &Step<'_, Infrastructure, DeploymentError>,
+    ) -> Result<(Self, Administrator, Cutoff), DeploymentError> {
         self.configuration.require_version(address, &self.server)?;
-        let request = self.held.owner.ok_or_else(|| refused(address, "has a copy without a recorded order"))?;
-        let completing = order.complete(&*self.account, &self.held, self.recorded_password(state), request, step.remaining()?);
-        let Copied { server, cutoff, .. } = step.bounded(completing).await??;
-        Ok((Self { server, ..self }, cutoff))
-    }
-
-    pub(crate) async fn complete_restore(self, address: &Address, order: &CopyOrder, state: &Snapshot, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Self, DeploymentError> {
-        let (restored, _) = self.complete_copy(address, order, state, step).await?;
-        let (roles, clients) = state.valid_clients(restored.configuration.name())?;
-        let valid = roles.iter().chain(clients.iter().map(|client| &client.login)).map(|login| login.user).collect();
-        restored.end_other_logins(state, &valid, step).await?;
-        Ok(restored)
-    }
-
-    pub(crate) async fn end_other_logins<'run, 'step: 'run>(&self, state: &Snapshot, valid: &BTreeSet<&str>, deadline: impl Into<Deadline<'run, 'step>>) -> Result<(), DeploymentError> {
-        self.administer(state, const { NonZero::<usize>::MIN }, deadline, async |server, _| Ok(server.end_other_logins(valid).await.map(drop)?)).await
-    }
-
-    // --- [QUEUES]
-
-    pub(crate) async fn relay_progress<'run, 'step: 'run>(&self, state: &Snapshot, deadline: impl Into<Deadline<'run, 'step>>) -> Result<BTreeMap<String, RelayProgress>, DeploymentError> {
-        let (schema, shares) = (&Schema::default(), &state.services.stored(self.configuration.name())?.ownership()?.shares);
-        let reading = async |server: zirbana_postgres::Server<'_>, _: &Connection| {
-            let present = server.other_databases(&BTreeSet::new()).await?;
-            let copied = stream::iter(present.into_iter().filter(|database| shares.contains_key(database))).then(async |database| {
-                let progress = queues::session(&server, &database, None, async |connection| schema.relay_progress(connection, None).await).await?;
-                Ok::<_, DeploymentError>(progress.map(|progress| (database, progress)))
-            });
-            copied.try_filter_map(async |read| Ok(read)).try_collect().await
-        };
-        self.administer(state, const { NonZero::<usize>::MIN }, deadline, reading).await
+        let (password, request) = (recorded_password(state, self.configuration.name()), self.reference.owner.ok_or_else(|| refused(address, "has a copy without a recorded order"))?);
+        let Copied { client, administrator, cutoff } = step.bounded(order.complete(self.client, password, request, step.remaining()?)).await??;
+        Ok((Self { client, ..self }, administrator, cutoff))
     }
 
     // --- [SESSIONS]
 
-    fn recorded_password<'state>(&self, state: &'state Snapshot) -> Option<&'state SecretString> { state.services.instances.get(self.configuration.name())?.secrets.get(&Generated::Password) }
-
-    pub(crate) async fn administer<'run, 'step: 'run, T>(
+    pub(crate) async fn administer<T>(
         &self,
         state: &Snapshot,
-        bound: NonZero<usize>,
-        deadline: impl Into<Deadline<'run, 'step>>,
-        work: impl AsyncFnOnce(zirbana_postgres::Server<'_>, &Connection) -> Result<T, DeploymentError>,
+        step: Option<&Step<'_, Infrastructure, DeploymentError>>,
+        work: impl AsyncFnOnce(Administration<'_>) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
-        let Self { account, firewall, server, cleanups, .. } = self;
-        let (deadline, servers) = (deadline.into(), &**account as &dyn Access);
-        let Administrator { connection: access, login, database } = deadline.bounded(async || Ok(servers.administrator(server, Route::Public, self.recorded_password(state)).await?)).await?;
-        let (Endpoint { host, port, .. }, tls) = (&access.endpoint, tls(access.trust.clone()));
-        let administrator = connection::Connection { host, port: *port, tls: &tls, user: &login.user, password: &login.password, database: &database, .. };
-        deadline.admit().await?;
-        let opening = Opening::start(cleanups, Arc::<dyn Databases>::clone(account), firewall, server, &access.endpoint, None);
-        let session = async || work(postgres::server(administrator, zirbana_postgres::Hosting::Managed, bound), &access).await;
-        let (worked, withdrawn) = deadline.bounded(async || Ok(opening.during(Duration::from_mins(5), session).await)).await?;
+        let session = async |Administrator { endpoint: Endpoint { host, port, .. }, trust, login, database }: &Administrator| {
+            let administrator = Connection { host, port: *port, tls: &tls(trust.clone()), user: &login.user, password: &login.password, database, .. };
+            work(Administration { server: postgres::server(administrator, Hosting::Managed, self.run.parallel), hosted: Some(self) }).await
+        };
+        let administering = async || {
+            OptionFuture::from(step.map(Step::admit)).await.transpose()?;
+            let password = recorded_password(state, self.configuration.name());
+            Ok::<_, DeploymentError>(self.client.administer(&self.run.cleanups, Route::Public, password, Duration::from_mins(5), session).await)
+        };
+        let (worked, withdrawn) = match step {
+            Some(step) => step.bounded(administering()).await??,
+            None => self.run.bounded(administering).await?,
+        };
         DeploymentError::cleaned(worked, withdrawn.map_err(DeploymentError::from))
+    }
+
+    pub(crate) async fn relay_progress(&self, state: &Snapshot, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<BTreeMap<String, RelayProgress>, DeploymentError> {
+        let (schema, shares) = (&Schema::default(), &state.services.stored(self.configuration.name())?.ownership()?.shares);
+        let reading = async |server: Administration<'_>| {
+            let present = server.other_databases(&BTreeSet::new()).await?;
+            let copied = stream::iter(present.into_iter().filter(|database| shares.contains_key(database))).then(async |database| {
+                let progress = queues::session(&server, &database, async |connection| schema.relay_progress(connection, None).await).await?;
+                Ok::<_, DeploymentError>(progress.map(|progress| (database, progress)))
+            });
+            copied.try_filter_map(async |read| Ok(read)).try_collect().await
+        };
+        self.administer(state, Some(step), reading).await
     }
 
     // --- [POOLS]
 
-    pub(crate) fn pooler(&self) -> Pooler<'_> { (&*self.account as &dyn Pooling).pooler(&self.held, &self.server, Route::Public) }
-
     pub(crate) async fn pool(
         &self,
-        server: &zirbana_postgres::Server<'_>,
+        server: &Server<'_>,
         (database, previous_database): (&str, Option<&str>),
         ((user, password), former): ((&str, &SecretString), &str),
         size: NonZero<u32>,
     ) -> Result<Option<NamedPool>, DeploymentError> {
-        let tenant = Tenant { database, previous_database, user, former_user: Some(former).filter(|former| *former != user), size };
-        let Some(PooledDatabase { endpoint: Endpoint { host, port, .. }, database }) = self.pooler().serve(&tenant).await? else { return Ok(None) };
-        let login = connection::Connection { host: &host, port, user, password, database: &database, ..server.administrator };
+        let (request, former) = (Request { server: &self.server, database, previous_database, user, size }, Some(former).filter(|former| *former != user));
+        let Some(PooledDatabase { endpoint: Endpoint { host, port, .. }, database }) = self.pooler(Route::Public).serve(request, former).await? else { return Ok(None) };
+        let login = Connection { host: &host, port, user, password, database: &database, ..server.administrator };
         login.with_session(async |_| Ok(())).await?;
         Ok(Some(NamedPool { host, port, database }))
     }
 
+    pub(crate) async fn divide_pools<'role>(
+        &self,
+        stored: InstanceRecord<'role>,
+        sizes: impl IntoIterator<Item = (&'role str, u64)>,
+        total: u64,
+    ) -> Result<BTreeMap<&'role str, NonZero<u32>>, DeploymentError> {
+        let (roles, allotments): (Vec<_>, Vec<_>) = allotments(stored, sizes).unzip();
+        let sizes = self.pooler(Route::Public).divide(&allotments, total).await?.ok_or_else(|| {
+            let address = stored.instance.address(stored.name).child(Segment::Runtime);
+            refused(&address, "has no connection left for another pool, as the pools of its other apps hold them all. An `apply` of the whole environment divides them again")
+        })?;
+        Ok(iter::zip(roles, sizes).collect())
+    }
+
+    pub(crate) async fn settle_pools<'role>(&self, stored: InstanceRecord<'role>, sizes: impl IntoIterator<Item = (&'role str, u64)>, total: u64) -> Result<(), DeploymentError> {
+        Ok(self.pooler(Route::Public).resize(&allotments(stored, sizes).map(|(_, allotment)| allotment).collect::<Vec<_>>(), total).await?)
+    }
+
     pub(crate) async fn close_pools(&self, users: impl IntoIterator<Item: AsRef<str>>) -> Result<(), DeploymentError> {
-        let failures = self.pooler().close(users).await;
+        let failures = self.pooler(Route::Public).close(users).await;
         DeploymentError::all(failures.into_iter().map(|(pool, error)| DeploymentError::from(error).during(format!("remove pool {pool}"))))
     }
 
-    pub(crate) async fn pool_sizes<P>(
-        &self,
-        server: &zirbana_postgres::Server<'_>,
-        (instance, exchange): (&Instance<P>, &MessageExchange),
-        state: &Snapshot,
-    ) -> Result<BTreeMap<String, u64>, DeploymentError> {
-        let requests = instance.shares.iter().filter_map(|share| DatabaseRequest::new(share, state)).collect::<Vec<_>>();
-        match self.pooler() {
+    pub(crate) async fn pool_sizes<P>(&self, server: &Server<'_>, (instance, exchange): (&Instance<P>, &MessageExchange), state: &Snapshot) -> Result<BTreeMap<String, u64>, DeploymentError> {
+        match self.pooler(Route::Public) {
             Pooler::Logins(_) => {
-                let sizes = postgres::pool_sizes(server, state.services.stored(self.configuration.name())?, &requests, (state, exchange)).await?;
-                let senders = instance.shares.iter().flat_map(queues::producers).map(|sender| (sender.role.clone(), 1));
-                Ok(sizes.into_iter().chain(senders).collect())
+                let stored = state.services.stored(self.configuration.name())?;
+                let sizes = ServerRequest::retaining(stored, state, exchange, &instance.shares).pool_sizes(server).await?;
+                Ok(sizes.into_iter().chain(instance.shares.iter().flat_map(queues::producers).map(|sender| (sender.role.clone(), 1))).collect())
             }
             Pooler::Absent | Pooler::Endpoint(_) => Ok(BTreeMap::new()),
         }
@@ -194,12 +158,59 @@ impl Opened {
 
     pub(crate) async fn join_pools(&self, logins: &[(&str, &str, &str)], sizes: &BTreeMap<String, u64>) -> Result<(), DeploymentError> {
         self.close_pools(logins.iter().map(|(_, former, _)| former)).await?;
-        let staying = logins.iter().filter_map(|&(role, _, next)| Some(Allotment { users: vec![next], size: NonZero::new(u32::try_from(*sizes.get(role)?).ok()?)? })).collect::<Vec<_>>();
-        Ok(self.pooler().resize(&staying, sizes.values().sum()).await?)
+        let staying = logins.iter().filter_map(|&(role, _, next)| Some(Allotment { users: vec![next], size: connections(*sizes.get(role)?)? })).collect::<Vec<_>>();
+        Ok(self.pooler(Route::Public).resize(&staying, sizes.values().sum()).await?)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [CLIENTS]
+
+impl HostedServer {
+    pub(super) async fn open<'run>(&self, operator: &Operator<'run>, reference: &ObjectReference) -> Result<Option<HostedClient<'run>>, DeploymentError> {
+        let client = ServerClient::open(self.service(&operator.accounts).await?, reference).await?;
+        Ok(client.map(|client| HostedClient { run: operator.run, configuration: self.clone(), client }))
+    }
+}
+
+impl<'run> Operator<'run> {
+    pub(crate) async fn hosted_client(&self, state: &Snapshot, runtime: &Address) -> Result<HostedClient<'run>, DeploymentError> {
+        let client = self.find_hosted_client(state, runtime, state.object(runtime)).await?;
+        client.ok_or_else(|| refused(runtime, "is gone at its supplier, or was never ordered"))
+    }
+
+    pub(crate) async fn find_hosted_client(&self, state: &Snapshot, runtime: &Address, reference: Option<&ObjectReference>) -> Result<Option<HostedClient<'run>>, DeploymentError> {
+        match state.hosted_server(runtime).zip(reference) {
+            Some((configuration, reference)) => configuration.open(self, reference).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn hosted_copy(&self, state: &Snapshot, runtime: &Address, order: &CopyOrder, copy: &ObjectReference) -> Result<HostedClient<'run>, DeploymentError> {
+        let configuration = state.hosted_server(runtime).ok_or_else(|| refused(runtime, "has no recorded database"))?;
+        let client = order.open(configuration.service(&self.accounts).await?, copy).await?;
+        let client = client.ok_or_else(|| refused(runtime, format!("has lost its copy {}, which is gone at the supplier", copy.identity.id)))?;
+        Ok(HostedClient { run: self.run, configuration: configuration.clone(), client })
+    }
+}
+
+// --- [LOGINS]
+
+fn recorded_password<'state>(state: &'state Snapshot, instance: &Name) -> Option<&'state SecretString> { state.services.instances.get(instance)?.secrets.get(&Generated::Password) }
+
+pub(super) fn users<'user>(InstanceRecord { instance, .. }: InstanceRecord<'user>, role: &'user str) -> Vec<&'user str> {
+    let issued = [&instance.credentials.logins, &instance.credentials.overlapping_logins].into_iter().filter_map(|logins| Some(logins.get(role)?.user.as_str()));
+    iter::once(role).chain(issued).unique().collect()
+}
+
+fn allotments<'role>(stored: InstanceRecord<'role>, sizes: impl IntoIterator<Item = (&'role str, u64)>) -> impl Iterator<Item = (&'role str, Allotment<'role>)> {
+    sizes.into_iter().filter_map(move |(role, size)| Some((role, Allotment { users: users(stored, role), size: connections(size)? })))
+}
+
+pub(super) fn connections(count: u64) -> Option<NonZero<u32>> { NonZero::new(u32::try_from(count).ok()?) }
+
+// --- [TRUST]
 
 pub(crate) fn tls(trust: Trust) -> Tls {
     match trust {

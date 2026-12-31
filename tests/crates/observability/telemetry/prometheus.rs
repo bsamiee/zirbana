@@ -14,7 +14,7 @@ use proptest::{prop_assert_eq, prop_oneof, property_test, test_runner::TestCaseE
 use prost::Message;
 use rstest::rstest;
 use zirbana_faults::wire::served;
-use zirbana_telemetry::prometheus::{Exposition, FamilyError, Scrape, ScrapeError, Scraper, SeriesFault};
+use zirbana_telemetry::prometheus::{Exposition, FamilyError, Scrape, ScrapeError, Scraper, SeriesFault, Target};
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::{Batch, metrics::points};
 
@@ -83,11 +83,11 @@ fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
 async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
     let (endpoint, _serving) = served(answer).await?;
     let resource = Resource { attributes: attributes(described), ..Resource::default() };
-    let read = SCRAPER.scrape(&endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, resource).await;
+    let read = SCRAPER.scrape(&endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, Target { resource, honor_labels: true }).await;
     Ok((endpoint, read))
 }
 
-fn parsed(format: Exposition, exposition: impl AsRef<[u8]>) -> Scrape { format.parse(exposition.as_ref(), at(1), &Resource::default()) }
+fn parsed(format: Exposition, exposition: impl AsRef<[u8]>) -> Scrape { format.parse(exposition.as_ref(), at(1), &Target::default()) }
 
 fn family(native: NativeHistogram) -> Vec<u8> { MetricFamily("wait_seconds".to_owned(), 4, vec![MetricSample(Some(native))]).encode_length_delimited_to_vec() }
 
@@ -353,12 +353,12 @@ up{job="shop"} 2
 }
 
 #[test]
-fn a_scrape_attributed_to_its_target_keeps_what_other_labels_said() {
+fn a_target_keeps_its_identity_and_what_other_labels_said() {
     let text = "# TYPE up gauge\nup{job=\"batch\",instance=\"b:1\"} 0\nup{job=\"shop\",instance=\"east\"} 1\n# EOF\n";
-    let target = [("service.name", "shop"), ("service.instance.id", "east"), ("collection.source", "prometheus")];
-    let read = parsed(Exposition::OpenMetrics, text).attributed(target.map(|(key, value)| opentelemetry::KeyValue::new(key, value)));
+    let attributes = attributes(&[("service.name", "shop"), ("service.instance.id", "east"), ("collection.source", "prometheus")]);
+    let read = Exposition::OpenMetrics.parse(text.as_bytes(), at(1), &Target { resource: Resource { attributes, ..Resource::default() }, .. });
     let own = "service.instance.id=east,service.name=shop";
-    let want = [format!("collection.source=prometheus,prometheus.instance=b:1,prometheus.job=batch,{own}: up{{}} Gauge 0"), format!("collection.source=prometheus,{own}: up{{}} Gauge 1")];
+    let want = [format!("collection.source=prometheus,{own}: up{{}} Gauge 1"), format!("collection.source=prometheus,prometheus.instance=b:1,prometheus.job=batch,{own}: up{{}} Gauge 0")];
     assert_eq!(read.batch.metrics().map(|(resource, metric)| format!("{}: {}", labels(resource).join(","), readings(metric).join(", "))).collect::<Vec<_>>(), want);
 }
 

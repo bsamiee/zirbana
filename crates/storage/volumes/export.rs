@@ -22,13 +22,11 @@ pub struct Export {
 }
 
 impl Export {
-    #[must_use]
     pub fn nearest(exports: impl IntoIterator<Item = Self>, client: &Locality) -> Option<Self> {
         let reachable = exports.into_iter().filter(|export| !are_apart(export.locality.network.as_deref(), client.network.as_deref()));
         reachable.min_by_key(|export| are_apart(export.locality.zone.as_deref(), client.zone.as_deref()))
     }
 
-    #[must_use]
     pub fn source(&self) -> impl fmt::Display { fmt::from_fn(move |formatter| write!(formatter, "{}:{}", self.host, self.path)) }
 
     pub fn options(&self, connections: NonZero<u16>) -> impl Iterator<Item = String> {
@@ -77,7 +75,6 @@ pub enum Transport {
 }
 
 impl Transport {
-    #[must_use]
     pub const fn encryption(&self) -> Option<Authentication> {
         match self {
             Self::Rpc { authentication, .. } => Some(*authentication),

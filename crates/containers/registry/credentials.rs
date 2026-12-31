@@ -98,7 +98,6 @@ pub enum Credential {
 }
 
 impl Credential {
-    #[must_use]
     pub fn basic(&self) -> (&str, &str) {
         match self {
             Self::Password(user, password) => (user, password.expose_secret()),
@@ -117,7 +116,6 @@ pub enum CredentialError {
 }
 
 impl CredentialError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::DockerConfig { .. } => ErrorKind::PermissionDenied,
@@ -138,7 +136,6 @@ pub struct AuthConfig {
 impl AuthConfig {
     pub const VARIABLE: &str = "DOCKER_AUTH_CONFIG";
 
-    #[must_use]
     pub fn user(home: &Path) -> Self {
         let folder = env::var_os("DOCKER_CONFIG").filter(|folder| !folder.is_empty()).map_or_else(|| home.join(".docker"), PathBuf::from);
         Self { hosts: BTreeMap::new(), document: env::var(Self::VARIABLE).ok().map(SecretString::from), file: Some(folder.join("config.json")) }

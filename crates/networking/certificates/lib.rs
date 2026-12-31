@@ -1,5 +1,5 @@
-#![feature(mut_restriction)]
-#![cfg_attr(feature = "acme", feature(default_field_values, error_reporter))]
+#![feature(default_field_values, mut_restriction)]
+#![cfg_attr(feature = "acme", feature(error_reporter))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -12,5 +12,5 @@ mod names;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use authority::{Authority, AuthorityError, Scope, Trust};
-pub use certificate::{Certificate, CertificateError, PrivateKey};
+pub use certificate::{Certificate, CertificateError, ExternalAccountKey, PrivateKey};
 pub use names::{Domain, InvalidName, SubjectName};

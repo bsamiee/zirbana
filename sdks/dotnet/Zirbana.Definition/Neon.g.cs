@@ -10,7 +10,6 @@ namespace Zirbana.Definition;
 public sealed record NeonAutoscaling : IFields
 {
     public required double Min { get; init; }
-
     public required double Max { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("min", Min), ("max", Max)];

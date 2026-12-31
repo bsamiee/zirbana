@@ -1,14 +1,16 @@
+use core::iter;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use heck::ToUpperCamelCase;
 use itertools::Itertools;
 use schemars::generate::SchemaSettings;
-use schemars::{JsonSchema, SchemaGenerator, json_schema};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use zirbana::resource::message::{Form, Object, Reference, Scalar, Subschema};
 
-use crate::declarations::{Catalog, Declaration, Usage};
-use crate::lowering::{Contract, Lowering, Source};
-use crate::schema::{DeclarationError, Definitions, Node, decode};
+use crate::errors::{DeclarationError, decode};
+use crate::messages::{Additions, Contract, Direction, PARAMETER, family};
+use crate::types::{Type, Types};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -31,7 +33,7 @@ pub struct ResultParameter;
 impl JsonSchema for ResultParameter {
     fn schema_name() -> Cow<'static, str> { "OperationOutput".into() }
 
-    fn json_schema(_: &mut SchemaGenerator) -> schemars::Schema { json_schema!({"x-operation-output": true}) }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({ PARAMETER: true }) }
 }
 
 #[derive(Debug)]
@@ -47,57 +49,73 @@ impl Default for Contracts {
     }
 }
 
+impl Contracts {
+    fn lower<'root, Root: IntoIterator<Item = (String, &'root Schema)>>(
+        &self,
+        reserved: &[&str],
+        formats: &[&str],
+        additions: Additions,
+        inputs: Root,
+        outputs: Root,
+    ) -> Result<([BTreeMap<Reference, Type>; 2], Types), DeclarationError> {
+        let (requests, answers) = (schemas(&self.input, inputs)?, schemas(&self.output, outputs)?);
+        let (asked, answered) = (names(&requests, reserved), names(&answers, reserved));
+        let roots = requests.iter().rev().filter(|(root, _)| !root.is_definition());
+        let preferred = roots.filter_map(|(root, schema)| Some((schema.reference()?, name(root)))).collect::<HashMap<_, _>>();
+        let reported = answered.values().collect::<BTreeSet<_>>();
+        let named = |direction: Direction, reference: &Reference| {
+            let own = if direction == Direction::Sent { &asked } else { &answered }.get(reference).cloned().unwrap_or_else(|| name(reference));
+            match direction {
+                Direction::Sent if let Some(preferred) = preferred.get(reference) => preferred.clone(),
+                Direction::Sent if reported.contains(&own) => format!("{own}Input"),
+                Direction::Received | Direction::Sent => own,
+            }
+        };
+        let (sent, received) = (Contract::new(Direction::Sent, &requests), Contract::new(Direction::Received, &answers));
+        Ok(Types::lower(
+            [Contract { formats, declares_every: false, ..sent }, Contract { additions, formats, declares_every: false, ..received }],
+            &mut reserved.iter().map(|&word| word.to_owned()).collect(),
+            named,
+        ))
+    }
+}
+
 // --- [ENGINE_OPERATIONS]
 
 #[derive(Debug)]
 pub struct Operations<'name> {
     contracts: Contracts,
-    requests: BTreeMap<&'name str, (schemars::Schema, schemars::Schema)>,
-    result: schemars::Schema,
-    templates: Vec<schemars::Schema>,
-    progress: schemars::Schema,
+    requests: BTreeMap<&'name str, (Schema, Schema)>,
+    result: Schema,
+    progress: Schema,
     progress_prefix: &'name str,
 }
 
 impl<'name> Operations<'name> {
-    #[must_use]
     pub fn new<Outcome: JsonSchema, Progress: JsonSchema>(progress_prefix: &'name str) -> Self {
         let mut contracts = Contracts::default();
         let (result, progress) = (contracts.output.subschema_for::<Outcome>(), contracts.output.subschema_for::<Progress>());
-        Self { contracts, requests: BTreeMap::new(), result, templates: Vec::new(), progress, progress_prefix }
+        Self { contracts, requests: BTreeMap::new(), result, progress, progress_prefix }
     }
 
-    pub fn template<Report: JsonSchema>(&mut self) { self.templates.push(self.contracts.output.subschema_for::<Report>()); }
+    pub fn template<Report: JsonSchema>(&mut self) { drop(self.contracts.output.subschema_for::<Report>()); }
 
     pub fn register<Input: JsonSchema, Output: JsonSchema>(&mut self, name: &'name str) {
         self.requests.insert(name, (self.contracts.input.subschema_for::<Input>(), self.contracts.output.subschema_for::<Output>()));
     }
 
     pub fn render(&self) -> Result<Sources, DeclarationError> {
-        let (requested, reported): (Definitions<'_>, Definitions<'_>) = (decode(self.contracts.input.definitions())?, decode(self.contracts.output.definitions())?);
-        let (input, output) = (Source { contract: Contract::Input, definitions: &requested }, Source { contract: Contract::Output, definitions: &reported });
-        let templates = self.templates.iter().map(|template| decode::<Node<'_>>(template.as_value())).collect::<Result<Vec<_>, _>>()?;
-        let templates = templates.iter().filter_map(|template| {
-            let (name, node) = reported.get(template.shape.reference()?)?;
-            Some((node.family?, name))
-        });
+        let [input, output] = ["input", "output"].map(|side| move |name: &str| format!("{name}-{side}"));
+        let inputs = self.requests.iter().map(|(name, (request, _))| (input(name), request)).collect_vec();
+        let outputs = self.requests.iter().map(|(name, (_, answer))| (output(name), answer)).chain([("result".to_owned(), &self.result), ("progress".to_owned(), &self.progress)]).collect_vec();
         let reserved = [typescript::RESERVED, python::RESERVED, csharp::RESERVED].concat();
-        let mut lowering = Lowering::new(reserved.into_iter().map(str::to_owned), templates);
-        let result = lowering.root(output, &decode(self.result.as_value())?, "OperationResult");
-        let progress = lowering.root(output, &decode(self.progress.as_value())?, "Progress");
-        let operations = self.requests.iter().map(|(&command, (request, answer))| {
-            let name = command.to_upper_camel_case();
-            let request = lowering.root(input, &decode(request.as_value())?, &format!("{name}Input"));
-            Ok((command, (request, lowering.lower(output, &decode(answer.as_value())?, &format!("{name}Output")))))
-        });
-        let operations = operations.collect::<Result<BTreeMap<_, _>, DeclarationError>>()?;
-        let reported = operations.values().map(|(_, answer)| answer).chain([&result, &progress]);
-        let catalog = Catalog::new(lowering.finish(), operations.values().map(|(request, _)| request), reported);
-        let prefix = self.progress_prefix;
+        let ([sent, received], types) = self.contracts.lower(&reserved, &["uuid"], Additions::Any, inputs, outputs)?;
+        let annotation = |annotations: &BTreeMap<Reference, Type>, root: String| annotations.get(&Reference::new([root.as_str()])).cloned();
+        let operations = self.requests.keys().filter_map(|&name| Some((name, (annotation(&sent, input(name))?, annotation(&received, output(name))?)))).collect();
         Ok(Sources {
-            typescript: typescript::operations(&catalog, &operations, prefix),
-            python: python::operations(&catalog, &operations, prefix),
-            csharp: csharp::operations(&catalog, &operations, prefix),
+            typescript: typescript::operations(&types, &operations, self.progress_prefix),
+            python: python::operations(&types, &operations, self.progress_prefix),
+            csharp: csharp::operations(&types, &operations, self.progress_prefix),
         })
     }
 }
@@ -107,37 +125,104 @@ impl<'name> Operations<'name> {
 #[derive(Debug, Default)]
 pub struct Protocol<'name> {
     contracts: Contracts,
-    requests: Vec<(Cow<'static, str>, schemars::Schema)>,
-    responses: Vec<(Cow<'static, str>, schemars::Schema)>,
+    requests: Vec<(String, Schema)>,
+    responses: Vec<(String, Schema)>,
     published: Vec<&'name str>,
 }
 
 impl<'name> Protocol<'name> {
-    #[must_use]
     pub fn new(published: impl IntoIterator<Item = &'name str>) -> Self { Self { published: published.into_iter().collect(), ..Self::default() } }
 
-    pub fn request<Message: JsonSchema>(&mut self) { self.requests.push((Message::schema_name(), self.contracts.input.subschema_for::<Message>())); }
+    pub fn request<Message: JsonSchema>(&mut self) { self.requests.push((Message::schema_name().into_owned(), self.contracts.input.subschema_for::<Message>())); }
 
-    pub fn response<Message: JsonSchema>(&mut self) { self.responses.push((Message::schema_name(), self.contracts.output.subschema_for::<Message>())); }
+    pub fn response<Message: JsonSchema>(&mut self) { self.responses.push((Message::schema_name().into_owned(), self.contracts.output.subschema_for::<Message>())); }
 
     pub fn render(&self, header: &str, identity: &str) -> Result<Sources, DeclarationError> {
-        let (requested, answered): (Definitions<'_>, Definitions<'_>) = (decode(self.contracts.input.definitions())?, decode(self.contracts.output.definitions())?);
-        let (input, output) = (Source { contract: Contract::Input, definitions: &requested }, Source { contract: Contract::Output, definitions: &answered });
-        let mut lowering = Lowering::new(["Json", "JsonValue", "Protocol", "Spoken"].map(str::to_owned), []);
-        let messages = self.requests.iter().map(|message| (input, message)).chain(self.responses.iter().map(|message| (output, message)));
-        let roots = messages.map(|(source, (name, schema))| Ok(lowering.root(source, &decode(schema.as_value())?, name)));
-        let roots = roots.collect::<Result<Vec<_>, DeclarationError>>()?;
-        let catalog = Catalog::new(lowering.finish(), &roots, []);
+        let [inputs, outputs] = [&self.requests, &self.responses].map(|messages| messages.iter().map(|(name, schema)| (name.clone(), schema)));
+        let (annotations, types) = self.contracts.lower(&["Json", "JsonValue", "Protocol", "Spoken"], &["microseconds"], Additions::Refused, inputs, outputs)?;
+        let roots = annotations.iter().flat_map(BTreeMap::values).collect_vec();
         Ok(Sources {
-            typescript: typescript::protocol(&catalog, header, identity),
-            python: python::protocol(&catalog, header, identity),
-            csharp: csharp::protocol(&catalog, &roots, &self.published, header, identity),
+            typescript: typescript::protocol(&types, header, identity),
+            python: python::protocol(&types, header, identity),
+            csharp: csharp::protocol(&types, &roots, &self.published, header, identity),
         })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn declarations<'catalog, 'schema>(catalog: &'catalog Catalog<'schema>, render: impl Fn(&'catalog str, &'catalog Declaration<'schema>, Usage) -> String) -> String {
-    catalog.declarations.iter().map(|(name, own)| render(name, own, catalog.usage(name))).join("\n\n")
+fn name(reference: &Reference) -> String { reference.names().join("_").to_upper_camel_case() }
+
+fn schemas<'root>(generator: &SchemaGenerator, roots: impl IntoIterator<Item = (String, &'root Schema)>) -> Result<BTreeMap<Reference, Subschema>, DeclarationError> {
+    let definitions = generator.definitions().iter().map(|(name, schema)| Ok((Reference::definition(name), decode(schema)?)));
+    let roots = roots.into_iter().map(|(name, schema)| Ok((Reference::new([name.as_str()]), decode(schema.as_value())?)));
+    iter::chain(definitions, roots).collect()
+}
+
+// --- [NAMES]
+
+fn names(schemas: &BTreeMap<Reference, Subschema>, reserved: &[&str]) -> BTreeMap<Reference, String> {
+    let own = |reference: &Reference| {
+        let key = reference.names().join("_");
+        let unnumbered = key.trim_end_matches(|letter: char| letter.is_ascii_digit());
+        if schemas.contains_key(&Reference::definition(unnumbered)) { unnumbered.to_upper_camel_case() } else { key.to_upper_camel_case() }
+    };
+    let (definitions, roots): (Vec<_>, Vec<_>) = schemas.iter().partition(|(reference, _)| reference.is_definition());
+    let stated = definitions.iter().map(|(reference, _)| own(reference)).collect_vec();
+    let fixed = iter::zip(&stated, &definitions).flat_map(|(name, (_, schema))| parts(name, schema)).chain(reserved.iter().map(|&word| word.to_owned())).collect_vec();
+    let shared = iter::chain(&stated, &fixed).duplicates().collect::<BTreeSet<_>>();
+    let mut taken = stated.iter().filter(|name| !shared.contains(name)).chain(&fixed).cloned().collect::<BTreeSet<_>>();
+
+    let operations = roots.into_iter().map(|(root, schema)| {
+        let place = name(root);
+        let operation = place.strip_suffix("Output").or_else(|| place.strip_suffix("Input")).unwrap_or(&place).to_owned();
+        (schema, vec![operation])
+    });
+    let families = definitions.iter().filter_map(|&(_, schema)| Some((schema, vec![family(schema)?.to_owned()])));
+    let mut open = operations.chain(families).collect::<VecDeque<_>>();
+    let mut names = BTreeMap::new();
+    while let Some((schema, owners)) = open.pop_front() {
+        for reference in schema.references() {
+            let Some(used) = schemas.get(reference).filter(|_| !names.contains_key(reference)) else { continue };
+            let own = own(reference);
+            let mut placed = owners.iter().map(|owner| format!("{}{own}", owner.strip_suffix(own.as_str()).unwrap_or(owner)));
+            let name = if shared.contains(&own) { placed.find(|name| !taken.contains(name)).unwrap_or_else(|| own.clone()) } else { own.clone() };
+            taken.extend(iter::chain([name.clone()], parts(&name, used)));
+            names.insert(reference.clone(), name.clone());
+            open.push_back((used, [own, name].into_iter().chain(owners.iter().cloned()).unique().collect()));
+        }
+    }
+    names
+}
+
+fn parts(name: &str, schema: &Subschema) -> Vec<String> { inline(schema).into_iter().map(|word| format!("{name}{}", word.to_upper_camel_case())).collect() }
+
+fn inline(schema: &Subschema) -> Vec<&str> {
+    match &schema.form {
+        Form::Object(Object { properties, .. }) => properties.iter().filter(|(_, part)| is_named_by_place(part)).map(|(key, _)| key.as_str()).collect(),
+        Form::AnyOf { members, .. } => members.iter().flat_map(labels).collect(),
+        Form::AllOf(parts) => parts.iter().flat_map(inline).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_named_by_place(part: &Subschema) -> bool {
+    match &part.form {
+        Form::Object(_) | Form::Constants(_) | Form::AllOf(_) => true,
+        Form::AnyOf { members, .. } => members.iter().filter(|member| member.form != Form::Scalar(Scalar::Null)).exactly_one().map_or(true, is_named_by_place),
+        _ => false,
+    }
+}
+
+fn labels(case: &Subschema) -> Vec<&str> {
+    let words: Vec<&str> = match &case.form {
+        Form::Object(Object { properties, .. }) => {
+            let words = properties.values().filter_map(|part| if let Form::Constants(values) = &part.form { values.iter().exactly_one().ok()?.as_str() } else { None }).collect_vec();
+            let keys = if words.is_empty() { properties.keys().map(String::as_str).exactly_one().ok() } else { None };
+            words.into_iter().chain(keys).collect()
+        }
+        Form::AllOf(parts) => parts.iter().flat_map(labels).collect(),
+        _ => Vec::new(),
+    };
+    words.into_iter().chain(case.title.as_deref()).collect()
 }

@@ -22,8 +22,6 @@ use zirbana_kubernetes::KubernetesError;
 use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
-use zirbana_machine::docker::PreparationError;
-use zirbana_maintenance::MaintenanceError;
 use zirbana_mesh_networks::MeshError;
 use zirbana_monitoring::InvalidSetting;
 use zirbana_postgres::PostgresError;
@@ -102,8 +100,8 @@ macro_rules! answered {
     )+};
 }
 
-answered! { io::Error, CertificateError, DeliveryError, DeviceError, DnsError, DownloadError, FirewallError, GitHubError, KubernetesError, MachineError, MaintenanceError, MeshError, PostgresError,
-PreparationError, ProjectError, ProviderError, RegistryError, RepositoryError, RequestError, ServerError, ServiceError, SshError, StoreError, TerminalError, ValkeyError, VolumeError }
+answered! { io::Error, CertificateError, DeliveryError, DeviceError, DnsError, DownloadError, FirewallError, GitHubError, KubernetesError, MachineError, MeshError, PostgresError,
+ProjectError, ProviderError, RegistryError, RepositoryError, RequestError, RouteError, ServerError, ServiceError, SshError, StoreError, TerminalError, ValkeyError, VolumeError }
 
 impl From<Option<StatusCode>> for FailureClass {
     fn from(status: Option<StatusCode>) -> Self {
@@ -137,7 +135,6 @@ classified! {
         error => classed(error, error.kind()),
     }
     Fault {
-        Fault::Unrestored { failure, .. } => Self::from(&**failure),
         Fault::Incomparable(_) | Fault::Unsupplied { .. } => Self::Defect,
         fault => classed(fault, fault.kind()),
     }
@@ -162,10 +159,6 @@ classified! {
         error => error.kind().into(),
     }
     RecordError { _ => Self::Refused }
-    RouteError {
-        RouteError::Encode(_) | RouteError::Interrupted(_) => Self::Defect,
-        error => classed(error, error.kind()),
-    }
     StateFailure {
         StateFailure::Store(error) => Answer::of(error).kind().into(),
         StateFailure::Encode(_) | StateFailure::Sealing(_) => Self::Defect,

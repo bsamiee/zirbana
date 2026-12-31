@@ -58,7 +58,7 @@ Supply the identities that open these sources to the engine process. To use a cl
 
 Install the engine and SDK from the [private bundle](../../cli/README.md#016-installation). A runner needs network access to the chosen sources, state store and machines. Set `ZIRBANA_ENGINE_ASSETS` to the bundle's engines directory when deploying from macOS or across architectures. The engine transfers the Linux executable over SSH.
 
-Give each [controller](releases.md#041-controllers) its own state identity and source access. Both paths below are absolute paths on the controller. `--credentials` names an existing systemd environment file. The controller restarts when it detects a change to the file's modification time. Sealed sources require `--workspace` with their project-relative files. Identity files still resolve under the service user's home.
+Give each [controller](releases.md#041-controllers) its own state identity and source access. Both paths below are absolute paths on the controller. `--credentials` names an existing systemd environment file. The controller restarts when it detects a change to the file's modification time. When its store or state key is refused, it reads both from their source again. It goes on with a new login, and restarts with a new key. Sealed sources require `--workspace` with their project-relative files. Identity files still resolve under the service user's home.
 
 ```sh
 zirbana controller install production machine:operations \
@@ -108,7 +108,9 @@ If every identity is lost, running apps keep their values and encrypted state st
 
 Service volumes can retain a separate access file with administrator credentials and encryption keys. During `moving`, rotation updates this file on affected volumes, as soon as state names the new logins and before a former one ends. PostgreSQL keeps the active logins and their rotation IDs so recovery can reconnect through the replacement roles.
 
-If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container and uses its administrator file to recover the SeaweedFS login or issue a new RustFS service account.
+If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container.
+
+If state is lost while a rotation is open, a server can accept logins that the recovered state does not name. After `apply`, rotate these servers again. This replaces the logins in state and ends password logins as `postgres` on PostgreSQL and as `default` on Valkey and Redis. Other logins of the lost rotation stay valid until you end them on the server. They have generated names such as `login_<id>`, and on Valkey and Redis an app's original user can be among them.
 
 ## [04]-[CHANGED_VALUES]
 
@@ -146,13 +148,13 @@ Rotation holds a [claim on the whole environment](releases.md#04-claims_and_stat
 
 During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`. It uses the deployed environment, recorded images and current secret sources. Keep the runtime inputs for those releases available.
 
-If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs), a running backup or a copy of an app still holds a former login, rotation stays in `moving` and waits for its end. A copy that leaves finishes its requests and the jobs it took with the login it started with. Rotation releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run, backup or copy that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
+If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs), a running backup or base backup, or a copy of an app still holds a former login, rotation stays in `moving` and waits for its end. A copy that leaves finishes its requests and the jobs it took with the login it started with. Rotation releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run, backup or copy that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
 
 Rotation goes on without a [machine recorded as lost](backup-and-movement.md#054-machine_loss). A machine lost before `moving` keeps its former credentials, and the report names it. One lost later is the last thing a rotation waits for: everything else ends, the environment can be deployed again, and repeating the command ends the former credentials there once the machine answers or has a successor. Recording a loss and replacing a machine never wait for a rotation. A machine that is silent when the rotation begins, although nobody recorded it as lost, also keeps its credentials and is named. Once a machine or a server has left the environment for good, the rotation ends without it.
 
 Both credentials can remain valid after an interruption. Repeat `rotate production --apply` to continue, with the original addresses or without any. Other addresses are refused until the open rotation finishes. Without `--apply`, the same command shows its phase and what is left. After completion, `--id` retrieves the receipt until another rotation starts.
 
-`rotate production --withdraw` shows how to give an open rotation up, and `--apply` does it. This works in `issuing` and `moving`, also while the rotation waits for a run or a backup, as no former login has ended then. Once `retiring` has begun, only finishing it is possible.
+`rotate production --withdraw` shows how to give an open rotation up, and `--apply` does it. This works in `issuing` and `moving`, also while the rotation waits for a run, a backup or a copy, as no former login has ended then. Once `retiring` has begun, only finishing it is possible.
 
 - `returning` makes the former logins current again and releases the programs that already took a new one
 - `withdrawing` ends the new logins and removes the new SSH keys
@@ -179,12 +181,9 @@ For a stopped persistent service, rotation needs the recorded data volume for an
 
 Logins of [other backends](#051-other_backends) rotate with the object they belong to, or with its server. Each consumer gets a next login once `retiring` has begun, and the rotation finishes without waiting for its release. The report names the consumers that still use the former login, which works until they let go. When the exchange or a server does not answer, the report says so, and the next `apply` issues the login.
 
-SeaweedFS and RustFS rotate bucket keys and administrator credentials while serving requests. If a running container still takes its administrator login from startup variables, apply the service before rotating.
+SeaweedFS and RustFS rotate the keys of buckets while serving requests.
 
-- SeaweedFS reloads its static administrator file with both keys, then reloads it with only the replacement at retirement
-- RustFS uses root to issue a replacement administrator service account and retire the former one. Rotation leaves the root password in place
-
-RustFS 1.1.0 reads its root password at startup from `/etc/rustfs/root-password`, a private file in mode `0600` generated for each container.
+Each container of either server has a root login of its own. Its random password is in `/etc/root-password`, a private file of mode `0600`, and for SeaweedFS also in `/etc/seaweedfs/identities.json`. The password stands nowhere else. The engine reads the file whenever it administers the server. Rotation leaves this login as it is, and the next container draws another.
 
 ### [04.3]-[SSH_KEYS]
 

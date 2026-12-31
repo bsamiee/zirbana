@@ -1,8 +1,12 @@
 use core::fmt::{Debug, Display};
+use core::time::Duration;
+use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::graph::Action;
 use crate::outputs::Outputs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,8 +25,49 @@ pub trait Resources: Clone + Debug + PartialEq + Send + Sync + 'static {
     type Secrets: Default + Recordable = ();
     type Supplied: Recordable = ();
 
-    #[must_use]
     fn supplied(_: &Outputs<Self>) -> Option<Self::Supplied> { None }
 
+    #[cfg(feature = "suppliers")]
+    fn object(_: &Outputs<Self>) -> Option<&zirbana_accounts::ObjectReference> { None }
+
     fn native_fields(observed: &Self::Observed) -> Result<Value, serde_json::Error> { serde_json::to_value(observed) }
+
+    fn differences(work: &Self::Work, former: &Self::Work) -> BTreeSet<String> {
+        let (next, prior) = (settings(work), settings(former));
+        let names = next.keys().chain(prior.keys()).filter(|name| next.get(*name) != prior.get(*name)).cloned().collect::<BTreeSet<_>>();
+        if names.is_empty() && work != former { BTreeSet::from(["its settings".to_owned()]) } else { names }
+    }
+
+    fn supersedes(_: &Self::Address, _: Action, _: &Self::Work) -> bool { false }
+
+    fn within(_: &Self::Address) -> Option<Duration> { None }
+}
+
+#[diagnostic::on_unimplemented(message = "`{Self}` is no work of a kind of resource in `{R}`", note = "implement `Resource` for it, with the receipt, outputs and secrets that belong to this work")]
+pub trait Resource<R: Resources>: Into<R::Work> + 'static {
+    type Receipt;
+    type Outputs;
+    type Secrets;
+
+    fn work(work: &R::Work) -> Option<&Self>;
+
+    fn receipt(_: &R::Receipt) -> Option<&Self::Receipt> { None }
+
+    fn outputs(_: &R::Outputs) -> Option<&Self::Outputs> { None }
+
+    fn secrets(_: &R::Secrets) -> Option<&Self::Secrets> { None }
+
+    fn into_receipt(_: Self::Receipt) -> Option<R::Receipt> { None }
+
+    fn into_outputs(_: Self::Outputs) -> R::Outputs { R::Outputs::default() }
+
+    fn into_secrets(_: Self::Secrets) -> R::Secrets { R::Secrets::default() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn settings(work: &impl Serialize) -> Map<String, Value> {
+    let Ok(Value::Object(fields)) = serde_json::to_value(work) else { return Map::new() };
+    let case = fields.values().exactly_one().ok().and_then(Value::as_object).cloned();
+    case.unwrap_or(fields)
 }

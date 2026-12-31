@@ -2,8 +2,8 @@ use core::fmt::Display;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
 
-use jsonrpsee_types::{ErrorCode, Id, Request, Response, ResponsePayload};
-use serde::de::DeserializeOwned;
+use jsonrpsee_types::{ErrorCode, ErrorObject, Id, Request, Response, ResponsePayload};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use serde_json::value::{RawValue, to_raw_value};
@@ -51,14 +51,18 @@ pub(crate) struct Release {
     pub(crate) handle: Handle,
 }
 
-pub(crate) enum Call<R, A> {
+pub(crate) enum Command {
+    Perform(Box<RawValue>),
+    Release,
+}
+
+pub(crate) enum Call<R> {
     Acquire(R),
-    Perform(Performance<Handle, A>),
-    Release(Release),
+    Command(Handle, Command),
     Status,
 }
 
-impl<R: DeserializeOwned, A: DeserializeOwned> Call<R, A> {
+impl<R: DeserializeOwned> Call<R> {
     pub(crate) fn decode(line: &str) -> (Id<'static>, Result<Self, Refusal>) {
         match read::<Request<'_>>(line) {
             Ok(Request { id, method, params, .. }) => (id.into_owned(), Self::of(&method, &params.unwrap_or(Cow::Borrowed(RawValue::NULL)))),
@@ -73,12 +77,10 @@ impl<R: DeserializeOwned, A: DeserializeOwned> Call<R, A> {
     }
 
     fn of(method: &str, params: &RawValue) -> Result<Self, Refusal> {
-        fn decode<P: DeserializeOwned>(params: &RawValue) -> Result<P, Refusal> { read(params.get()).map_err(|error| invalid(error.inner(), &error.path().to_string())) }
-
         match method.parse::<Method>().map_err(|_| ErrorCode::MethodNotFound)? {
             Method::Acquire => decode(params).map(Self::Acquire),
-            Method::Perform => decode(params).map(Self::Perform),
-            Method::Release => decode(params).map(Self::Release),
+            Method::Perform => decode(params).map(|Performance { handle, action: IgnoredAny }| Self::Command(handle, Command::Perform(params.to_owned()))),
+            Method::Release => decode(params).map(|Release { handle }| Self::Command(handle, Command::Release)),
             Method::Status => Ok(Self::Status),
         }
     }
@@ -93,30 +95,30 @@ pub(crate) fn request(id: u64, method: Method, params: &impl Serialize) -> Resul
     serde_json::to_string(&Request::borrowed(method.into(), Some(&params), Id::Number(id))).map_err(LeaseError::Encode)
 }
 
+pub(crate) fn decode<P: DeserializeOwned>(params: &RawValue) -> Result<P, Refusal> { read(params.get()).map_err(|error| invalid(error.inner(), &error.path().to_string())) }
+
 // --- [RESPONSES]
 
 pub(crate) fn response(id: Id<'_>, outcome: Result<&impl Serialize, Refusal>) -> Result<String, serde_json::Error> {
-    match outcome {
-        Ok(value) => serde_json::to_string(&Response::new(ResponsePayload::success(value), id)),
-        Err(refusal) => serde_json::to_string(&Response::new(ResponsePayload::<()>::Error(refusal.into()), id)),
-    }
+    let payload = match outcome {
+        Ok(value) => ResponsePayload::success(value),
+        Err(refusal) => ResponsePayload::error(refusal),
+    };
+    serde_json::to_string(&Response::new(payload, id))
 }
 
-pub(crate) fn invalid(reason: impl Display, path: &str) -> Refusal { Refusal { code: ErrorCode::InvalidParams.code(), message: reason.to_string(), data: Some(path.into()) } }
+pub(crate) fn invalid(reason: impl Display, path: &str) -> Refusal { ErrorObject::owned(ErrorCode::InvalidParams.code(), reason.to_string(), Some(path)).into() }
 
 pub(crate) fn outcome<V: DeserializeOwned>(line: &str) -> Result<(Id<'static>, Result<V, LeaseError>), LeaseError> {
     let Response { id, payload, .. } = read::<Response<'_, &RawValue>>(line)?;
     let outcome = match payload {
         ResponsePayload::Success(value) => read(value.get()).map_err(LeaseError::from),
-        ResponsePayload::Error(error) => {
-            let data = error.data().and_then(|raw| read(raw.get()).ok());
-            Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data }))
-        }
+        ResponsePayload::Error(error) => Err(LeaseError::Refused(error.into_owned().into())),
     };
     Ok((id.into_owned(), outcome))
 }
 
-fn read<'json, T: Deserialize<'json>>(json: &'json str) -> Result<T, Error<serde_json::Error>> {
+pub(crate) fn read<'json, T: Deserialize<'json>>(json: &'json str) -> Result<T, Error<serde_json::Error>> {
     let (mut input, mut track) = (serde_json::Deserializer::from_str(json), Track::new());
     let value = T::deserialize(Deserializer::new(&mut input, &mut track)).and_then(|value| input.end().map(|()| value));
     value.map_err(|refused| Error::new(track.path(), refused))

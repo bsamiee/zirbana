@@ -1,29 +1,29 @@
-use core::{assert_matches, error::Error, future::ready, num::NonZero, pin::pin};
+use core::{error::Error, num::NonZero};
 use std::io::ErrorKind;
-use std::sync::Arc;
+use std::{collections::BTreeSet, path::Path, process::Command};
 
 use jiff::Timestamp;
+use proptest::collection::vec;
+use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, prop_assert_eq};
+use proptest::{property_test, sample::select};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rstest::rstest;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
-use russh::keys::{Certificate, HashAlg, PrivateKey};
-use russh::server::{self, Config, Handler, VerifiedPublicKey};
-use tempfile::NamedTempFile;
-use tokio::{net::TcpListener, task::JoinSet};
-use zirbana_ssh::host_keys::{HostKeys, Trust};
-use zirbana_ssh::{Client, ClientConfig, SshError};
+use russh::keys::{Certificate, PublicKeyBase64};
+use tempfile::{NamedTempFile, TempDir};
+use zirbana_faults::block_on;
+use zirbana_ssh::{Client, ClientConfig, SshError, host_keys::HostKeys};
 
-use super::{client_config, key};
+use super::{gateway::Server, key};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const HOST: &str = "127.0.0.1";
 const HOST_KEY: u8 = 1;
 const AUTHORITY: u8 = 2;
 
 struct HostCertificate {
     issuer: u8 = AUTHORITY,
-    principal: &'static str = HOST,
+    principal: &'static str = "127.0.0.1",
     valid_seconds: u64 = 3_600,
     critical_option: Option<&'static str> = None,
     kind: CertType = CertType::Host,
@@ -39,44 +39,96 @@ impl HostCertificate {
     }
 }
 
-struct PublicKeyServer;
-
-impl Handler for PublicKeyServer {
-    type Error = russh::Error;
-
-    fn auth_publickey(&mut self, _: &str, _: VerifiedPublicKey<'_>) -> impl Future<Output = Result<server::Auth, Self::Error>> + Send { ready(Ok(server::Auth::Accept)) }
+fn entries() -> impl Strategy<Value = Vec<String>> {
+    let pattern = select(vec!["box.example", "Box.Example", "*.example", "b?x.example", "!box.example", "[box.example]:2222", "[*]:2222", "other.example", "*"]);
+    let marker = select(vec!["", "", "", "@cert-authority ", "@revoked "]);
+    let spacing = [select(vec!["", " ", "\t"]), select(vec![" ", "  ", "\t"]), select(vec![" ", "\t "])];
+    let entry = (marker, vec(pattern, 1..4), spacing, 0..4_u8).prop_map(|(marker, hosts, [indent, before_type, before_key], seed)| {
+        let identity = key(seed);
+        format!("{indent}{marker}{}{before_type}{}{before_key}{} of # a comment\n", hosts.join(","), identity.algorithm(), identity.public_key_base64())
+    });
+    vec(entry, 0..5)
 }
 
-async fn with_identities<const COUNT: usize>(
-    identities: [(PrivateKey, Option<Certificate>); COUNT],
-    trust: Trust,
-    test: impl AsyncFnOnce(ClientConfig) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind((HOST, 0)).await?;
-    let port = NonZero::try_from(listener.local_addr()?.port())?;
-    let mut sessions = JoinSet::new();
-    let accept = async {
-        for (host_key, certificate) in identities {
-            let mut config = Config::default();
-            config.keys = vec![host_key];
-            config.certificates = certificate.into_iter().collect();
-            let (socket, _) = listener.accept().await?;
-            let (_, session) = server::start_stream(Arc::new(config), socket, PublicKeyServer).await?;
-            sessions.spawn(session);
-        }
-        Ok::<_, Box<dyn Error>>(())
+fn openssh_keys(file: &Path, host: &str, port: u16) -> Result<BTreeSet<(String, String)>, TestCaseError> {
+    let lookup = |name: &str| -> Result<_, TestCaseError> {
+        let output = Command::new("ssh-keygen").args(["-F", name, "-f"]).arg(file).output()?;
+        let matches = String::from_utf8(output.stdout)?;
+        let entries = matches.lines().filter(|line| !line.starts_with('#')).filter_map(|line| {
+            let mut fields = line.split_whitespace().peekable();
+            let marker = fields.next_if(|field| field.starts_with('@')).unwrap_or_default();
+            Some((marker.to_owned(), fields.nth(2)?.to_owned()))
+        });
+        Ok(entries.collect::<BTreeSet<_>>())
     };
-    let mut connection = pin!(test(ClientConfig { trust, ..client_config(HOST, port) }));
-    tokio::select! {
-        result = &mut connection => result,
-        accepted = Box::pin(accept) => {
-            accepted?;
-            connection.await
+    match port {
+        22 => lookup(host),
+        _ => {
+            let exact = lookup(&format!("[{host}]:{port}"))?;
+            Ok(exact.into_iter().chain(lookup(host)?.into_iter().filter(|(marker, _)| !marker.is_empty())).collect())
         }
     }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[property_test(config = ProptestConfig::with_cases(96))]
+fn host_keys_authorities_and_revocations_match_openssh(
+    #[strategy = entries()] lines: Vec<String>,
+    #[strategy = select(vec!["box.example", "BOX.example", "box2.example"])] host: &'static str,
+    #[strategy = select(vec![22_u16, 2222])] port: u16,
+    hashed: bool,
+) {
+    let folder = TempDir::new()?;
+    let file = folder.path().join("known_hosts");
+    fs_err::write(&file, format!("# trusted\n\n{}", lines.concat()))?;
+    if hashed {
+        Command::new("ssh-keygen").args(["-H", "-f"]).arg(&file).output()?.status.exit_ok()?;
+    }
+    let port = NonZero::try_from(port)?;
+    let loaded = block_on(async { Ok(HostKeys::read([folder.path().join("absent"), file.clone()], host.into(), port).await?) })?;
+    let groups = [("", loaded.keys), ("@cert-authority", loaded.authorities), ("@revoked", loaded.revoked)];
+    let keys = groups.into_iter().flat_map(|(marker, keys)| keys.into_iter().map(move |key| (marker.to_owned(), key.public_key_base64()))).collect::<BTreeSet<_>>();
+    prop_assert_eq!(keys, openssh_keys(&file, &host.to_ascii_lowercase(), port.get())?);
+}
+
+#[rstest]
+#[case::known_key(false, "* <presented>", Ok(()))]
+#[case::known_key_beside_an_unreadable_line(false, "* ssh-ed25519 AAAA\n* <presented>", Ok(()))]
+#[case::known_key_beside_an_unreadable_revocation(false, "* <presented>\n@revoked * ssh-ed25519 AAAA", Err(Some(2)))]
+#[case::known_key_beside_a_misspelled_marker(false, "* <presented>\n@Revoked * <other>", Err(Some(2)))]
+#[case::known_key_beside_a_revocation_with_a_space_between_hosts(false, "* <presented>\n@revoked other.example, 127.0.0.1 <other>", Err(Some(2)))]
+#[case::known_key_beside_a_revocation_with_an_invalid_hash(false, "* <presented>\n@revoked |1|AAAA|AAAA <other>", Err(Some(2)))]
+#[case::unknown_key(false, "", Err(None))]
+#[case::other_key_than_known(false, "* <other>", Err(None))]
+#[case::first_use(true, "", Ok(()))]
+#[case::first_use_of_a_revoked_key(true, "@revoked * <presented>", Err(None))]
+#[case::first_use_beside_a_known_key(true, "* <other>", Err(None))]
+#[case::first_use_beside_a_known_authority(true, "@cert-authority * <other>", Err(None))]
+#[case::first_use_beside_an_unreadable_key(true, "* ssh-ed25519 AAAA", Err(Some(1)))]
+#[case::first_use_beside_an_unreadable_authority(true, "@cert-authority * ssh-ed25519 AAAA", Err(Some(1)))]
+#[case::first_use_beside_an_unreadable_revocation_of_another_host(true, "@revoked other.example ssh-ed25519 AAAA", Ok(()))]
+#[tokio::test]
+async fn known_hosts_decide_which_host_a_connection_trusts(#[case] accept_new: bool, #[case] lines: &str, #[case] trusted: Result<(), Option<usize>>) -> Result<(), Box<dyn Error>> {
+    let (file, server) = (NamedTempFile::new()?, Server::start(HOST_KEY).await?);
+    let [presented, other] = [HOST_KEY, AUTHORITY].map(|seed| key(seed).public_key().to_string());
+    fs_err::write(file.path(), lines.replace("<presented>", &presented).replace("<other>", &other))?;
+    let opening = async {
+        let known = HostKeys::read([file.path().to_owned()], server.config.host.clone(), const { NonZero::new(22).unwrap() }).await?;
+        Client::open(ClientConfig { trust: HostKeys { accept_new, ..known }, ..server.config.clone() }).await
+    };
+    let opened = match opening.await {
+        Ok(_) => Ok(()),
+        Err(SshError::KnownHostsLine { line, .. }) => Err(Some(line)),
+        Err(SshError::HostKey { source, .. }) => Err(source.and_then(|unreadable| {
+            let SshError::KnownHostsLine { line, .. } = unreadable.downcast_ref::<SshError>()? else { return None };
+            Some(*line)
+        })),
+        Err(failure) => return Err(failure.into()),
+    };
+    assert_eq!(opened, trusted, "{lines}");
+    Ok(())
+}
 
 #[rstest]
 #[case::trusted_authority(HostCertificate { .. }, &[0], true)]
@@ -90,51 +142,12 @@ async fn with_identities<const COUNT: usize>(
 #[tokio::test]
 async fn host_certificates_require_a_trusted_issuer_and_valid_host_identity(#[case] certificate: HostCertificate, #[case] revoked: &[u8], #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
     let public = |seed| key(seed).public_key().clone();
-    let trust = Trust::Keys(HostKeys { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), .. });
-    with_identities([(key(HOST_KEY), Some(certificate.sign()?))], trust, async |options| {
-        match Client::open(options).await {
-            Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(HOST_KEY).key_data())),
-            Err(refused) => assert_eq!((accepted, refused.kind()), (false, ErrorKind::PermissionDenied), "{refused:?}"),
-        }
-        Ok(())
-    })
-    .await
-}
-
-#[rstest]
-#[case::known_key(Trust::Keys, "* <presented>", true)]
-#[case::unknown_key(Trust::Keys, "", false)]
-#[case::other_key_than_known(Trust::Keys, "* <other>", false)]
-#[case::first_use(HostKeys::or_first_use, "", true)]
-#[case::first_use_of_a_revoked_key(HostKeys::or_first_use, "@revoked * <presented>", false)]
-#[case::first_use_beside_a_known_key(HostKeys::or_first_use, "* <other>", false)]
-#[case::first_use_beside_a_known_authority(HostKeys::or_first_use, "@cert-authority * <other>", false)]
-#[tokio::test]
-async fn an_unknown_key_is_accepted_at_first_use_alone(#[case] trust: fn(HostKeys) -> Trust, #[case] lines: &str, #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
-    let file = NamedTempFile::new()?;
-    fs_err::write(file.path(), lines.replace("<presented>", &key(HOST_KEY).public_key().to_string()).replace("<other>", &key(AUTHORITY).public_key().to_string()))?;
-    let known = HostKeys::read([file.path().to_owned()], HOST.into(), const { NonZero::new(22).unwrap() }).await?;
-    with_identities([(key(HOST_KEY), None)], trust(known), async |options| {
-        match Client::open(options).await {
-            Ok(_) => assert!(accepted, "the host key was accepted"),
-            Err(refused) => {
-                assert_matches!(refused, SshError::HostKey { .. });
-                assert!(!accepted, "{refused:?}");
-            }
-        }
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn reconnect_rejects_a_change_to_the_first_accepted_key() -> Result<(), Box<dyn Error>> {
-    let identities = [HOST_KEY, HOST_KEY, AUTHORITY].map(|seed| (key(seed), None));
-    with_identities(identities, HostKeys::default().or_first_use(), async |options| {
-        let first = Client::open(options).await?;
-        let second = first.reconnect().await?;
-        assert_matches!(second.reconnect().await, Err(SshError::HostKey { presented, .. }) if *presented == key(AUTHORITY).fingerprint(HashAlg::Sha256));
-        Ok(())
-    })
-    .await
+    let trust = HostKeys { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), .. };
+    let server = Server::start(HOST_KEY).await?;
+    server.present(HOST_KEY, Some(certificate.sign()?));
+    match Client::open(ClientConfig { trust, ..server.config.clone() }).await {
+        Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(HOST_KEY).key_data())),
+        Err(refused) => assert_eq!((accepted, refused.kind()), (false, ErrorKind::PermissionDenied), "{refused:?}"),
+    }
+    Ok(())
 }

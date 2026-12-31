@@ -10,6 +10,7 @@ use prometheus_scraper::owned::{BucketSpan, NativeCounts, Number, Summary};
 
 use super::SeriesFault;
 use super::families::{attributes, timestamp_nanos};
+use crate::{Histogram, Spacing};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,38 +21,22 @@ const SCHEMAS: RangeInclusive<i32> = -4..=8;
 // --- [EXPLICIT]
 
 pub(super) fn explicit(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<HistogramDataPoint, SeriesFault> {
-    let (count, finite) = match &histogram.counts {
+    let (count, totals) = match &histogram.counts {
         BucketCount::Int { sample_count, buckets } => (*sample_count, buckets.iter().map(|bucket| (bucket.upper_bound, bucket.cumulative_count)).collect::<Vec<_>>()),
         BucketCount::Float { sample_count, buckets } => {
-            let buckets = buckets.iter().map(|bucket| Ok((bucket.upper_bound, whole(bucket.cumulative_count)?)));
-            (sample_count.map(whole).transpose()?, buckets.collect::<Result<_, SeriesFault>>()?)
+            let totals = buckets.iter().map(|bucket| Ok((bucket.upper_bound, whole(bucket.cumulative_count)?)));
+            (sample_count.map(whole).transpose()?, totals.collect::<Result<_, SeriesFault>>()?)
         }
     };
-    let count = count.ok_or(SeriesFault::Count)?;
-    let overflow = finite.iter().all(|(bound, _)| *bound < f64::INFINITY).then_some((f64::INFINITY, count));
-    let buckets = iter::chain(finite, overflow).sorted_by(|(first, _), (second, _)| first.total_cmp(second)).collect::<Vec<_>>();
-    let is_ordered = matches!(buckets.last(), Some((f64::INFINITY, total)) if *total == count) && buckets.array_windows().all(|[(first, _), (second, _)]| first < second);
-    let totals = iter::chain([0], buckets.iter().map(|(_, total)| *total));
-    let bucket_counts = totals.tuple_windows().map(|(before, total)| total.checked_sub(before)).collect::<Option<Vec<_>>>();
-    Ok(HistogramDataPoint {
-        count,
-        sum: histogram.sample_sum.map(Number::as_f64),
-        bucket_counts: bucket_counts.filter(|_| is_ordered).ok_or(SeriesFault::Distribution)?,
-        explicit_bounds: buckets.iter().map(|(bound, _)| *bound).filter(|bound| *bound < f64::INFINITY).collect(),
-        exemplars: exemplars(bucket_exemplars(histogram), time),
-        ..HistogramDataPoint::default()
-    })
+    let (count, sum) = (count.ok_or(SeriesFault::Count)?, histogram.sample_sum.map(Number::as_f64));
+    let totals = totals.into_iter().sorted_by(|(first, _), (second, _)| first.total_cmp(second));
+    let read = Histogram::new(count, sum, Spacing::Linear, totals).ok_or(SeriesFault::Distribution)?;
+    let (mut explicit_bounds, bucket_counts) = read.buckets().unzip::<_, _, Vec<_>, Vec<_>>();
+    explicit_bounds.pop();
+    Ok(HistogramDataPoint { count, sum, bucket_counts, explicit_bounds, exemplars: exemplars(bucket_exemplars(histogram), time), ..HistogramDataPoint::default() })
 }
 
 // --- [EXPONENTIAL]
-
-pub(super) fn is_populated(histogram: &NativeHistogram<'_>) -> bool {
-    let is_counted = match &histogram.counts {
-        NativeCounts::Int { zero_count, positive_spans, negative_spans, .. } => *zero_count > 0 || !positive_spans.is_empty() || !negative_spans.is_empty(),
-        NativeCounts::Float { zero_count, positive_spans, negative_spans, .. } => *zero_count > 0.0 || !positive_spans.is_empty() || !negative_spans.is_empty(),
-    };
-    histogram.zero_threshold > 0.0 || is_counted
-}
 
 pub(super) fn exponential(histogram: &NativeHistogram<'_>, classic: Option<&borrowed::Histogram<'_>>, time: u64) -> Result<ExponentialHistogramDataPoint, SeriesFault> {
     let NativeHistogram { schema: scale, zero_threshold, sample_sum, .. } = *histogram;
@@ -64,6 +49,8 @@ pub(super) fn exponential(histogram: &NativeHistogram<'_>, classic: Option<&borr
             (sample_count.map(whole).transpose()?, whole(*zero_count)?, [(positive_spans, counts(positive_counts)?), (negative_spans, counts(negative_counts)?)])
         }
     };
+    let is_populated = zero_threshold > 0.0 || zero_count > 0 || sides.iter().any(|(spans, _)| !spans.is_empty());
+    (classic.is_none() || is_populated).ok_or(SeriesFault::Distribution)?;
     let sum = sample_sum.map(Number::as_f64);
     let [positive, negative] = sides.map(|(spans, counts)| finite_buckets(scale, spans, &counts));
     let ((positive, above), (negative, below)) = positive.zip(negative).ok_or(SeriesFault::Distribution)?;

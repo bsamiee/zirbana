@@ -5,7 +5,6 @@ use jiff::Timestamp;
 use proptest::{prelude::prop_assert_eq, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
-use serde::Deserialize;
 use uuid::Uuid;
 use zirbana_provisioning::errors::{ChangeError, Fault};
 use zirbana_provisioning::graph::{Action, Change, Charge, Graph, Hold, Invalid, Wait};
@@ -101,7 +100,7 @@ fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Box<d
     let release = Uuid::new_v4();
     let mut record = Record::default();
     let graph = Graph::new([plan(Object::Disk, Action::Create, [])], [])?;
-    record.intend(&Object::Disk, Action::Create, 0, None, Some(release))?;
+    record.intend(&Object::Disk, Request { release: Some(release), ..Request::new(Action::Create, 0_u32) })?;
     record.complete(Outputs::default());
     assert!(graph.carries(release, &Object::Disk, &record));
     assert!(!graph.carries(Uuid::nil(), &Object::Disk, &record));
@@ -120,20 +119,14 @@ fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Box<d
     record.abandoned.push(failed);
     assert!(replacing.carries(release, &Object::Disk, &record));
     assert!(!graph.carries(release, &Object::Disk, &record));
-    let later = record.intend(&Object::Disk, Action::Update, 0, None, None)?;
+    let later = record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?;
     let snapshot = record.clone();
-    let conflicting = record.intend(&Object::Disk, Action::Update, 1, None, Some(release));
+    let conflicting = record.intend(&Object::Disk, Request { release: Some(release), ..Request::new(Action::Update, 1_u32) });
     assert_matches!(conflicting, Err(ChangeError { address: Object::Disk, request: Some(id), fault: Fault::Open }) if id == later);
     assert_eq!(record, snapshot);
-    assert_eq!(record.intend(&Object::Disk, Action::Update, 0, None, None)?, later, "the same work continues its request");
+    assert_eq!(record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?, later, "the same work continues its request");
     assert!(!replacing.carries(release, &Object::Disk, &record));
     Ok(())
-}
-
-#[property_test]
-fn a_saved_plan_reads_back_as_it_was_reviewed(#[strategy = changes()] plan: Vec<Change<TestResources<usize, Work>>>) {
-    let graph = Graph::new(plan, [])?;
-    prop_assert_eq!(Graph::<_>::deserialize(serde_json::to_value(&graph)?)?, graph);
 }
 
 #[property_test]

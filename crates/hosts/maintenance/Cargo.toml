@@ -19,20 +19,22 @@ name = "maintenance"
 path = "../../../tests/crates/hosts/maintenance/main.rs"
 
 [dependencies]
-derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+derive_more.workspace = true
+futures.workspace = true
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["serde", "std"] }
-zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-machine.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-terminal = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+zirbana-machine = { workspace = true, features = ["ssh"] }
 zirbana-ssh-tests.workspace = true
 
 [lints]

@@ -1,19 +1,22 @@
-use core::{pin::pin, time::Duration};
+use core::{num::NonZero, pin::pin, time::Duration};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    io::{self, ErrorKind},
 };
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use itertools::Itertools;
 use oci_spec::image::{Arch, Os, Platform};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde_json::Deserializer;
 use tokio::time::timeout;
-use zirbana_docker::{Docker, DockerError, Namespace, containers::exec::Limits, containers::files::Upload, containers::temporary};
+use zirbana_docker::{Docker, DockerError, Namespace, Project, containers::exec::Limits, containers::files::Upload, containers::temporary};
 use zirbana_filesystem::Cache;
-use zirbana_registry::platforms;
+use zirbana_registry::{Client, platforms};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
+use crate::capture::Capture;
+use crate::dockerfile::identity;
 use crate::ecosystems::{Application, EcosystemError, Evaluation, in_repository, install_packages, recipe::Purpose};
 use crate::errors::BuildError;
 use crate::secrets::Secrets;
@@ -40,14 +43,22 @@ impl Evaluator {
         }
     }
 
-    pub async fn retain(&self, working: &WorkingTree, applications: impl IntoIterator<Item = Application>) -> io::Result<()> {
+    pub async fn paths(&self, docker: &Docker, platform: &Platform, registry: &Client, app: &str, capture: &Capture) -> Result<BTreeSet<String>, BuildError> {
+        let key = identity(&(env!("CARGO_PKG_VERSION"), capture.recipe(), platform));
+        let ask = async || Ok::<_, BuildError>(serde_json::to_vec(&capture.paths(docker, platform, registry).await?).map_err(io::Error::from)?);
+        let answer = self.cache.get_or_insert(key.digest(), identity(&(app, platform)).digest(), ask).await?;
+        Ok(serde_path_to_error::deserialize(&mut Deserializer::from_slice(&answer)).map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?)
+    }
+
+    pub async fn retain(&self, working: &WorkingTree, applications: impl IntoIterator<Item = Application>, dockerfiles: impl IntoIterator<Item: AsRef<str>>) -> io::Result<()> {
         let targets = [Arch::Amd64, Arch::ARM64].map(|architecture| platforms::new(Os::Linux, architecture, None));
         let manifests = working.manifests().await.map_err(io::Error::other)?;
         let scopes = applications.into_iter().cartesian_product(Purpose::ALL).filter_map(|(application, purpose)| {
             let evaluation = application.evaluation(purpose, manifests).filter(|evaluation| evaluation.secrets.is_empty())?;
             Some(targets.each_ref().map(|platform| evaluation.scope(platform).digest().to_owned()))
         });
-        self.cache.retain(scopes.collect::<BTreeSet<_>>().into_iter().flatten()).await
+        let answers = dockerfiles.into_iter().map(|app| targets.each_ref().map(|platform| identity(&(app.as_ref(), platform)).digest().to_owned()));
+        self.cache.retain(scopes.chain(answers).collect::<BTreeSet<_>>().into_iter().flatten()).await
     }
 
     async fn evaluate(
@@ -68,7 +79,7 @@ impl Evaluator {
             host_config: Some(HostConfig { network_mode: (!network).then(|| "none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let evaluated = temporary::Container::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
+        let evaluated = temporary::Container::start(&docker.project(&Project::helper(self.namespace.clone()), NonZero::<usize>::MIN), body, Some(platform)).await?.scoped(async |container| {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
             let interpreter = ExecConfig { cmd: Some(["sh", "-se"].map(str::to_owned).into()), ..ExecConfig::default() };
@@ -88,7 +99,7 @@ impl Evaluator {
                     CommandOutput { status, stdout: mask.bytes(&stdout), stderr: mask.bytes(&stderr) }
                 }
             };
-            output.success(|| invocation).map_err(DockerError::exited(container.id()))
+            output.success(invocation).map_err(DockerError::exited(container.id()))
         });
         evaluated.await.map_err(|failure| match failure {
             DockerError::TimedOut { .. } => BuildError::Unread { image: image.reference.whole(), within: self.within },

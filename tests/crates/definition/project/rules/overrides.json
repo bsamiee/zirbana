@@ -83,7 +83,7 @@
                 {
                     "related": {
                         "app": "app:shop",
-                        "settings": { "logLevel": "warn", "limit": { "localValue": { "value": { "refused": 9007199254740992 }, "local": 3 } }, "retries": { "refused": "3" }, "stripeKey": { "refused": "sk" }, "theme": { "refused": "dark" }, "proxy": 9000, "metrics": { "refused": 70000 } },
+                        "settings": { "logLevel": "warn", "limit": { "localValue": { "value": { "refused": 9007199254740992 }, "local": 3 } }, "retries": { "refused": "hush" }, "stripeKey": { "refused": "hush" }, "theme": { "refused": "dark" }, "proxy": 9000, "metrics": { "refused": 70000 } },
                         "resources": { "db": { "refused": { "existing": "shop" } }, "cache": { "refused": { "adopt": "shop" } }, "ghost": { "refused": { "adopt": "shop" } } }
                     }
                 },

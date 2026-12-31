@@ -35,7 +35,7 @@ pub struct Compute {
 impl Compute {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: Some(&self.zone) } },
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, region: None, zone: Some(&self.zone) }, .. },
             launches: self.launch.is_some(),
             login: Login::Unprivileged,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.network.is_none() && launch.subnetwork.is_none()),
@@ -103,7 +103,8 @@ pub struct Filestore {
 
 impl Filestore {
     pub(crate) fn scope(&self) -> ProviderScope<'_> {
-        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, zone: self.location.try_as_zone_ref().map(|zone| &**zone) } }
+        let region = self.location.try_as_region_ref().map(|region| &**region);
+        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, region, zone: self.location.try_as_zone_ref().map(|zone| &**zone) }, .. }
     }
 }
 

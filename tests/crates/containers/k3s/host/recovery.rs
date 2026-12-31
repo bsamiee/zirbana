@@ -1,7 +1,6 @@
 use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
-use core::ops::ControlFlow;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -33,7 +32,7 @@ async fn create_bucket(network: &Network) -> Result<(ObjectStorage, Endpoint), B
     const KEY: AccessKey<'static> = AccessKey { id: "admin", secret: "admin-trial", session_token: None };
     let service = Service::seaweedfs(KEY.id, KEY.secret)?;
     let joined = network.join(&service.container)?;
-    zirbana_object_storage::ObjectStorage::compatible(&zirbana_object_storage::Endpoint::compatible(&service.url(), REGION), KEY).s3().create_bucket().bucket("snapshots").send().await?;
+    zirbana_object_storage::Endpoint::new(&service.url(), REGION).open(KEY).s3().create_bucket().bucket("snapshots").send().await?;
     let endpoint = format!("http://{}:{}", joined.address, service.port).parse()?;
     let storage = ObjectStorage { endpoint, region: REGION.to_owned(), bucket: "snapshots".to_owned(), folder: "trial".to_owned(), access_key: KEY.id.to_owned(), secret_key: KEY.secret.into(), .. };
     Ok((storage, joined))
@@ -57,7 +56,7 @@ async fn a_cluster_comes_back_from_its_bucket_after_all_of_its_servers_were_lost
     hosts.add(["b"]).await?;
     let (topology, fenced) = (hosts.topology(&["a", "b"], NEWER, "second", Some(&storage))?, BTreeSet::from(["a".into(), "b".into()]));
     let members = Members { topology: &topology, machines: &hosts.machines, fenced: &fenced, policy: &policy };
-    let refused = members.recover(snapshot.clone().into(), &"second".parse()?, WITHIN, async |_| Ok::<_, K3sError>(())).await;
+    let refused = members.recover(snapshot.clone().into(), &"second".parse()?, WITHIN, async |_| Ok::<_, K3sError>(()), async |_| ()).await;
     assert_matches!(refused, Err(K3sError::Unrestorable(Unrestorable::OtherToken { .. })));
 
     let (token, saved) = ("first".parse::<Token>()?, RefCell::new(None));
@@ -68,10 +67,10 @@ async fn a_cluster_comes_back_from_its_bucket_after_all_of_its_servers_were_lost
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         }
     };
-    let died = members.recover(snapshot.into(), &token, WITHIN, dying).await;
+    let died = members.recover(snapshot.into(), &token, WITHIN, dying, async |_| Ok::<Option<String>, Box<dyn Error + Send + Sync>>(None)).await;
     let stage = saved.take().ok_or("no stage was saved")?;
     assert_matches!((&died, &stage), (Err(_), Stage::Restoring { .. }), "a program that dies right after it restored the database");
-    let outcome = members.recover(stage, &token, WITHIN, async |_| Ok::<_, K3sError>(())).await?;
+    let outcome = members.recover(stage, &token, WITHIN, async |_| Ok::<_, K3sError>(()), async |_| ()).await?;
     assert_eq!(outcome, Outcome::Recovered { volumes: Vec::new() });
     assert_eq!((voters(members).await?, read_marks(members).await?), (["a", "b"].map(NodeName::from).into(), BTreeSet::from(["kept".to_owned()])));
     Ok(())
@@ -88,12 +87,12 @@ async fn a_recovery_reads_the_snapshot_and_asks_for_each_host_before_it_stops_th
 
     let (members, stopped) = (Members { topology: &both, ..members }, BTreeSet::from(["b".into()]));
     hosts.sh("a", &format!("cd /var/lib/rancher/k3s/server/db/snapshots; cp '{0}' /srv/whole; truncate --size=$(($(stat -c %s '{0}') / 2)) '{0}'", snapshot.name))?;
-    let refused = Members { fenced: &stopped, ..members }.recover(snapshot.clone().into(), &token, WITHIN, async |_| Ok::<_, K3sError>(())).await;
+    let refused = Members { fenced: &stopped, ..members }.recover(snapshot.clone().into(), &token, WITHIN, async |_| Ok::<_, K3sError>(()), async |_| ()).await;
     assert_matches!(refused, Err(K3sError::Damaged { .. }), "half a snapshot");
 
     hosts.sh("a", &format!("cp /srv/whole '/var/lib/rancher/k3s/server/db/snapshots/{}'", snapshot.name))?;
-    let asked = members.advance(snapshot.into(), &token).await?;
-    assert_eq!(asked, ControlFlow::Break(Outcome::Waiting(Reason::Unfenced("b".into()))), "a host that never ran K3s may stand in for one that still does");
+    let asked = members.recover(snapshot.into(), &token, WITHIN, async |_| Ok::<_, K3sError>(()), async |_| ()).await?;
+    assert_eq!(asked, Outcome::Waiting(Reason::Unfenced("b".into())), "a host that never ran K3s may stand in for one that still does");
     assert_eq!(hosts.sh("a", INVOCATION)?, running, "nothing was stopped");
     Ok(())
 }
@@ -117,7 +116,7 @@ async fn a_recovery_that_a_silent_host_prevents_gives_the_cluster_back() -> Resu
         _ => Ok::<_, Box<dyn Error + Send + Sync>>(()),
     };
     let members = Members { topology: &both, fenced: &fenced, ..members };
-    let mut recovering = pin!(members.recover(snapshot.into(), &token, WITHIN, save));
+    let mut recovering = pin!(members.recover(snapshot.into(), &token, WITHIN, save, async |_| Ok::<Option<String>, Box<dyn Error + Send + Sync>>(None)));
     let mut returning = pin!(async {
         let answering = async {
             resuming.notified().await;

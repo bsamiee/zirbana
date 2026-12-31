@@ -9,7 +9,6 @@ use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use axum::Router;
 use jiff::Timestamp;
 use rustix::fs::{CWD, Mode, mkfifoat};
 use rustix::io::{Errno, read};
@@ -19,10 +18,8 @@ use serde_json::{Value, json};
 use sysexits::{ExitCode, error::TryFromExitStatusError};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
-use tokio::net::UnixListener;
 use tokio::net::unix::pipe::{OpenOptions, Receiver, Sender};
 use tokio::time::{sleep, timeout};
-use tokio_util::task::AbortOnDropHandle;
 use zirbana::{literal, reference::LOCAL};
 use zirbana_deployment::RunHandle;
 use zirbana_deployment::host::ownership::checkout;
@@ -193,10 +190,6 @@ async fn given_time<T>(attempt: impl AsyncFn(Duration) -> io::Result<Option<T>>)
     };
     timeout(WITHIN, growing).await?
 }
-
-// --- [DOCKER]
-
-fn serve(socket: &Path, docker: Router) -> io::Result<AbortOnDropHandle<io::Result<()>>> { Ok(AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(socket)?, docker).into_future()))) }
 
 // --- [PROCESS_TREES]
 

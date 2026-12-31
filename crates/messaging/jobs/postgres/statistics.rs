@@ -1,10 +1,12 @@
 use core::num::NonZero;
+use core::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgExecutor, postgres::PgBindIterExt, types::Json};
+use sqlx::{PgExecutor, types::Json};
 use uuid::Uuid;
 
+use super::ask;
 use super::schema::Schema;
 use crate::configuration::WorkerOrigin;
 use crate::errors::JobsError;
@@ -13,7 +15,7 @@ use crate::errors::JobsError;
 
 // --- [COUNTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Statistics {
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
@@ -26,7 +28,7 @@ pub struct Statistics {
     pub workers: Vec<WorkerStatistics>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QueueStatistics {
     pub name: String,
@@ -52,7 +54,7 @@ pub struct StreamStatistics {
     pub pending: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GroupStatistics {
     pub stream: String,
@@ -67,7 +69,7 @@ pub struct GroupStatistics {
     pub dead: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OutboxStatistics {
     pub queue: String,
@@ -81,7 +83,7 @@ pub struct OutboxStatistics {
 
 // --- [WORKERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkerStatistics {
     pub id: Uuid,
@@ -123,6 +125,29 @@ pub struct Backlog {
     pub workers: Vec<WorkerStatistics>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Throughput {
+    pub arrivals_per_second: f64,
+    pub mean_attempt: Option<Duration>,
+}
+
+impl Backlog {
+    #[expect(clippy::cast_precision_loss, reason = "Jobs between two readings are counted in millions at most")]
+    pub fn since(&self, former: &Self, elapsed: Duration) -> Throughput {
+        let finished = self.workers.iter().map(|worker| {
+            let before = former.workers.iter().find(|before| before.id == worker.id);
+            let (settled, handled) = before.map_or_default(|before| (before.settled, before.handled));
+            [worker.settled.saturating_sub(settled) as f64, worker.handled.saturating_sub(handled).as_secs_f64()]
+        });
+        let [settled, handled] = finished.fold([0.0; 2], |[settled, handled], [more, longer]| [settled + more, handled + longer]);
+        let arrived = (self.ready + self.leased) as f64 + settled - (former.ready + former.leased) as f64;
+        Throughput {
+            arrivals_per_second: if elapsed.is_zero() { 0.0 } else { arrived.max(0.0) / elapsed.as_secs_f64() },
+            mean_attempt: if settled > 0.0 { Duration::try_from_secs_f64(handled / settled).ok() } else { self.mean_attempt.map(SignedDuration::unsigned_abs) },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OpenWork {
@@ -138,38 +163,26 @@ pub struct OpenWork {
 }
 
 impl OpenWork {
-    #[must_use]
     pub fn needs(&self, is_leaving: impl Fn(&WorkerOrigin) -> bool) -> bool { !self.origins.is_empty() && self.origins.iter().all(is_leaving) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Schema {
-    pub async fn statistics(&self, executor: impl PgExecutor<'_>) -> Result<Statistics, JobsError> {
-        let Json(statistics) = sqlx::query_scalar(self.sql("SELECT jobs.statistics()")).fetch_one(executor).await?;
-        Ok(statistics)
-    }
+    pub async fn statistics(&self, executor: impl PgExecutor<'_>) -> Result<Statistics, JobsError> { Ok(ask!(self, executor, "jobs.statistics()")) }
 
     pub async fn backlog(&self, executor: impl PgExecutor<'_>, at_most: NonZero<u32>) -> Result<Vec<Backlog>, JobsError> {
-        let backlog = sqlx::query_scalar(self.sql("SELECT * FROM jobs.backlog($1)")).bind(i32::try_from(at_most.get()).unwrap_or(i32::MAX));
-        Ok(backlog.fetch_all(executor).await?.into_iter().map(|Json(queue)| queue).collect())
+        Ok(ask!(self, executor, "array(SELECT jobs.backlog($1))", i32::try_from(at_most.get()).unwrap_or(i32::MAX)))
     }
 
-    pub async fn open_work(&self, executor: impl PgExecutor<'_>) -> Result<Vec<OpenWork>, JobsError> {
-        let work = sqlx::query_scalar(self.sql("SELECT * FROM jobs.open_work()")).fetch_all(executor).await?;
-        Ok(work.into_iter().map(|Json(runs)| runs).collect())
+    pub async fn open_work(&self, executor: impl PgExecutor<'_>) -> Result<Vec<OpenWork>, JobsError> { Ok(ask!(self, executor, "array(SELECT jobs.open_work())")) }
+
+    pub async fn drain(&self, executor: impl PgExecutor<'_>, leaving: &[WorkerOrigin], returning: &[WorkerOrigin]) -> Result<Vec<OpenWork>, JobsError> {
+        let open: Vec<OpenWork> = ask!(self, executor, "array(SELECT jobs.drain($1, $2))", Json(leaving), Json(returning));
+        Ok(open.into_iter().filter(|runs| runs.needs(|origin| leaving.contains(origin))).collect())
     }
 
-    pub async fn drain(&self, executor: impl PgExecutor<'_>, origins: &[WorkerOrigin]) -> Result<(), JobsError> { self.mark(executor, origins, true).await }
+    pub async fn start_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(true)")) }
 
-    pub async fn resume(&self, executor: impl PgExecutor<'_>, origins: &[WorkerOrigin]) -> Result<(), JobsError> { self.mark(executor, origins, false).await }
-
-    async fn mark(&self, executor: impl PgExecutor<'_>, origins: &[WorkerOrigin], drains: bool) -> Result<(), JobsError> {
-        let marking = sqlx::query(self.sql("SELECT jobs.drain($1, $2, $3)")).bind(origins.iter().map(|origin| origin.process.as_str()).bind_iter());
-        Ok(marking.bind(origins.iter().map(|origin| origin.release.as_str()).bind_iter()).bind(drains).execute(executor).await.map(drop)?)
-    }
-
-    pub async fn run_schedules(&self, executor: impl PgExecutor<'_>, run: bool) -> Result<bool, JobsError> {
-        Ok(sqlx::query_scalar(self.sql("SELECT jobs.run_schedules($1)")).bind(run).fetch_one(executor).await?)
-    }
+    pub async fn stop_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(false)")) }
 }

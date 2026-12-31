@@ -6,9 +6,9 @@ use super::{Instance, administration::administrator, programs::Session, router};
 use crate::databases::Claim;
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
-use crate::ownership::{Principal, RoleEntry, Verifier, lock_names, unowned};
+use crate::ownership::{Verifier, lock_names, unowned};
 use crate::replication::StandbyLogin;
-use crate::roles::{ClientLogin, Login, ValidLogins, login_statement};
+use crate::roles::{ClientLogin, Login, RoleEntry, ValidLogins, login_statement};
 use crate::server::{DRAIN, LOCAL_COMMIT, identifier, literal, milliseconds};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,14 +21,14 @@ pub(super) struct RestoredLogins {
 
 impl ValidLogins<'_> {
     pub(super) async fn restore(&self, session: Session<'_>, owner: &str) -> Result<RestoredLogins, PostgresError> {
-        let observed = session.read::<BTreeMap<String, RoleEntry>>(RoleEntry::others("pg_authid").as_bytes()).await?;
+        let observed = session.read::<BTreeMap<String, RoleEntry>>(RoleEntry::others("pg_authid", owner, &self.requests()).as_bytes()).await?;
         let valid = self.users().collect::<BTreeSet<_>>();
-        let foreign = observed.iter().filter(|(role, entry)| valid.contains(role.as_str()) && entry.claim(owner) == Claim::Another);
+        let foreign = observed.iter().filter(|(role, entry)| valid.contains(role.as_str()) && entry.claim == Claim::Another);
         PostgresError::all(foreign.map(|(role, _)| unowned("role", role)))?;
 
-        let ended = RoleEntry::ending(&observed, &valid, owner);
-        let unmanaged = observed.iter().filter(|(role, entry)| !valid.contains(role.as_str()) && entry.claim(owner) != Claim::Own);
-        let unmanaged = unmanaged.map(|(role, entry)| (role.clone(), entry.can_login)).collect();
+        let ended = RoleEntry::ending(&observed, &valid);
+        let unmanaged = observed.iter().filter(|(role, entry)| !valid.contains(role.as_str()) && entry.claim != Claim::Own);
+        let unmanaged = unmanaged.map(|(role, entry)| (role.clone(), entry.role.login.is_admitted())).collect();
         let (roles, lost): (Vec<&Login<'_>>, Vec<&Login<'_>>) = self.roles.iter().partition(|login| observed.contains_key(login.user));
         let (clients, orphaned): (Vec<_>, Vec<_>) = self.clients.iter().partition(|client| observed.contains_key(&*client.principal));
         let lost = lost.into_iter().map(|login| (login.user.to_owned(), login.user.to_owned()));
@@ -52,7 +52,7 @@ impl ValidLogins<'_> {
         let sessions = chain!(ended.iter().map(String::as_str), renewed.map(|login| login.user))
             .map(|role| format!("SELECT pg_terminate_backend(pid, {}) FROM pg_stat_activity WHERE usename = {};\n", milliseconds(DRAIN), literal(role)))
             .join("");
-        let configuring = concat!("PREPARE configuration (text, text, int, boolean) AS\n", include_str!("../roles/login.sql"), ";\n");
+        let configuring = concat!("PREPARE configuration (text, text, boolean) AS\n", include_str!("../roles/login.sql"), ";\n");
         session.psql([changes.as_str(), configuring, &configured, "COMMIT;\n", &sessions].concat().as_bytes(), &[]).await?;
         Ok(RestoredLogins { ended, withheld, unmanaged })
     }
@@ -70,14 +70,15 @@ impl Instance<'_> {
 }
 
 fn written(Login { user, password }: &Login<'_>, entry: Option<&RoleEntry>, owner: &str) -> Option<String> {
-    let is_current = entry.is_some_and(|entry| entry.can_login && entry.claim(owner) == Claim::Own && entry.password.is_of(user, password));
+    let is_current = entry.is_some_and(|entry| entry.role.login.is_admitted() && entry.claim == Claim::Own && entry.password.is_of(user, password));
     (!is_current).then(|| login_statement(entry.map_or("CREATE", |_| "ALTER"), user, password, owner))
 }
 
 fn configured(ClientLogin { login: Login { user, .. }, principal, acts_as_principal }: &ClientLogin<'_>, observed: &BTreeMap<String, RoleEntry>) -> String {
-    let (membership, source) = if *acts_as_principal { (Principal::Assumed(principal), &**principal) } else { (Principal::Inherited(principal), *user) };
-    let connections = observed.get(source).and_then(|entry| entry.connection_limit).unwrap_or(-1);
-    let excess = observed.get(*user).into_iter().flat_map(|entry| entry.excess(Some(membership)));
+    let source = if *acts_as_principal { &**principal } else { *user };
+    let connections = observed.get(source).and_then(|entry| entry.role.connection_limit).unwrap_or(-1);
+    let excess = observed.get(*user).into_iter().flat_map(|entry| &entry.role.excess);
     let revocations = excess.map(|excess| format!("{};\n", excess.revocation(user))).join("");
-    format!("{revocations}EXECUTE configuration ({}, {}, {connections}, {acts_as_principal}) \\gexec\n", literal(principal), literal(user))
+    let limited = format!("ALTER ROLE {} CONNECTION LIMIT {connections};\n", identifier(user));
+    format!("{limited}{revocations}EXECUTE configuration ({}, {}, {acts_as_principal}) \\gexec\n", literal(principal), literal(user))
 }

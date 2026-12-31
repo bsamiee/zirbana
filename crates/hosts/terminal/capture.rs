@@ -21,10 +21,8 @@ pub enum Contents {
 }
 
 impl Capture {
-    #[must_use]
     pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), written: 0 } }
 
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.written == 0 }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -37,7 +35,9 @@ impl Capture {
         self.written = self.written.saturating_add(bytes.len());
     }
 
-    #[must_use]
+    #[cfg(feature = "status-lines")]
+    pub(crate) const fn take(&mut self) -> Self { core::mem::replace(self, Self::new(self.limit)) }
+
     pub fn finish(self) -> Contents {
         let Self { mut first, mut last, written, .. } = self;
         match written - first.len() - last.len() {

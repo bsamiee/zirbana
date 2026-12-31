@@ -30,10 +30,8 @@ macro_rules! thousandths {
         pub struct $name(NonZero<u32>);
 
         impl $name {
-            #[must_use]
             pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| $range.contains(&count.get())).map(Self) }
 
-            #[must_use]
             pub const fn thousandths(self) -> NonZero<u32> { self.0 }
         }
 
@@ -78,10 +76,8 @@ impl From<NonZero<u16>> for Cpus {
 pub struct Duration(SignedDuration);
 
 impl Duration {
-    #[must_use]
     pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
 
-    #[must_use]
     pub const fn seconds(self) -> i64 { self.0.as_secs().saturating_add((self.0.subsec_nanos() > 0) as i64) }
 
     fn held(length: SignedDuration) -> Option<Self> {

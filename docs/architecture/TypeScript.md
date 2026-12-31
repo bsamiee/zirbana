@@ -58,8 +58,9 @@ Rust owns the document, the operations, the connections and the worker protocol.
 |  [03]   | Input, result or progress of an operation                | Its request type in the [engine](../../crates/infrastructure/deployment/) |
 |  [04]   | Fields of a connection, and which of them are private    | [Declarations](../../crates/definition/project/), resource connections    |
 |  [05]   | How values are read, decoded and printed                 | Template in [configuration](../../crates/definition/configuration/)       |
-|  [06]   | Type of a message, function of a query                   | Renderers in [configuration](../../crates/definition/configuration/)      |
-|  [07]   | Messages between SDK and worker                          | [Jobs](../../crates/messaging/jobs/)                                      |
+|  [06]   | Type of a message or of an operation                     | `typescript.rs` of the [bindings](../../crates/definition/bindings/)      |
+|  [07]   | Function of a query, call of a client                    | Renderers in [configuration](../../crates/definition/configuration/)      |
+|  [08]   | Messages between SDK and worker                          | [Jobs](../../crates/messaging/jobs/)                                      |
 
 Modules of builders open with a line that names their generator, which deletes a module with that line once it no longer writes it. Each reader in an app names its app in the first line.
 
@@ -94,9 +95,9 @@ Secrets in a connection must stay out of every printer the platform has. Hold ea
 
 ### [05.3]-[TYPES_AND_PLAIN_JAVASCRIPT]
 
-Apps get TypeScript source, or plain JavaScript with its declarations. JavaScript for both would lose every TypeScript project that emits: the compiler resolves `./resources.js` to `resources.d.ts` and copies no JavaScript, so the output starts without its reader.
+Apps get TypeScript source, JavaScript apps included, as Node removes the types itself. JavaScript for both would lose every TypeScript project that emits: the compiler resolves `./resources.js` to `resources.d.ts` and copies no JavaScript, so the output starts without its reader. What is equal for all apps stands in TypeScript files of ours, such as `queries.ts` and `clients.ts`.
 
-What is equal for all apps stands in whole files of ours: types alone in one, and in the other a statement of plain JavaScript without an annotation inside. TypeScript output copies both and adds the type behind the statement:
+Browsers remove no types, so sites without TypeScript get their reader in plain JavaScript. The TypeScript one stands beside it, and the compiler finds the types of `./resources.js` there. Both share the code that reads values. It is a statement of plain JavaScript without an annotation inside, with its types in a file of their own. TypeScript output copies both and adds the type behind the statement:
 
 ```ts
 type Values = Readonly<Record<string, string | undefined>>;
@@ -114,9 +115,9 @@ const decoding = {
 } as Decoding;
 ```
 
-`Decoding` types the parameters from outside. JavaScript gets the statement as it is, and its declaration file (`resources.d.ts`) the types, so nobody has to find annotations in a body and cut them out. Every runtime file that both forms share follows the same rule.
+`Decoding` types the parameters from outside, and JavaScript gets the statement as it is, so nobody has to find annotations in a body and cut them out.
 
-What differs by app is a binding with a name, a type and a value. TypeScript writes the whole binding, JavaScript leaves out the type, and the declaration file the value. End a declaration file with `export {};`, as each of its declarations counts as exported otherwise.
+Connections state each field once, as a constant with its variable and its form. Interfaces derive from that constant (`extends Reading<typeof databaseFields>`), which keeps the documentation of each field in the editor.
 
 ### [05.4]-[COMPILER_AND_LINTER]
 
@@ -128,7 +129,7 @@ What differs by app is a binding with a name, a type and a value. TypeScript wri
 |  [04]   | `verbatimModuleSyntax`, `erasableSyntaxOnly` | `import type` for types, no syntax that needs a transform               |
 |  [05]   | `types: []`, no `@types/node`                | Declare the globals it reads in its own scope (`declare const process`) |
 |  [06]   | Older `lib` or `target`                      | Members that [all its hosts](../typescript/TypeScript.md#01-hosts) have |
-|  [07]   | `checkJs`                                    | `// @ts-nocheck` in the JavaScript form, whose parameters have no types |
+|  [07]   | `checkJs`, no TypeScript project             | `// @ts-nocheck` in every file, which keeps its types for the importer  |
 |  [08]   | Linter over the whole app                    | `/* eslint-disable */`, which Oxlint honors too                         |
 
 Generated files that import each other meet a choice no app setting solves for all. `./messages.ts` runs in Node, and most compilers that emit refuse it. `./messages.js` compiles and does not exist where Node runs the source. Types can cross with `import type … from './messages.js'`, which is gone at run time. Put types alone into a second file, and what a reader needs at run time, such as the schema of a message, into the reader itself. Code that applies the schema belongs in the SDK.

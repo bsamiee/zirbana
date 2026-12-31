@@ -1,5 +1,5 @@
 use core::{iter, ptr};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -96,8 +96,10 @@ impl Batch {
         sourced.collect()
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut() -> bool) {
-        match self {
+    pub(super) fn with_records(mut self, positions: &BTreeSet<usize>) -> Self {
+        let mut position = 0..;
+        let mut keep = || position.next().is_some_and(|position| positions.contains(&position));
+        match &mut self {
             Self::Metrics(request) => request.retain(&mut |metric| {
                 metric.data.as_mut().is_some_and(|data| {
                     metric_data_points!(series = data => {
@@ -109,6 +111,7 @@ impl Batch {
             Self::Logs(request) => request.retain(&mut |_| keep()),
             Self::Traces(request) => request.retain(&mut |_| keep()),
         }
+        self
     }
 }
 
@@ -135,24 +138,17 @@ pub(super) fn name_key(name: &str) -> String { hex::encode(name) }
 pub(super) fn attribute_key(name: &str, value: &str) -> Option<String> { (name.len() + value.len() <= 128).then(|| hex::encode(format!("{name}={value}"))) }
 
 pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64, rows: &[RecordRow<'_>]) -> sqlx::Result<()> {
-    #[derive(Serialize)]
-    struct Entries<'rows, 'batch> {
-        sources: Vec<(BTreeMap<String, serde_json::Value>, Option<i32>)>,
-        texts: Vec<(usize, Option<&'rows str>, Option<String>)>,
-        records: Vec<(usize, &'rows RecordRow<'batch>)>,
-    }
-
-    let sources = rows.chunk_by(|left, right| left.source == right.source).filter_map(|rows| Some((labels(rows.first()?.resource), rows.iter().filter_map(|row| row.severity).max())));
+    let sources = rows.chunk_by(|left, right| left.source == right.source);
+    let sources = sources.filter_map(|rows| Some((labels(rows.first()?.resource), rows.iter().filter_map(|row| row.severity).max()))).collect::<Vec<_>>();
     let event_keys = |row: &RecordRow<'_>| {
         let attributes = row.attributes.iter().filter(|_| row.event.is_some()).filter_map(|attribute| attribute_key(&attribute.key, &attribute_text(attribute)?));
         row.event.map(name_key).into_iter().chain(attributes).collect::<Vec<_>>()
     };
     let keys = rows.iter().flat_map(|row| row.traces.iter().cloned().chain(row.metric.map(name_key)).chain(event_keys(row))).sorted_unstable().dedup().join(" ");
-    let bodies = rows.iter().enumerate().filter_map(|(position, row)| Some((position, Some(row.text.as_deref()?), None)));
+    let texts = rows.iter().enumerate().filter_map(|(position, row)| Some((position, Some(row.text.as_deref()?), None))).chain([((1 << 28) - 1, None, Some(keys))]).collect::<Vec<_>>();
     let is_indexed = |row: &RecordRow<'_>| row.metric.is_none() && !row.traces.is_empty() || row.span.is_some() || row.request.is_some() || !row.errors.is_empty();
-    let entries =
-        Entries { sources: sources.collect(), texts: bodies.chain([((1 << 28) - 1, None, Some(keys))]).collect(), records: rows.iter().enumerate().filter(|(_, row)| is_indexed(row)).collect() };
-    sqlx::query(include_str!("records.sql")).bind(sequence).bind(Json(entries)).execute(connection).await.map(drop)
+    let records = rows.iter().enumerate().filter(|(_, row)| is_indexed(row)).collect::<Vec<_>>();
+    sqlx::query(include_str!("records.sql")).bind(Json((sources, texts, records))).bind(sequence).execute(connection).await.map(drop)
 }
 
 pub(super) fn hex_identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String> { bytes.as_array::<LENGTH>().filter(|identifier| **identifier != [0; LENGTH]).map(hex::encode) }

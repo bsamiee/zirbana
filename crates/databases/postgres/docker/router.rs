@@ -11,11 +11,10 @@ use sqlx::{ConnectOptions, PgConnection, types::Text};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
-use super::pooler::Pooler;
-use crate::connection::{Connection, Tls};
+use crate::connection::{Access, Connection, Tls};
 use crate::errors::PostgresError;
 use crate::installation::{ADMINISTRATOR, LOCK_TIMEOUT};
-use crate::pgbouncer::{DatabaseRoutes, Route, Routes, Timeline, Traffic, entries};
+use crate::pgbouncer::{Pooler, Route, Routes, Timeline, Traffic, entries};
 use crate::replication::{Activity, Address, BootTime, MemberName, Reading, Routing, SWITCHOVER, Writer, expose};
 use crate::roles::login_statement;
 use crate::server::{LOCAL_COMMIT, Server, execute, identifier, poll};
@@ -95,7 +94,6 @@ impl Phase {
 // --- [ROUTES]
 
 impl Router {
-    #[must_use]
     pub fn routes(&self, routing: &Routing, held: &Routes, now: BootTime) -> Routes {
         let (writer, traffic, serves_standbys) = match routing.writer() {
             Writer::Serving(name) => (self.members.get(name), Traffic::Open, true),
@@ -104,20 +102,20 @@ impl Router {
             Writer::Several(_) => (None, Traffic::Paused, false),
         };
         let lead = |MemberAddress { address, .. }: &MemberAddress, traffic| Route { host: address.host.clone(), port: address.port, traffic };
-        let databases = self.databases.iter().filter_map(|(database, max_staleness)| {
-            let held = held.databases.get(database);
-            let last = || held.map(|routes| Route { traffic, ..routes.session.clone() }).or_else(|| Some(lead(self.members.values().next()?, traffic)));
-            let writer = writer.map(|member| lead(member, traffic)).or_else(last)?;
+        let names = self.databases.iter().filter_map(|(database, max_staleness)| {
+            let [last, last_read] = [Access::Session, Access::Reading].map(|access| held.names.get(&access.name(database)));
+            let former = || last.map(|route| Route { traffic, ..route.clone() }).or_else(|| Some(lead(self.members.values().next()?, traffic)));
+            let writer = writer.map(|member| lead(member, traffic)).or_else(former)?;
             let distance = |name: &MemberName| {
                 let member = self.members.get(name);
-                let is_current = member.zip(held).is_some_and(|(MemberAddress { address, .. }, routes)| (&address.host, address.port) == (&routes.reading.host, routes.reading.port));
+                let is_current = member.zip(last_read).is_some_and(|(MemberAddress { address, .. }, route)| (&address.host, address.port) == (&route.host, route.port));
                 (member.map_or(u32::MAX, |member| member.distance), !is_current)
             };
             let reader = max_staleness.filter(|_| serves_standbys).and_then(|age| routing.reader(age, now, distance)).and_then(|name| self.members.get(name));
             let reading = reader.map_or_else(|| writer.clone(), |member| lead(member, Traffic::Open));
-            Some((database.clone(), DatabaseRoutes::new(writer, reading)))
+            Some([(Access::Session, writer.clone()), (Access::Transaction, writer), (Access::Reading, reading)].map(|(access, route)| (access.name(database), route)))
         });
-        Routes { timeline: Some(Timeline { system: self.system, id: routing.timeline() }), databases: databases.collect() }
+        Routes { timeline: Some(Timeline { system: self.system, id: routing.timeline() }), names: names.flatten().collect() }
     }
 
     pub async fn run(&self, pooler: &Pooler<'_>, mut report: impl FnMut(Result<RouterReport<'_>, &PostgresError>)) -> Result<!, PostgresError> {
@@ -168,7 +166,8 @@ impl Router {
             routing = routing.observe(readings);
             *timeline = routing.timeline();
             let live = entries(console).await?;
-            let routes = self.routes(&routing, &Routes::observed(followed, &live), BootTime::now());
+            let held = live.iter().map(|(name, entry)| (name.clone(), entry.route.clone())).collect();
+            let routes = self.routes(&routing, &Routes { timeline: followed, names: held }, BootTime::now());
             pooler.lead(console, (followed, &live), &routes).await?;
             followed = routes.timeline;
             let next = match routing.writer() {
@@ -239,7 +238,7 @@ pub(super) fn privileges(user: &str) -> String {
 
 impl Server<'_> {
     pub async fn issue_router_login(&self, user: &str, password: &SecretString) -> Result<(), PostgresError> {
-        self.with_cluster(ADMINISTRATOR, None, async |connection| {
+        self.with_cluster(ADMINISTRATOR, async |connection| {
             let verb = self.own_role(connection, user).await?.map_or("CREATE", |_| "ALTER");
             let login = login_statement(verb, user, password, self.owner);
             Ok(execute(connection, format!("{LOCAL_COMMIT}; {login}; {}", privileges(user))).await?)

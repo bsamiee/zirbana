@@ -1,17 +1,18 @@
 use core::{future::ready, iter, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bytesize::GIB;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use serde_with::skip_serializing_none;
 use url::Host;
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, Reference, Resource, ResourceId, ResourceIndex, ResourceType, Subscription};
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, observed_with};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Submission};
 
-use super::{Capabilities, Files, MountTarget, MountTargetRequest, MountTargets, Redundancy, Request, Service, SharedFilesystem, Snapshot, State, Throughput, Tls, foreign_service};
+use super::{Capabilities, Files, MountTarget, MountTargetRequest, MountTargets, Redundancy, Request, SettingName, SharedFilesystem, Snapshot, Throughput, Tls};
 use crate::export::{Export, Transport, Version};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -25,35 +26,57 @@ const SNAPSHOTS: ResourceType = ResourceType { name: "fileShares/fileShareSnapsh
 pub(crate) const MEDIA: &str = "SSD";
 const OWNER: &str = "owning_request";
 
+const CAPABILITIES: Capabilities =
+    Capabilities { mount_targets: MountTargets::PerNetwork, needed: &[SettingName::Capacity], changeable: &[SettingName::Capacity, SettingName::Iops, SettingName::Throughput, SettingName::Tls], .. };
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [FILE_SHARES]
 
-#[derive(Deserialize)]
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FileShare {
+pub struct FileShare {
     mount_name: Option<String>,
     host_name: Option<String>,
+    media_tier: Option<String>,
+    protocol: Option<String>,
+    public_network_access: Option<String>,
     redundancy: Option<String>,
-    provisioning_state: Option<String>,
     #[serde(rename = "provisionedStorageGiB")]
-    storage: Option<u64>,
+    pub(crate) storage: Option<u32>,
     #[serde(rename = "provisionedIOPerSec")]
-    iops: Option<NonZero<u32>>,
+    pub(crate) iops: Option<NonZero<u32>>,
     #[serde(rename = "provisionedThroughputMiBPerSec")]
-    throughput: Option<NonZero<u32>>,
+    pub(crate) throughput: Option<NonZero<u32>>,
     nfs_protocol_properties: Option<NfsSettings>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     private_endpoint_connections: Vec<Resource<EndpointConnection>>,
 }
 
-#[derive(Deserialize)]
+impl FileShare {
+    pub(crate) fn provisioned(request: &Request<'_>) -> Result<Self, ProviderError> {
+        let by_rate = |throughput: Throughput| throughput.provisioned().ok_or_else(|| PROVIDER.refuse("the throughput of a share", Refusal::Unsupported("Azure provisions it at a stated rate")));
+        Ok(Self {
+            storage: request.capacity.map(|capacity| PROVIDER.gibibytes(capacity)).transpose()?,
+            iops: request.iops,
+            throughput: request.throughput.map(by_rate).transpose()?,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn of_nfs(self) -> Self { Self { media_tier: Some(MEDIA.to_owned()), protocol: Some("NFS".to_owned()), ..self } }
+
+    fn encrypted(self) -> Self { Self { nfs_protocol_properties: Some(NfsSettings { encryption_in_transit_required: Some(Requirement::Enabled) }), ..self } }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NfsSettings {
     encryption_in_transit_required: Option<Requirement>,
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Requirement {
     Enabled,
     #[serde(other)]
@@ -62,9 +85,9 @@ enum Requirement {
 
 // --- [PRIVATE_ENDPOINTS]
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PrivateEndpoint {
+pub struct PrivateEndpoint {
     subnet: Option<Reference>,
     #[serde(default)]
     network_interfaces: Vec<Reference>,
@@ -75,18 +98,18 @@ struct PrivateEndpoint {
 }
 
 impl PrivateEndpoint {
-    fn connection(&self) -> Option<(&str, ConnectionStatus)> {
+    fn connection(&self) -> Option<(&str, Condition)> {
         iter::chain(&self.private_link_service_connections, &self.manual_private_link_service_connections).find_map(|connection| {
             let connection = connection.properties.as_ref()?;
             let share = connection.service.as_deref()?;
-            ResourceId::parse(share).filter(|id| id.kind.eq_ignore_ascii_case(FILE_SHARES.name)).map(|_| (share, connection.status()))
+            ResourceId::parse(share).filter(|id| id.kind.eq_ignore_ascii_case(FILE_SHARES.name)).map(|_| (share, connection.condition()))
         })
     }
 
     fn interfaces(&self) -> impl Iterator<Item = &str> { self.network_interfaces.iter().filter_map(|interface| interface.id.as_deref()) }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct EndpointConnection {
     #[serde(rename = "privateLinkServiceId")]
     service: Option<String>,
@@ -95,15 +118,22 @@ struct EndpointConnection {
 }
 
 impl EndpointConnection {
-    fn status(&self) -> ConnectionStatus { self.state.as_ref().map_or(ConnectionStatus::Pending, |state| state.status) }
+    fn condition(&self) -> Condition {
+        match self.state.as_ref().map(|state| state.status) {
+            Some(ConnectionStatus::Approved) => Condition::Ready,
+            Some(ConnectionStatus::Disconnected) => Condition::Failed("the share removed its connection".to_owned()),
+            Some(ConnectionStatus::Rejected) => Condition::Failed("the owner of the share rejected its connection".to_owned()),
+            Some(ConnectionStatus::Pending) | None => Condition::Pending,
+        }
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ConnectionState {
     status: ConnectionStatus,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 enum ConnectionStatus {
     Approved,
     Disconnected,
@@ -112,21 +142,11 @@ enum ConnectionStatus {
     Pending,
 }
 
-impl ConnectionStatus {
-    const fn failure(self) -> Option<&'static str> {
-        match self {
-            Self::Disconnected => Some("the share removed its connection"),
-            Self::Rejected => Some("the owner of the share rejected its connection"),
-            Self::Approved | Self::Pending => None,
-        }
-    }
-}
-
 // --- [SNAPSHOTS]
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ShareSnapshot {
+pub struct ShareSnapshot {
     snapshot_time: Option<String>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
@@ -138,15 +158,16 @@ struct ShareSnapshot {
 
 #[async_trait]
 impl Kind<Subscription> for SharedFilesystem {
-    type Native = Resource<Value>;
+    type Native = Resource<FileShare>;
 
     const ENDPOINT: ResourceType = FILE_SHARES;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    fn capabilities() -> Capabilities { Capabilities { mount_targets: MountTargets::PerNetwork, .. } }
+    fn capabilities() -> Capabilities { CAPABILITIES }
 
-    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let share = native.decode::<FileShare>()?;
+    fn observe(_: &Subscription, native: Resource<FileShare>, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let (native, share) = native.into_parts()?;
+        let created = native.created_at();
         let is_encrypted = share.nfs_protocol_properties.and_then(|settings| settings.encryption_in_transit_required) == Some(Requirement::Enabled);
         let mounted = share.host_name.zip(share.mount_name.or_else(|| native.name.clone()));
         let observed = Self {
@@ -155,7 +176,7 @@ impl Kind<Subscription> for SharedFilesystem {
                 Some("Zone") => Some(Redundancy::Regional),
                 _ => None,
             },
-            capacity: share.storage.and_then(|gibibytes| NonZero::new(gibibytes.checked_mul(GIB)?)),
+            capacity: share.storage.and_then(|gibibytes| NonZero::new(u64::from(gibibytes).checked_mul(GIB)?)),
             iops: share.iops,
             throughput: share.throughput.map(Throughput::Provisioned),
             tls: if is_encrypted { Tls::Required } else { Tls::Accepted },
@@ -166,13 +187,21 @@ impl Kind<Subscription> for SharedFilesystem {
                 transport: Transport::Tunnel { name: host, authority: None },
                 ..
             }),
-            mount_targets: share.private_endpoint_connections.iter().filter(|connection| connection.properties.as_ref().is_none_or(|connection| connection.status().failure().is_none())).count(),
-            state: share.provisioning_state.as_deref().map(State::from),
-            created_at: created_at(&native).and_then(|at| at.parse().ok()),
+            mount_targets: share
+                .private_endpoint_connections
+                .iter()
+                .filter(|connection| connection.properties.as_ref().is_none_or(|connection| !matches!(connection.condition(), Condition::Failed(_))))
+                .count(),
+            created_at: created.and_then(|at| at.parse().ok()),
             ..
         };
-        let immutable = immutable(&native, created_at(&native));
+        let immutable = immutable(&native, created);
         native.observe(immutable, observed)
+    }
+
+    fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
+        request.check(PROVIDER, CAPABILITIES)?;
+        FileShare::provisioned(request).map(drop)
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -180,97 +209,71 @@ impl Kind<Subscription> for SharedFilesystem {
             Redundancy::Regional => "Zone",
             Redundancy::Zonal => "Local",
         };
-        let placement = [("mediaTier", MEDIA), ("protocol", "NFS"), ("publicNetworkAccess", "Disabled"), ("redundancy", redundancy)].map(|(name, value)| (name.to_owned(), value.into()));
-        subscription.put::<Self>(&request, owner, json!({ "properties": Map::from_iter(iter::chain(settings(&request)?, placement)) })).await
+        let share = FileShare { public_network_access: Some("Disabled".to_owned()), redundancy: Some(redundancy.to_owned()), ..FileShare::provisioned(&request)?.of_nfs().encrypted() };
+        subscription.put::<Self>(&request, owner, json!({ "properties": share })).await
     }
 
-    async fn apply(subscription: &Subscription, filesystem: &Observation<Self>, desired: &Request<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        subscription.patch(filesystem, request, json!({ "properties": Map::from_iter(settings(desired)?) })).await
+    async fn apply(subscription: &Subscription, filesystem: &Observation<Self>, desired: &Request<'_>, request: Uuid) -> Result<Operation, ProviderError> {
+        subscription.patch(filesystem, request, json!({ "properties": FileShare::provisioned(desired)?.encrypted() })).await
     }
 }
 
-fn settings(request: &Request<'_>) -> Result<[(String, Value); 4], ProviderError> {
-    let Service::AzureFiles { capacity, iops, throughput_mibps } = request.service else { return Err(foreign_service(PROVIDER)) };
-    let settings = [
-        ("nfsProtocolProperties", json!({ "encryptionInTransitRequired": "Enabled" })),
-        ("provisionedIOPerSec", json!(iops)),
-        ("provisionedStorageGiB", json!(PROVIDER.gibibytes::<u32>(capacity)?)),
-        ("provisionedThroughputMiBPerSec", json!(throughput_mibps)),
-    ];
-    Ok(settings.map(|(name, value)| (name.to_owned(), value)))
-}
-
-fn created_at(native: &Resource<Value>) -> Option<&str> { native.rest.get("systemData")?.get("createdAt")?.as_str() }
-
-fn immutable(native: &Resource<Value>, created: Option<&str>) -> Option<String> { native.id.as_ref().map(|id| created.map_or_else(|| id.clone(), |at| format!("{id}@{at}"))) }
+fn immutable(native: &Resource<()>, created: Option<&str>) -> Option<String> { native.id.as_ref().map(|id| created.map_or_else(|| id.clone(), |at| format!("{id}@{at}"))) }
 
 // --- [MOUNT_TARGETS]
 
 #[async_trait]
 impl Kind<Subscription> for MountTarget {
-    type Native = Resource<Value>;
+    type Native = Resource<PrivateEndpoint>;
+    type Related = ResourceIndex<NetworkInterface>;
 
     const ENDPOINT: ResourceType = PRIVATE_ENDPOINTS;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
-        Natives::<Resource<Value>>::rows(subscription, PRIVATE_ENDPOINTS, lookup).try_filter(|native| ready(leads_to_share(native))).boxed()
+    fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> {
+        Natives::<Self::Native>::rows(subscription, PRIVATE_ENDPOINTS, lookup).try_filter(|native| ready(leads_to_share(native))).boxed()
     }
 
-    async fn fetch(subscription: &Subscription, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
-        Ok(Natives::<Resource<Value>>::fetch(subscription, PRIVATE_ENDPOINTS, id).await?.filter(leads_to_share))
+    async fn fetch(subscription: &Subscription, id: &str) -> Result<Option<Self::Native>, ProviderError> {
+        Ok(Natives::<Self::Native>::fetch(subscription, PRIVATE_ENDPOINTS, id).await?.filter(leads_to_share))
     }
 
-    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let interfaces = subscription.related(NETWORK_INTERFACES, interfaces(&native)).await?;
-        observe_endpoint(native, &interfaces)
+    async fn related(subscription: &Subscription, natives: &[Self::Native]) -> Result<Self::Related, ProviderError> {
+        let interfaces = natives.iter().filter_map(|native| native.properties.as_ref()).flat_map(PrivateEndpoint::interfaces);
+        subscription.related(NETWORK_INTERFACES, interfaces.map(str::to_owned).collect()).await
     }
 
-    fn discover<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        observed_with(
-            subscription.limits(),
-            Self::rows(subscription, lookup),
-            |endpoints| subscription.related::<NetworkInterface>(NETWORK_INTERFACES, endpoints.iter().flatten().flat_map(interfaces).collect()),
-            |native, interfaces| ready(observe_endpoint(native, &interfaces.unwrap_or_default())),
-        )
+    fn observe(_: &Subscription, native: Self::Native, interfaces: &Self::Related) -> Result<Observation<Self>, ProviderError> {
+        let (native, endpoint) = native.into_parts()?;
+        let (share, connection) = endpoint.connection().ok_or_else(|| native.incomplete())?;
+        let mut configurations = endpoint.interfaces().filter_map(|interface| interfaces.properties(interface)).flat_map(|interface| &interface.ip_configurations);
+        let address = configurations.find_map(|configuration| configuration.properties.as_ref()?.private_ip_address.as_deref()?.parse().ok());
+        let subnet = endpoint.subnet.as_ref().and_then(|subnet| subnet.id.as_deref());
+        let observed = Self {
+            filesystem: share.to_owned(),
+            subnet: subnet.map(str::to_owned),
+            network: subnet.and_then(|subnet| ResourceId::parse(subnet)?.parent("virtualNetworks", "subnets")).map(str::to_owned),
+            address,
+            security_groups: None,
+            ..
+        };
+        let immutable = native.id.clone();
+        let target = native.observe(immutable, observed)?;
+        Ok(Observation { condition: if target.is_ready() { connection } else { target.condition }, ..target })
+    }
+
+    fn check(_: &Subscription, MountTargetRequest { filesystem, security_groups, .. }: &MountTargetRequest<'_>) -> Result<(), ProviderError> {
+        security_groups.is_none().ok_or_else(|| PROVIDER.refuse(&filesystem.identity.id, Refusal::Unsupported("the network rules of its subnet decide who reaches it")))
     }
 
     async fn create(subscription: &Subscription, request: MountTargetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let share = &request.filesystem.identity.id;
-        request.security_groups.is_none().ok_or_else(|| PROVIDER.refuse(share, Refusal::Unsupported("the network rules of its subnet decide who reaches it")))?;
-        let body = json!({
-            "properties": {
-                "subnet": { "id": request.subnet },
-                "privateLinkServiceConnections": [{ "name": Owner::name("share", owner), "properties": { "privateLinkServiceId": share, "groupIds": ["FileShare"] } }],
-            }
-        });
-        subscription.put::<Self>(&request, owner, body).await
+        let share = json!({ "privateLinkServiceId": request.filesystem.identity.id, "groupIds": ["FileShare"] });
+        let connection = json!({ "name": Owner::name("share", owner), "properties": share });
+        subscription.put::<Self>(&request, owner, json!({ "properties": { "subnet": { "id": request.subnet }, "privateLinkServiceConnections": [connection] } })).await
     }
 }
 
-fn leads_to_share(native: &Resource<Value>) -> bool { native.decode::<PrivateEndpoint>().is_ok_and(|endpoint| endpoint.connection().is_some()) }
-
-fn interfaces(native: &Resource<Value>) -> BTreeSet<String> { native.decode::<PrivateEndpoint>().map_or_default(|endpoint| endpoint.interfaces().map(str::to_owned).collect()) }
-
-fn observe_endpoint(native: Resource<Value>, interfaces: &ResourceIndex<NetworkInterface>) -> Result<Observation<MountTarget>, ProviderError> {
-    let endpoint = native.decode::<PrivateEndpoint>()?;
-    let (share, status) = endpoint.connection().ok_or_else(|| native.incomplete())?;
-    let mut configurations = endpoint.interfaces().filter_map(|interface| interfaces.properties(interface)).flat_map(|interface| &interface.ip_configurations);
-    let address = configurations.find_map(|configuration| configuration.properties.as_ref()?.private_ip_address.as_deref()?.parse().ok());
-    let subnet = endpoint.subnet.as_ref().and_then(|subnet| subnet.id.as_deref());
-    let observed = MountTarget {
-        filesystem: share.to_owned(),
-        subnet: subnet.map(str::to_owned),
-        network: subnet.and_then(|subnet| ResourceId::parse(subnet)?.parent("virtualNetworks", "subnets")).map(str::to_owned),
-        address,
-        security_groups: None,
-        state: native.properties.as_ref().and_then(|properties| properties.get("provisioningState")?.as_str()).map(State::from),
-        ..
-    };
-    let immutable = native.properties.as_ref().and_then(|properties| properties.get("resourceGuid")?.as_str()).or(native.id.as_deref()).map(str::to_owned);
-    let target = native.observe(immutable, observed)?;
-    Ok(Observation { ready: target.ready && status == ConnectionStatus::Approved, failure: target.failure.or_else(|| status.failure().map(str::to_owned)), ..target })
-}
+fn leads_to_share(native: &Resource<PrivateEndpoint>) -> bool { native.properties.as_ref().is_some_and(|endpoint| endpoint.connection().is_some()) }
 
 impl Files for Subscription {}
 
@@ -278,39 +281,37 @@ impl Files for Subscription {}
 
 #[async_trait]
 impl Kind<Subscription> for Snapshot {
-    type Native = Resource<Value>;
+    type Native = Resource<ShareSnapshot>;
 
     const ENDPOINT: ResourceType = SNAPSHOTS;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    fn rows<'scope>(subscription: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
+    fn rows<'scope>(subscription: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> {
         let listings = subscription.resources::<Value>(FILE_SHARES).map(|share| {
-            let mut url = subscription.url(FILE_SHARES, share?.path()?)?;
-            url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, &subscription.id))?.push("fileShareSnapshots");
+            let url = subscription.below(FILE_SHARES, share?.path()?, &["fileShareSnapshots"], FILE_SHARES.version)?;
             Ok::<_, ProviderError>(subscription.client.rows(url))
         });
         listings.try_flatten().boxed()
     }
 
-    async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let ShareSnapshot { snapshot_time, metadata } = native.decode()?;
+    fn observe(_: &Subscription, native: Self::Native, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let (native, ShareSnapshot { snapshot_time, metadata }) = native.into_parts()?;
         let (path, name) = native.path()?.split_once("/fileShareSnapshots/").ok_or_else(|| native.incomplete())?;
-        let created = created_at(&native).or(snapshot_time.as_deref());
-        let observed = Self { filesystem: path.to_owned(), path: format!(".snapshots/{name}"), state: None, bytes: None, created_at: created.and_then(|at| at.parse().ok()) };
+        let created = native.created_at().or(snapshot_time.as_deref());
+        let observed = Self { filesystem: path.to_owned(), path: format!(".snapshots/{name}"), bytes: None, created_at: created.and_then(|at| at.parse().ok()) };
         let immutable = immutable(&native, created);
         let owner = metadata.get(OWNER).and_then(|mark| Owner::parse(mark));
-        Ok(Observation { owner, ready: snapshot_time.is_some(), ..native.observe(immutable, observed)? })
+        Ok(Observation { owner, condition: snapshot_time.is_some().into(), ..native.observe(immutable, observed)? })
     }
 
     fn id(_: &Subscription, filesystem: &&Observation<SharedFilesystem>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(snapshot_id(filesystem, owner))) }
 
     async fn create(subscription: &Subscription, filesystem: &Observation<SharedFilesystem>, owner: Uuid) -> Result<Submission, ProviderError> {
-        subscription.place(SNAPSHOTS, &snapshot_id(filesystem, owner), owner, json!({ "properties": { "metadata": { (OWNER): owner } } })).await
+        subscription.place(SNAPSHOTS, &snapshot_id(filesystem, owner), None, owner, json!({ "properties": { "metadata": { (OWNER): owner } } })).await
     }
 
-    async fn mark(subscription: &Subscription, snapshot: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let native = Self::fetch(subscription, &snapshot.identity.id).await?.ok_or_else(|| PROVIDER.refuse(&snapshot.identity.id, Refusal::Absent))?;
-        let ShareSnapshot { metadata, .. } = native.decode()?;
+    async fn mark(subscription: &Subscription, snapshot: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
+        let (_, ShareSnapshot { metadata, .. }) = Self::current(subscription, snapshot).await?.into_parts()?;
         let metadata = iter::chain(metadata, [(OWNER.to_owned(), owner.to_string())]).collect::<BTreeMap<_, _>>();
         subscription.patch(snapshot, owner, json!({ "properties": { "metadata": metadata } })).await
     }

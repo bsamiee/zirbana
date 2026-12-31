@@ -7,19 +7,15 @@ use itertools::{EitherOrBoth, Itertools};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use zirbana_certificates::{Certificate, Domain, SubjectName};
 
-use super::configuration::{Router, Routes, Section, Service, Tls, decode, host_rule, render};
+use super::configuration::{File, Marker, decode, host_rule};
 use super::runtime::LoadedConfiguration;
 use super::startup::{Resolver, Startup};
 use super::{Administration, Host, Proxy, RouteError, poll_until};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ORDER: &str = "order/";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,21 +28,22 @@ pub enum CertificateName<'name> {
     Named(&'name str),
 }
 
-impl<'name> CertificateName<'name> {
-    const FILE: &'static str = "certificate";
-
+impl CertificateName<'_> {
     fn file(self) -> String {
         match self {
-            Self::Default => Self::FILE.to_owned(),
-            Self::Named(name) => format!("{name}.{}", Self::FILE),
+            Self::Default => "certificate".to_owned(),
+            Self::Named(name) => format!("{name}.certificate"),
         }
     }
 
-    fn of(file: &'name str) -> Option<Self> {
-        match file.strip_suffix(Self::FILE)? {
-            "" => Some(Self::Default),
-            name => name.strip_suffix('.').map(Self::Named),
-        }
+    fn document(self, certificate: &Certificate) -> File {
+        let pair = json!({ "certFile": certificate.chain, "keyFile": certificate.key.expose_secret() });
+        let (name, tls) = match self {
+            Self::Default => (None, json!({ "stores": { "default": { "defaultCertificate": pair } } })),
+            Self::Named(name) => (Some(name.to_owned()), json!({ "certificates": [pair] })),
+        };
+        let marker = Marker::Certificate { name, fingerprint: certificate.fingerprint(), chain: hex::encode(Sha256::digest(&certificate.chain)) };
+        File::new(&self.file(), marker, json!({ "tls": tls }))
     }
 }
 
@@ -64,7 +61,6 @@ pub struct ServedCertificate {
 }
 
 impl ServedCertificate {
-    #[must_use]
     pub fn is_valid(&self, at: Timestamp) -> bool { (self.not_before..=self.not_after).contains(&at) }
 
     fn covers(&self, host: &Domain) -> bool { self.sans.iter().any(|name| name.parse::<Domain>().is_ok_and(|own| own.covers(host))) }
@@ -89,7 +85,6 @@ pub struct Certificates {
 }
 
 impl Certificates {
-    #[must_use]
     pub fn served(&self, host: &Domain) -> Option<&ServedCertificate> {
         let (default, named): (Vec<_>, Vec<_>) = self.served.iter().partition(|certificate| self.names(certificate).eq([CertificateName::Default]));
         let offered = named.into_iter().filter(|certificate| certificate.is_offered(host)).max_set_by_key(|certificate| certificate.names().join(","));
@@ -103,9 +98,12 @@ impl Certificates {
     fn valid(&self, host: &Domain) -> Option<ServedCertificate> { self.served(host).filter(|certificate| certificate.is_valid(Timestamp::now())).cloned() }
 
     pub fn installed(&self) -> impl Iterator<Item = (CertificateName<'_>, Option<&ServedCertificate>)> {
-        self.loaded.markers().filter_map(|(file, marker)| {
-            let (name, fingerprint) = (CertificateName::of(file)?, marker.first()?.key());
-            Some((name, self.served.iter().find(|certificate| certificate.fingerprint == fingerprint)))
+        self.loaded.files.values().filter_map(|marker| match marker {
+            Marker::Certificate { name, fingerprint, .. } => {
+                let served = self.served.iter().find(|certificate| certificate.fingerprint == *fingerprint);
+                Some((name.as_deref().map_or(CertificateName::Default, CertificateName::Named), served))
+            }
+            Marker::Routes(_) | Marker::Order { .. } | Marker::Unreadable => None,
         })
     }
 
@@ -115,8 +113,8 @@ impl Certificates {
 
     pub fn ordered(&self) -> impl Iterator<Item = SubjectName> {
         let issued = self.served.iter().filter(|certificate| self.names(certificate).next().is_none()).flat_map(ServedCertificate::names);
-        let awaited = self.loaded.routers().filter_map(|router| router.strip_prefix(ORDER)?.split('/').next()).map(str::to_owned);
-        issued.chain(awaited).filter_map(|name| name.parse::<SubjectName>().ok())
+        let awaited = self.loaded.files.values().filter_map(|marker| if let Marker::Order { host, .. } = marker { Some(host.clone().into()) } else { None });
+        issued.filter_map(|name| name.parse::<SubjectName>().ok()).chain(awaited)
     }
 
     pub fn changes<'files>(
@@ -136,35 +134,6 @@ impl Certificates {
         });
         changes.collect()
     }
-}
-
-// --- [FILES]
-
-#[derive(Serialize)]
-struct Document<'certificate> {
-    http: Section,
-    tls: TlsSection<'certificate>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-enum TlsSection<'certificate> {
-    Certificates([KeyPair<'certificate>; 1]),
-    Stores { default: DefaultStore<'certificate> },
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DefaultStore<'certificate> {
-    default_certificate: KeyPair<'certificate>,
-}
-
-#[derive(Serialize)]
-struct KeyPair<'certificate> {
-    #[serde(rename = "certFile")]
-    chain: &'certificate str,
-    #[serde(rename = "keyFile")]
-    key: &'certificate str,
 }
 
 // --- [ACCOUNT]
@@ -209,22 +178,10 @@ impl From<&Certificate> for OrderedCertificate {
 // --- [FILES]
 
 impl Startup<'_> {
-    pub fn files(&self) -> Result<BTreeMap<String, SecretSlice<u8>>, RouteError> {
-        self.certificates.iter().map(|&(name, certificate)| Ok((format!("{}/{}", self.directory, Routes::file_name(&name.file())), document(name, certificate)?))).collect()
+    pub fn files(&self) -> BTreeMap<String, SecretSlice<u8>> {
+        self.certificates.iter().map(|&(name, certificate)| (format!("{}/{}.yml", self.directory, name.file()), name.document(certificate).contents)).collect()
     }
 }
-
-fn document(name: CertificateName<'_>, certificate: &Certificate) -> Result<SecretSlice<u8>, RouteError> {
-    let http = Section { services: BTreeMap::from([(name.file(), marker(certificate))]), ..Section::default() };
-    let pair = KeyPair { chain: &certificate.chain, key: certificate.key.expose_secret() };
-    let tls = match name {
-        CertificateName::Default => TlsSection::Stores { default: DefaultStore { default_certificate: pair } },
-        CertificateName::Named(_) => TlsSection::Certificates([pair]),
-    };
-    Ok(render(&Document { http, tls })?.into_bytes().into())
-}
-
-fn marker(certificate: &Certificate) -> Service { Service::marker([certificate.fingerprint(), hex::encode(Sha256::digest(&certificate.chain))]) }
 
 impl<H: Host> Proxy<H> {
     // --- [OBSERVATION]
@@ -239,29 +196,24 @@ impl<H: Host> Proxy<H> {
     // --- [INSTALLATION]
 
     pub async fn install_certificates<'files>(&self, certificates: impl IntoIterator<Item = (CertificateName<'files>, Option<&'files Certificate>)>, within: Duration) -> Result<(), RouteError> {
-        let certificates = certificates.into_iter().map(|(name, certificate)| (name.file(), (name, certificate))).collect::<BTreeMap<_, _>>();
+        let certificates = certificates.into_iter().collect::<BTreeMap<_, _>>();
         if certificates.is_empty() {
             return Ok(());
         }
-        let is_covered = |name: &SubjectName| certificates.values().filter_map(|(_, certificate)| *certificate).any(|certificate| certificate.answers_for(name));
+        let is_covered = |name: &SubjectName| certificates.values().flatten().any(|certificate| certificate.answers_for(name));
         let names = self.certificates().await?.ordered().filter(is_covered).collect::<BTreeSet<_>>();
         names.is_empty().ok_or(RouteError::Overlapping { names })?;
-        let contents = certificates.iter().map(|(file, &(name, certificate))| Ok((self.path(file), certificate.map(|certificate| document(name, certificate)).transpose()?)));
-        let contents = contents.collect::<Result<BTreeMap<_, _>, RouteError>>()?;
-        let is_loaded = |loaded: &LoadedConfiguration| certificates.iter().all(|(file, (_, certificate))| loaded.is_marked(file, certificate.map(marker).as_ref()));
-        self.load(contents, within, |loaded| is_loaded(loaded).then(Vec::new)).await?;
+        self.load(&certificates.iter().map(|(name, certificate)| (name.file(), certificate.map(|certificate| name.document(certificate)))).collect(), within).await?;
 
         let served = self.served().await?.into_iter().map(|certificate| certificate.fingerprint).collect::<BTreeSet<_>>();
-        let unserved = certificates.iter().filter(|(_, (_, certificate))| certificate.is_some_and(|certificate| !served.contains(&certificate.fingerprint())));
-        let files = unserved.map(|(file, _)| self.path(file)).collect::<Vec<_>>();
-        match files.as_slice() {
-            [] => Ok(()),
-            _ => {
-                let refused = self.logged_errors("message", |message| message.starts_with("Unable to parse certificate")).await;
-                let shadowed = refused.is_empty().then(|| "another file holds a certificate for the same names".to_owned());
-                Err(RouteError::Unloaded { files, reasons: refused.into_values().chain(shadowed).collect() })
-            }
+        let unserved = certificates.iter().filter(|(_, certificate)| certificate.is_some_and(|certificate| !served.contains(&certificate.fingerprint())));
+        let files = unserved.map(|(name, _)| self.path(&name.file())).collect::<Vec<_>>();
+        if files.is_empty() {
+            return Ok(());
         }
+        let refused = self.logged_errors("message", |message| message.starts_with("Unable to parse certificate")).await;
+        let shadowed = refused.is_empty().then(|| "another file holds a certificate for the same names".to_owned());
+        Err(RouteError::Unloaded { files, reasons: refused.into_values().chain(shadowed).collect() })
     }
 
     // --- [ORDERS]
@@ -287,7 +239,7 @@ impl<H: Host> Proxy<H> {
         let joined = joining.iter().filter(|certificate| !held.contains(&certificate.names)).map(|certificate| OrderedCertificate::from(*certificate)).collect::<Vec<_>>();
         let is_changed = !(left.is_empty() && joined.is_empty());
         resolvers.extend([(Resolver::NAME.to_owned(), Account { certificates: Some(kept.into_iter().chain(joined).collect()), contents })]);
-        Ok(is_changed.then(|| serde_json::to_vec(&resolvers)).transpose()?.map(SecretSlice::from))
+        Ok(is_changed.then(|| json!(resolvers).to_string().into_bytes().into()))
     }
 
     pub(super) fn account_path(&self) -> String { format!("{}/{}", self.directory, Resolver::STORAGE) }
@@ -304,37 +256,34 @@ impl<H: Host> Proxy<H> {
         ordered.and_then(|certificate| removed.map(|()| certificate))
     }
 
-    pub async fn cancel_order(&self, host: &Domain) -> Result<(), RouteError> { self.host.write(&BTreeMap::from([(self.path(&order_file(host.as_ref())), None)])).await }
+    pub async fn cancel_order(&self, host: &Domain) -> Result<(), RouteError> { self.cancel_orders([host]).await }
+
+    pub(super) async fn cancel_orders<'hosts>(&self, hosts: impl IntoIterator<Item = &'hosts Domain>) -> Result<(), RouteError> {
+        let files = hosts.into_iter().map(|host| (self.path(&order_file(host)), None)).collect::<BTreeMap<_, _>>();
+        if files.is_empty() { Ok(()) } else { self.host.write(&files).await }
+    }
 
     async fn order(&self, host: &Domain, loaded: &LoadedConfiguration, within: Duration) -> Result<ServedCertificate, RouteError> {
-        let host_name: &str = host.as_ref();
         loaded.orders_certificates().ok_or(RouteError::ResolverAbsent)?;
         require_provable(&host.clone().into())?;
 
-        let (file, rule) = (order_file(host_name), host_rule(host_name));
-        let answer = format!("{ORDER}{host}");
-        let order = format!("{answer}/{}", Timestamp::now().as_nanosecond());
-        let answering = Router { rule: format!(r#"{rule} && PathPrefix("/.well-known/acme-challenge/")"#), priority: 1 << 32, service: "acme-http@internal".to_owned(), ..Router::default() };
-        let ordering = Router {
-            entry_points: BTreeSet::from([Administration::ENTRY_POINT.to_owned()]),
-            rule,
-            priority: 1,
-            service: "noop@internal".to_owned(),
-            tls: Some(Tls { cert_resolver: Some(Resolver::NAME.to_owned()) }),
-            ..Router::default()
+        let (file, rule, answer) = (order_file(host), host_rule(host.as_ref()), format!("order/{host}"));
+        let answering = json!({ "rule": format!(r#"{rule} && PathPrefix("/.well-known/acme-challenge/")"#), "priority": 1_u64 << 32, "service": "acme-http@internal" });
+        let ordering = json!({ "entryPoints": [Administration::ENTRY_POINT], "rule": rule, "priority": 1, "service": "noop@internal", "tls": { "certResolver": Resolver::NAME } });
+        let routing = |at: Option<Timestamp>| {
+            let ordering = at.map(|at| (format!("{answer}/{}", at.as_nanosecond()), &ordering));
+            let routers = iter::once((answer.clone(), &answering)).chain(ordering).collect::<BTreeMap<_, _>>();
+            BTreeMap::from([(file.clone(), Some(File::new(&file, Marker::Order { host: host.clone(), at }, json!({ "http": { "routers": routers } }))))])
         };
-        let routes = |routers| Routes { http: Section { routers, ..Section::default() }, ..Routes::default() };
-        let answers = routes(BTreeMap::from([(answer.clone(), answering.clone())])).contents(&file)?.map(SecretSlice::from);
-        let answers = BTreeMap::from([(self.path(&file), answers)]);
-        let orders = routes(BTreeMap::from([(answer.clone(), answering), (order, ordering)]));
+        let (orders, answers) = (routing(Some(Timestamp::now())), routing(None));
 
         let errors = async || self.logged_errors("routerName", |router| router.strip_prefix(&answer).is_some_and(|stamp| stamp.starts_with('/'))).await;
         let earlier = errors().await;
         let started = Instant::now();
         let left = |until: Duration| until.saturating_sub(started.elapsed());
         let issuing = stream::iter(attempts(within)).then(async |until| {
-            let ordered = self.install([(file.as_str(), &orders)], left(within)).await;
-            let answered = self.host.write(&answers).await;
+            let ordered = self.load(&orders, left(within)).await;
+            let answered = self.upload(&answers, left(within)).await;
             ordered.and(answered)?;
             poll_until(left(until), async || Ok(self.certificates().await?.valid(host)), Option::is_some).await
         });
@@ -360,4 +309,4 @@ fn attempts(within: Duration) -> impl Iterator<Item = Duration> {
     ends.take_while(move |end| *end + SHORTEST <= within).chain([within])
 }
 
-fn order_file(host: &str) -> String { format!("order-{}", hex::encode(Sha256::digest(host))) }
+fn order_file(host: &Domain) -> String { format!("order-{}", hex::encode(Sha256::digest(host.to_string()))) }

@@ -8,11 +8,13 @@ use ipnet::IpNet;
 use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Deadline, ObjectReference, ProviderError};
+use zirbana_accounts::{Deadline, ObjectReference, ProviderError, Supplier};
 use zirbana_firewall::FirewallError;
 use zirbana_machine::{Machine, MachineError};
 
+use crate::access::{Caller, Connection, Rules};
 use crate::isolation::Isolation;
+use crate::peers::Peer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,13 +26,20 @@ pub(crate) trait Driver: Debug + Send + Sync {
 
     async fn enroll(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<Membership, MeshError>;
 
-    async fn observe(&self, machine: &Machine) -> Result<Presence, MeshError>;
+    async fn observe(&self, machine: &Machine) -> Result<Membership, MeshError>;
 
     async fn withdraw(&self, request: Uuid, member: Option<&ObjectReference>, machine: Option<&Machine>) -> Result<Departure, MeshError>;
 
     fn isolation(&self, Membership { interface, addresses, ranges, .. }: &Membership) -> Isolation {
         Isolation { interface: interface.clone(), addresses: addresses.iter().copied().map(IpNet::from).collect(), ranges: ranges.clone() }
     }
+
+    fn policies(&self) -> Option<&dyn Policies> { None }
+}
+
+#[async_trait]
+pub(crate) trait Policies: Supplier<Peer> {
+    async fn rules(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>, is_applied: bool) -> Result<Rules, ProviderError>;
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +50,8 @@ impl<Network: Driver + 'static> From<Network> for Mesh {
 }
 
 impl Mesh {
+    // --- [MEMBERS]
+
     pub async fn prerequisites(&self) -> Result<BTreeSet<Prerequisite>, MeshError> { self.0.prerequisites().await }
 
     pub async fn join(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<Membership, MeshError> {
@@ -48,18 +59,14 @@ impl Mesh {
         let membership = self.0.enroll(machine, enrollment).await?;
         match self.0.isolation(&membership).install(machine, enrollment.request, deadline.left()).await {
             Ok(()) => Ok(membership),
-            Err(source) => Err(MeshError::Exposed { membership: Box::new(membership), source }),
+            Err(source) => Err(MeshError::Exposed { membership: Box::new(membership), source: Some(Box::new(source)) }),
         }
     }
 
-    pub async fn observe(&self, machine: &Machine, request: Uuid) -> Result<Presence, MeshError> {
-        match self.0.observe(machine).await? {
-            Presence::Attached(membership) => {
-                let is_isolated = self.0.isolation(&membership).is_installed(machine, request).await?;
-                Ok(if is_isolated { Presence::Attached(membership) } else { Presence::Exposed(membership) })
-            }
-            presence => Ok(presence),
-        }
+    pub async fn observe(&self, machine: &Machine, request: Uuid) -> Result<Membership, MeshError> {
+        let membership = self.0.observe(machine).await?;
+        let is_isolated = self.0.isolation(&membership).is_installed(machine, request).await?;
+        if is_isolated { Ok(membership) } else { Err(MeshError::Exposed { membership: Box::new(membership), source: None }) }
     }
 
     pub async fn leave(&self, request: Uuid, membership: Option<&Membership>, machine: Option<&Machine>) -> Result<Departure, MeshError> {
@@ -68,6 +75,21 @@ impl Mesh {
             Isolation::remove(machine, request).await?;
         }
         Ok(departure)
+    }
+
+    // --- [ACCESS]
+
+    pub fn peers(&self) -> Option<&dyn Supplier<Peer>> { Some(self.0.policies()?) }
+
+    pub async fn compare(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>) -> Result<Rules, ProviderError> { self.rules(owner, connections, false).await }
+
+    pub async fn reconcile(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>) -> Result<Rules, ProviderError> { self.rules(owner, connections, true).await }
+
+    async fn rules(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>, is_applied: bool) -> Result<Rules, ProviderError> {
+        match self.0.policies() {
+            Some(policies) => policies.rules(owner, connections, is_applied).await,
+            None => Ok(Rules::default()),
+        }
     }
 }
 
@@ -105,17 +127,12 @@ pub struct Membership {
     pub ranges: BTreeSet<IpNet>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Presence {
-    Absent,
-    Elsewhere { network: String },
-    Detached { member: Option<ObjectReference>, reason: Detachment },
-    Exposed(Membership),
-    Attached(Membership),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Detachment {
+    #[display("it has not joined")]
+    Absent,
+    #[display("it is a member of {_0} and has to leave that first")]
+    Elsewhere(String),
     #[display("its client has not connected yet")]
     Starting,
     #[display("its client is stopped")]
@@ -147,32 +164,31 @@ pub enum MeshError {
     #[cfg(feature = "wireguard")]
     #[error(transparent)]
     Service(#[from] zirbana_service_manager::ServiceError),
-    #[error("`{host}` is a member of {network}. End that membership first")]
-    Elsewhere { host: String, network: String },
     #[error("`{host}` has no address in the network, as {reason}")]
-    Detached { host: String, reason: Detachment },
+    Detached { host: String, member: Option<Box<ObjectReference>>, reason: Detachment },
     #[error("`{}` is a member of the network, and other interfaces of its host still carry its addresses there", membership.name)]
-    Exposed { membership: Box<Membership>, source: FirewallError },
-    #[error("`{member}` has not joined the network")]
-    Absent { member: String },
-    #[error("the network has no member `{member}`")]
-    Undeclared { member: String },
-    #[error("nothing connects to `{member}`")]
-    Unreachable { member: String },
+    Exposed { membership: Box<Membership>, source: Option<Box<FirewallError>> },
+    #[error("the network has no member `{host}`")]
+    Undeclared { host: String },
+    #[error("nothing connects to `{host}`")]
+    Unreachable { host: String },
 }
 
 impl MeshError {
-    #[must_use]
+    #[cfg(any(feature = "netbird", feature = "tailscale", feature = "wireguard"))]
+    pub(crate) fn detached(host: impl Into<String>, member: Option<ObjectReference>, reason: Detachment) -> Self { Self::Detached { host: host.into(), member: member.map(Box::new), reason } }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Provider(source) => source.kind(),
             Self::Machine(source) => source.kind(),
-            Self::Firewall(source) | Self::Exposed { source, .. } => source.kind(),
+            Self::Firewall(source) => source.kind(),
+            Self::Exposed { source: Some(source), .. } => source.kind(),
             #[cfg(feature = "wireguard")]
             Self::Service(source) => source.kind(),
             Self::Unreachable { .. } => ErrorKind::HostUnreachable,
-            Self::Detached { .. } => ErrorKind::AddrNotAvailable,
-            Self::Absent { .. } | Self::Elsewhere { .. } | Self::Undeclared { .. } => ErrorKind::InvalidInput,
+            Self::Detached { reason: Detachment::Absent | Detachment::Elsewhere(_), .. } | Self::Undeclared { .. } => ErrorKind::InvalidInput,
+            Self::Detached { .. } | Self::Exposed { source: None, .. } => ErrorKind::AddrNotAvailable,
         }
     }
 }

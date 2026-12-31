@@ -12,9 +12,9 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{Docker, filters};
+use crate::client::{Docker, ProjectClient, filters};
 use crate::errors::{DockerError, allow_missing};
-use crate::ownership::{Label, Namespace, Project};
+use crate::ownership::{Label, Namespace};
 use crate::ports::{self, ContainerPort, PublishedPort};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -26,6 +26,7 @@ pub mod events;
 pub mod exec;
 pub mod files;
 pub mod health;
+pub mod liveness;
 pub mod logs;
 pub mod pause;
 mod revision;
@@ -105,28 +106,27 @@ impl TryFrom<ContainerInspectResponse> for Container {
 impl Container {
     // --- [IDENTITY]
 
-    #[must_use]
     pub fn labels(&self) -> Option<&HashMap<String, String>> { self.inspection.config.as_ref()?.labels.as_ref() }
 
     pub fn volumes(&self) -> impl Iterator<Item = &str> {
         self.inspection.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique()
     }
 
-    #[must_use]
     pub fn removes_itself(&self) -> bool { self.inspection.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) }
 
     // --- [LIFECYCLE]
 
-    #[must_use]
     pub fn stop_timeout(&self) -> Option<Duration> { u64::try_from(self.inspection.config.as_ref()?.stop_timeout?).ok().map(Duration::from_secs) }
 
-    #[must_use]
     pub const fn is_running(&self) -> bool { matches!(self.state, State::Running) }
 
-    #[must_use]
     pub const fn is_active(&self) -> bool { matches!(self.state, State::Running | State::Paused | State::Restarting(_)) }
 
-    #[must_use]
+    pub(crate) fn ran(&self) -> Option<Duration> {
+        let until = self.finished.filter(|finished| Some(*finished) >= self.started).unwrap_or_else(Timestamp::now);
+        Duration::try_from(until.duration_since(self.started?)).ok()
+    }
+
     pub const fn exit(&self) -> Option<&Exit> {
         match &self.state {
             State::Restarting(exit) | State::Exited(exit) | State::Removing(exit) | State::Dead(exit) => Some(exit),
@@ -134,7 +134,6 @@ impl Container {
         }
     }
 
-    #[must_use]
     pub fn has_ended(&self) -> bool {
         let State::Exited(exit) = &self.state else { return false };
         match self.inspection.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name) {
@@ -144,16 +143,12 @@ impl Container {
         }
     }
 
-    #[must_use]
     pub fn is_completed(&self) -> bool { self.has_ended() && self.exit().is_some_and(|exit| exit.status == 0) }
 
-    #[must_use]
     pub const fn has_restarted(&self) -> bool { self.restarts > 0 || self.finished.is_some() }
 
-    #[must_use]
     pub fn restarts_since(&self, earlier: &Self) -> u64 { self.restarts.checked_sub(earlier.restarts).unwrap_or(self.restarts) }
 
-    #[must_use]
     pub fn start_failure(&self) -> Option<StartFailure> {
         let reason = self.inspection.state.as_ref()?.error.as_deref()?;
         let volume = reason.split_once("failed to mount local volume: mount ").and_then(|(_, mount)| mount.split_once(':'));
@@ -200,7 +195,6 @@ impl From<&ContainerState> for Exit {
 }
 
 impl Exit {
-    #[must_use]
     pub fn signal(&self) -> Option<i32> { self.status.checked_sub(128).filter(|signal| (1..=64).contains(signal)).map(u32::cast_signed) }
 }
 
@@ -236,7 +230,6 @@ impl Docker {
 
 pub fn names(summary: &ContainerSummary) -> impl Iterator<Item = &str> { summary.names.iter().flatten().map(|name| name.trim_start_matches('/')) }
 
-#[must_use]
 pub fn published_ports(containers: &[Container]) -> BTreeSet<NonZero<u16>> { containers.iter().flat_map(Container::occupied).filter_map(|published| published.port).collect() }
 
 pub(crate) fn summary_id(summary: &ContainerSummary) -> Result<&str, DockerError> {
@@ -329,11 +322,13 @@ impl Docker {
         };
         self.finishing(Box::pin(removing)).await
     }
+}
 
-    pub(crate) async fn retire(&self, project: &Project, container: &str) -> Result<(), DockerError> {
+impl ProjectClient {
+    pub(crate) async fn retire(&self, container: &str) -> Result<(), DockerError> {
         let Some(former) = self.container(container).await? else { return Ok(()) };
         let (anonymous, named) = self.volumes_of(&former).await?;
-        self.drain_and_stop(project, &former.id, Duration::MAX).await?;
+        self.drain_and_stop(&former.id, Duration::MAX).await?;
         self.remove_beside(&former.id, &anonymous).await?;
         let names = named.into_iter().map(|volume| volume.name).collect::<Vec<_>>();
         if names.is_empty() {
@@ -346,7 +341,9 @@ impl Docker {
         }
         Ok(())
     }
+}
 
+impl Docker {
     async fn remove_beside(&self, id: &str, anonymous: &[Volume]) -> Result<(), DockerError> {
         self.remove_by_force(id).await?;
         let removing = anonymous.iter().map(async |volume| match self.remove_observed_volume(volume).await {
@@ -376,7 +373,7 @@ impl Docker {
         }
     }
 
-    async fn wait_removed(&self, container: &str) -> Result<(), DockerError> {
+    pub async fn wait_removed(&self, container: &str) -> Result<(), DockerError> {
         match self.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
             Err(gone) if gone.status() == Some(404) => Ok(()),
             ended => ended.map(drop),

@@ -12,7 +12,7 @@ reqwest = "0.13"
 secrecy = "0.10"
 url = "2"
 uuid = "1"
-zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["cloudflare"] }
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 zirbana-edge = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
@@ -38,7 +38,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<(String, U
     let tunnels = Tunnels::open(Account { client: Client::connect(token)?, id: None }).await?;
     let supplier: &dyn Supplier<Tunnel> = &tunnels;
     let routes = Routes::new([("www.example.com", Some(origin))])?;
-    let (tunnel, published) = supplier.order(&(), owner, None, &[routes], within).await?;
+    let (tunnel, _) = supplier.order(&(), owner, None, &[routes], within).await?;
 
     let connector = tunnels.connector(&tunnel, RunParameters { .. }).await?;
     let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
@@ -52,7 +52,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<(String, U
         }
     };
     let id = tunnels.confirm(&tunnel, &routes, ask, within).await?;
-    Ok((published.observed.hostname, id))
+    Ok((Tunnel::hostname(&tunnel.identity.id), id))
 }
 ```
 
@@ -67,7 +67,7 @@ Then point a proxied `CNAME` for `www.example.com` at the returned name, for exa
 |  [01]   | `Cloudflare One Connector: cloudflared Write` | Account | Tunnels, their routes, connectors and tokens |
 |  [02]   | `Zone Read` and `DNS Write`                   | Zone    | DNS record                                   |
 |  [03]   | `Cache Settings Write`                        | Zone    | Cache rules                                  |
-|  [04]   | `SSL and Certificates Read`                   | Zone    | `check_certificate` for deeper hostnames     |
+|  [04]   | `SSL and Certificates Read`                   | Zone    | `Zone::check_certificate`, for deeper names  |
 
 These are the names in Cloudflare's API. The dashboard says `Edit` for `Write` and `Cache Rules` for `Cache Settings`. If the token lists more than one account, `Tunnels::open` refuses it unless `Account` states the ID.
 
@@ -113,7 +113,7 @@ Routes lead from a hostname to a scheme, host and port, or to a `unix:` socket. 
 
 `Routes` holds one change per hostname and leaves all other rules of the tunnel in place. Case and a final dot make no difference. `None` withdraws all rules for that hostname that cover every path, including those hidden behind a wildcard. Path-specific rules stay. Withdraw DNS first because the next matching rule can send visitors elsewhere.
 
-`Tunnel::routes` maps each hostname to the origin that answers it. When a broader rule stands before its own, that is the origin of the broader one. Tunnels that are configured where their connector runs have `None`. `Tunnel::path_routes` lists the rules that lead part of a hostname elsewhere, by a pattern for its path.
+`Tunnel::routes` lists each hostname with the origin that answers it. When a broader rule stands before its own, that is the origin of the broader one. A route with a `path` leads only the part of a hostname that this pattern matches. Tunnels that are configured where their connector runs have `None`. `Tunnel::origin` gives the origin of a whole hostname, and `Route::overlaps` tells whether a route can take visitors of a hostname.
 
 ### [03.1]-[OTHER_WRITERS]
 
@@ -143,16 +143,32 @@ Set up the proxy behind the connector like this:
 
 [Request headers](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
 
-## [05]-[CERTIFICATES]
+## [05]-[ZONES]
+
+`Zone` is the Cloudflare zone of your hostnames, stated by a client, its ID and its domain:
+
+```rust
+use uuid::Uuid;
+use zirbana_accounts::{ProviderError, cloudflare::Client};
+use zirbana_edge::Zone;
+
+pub async fn cache(client: Client, zone: String, owner: Uuid) -> Result<(), ProviderError> {
+    let zone = Zone { client, id: zone, apex: "example.com".to_owned() };
+    zone.check_certificate("v1.api.example.com").await?;
+    zone.respect_origin("v1.api.example.com", owner).await
+}
+```
+
+### [05.1]-[CERTIFICATES]
 
 Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations).
 
-`check_certificate` looks for an active certificate in the zone’s certificate packs and uploaded certificates and refuses a hostname that none covers.
+`Zone::check_certificate` looks for an active certificate in the zone’s certificate packs and uploaded certificates and refuses a hostname that none covers.
 
-## [06]-[CACHE_RULES]
+### [05.2]-[CACHE_RULES]
 
-By default Cloudflare caches files by extension, and no HTML or JSON. `CacheRules::respect_origin` lets your server decide for a whole hostname: Cloudflare caches what `Cache-Control` permits, and nothing without that header.
+By default Cloudflare caches files by extension, and no HTML or JSON. `Zone::respect_origin` lets your server decide for a whole hostname: Cloudflare caches what `Cache-Control` permits, and nothing without that header.
 
 Every visitor can get a cached response. Send personal ones with `private` or `no-store`, or one visitor sees the data of another.
 
-Rules of others stay, but this rule is placed after them and wins for its hostname. The next call restores it if somebody edited it. `withdraw` deletes it. Your Cloudflare plan limits the number of rules, so withdraw those of old hostnames.
+Rules of others stay, but this rule is placed after them and wins for its hostname. The next call restores it if somebody edited it. `Zone::withdraw` deletes it. Your Cloudflare plan limits the number of rules, so withdraw those of old hostnames.

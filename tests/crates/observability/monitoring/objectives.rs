@@ -1,5 +1,5 @@
 use core::{iter, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
 use proptest::collection::vec;
@@ -11,16 +11,15 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{AlertState, Rule, Severity};
-use zirbana_monitoring::comparison::{Outcomes, Traffic};
+use zirbana_monitoring::comparison::{Histogram, Outcomes, Traffic};
 use zirbana_monitoring::objectives::{Availability, BurnRate, Outage};
-use zirbana_monitoring::probes::{CheckResult, FailureKind, RequestFailure, TransportFailure};
+use zirbana_monitoring::probes::{CheckResult, FailureKind};
 
 use crate::{Failure, PROBE, at, decided};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
-const TIMEOUT: FailureKind = FailureKind::Transport(TransportFailure::Timeout);
 const UNAVAILABLE: FailureKind = FailureKind::Status(StatusCode::SERVICE_UNAVAILABLE);
 
 fn checks_before(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
@@ -34,7 +33,7 @@ fn checks_before(through: Timestamp, failed: impl IntoIterator<Item = Option<boo
 fn an_objective_is_decided_once_no_missing_check_can_change_it(
     #[strategy = (1..30_i64, 0..60_u64)] window: (i64, u64),
     #[strategy = prop_oneof![Just(500), Just(750), Just(900), Just(999), 1..1_000_i64]] target: i64,
-    #[strategy = vec((-3..33_i64, 0..60_i64, prop_oneof![3 => Just(None), 1 => Just(Some(UNAVAILABLE)), 1 => Just(Some(TIMEOUT))]), 0..60)] checks: Vec<(i64, i64, Option<FailureKind>)>,
+    #[strategy = vec((-3..33_i64, 0..60_i64, prop_oneof![3 => Just(None), 1 => Just(Some(UNAVAILABLE)), 1 => Just(Some(FailureKind::Timeout))]), 0..60)] checks: Vec<(i64, i64, Option<FailureKind>)>,
 ) {
     let (slots, spare) = window;
     let at = |slot: i64, second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(720_000 + 60 * slot + second);
@@ -100,7 +99,7 @@ fn an_interval_weighs_as_much_as_its_requests(#[case] minutes: [Option<(u64, u64
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.99".parse()?, 4 * MINUTE, MINUTE, ["page=1:1m:2m".parse()?])?;
     let results = (0..).zip(minutes).filter_map(|(minute, counts)| {
         let (succeeded, failed) = counts?;
-        CheckResult::requests(at(60 * minute), &Traffic { outcomes: Some(Outcomes { succeeded, failed }), ..Traffic::default() }, None)
+        CheckResult::requests(at(60 * minute), &Traffic { outcomes: Outcomes { succeeded, failed, .. }, ..Traffic::default() }, None)
     });
     let report = objective.evaluate(PROBE, results, at(240));
     let Availability { available, failed, unobserved } = report.measured;
@@ -111,15 +110,13 @@ fn an_interval_weighs_as_much_as_its_requests(#[case] minutes: [Option<(u64, u64
 #[test]
 fn an_outage_lasts_until_requests_are_answered_in_time_again() -> Result<(), Failure> {
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.95".parse()?, 4 * MINUTE, MINUTE, [])?;
-    let served = |fast: u64, slow: u64| Traffic {
-        outcomes: Some(Outcomes { succeeded: fast + slow, failed: 0 }),
-        latencies: BTreeMap::from([(Duration::from_millis(250), fast), (Duration::from_millis(500), slow)]),
-    };
+    let served =
+        |fast: u64, slow: u64| Traffic { outcomes: Outcomes { succeeded: fast + slow, .. }, latencies: Histogram::from_iter([(Duration::from_millis(250), fast), (Duration::from_millis(500), slow)]) };
     let traffic = [served(990, 10), served(900, 100), served(0, 0), served(960, 40)];
     let results = (0..).zip(&traffic).filter_map(|(minute, traffic)| CheckResult::requests(at(60 * minute), traffic, Some(Duration::from_millis(300))));
     let report = objective.evaluate(PROBE, results, at(240));
-    let late = BTreeSet::from([FailureKind::Request(RequestFailure::Late)]);
+    let late = BTreeSet::from([FailureKind::Late]);
     assert_eq!(report.outages, [Outage { began: at(60), recovered: Some(at(180)), measured: Availability { available: 900, failed: 100, unobserved: 0 }, causes: late }]);
-    assert_eq!(CheckResult::requests(at(0), &Traffic { outcomes: None, ..served(1, 0) }, None), None, "nobody knows which failed");
+    assert_eq!(CheckResult::requests(at(0), &Traffic { outcomes: Outcomes { unknown: 1, .. }, ..served(1, 0) }, None), None, "nobody knows which failed");
     Ok(())
 }

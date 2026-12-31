@@ -26,7 +26,7 @@ use self::record::{Directory, Disk, EXPORTS, Exported, RECORD, Record, SETTINGS}
 use self::table::Table;
 use crate::errors::{HandshakeError, ServerError};
 use crate::export::{Authentication, Export, Network, Transport, Version};
-use crate::handshake::{self, Identity, Role, are_placed};
+use crate::handshake::{self, Identity, Role};
 use crate::obstacles::{Obstacle, PRIVILEGES, SYSTEMD, offered, unmet};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -55,7 +55,6 @@ pub struct Exports {
 }
 
 impl Exports {
-    #[must_use]
     pub fn export(&self, directory: &Path, client: IpAddr) -> Option<Export> {
         let Client { host, .. } = self.directories.get(directory)?.get(&client)?;
         Some(Export { host: host.clone(), path: directory.to_str()?.to_owned(), version: Version::V4_2, transport: self.security.transport(), .. })
@@ -146,10 +145,9 @@ impl Session {
                 text=$(cat -- "$info" 2>/dev/null) && printf '%s\0%s\0' "${info%/info}" "$text"
             done
             :"#;
-        let reply = root.exec(shell(READ)).await?;
-        let clients = root.records("clients of its NFS server", &reply)?.into_iter().map(|[folder, text]| {
-            let folder = PathBuf::from(OsStr::from_bytes(folder));
-            let client = str::from_utf8(text).ok().and_then(Self::parse);
+        let clients = root.records::<2>("clients of its NFS server", shell(READ)).await?.into_iter().map(|[folder, text]| {
+            let folder = PathBuf::from(OsStr::from_bytes(&folder));
+            let client = str::from_utf8(&text).ok().and_then(Self::parse);
             client.map(|(address, session)| (folder.clone(), address, session)).ok_or_else(|| root.malformed(format!("client `{}` of its NFS server", folder.display()), None))
         });
         clients.collect()
@@ -171,6 +169,13 @@ pub struct Observation {
     pub state: State,
     pub sessions: BTreeMap<IpAddr, Vec<Session>>,
     pub exclusions: Vec<Exclusion>,
+}
+
+impl Observation {
+    pub fn admits(&self, desired: &Exports) -> bool {
+        let clients = |clients: &BTreeMap<IpAddr, Client>| clients.iter().map(|(address, client)| (*address, client.access)).collect();
+        self.directories == desired.directories.iter().map(|(directory, admitted)| (directory.clone(), clients(admitted))).collect::<BTreeMap<PathBuf, BTreeMap<IpAddr, Access>>>()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -249,10 +254,14 @@ fn release(version: &str) -> Vec<u64> {
 
 pub async fn reconcile<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>, within: Duration) -> Result<(), ServerError> {
     let (root, owners) = (machine.root(), owners.into_iter().map(|(owner, desired)| (owner, desired.filter(|desired| !desired.directories.is_empty()))).collect::<BTreeMap<_, _>>());
+    if owners.is_empty() {
+        return Ok(());
+    }
     let is_withdrawal = owners.values().all(Option::is_none);
     let change = async {
         match Record::read(&root).await? {
             None if is_withdrawal => Ok(()),
+            Some(former) if is_withdrawal && owners.keys().all(|owner| !former.owners.contains_key(owner)) => Ok(()),
             Some(former) if is_withdrawal && former.owners.keys().all(|owner| owners.contains_key(owner)) => end(&root, &former, &owners, within).await,
             former => change(&root, former.as_ref(), &owners, within).await,
         }
@@ -316,7 +325,7 @@ async fn install(root: &Machine, former: Option<&Record>, next: &Record, attache
     let (units, [server, tracker]) = (Units::connect(root, Scope::System).await?, [SERVER, TRACKER].map(service));
     let (disk, settings) = (&next.clients.disk, next.settings());
     let is_attached = attached.contains(disk);
-    if is_attached && !are_placed(root, [&settings]).await? {
+    if is_attached && !root.are_placed([&settings]).await? {
         let source = former.map(|former| &former.clients.disk).filter(|former| attached.contains(*former)).map_or_default(Disk::clients);
         units.stop([&server, &tracker]).await?;
         root.exec(shell(MOVE).args([disk.clients(), source])).await?;
@@ -361,11 +370,10 @@ async fn locate(root: &Machine, directory: &Path) -> Result<Disk, ServerError> {
         stat -- "$1" >/dev/null && target=$(readlink -f -- "$1") || exit
         mounts=$(findmnt --json --types noautofs --output UUID,TARGET --target "$1") && printf '%s\0%s\0' "$target" "$mounts""#;
     let subject = "filesystem of an exported directory";
-    let reply = root.exec(shell(FIND).args([directory])).await?;
-    let &[[target, mounts]] = root.records::<2>(subject, &reply)?.as_array().ok_or_else(|| root.malformed(subject, None))?;
-    let target = Path::new(OsStr::from_bytes(target));
+    let [target, mounts] = root.record(subject, shell(FIND).args([directory])).await?;
+    let target = Path::new(OsStr::from_bytes(&target));
     (target == directory).ok_or_else(|| ServerError::Linked { directory: directory.to_owned(), target: target.to_owned() })?;
-    let Mounts { filesystems } = root.decode(subject, mounts)?;
+    let Mounts { filesystems } = root.decode(subject, &mounts)?;
     let disk = filesystems.into_iter().rev().find_map(|Mounted { uuid, target }| Some(Disk { mount: target, filesystem: uuid?.parse().ok()? }));
     disk.ok_or_else(|| ServerError::Unidentified { directory: directory.to_owned() })
 }
@@ -382,7 +390,7 @@ pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Option<Observatio
         let (files, server) = ([record.settings(), record.exports()], service(SERVER));
         let units = Units::connect(&root, Scope::System).await?;
         let identity = OptionFuture::from(authentication.map(|_| handshake::is_current(&root, Role::Server, owner)));
-        let (status, table, sessions, are_placed, identity) = tokio::join!(units.status(&server), Table::read(&root), Session::observe(&root), are_placed(&root, &files), identity);
+        let (status, table, sessions, are_placed, identity) = tokio::join!(units.status(&server), Table::read(&root), Session::observe(&root), root.are_placed(&files), identity);
         let is_whole = are_placed? && identity.transpose()?.unwrap_or(true) && table?.missing(&record, |path| directories.contains_key(path)).is_none();
         let state = match status?.active {
             Some(ActiveState::Active) if is_whole => State::Current,

@@ -298,17 +298,13 @@ use sqlx::PgPool;
 use zirbana_jobs::postgres::{OpenWork, schema::Schema};
 use zirbana_jobs::{JobsError, WorkerOrigin};
 
-async fn runs_left_to(pool: &PgPool, schema: &Schema, leaving: &[WorkerOrigin]) -> Result<Vec<OpenWork>, JobsError> {
-    schema.drain(pool, leaving).await?;
-    let work = schema.open_work(pool).await?;
-    Ok(work.into_iter().filter(|runs| runs.needs(|origin| leaving.contains(origin))).collect())
-}
+async fn runs_left_to(pool: &PgPool, leaving: &[WorkerOrigin]) -> Result<Vec<OpenWork>, JobsError> { Schema::default().drain(pool, leaving, &[]).await }
 ```
 
 - `open_work` counts started runs by queue, group and version, as leased, suspended and waiting, with the time until the next one is due
 - `origins` names the live origins that can take these runs. When none lives, it names the last one, also after its process was scaled to zero
-- `drain` marks origins that leave. Their workers take only what no live worker that stays could
-- Copies that restart keep the mark, and `resume` takes it back
+- `drain` marks origins that leave and answers which started runs only they can take. Their workers take only what no live worker that stays could
+- Copies that restart keep the mark. Name origins that come back as `returning` to take it off
 
 ## [03]-[STREAMS]
 
@@ -383,7 +379,7 @@ Logins of workers and relays need `Schema::WORKER`. Logins that only send need `
 
 ### [04.1]-[OPERATOR]
 
-Call these on `schema.queue(name)` or `schema.stream(name)`, or run the SQL with a worker login. `seek` and `delete` stand on `schema.stream(name).group(group)`. Reports over all queues stand on `Schema`. `conflicts`, `resolve_conflict` and `forget_destination` run in the sending database. The other calls run in the receiving database.
+Call these on `schema.queue(name)` or `schema.stream(name)`, or run the SQL with a worker login. Reports over all queues stand on `Schema`. `conflicts` and `resolve_conflict` run in the sending database, `forget` at either end. The other calls run in the receiving database.
 
 | [INDEX] | [RUST]                          | [SQL]                                            | [EFFECT]                                        |
 | :-----: | :------------------------------ | :----------------------------------------------- | :---------------------------------------------- |
@@ -395,24 +391,26 @@ Call these on `schema.queue(name)` or `schema.stream(name)`, or run the SQL with
 |  [06]   | `release_dead`                  | `jobs.release_dead(queue, id, finished_at)`      | Allows one occurrence to expire                 |
 |  [07]   | `discard_dead`                  | `jobs.discard_dead(queue, id, finished_at)`      | Deletes a dead letter and its steps             |
 |  [08]   | `route_to_version`              | `jobs.route_to_version(queue, 'v1', group_name)` | Assigns started runs in one group or queue      |
-|  [09]   | `seek`                          | `jobs.move_group(stream, group, 1200)`           | Moves a group to a position                     |
-|  [10]   | `delete`                        | `jobs.move_group(stream, group, NULL)`           | Deletes a group and its released dead letters   |
+|  [09]   | `seek_group`                    | `jobs.move_group(stream, group, 1200)`           | Moves a group to a position                     |
+|  [10]   | `delete_group`                  | `jobs.move_group(stream, group, NULL)`           | Deletes a group and its released dead letters   |
 |  [11]   | `conflicts`, `resolve_conflict` | `jobs.resolve_conflict(queue, id, …)`            | Lists, sends again or discards refused messages |
-|  [12]   | `forget_destination`            | `jobs.forget_destination(queue)`                 | Lets `define` replace a lost destination        |
-|  [13]   | `forget_move`                   | `jobs.forget_move(queue)`                        | Ends a move whose other database is lost        |
-|  [14]   | `Schema::backlog`               | `jobs.backlog(100)`                              | Counts what waits, up to a limit, for scaling   |
-|  [15]   | `Schema::open_work`             | `jobs.open_work()`                               | Counts started runs by version                  |
-|  [16]   | `Schema::drain`, `resume`       | `jobs.drain(processes, releases, drains)`        | Marks origins that leave, or takes it back      |
+|  [12]   | `forget`                        | `jobs.forget(queue, route)`                      | Gives up the other database once it is lost     |
+|  [13]   | `Schema::backlog`               | `jobs.backlog(100)`                              | Counts what waits, up to a limit, for scaling   |
+|  [14]   | `Schema::open_work`             | `jobs.open_work()`                               | Counts started runs by version                  |
+|  [15]   | `Schema::drain`                 | `jobs.drain(leaving, returned)`                  | Marks origins that leave, unmarks who came back |
 
 - `DeadLetterFilter::key` finds dead letters by job key or stream ordering key. `after` takes the `occurrence()` of the last entry
 - For `conflicts`, continue with the `occurrence()` of the last message from the same sending database
-- Call `route_to_version` on a queue or on a group. `MemoryQueue::route_to_version` does the same
+- `route_to_version` takes the group of a stream, and none for a queue. `MemoryQueue::route_to_version` does the same
 - `backlog` reads indexes alone, also over a million delayed jobs. It names each worker with slots, attempts settled and time in handlers
+- `Backlog::since` compares a reading with an earlier one. It gives the arrivals per second and the time an attempt took since then
 - `mean_attempt` in `backlog` is the time an attempt takes. It counts workers that ended within the retention of the queue, and newer versions more
 - `origins` in `backlog` names who works a queue, or who did last while no worker runs
 - `pause` returns once leases under way are done, and none follows it
 - Paused queues have nothing ready in `backlog`, as no worker could take it
 - While a queue moves to another database, operations that change it answer `Unavailable`. Its workers wait until it opens again or has left
+- `forget` takes the `route` of the `StoredQueue` you decided by
+- Once the queue has moved on or sends elsewhere, `forget` changes nothing and answers `false`
 - Dead letters expire after the queue's retention from their original finish time, once released and all supplier outcomes are known
 - `pending_effects` lists each unresolved step's name, key, parent and any receipt. Replay the same steps to look up those effects
 - Unread pending effects block replacement by steps of the same name. Enqueue keys follow their own retention period
@@ -420,8 +418,8 @@ Call these on `schema.queue(name)` or `schema.stream(name)`, or run the SQL with
 - Cancelled jobs cannot replay. Only explicit discard removes unresolved effect records, including for streams
 - `release_dead_letters` hands your callback one page of retained failures at a time, without payloads, and then releases those whose IDs it returned
 - Use the `occurrence()` of an event to replay or discard it
-- `seek` removes every unfinished delivery in the group and all delivery history from the target onward. Reading again starts with no steps
-- `seek` and `delete` answer `Busy` while an unfinished delivery is leased or locked. Pause the stream and let the handlers finish
+- `seek_group` removes every unfinished delivery in the group and all delivery history from the target onward. Reading again starts with no steps
+- `seek_group` and `delete_group` answer `Busy` while an unfinished delivery is leased or locked. Pause the stream and let the handlers finish
 - Moves that would delete an unreleased dead letter or one with a pending effect return `HeldDeadLetters`
 - Unfinished deliveries with pending effects also block group moves with `Busy`
 
@@ -443,7 +441,7 @@ Copies of a database still hold the unfinished jobs, unsent messages and identit
 - Where a copy replaces a receiver, its senders hold their messages back until you forget the former destination and define it again
 - Copies made during a move hold the queue where its contents are
 - Consumer groups continue at the end of their stream
-- Schedules send nothing in a copy, also those that a worker adds later. `Schema::run_schedules` turns them on, from their next time
+- Schedules send nothing in a copy, also those that a worker adds later. `Schema::start_schedules` turns them on, from their next time
 - `Statistics::runs_schedules` tells whether schedules run
 - Stream deliveries get other job IDs than in the original, and with them other idempotency keys
 - `fork_statement` returns the same work as SQL for `psql`. Run it as the administrator inside a transaction. Its last statement selects the counts
@@ -462,20 +460,19 @@ use std::collections::BTreeMap;
 use sqlx::postgres::PgConnectOptions;
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::OutboxRelay;
-use zirbana_jobs::postgres::schema::Schema;
 
 async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Future<Output = ()>) -> BTreeMap<String, JobsError> {
-    let relay = OutboxRelay::new(shop, Schema::default()).with_destination("mail".to_owned(), mail, Schema::default()).spawn();
+    let relay = OutboxRelay::spawn(shop.into(), [("mail".to_owned(), mail.into())]);
     shutdown.await;
     relay.close().await
 }
 ```
 
-Relays read routes from the sending database. Supply connection options for each `destination` of `QueueLocation::Remote`, with the TLS mode and root certificate its server needs. Connect directly or through a pooler in session mode.
+Relays read routes from the sending database. Supply a `Login` for each `destination` of `QueueLocation::Remote`, with the TLS mode and root certificate its server needs. Connection options become one for the schema `jobs`. Connect directly or through a pooler in session mode.
 
-Every destination has its own connections, waits and failure. `RunningRelay::connect` adds or replaces one, and `disconnect` removes one. The others go on. `close` stops delivery, waits for it to end and returns the remaining failures by destination. Dropping the handle requests cancellation without waiting.
+Every destination has its own connections, waits and failure. `OutboxRelay::connect` adds or replaces one, and `disconnect` removes one. The others go on. `close` stops delivery, waits for it to end and returns the remaining failures by destination. Dropping the handle requests cancellation without waiting.
 
-- Without connection options, or a queue in the receiving database, messages wait in the outbox and `RunningRelay::failures` names them
+- Without a login, or a queue in the receiving database, messages wait in the outbox and `OutboxRelay::failures` names them
 - After an outage, the relay reaches a destination within 30 seconds. After a refused login, waits grow to an hour, and `connect` tries at once
 - Receivers remember by sender and queue how far they accepted. After a failover or restore each queue gets again what it lost
 - That includes a queue the receiver lacks at first, once you define it there again
@@ -486,9 +483,9 @@ Every destination has its own connections, waits and failure. `RunningRelay::con
 
 Relays record the identity of the receiving database at their first exchange, unless `receiver` names it already. Databases that were forked or created again, or that answer at a former address, have another identity and get no message. The relay reports `JobsError::UnexpectedReceiver`. Promoted standbys keep the identity.
 
-Queues that moved know their former homes. A former home tells a relay where the queue is now, and the relay turns the sender there with its outbox. Supply connection options for the new name. Where the former home no longer answers, `define` the sender again with `Installation::receiver` of the present one.
+Queues that moved know their former homes. A former home tells a relay where the queue is now, and the relay turns the sender there with its outbox. Supply a login for the new name. Where the former home no longer answers, `define` the sender again with `Installation::receiver` of the present one.
 
-Use `forget_destination` only for a lost destination. It discards acknowledged messages and keeps pending messages and conflicts for a replacement of the same kind. The former receiver may already have acted on a pending message.
+Use `forget` at a sender only for a lost destination. It discards acknowledged messages and keeps pending messages and conflicts for a replacement of the same kind, which `define` then names. The former receiver may already have acted on a pending message.
 
 Senders keep each acknowledged message for the retention of its queue at the receiver, and for as long as either database can be restored. State how far back that is with `Schema::record_recoverable_since` on each database that has archives. Senders then report which messages they deleted, and the receiver drops their receipts. A repeat below that position becomes a [conflict](../../../docs/design/jobs-and-streams.md#021-messages_set_aside).
 
@@ -501,7 +498,7 @@ use core::time::Duration;
 
 use sqlx::PgConnection;
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::moves::{Blocker, Home, Move, Progress};
+use zirbana_jobs::postgres::moves::{Blocker, Home, Move};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueStorage, Schema};
 
 async fn move_receipts(former: &mut PgConnection, next: &mut PgConnection, shop: &mut PgConnection, receipts: &QueueDefinition<QueueStorage>) -> Result<Option<Blocker>, JobsError> {
@@ -509,8 +506,8 @@ async fn move_receipts(former: &mut PgConnection, next: &mut PgConnection, shop:
     let (source, target) = (Home { connection: former, schema: &schema }, Home { connection: next, schema: &schema });
     let mut moving = Move { source, target, former: "archive", destination: "mail", definition: receipts };
     match moving.run(Duration::from_mins(5)).await? {
-        Progress::Waiting(blocker) => Ok(Some(blocker)),
-        Progress::Arrived(mut arrival) => {
+        Err(blocker) => Ok(Some(blocker)),
+        Ok(mut arrival) => {
             arrival.redirect(Home { connection: shop, schema: &schema }).await?;
             arrival.open().await.map(|_| None)
         }
@@ -530,27 +527,65 @@ Both databases need the same version of the schema. Relays of the senders reach 
 
 Reservations can outlive their source, when a failover brings one back that was given up. `run` ends it (`Step::Withdraw`) and answers `Obstacle::NotStored`. Read the databases again then.
 
-Both databases say where a move is, so any process can call `run` again after an interruption. It returns `Progress::Waiting` when its time is over and something still holds the move: leases of running handlers, or standbys that lack the last step. Contents leave the source only once the standbys of the target have them, and the copy begins once those of the source have the freeze. So a failover of either database finds a move that can go on.
+Both databases say where a move is, so any process can call `run` again after an interruption. It returns the `Blocker` when its time is over and something still holds the move: leases of running handlers, or standbys that lack the last step. Contents leave the source only once the standbys of the target have them, and the copy begins once those of the source have the freeze. So a failover of either database finds a move that can go on.
 
-`Progress::Arrived` has the queue at the target, closed for leases until you call `open`. Before that, `redirect` turns a sender and delivers what waits in its outbox, so a signal sent before a deadline still counts. Leave out senders you cannot reach. Their relays follow the queue once they are back. Programs that still send at the source need a relay from there to `destination`, as their messages now wait in its outbox.
+`Arrival` has the queue at the target, closed for leases until you call `open`. Before that, `redirect` turns a sender and delivers what waits in its outbox, so a signal sent before a deadline still counts. Leave out senders you cannot reach. Their relays follow the queue once they are back. Programs that still send at the source need a relay from there to `destination`, as their messages now wait in its outbox.
 
-`homes::Databases` says what a queue needs. Give it the `Installation` of each database, and for one that does not answer the queues you know it `stores`.
+`homes::Databases` says what each queue and database needs. Give it a `Reading` of each database with its `Installed`, or, for one that does not answer, the queues you know it stores. Then name the queues your programs use in each. This program has the databases `mail` and `shop`, and moves nothing yet:
 
-| [INDEX] | [TRANSFER]   | [MEANING]                                           | [NEXT]                                                   |
-| :-----: | :----------- | :-------------------------------------------------- | :------------------------------------------------------- |
-|  [01]   | `New`        | No database has it                                  | `define` it at its home                                  |
-|  [02]   | `Settled`    | It is at home                                       | `define` its senders with `Installation::receiver`       |
-|  [03]   | `Move`       | It belongs elsewhere, or its move home is open      | `Move` from `from`, `redirect` for `senders`             |
-|  [04]   | `Unfinished` | It has another open move                            | `Move` and `redirect` for that move first                |
-|  [05]   | `Withheld`   | Databases in `unread` could store it                | Ask again once they answer                               |
-|  [06]   | `Divided`    | More than one database uses it                      | Handle or discard what one of them holds                 |
-|  [07]   | `Lost`       | `senders` have messages for a database nobody reads | Restore that database, or `forget_destination` at each   |
-|  [08]   | `Orphaned`   | Open move lacks its other database                  | Restore that database, or `forget_move` at the one named |
+```rust
+#![feature(default_field_values)]
+
+use sqlx::PgConnection;
+use zirbana_jobs::JobsError;
+use zirbana_jobs::postgres::homes::{Databases, Reading, Transfer};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, QueueStorage, Schema};
+
+async fn define(shop: &mut PgConnection, mail: &mut PgConnection, receipts: QueueDefinition<QueueStorage>) -> Result<Vec<String>, JobsError> {
+    let (schema, QueueDefinition { name, address, senders, location }) = (Schema::default(), receipts);
+    let sender = QueueLocation::Remote { destination: None, receiver: None, is_stream: location.stream.is_some() };
+    let declared = [
+        ("mail", [QueueDefinition { name: name.clone(), address: address.clone(), senders, location: QueueLocation::Local(location) }]),
+        ("shop", [QueueDefinition { name, address, senders: vec!["shop".to_owned()], location: sender }]),
+    ];
+    let installed = [("mail", schema.installed(&mut *mail, None).await?), ("shop", schema.installed(&mut *shop, None).await?)];
+    let readings = installed.iter().map(|(database, installed)| (database, Reading { installed: Ok(installed), .. }));
+    let databases = Databases::new(readings, declared.iter().map(|(database, queues)| (database, queues)));
+    schema.declare(mail, None, &databases.definitions(&"mail")).await?;
+    schema.declare(shop, None, &databases.definitions(&"shop")).await?;
+    let elsewhere = databases.transfers().filter(|(.., transfer)| !matches!(transfer, Transfer::New | Transfer::Settled));
+    Ok(elsewhere.map(|(queue, home, transfer)| format!("{} is not at {home} yet: {transfer:?}", queue.name)).collect())
+}
+```
+
+Read and define again once `mail` has the schema, as `shop` then learns who receives its messages.
+
+| [INDEX] | [QUESTION]     | [ANSWER]                                                                               |
+| :-----: | :------------- | :------------------------------------------------------------------------------------- |
+|  [01]   | `transfers`    | What each queue needs to be at its home, as in the table below                         |
+|  [02]   | `definitions`  | Queues to `declare` in a database. One that has to move first stays as it is           |
+|  [03]   | `receives`     | Whether programs of a database need `Schema::WORKER`, also while messages still arrive |
+|  [04]   | `destinations` | Databases its relay delivers to, declared or left from before                          |
+|  [05]   | `senders`      | Databases whose relays connect to it                                                   |
+|  [06]   | `needs_relay`  | Whether it has anything to send, to repeat or to expire                                |
+|  [07]   | `awaited`      | Databases that leave (`is_leaving`) and still have something others need               |
+|  [08]   | `drained`      | Databases whose queues have all gone elsewhere, so that nothing is lost with them      |
+
+| [INDEX] | [TRANSFER] | [MEANING]                                           | [NEXT]                                               |
+| :-----: | :--------- | :-------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | `New`      | No database has it                                  | `define` it at its home                              |
+|  [02]   | `Settled`  | It is at home                                       | `define` its senders with `Installation::receiver`   |
+|  [03]   | `Move`     | It is elsewhere, or on its way to another database  | `Move` from `from` to `to`, `redirect` for `senders` |
+|  [04]   | `Withheld` | Databases in `unread` could store it                | Ask again once they answer                           |
+|  [05]   | `Divided`  | More than one database uses it                      | Handle or discard what one of them holds             |
+|  [06]   | `Lost`     | `senders` have messages for a database nobody reads | Restore that database, or `forget` at each           |
+|  [07]   | `Orphaned` | Open move lacks its other database                  | Restore that database, or `forget` at the one named  |
 
 - `review` returns the next step or obstacle, holdings, live leases and what a shorter retention or smaller stream deletes
-- `Home::preview` answers the same for one database, before the target has the schema
+- `Home::preview` answers the same for one database, before the target has the schema. Ask the `holder` of a `Transfer::Move`
+- `obstacle` says why a queue cannot move home. It is empty for an open move to another database, which has to end first
 - `Step::Freeze` closes the queue first. Running handlers renew, settle and record steps
-- `run` waits for them and for standbys as long as its argument allows. Call it again after `Progress::Waiting`
+- `run` waits for them and for standbys as long as its argument allows. Call it again after a `Blocker`
 - Logins need `pg_read_all_stats` to see how far a standby is. `run` takes that role itself with the admin option on it
 - Without the role and the option, `run` fails when the server has a standby
 - `Home::follows_standbys` answers beforehand whether `run` can do that at a database
@@ -560,9 +595,9 @@ Both databases say where a move is, so any process can call `run` again after an
 - Close all connections you passed after you cancel `run`, `redirect` or `open`, as they can hold an open transaction or the turn at a destination
 - `give_up` returns the queue to its source with everything that waited. Messages sent at the target meanwhile go to `former`
 - Once the contents arrived, only `run` can finish the move
-- `Queue::forget_move` ends a move whose other database is lost for good. Targets with the contents open, and sources go on as before
+- `Queue::forget` ends a move whose other database is lost for good. Targets with the contents open, and sources go on as before
 - `Obstacle::Rewound` names a source that a failover set back to before the copy, so that it works beside the closed one
-- `forget_move` at the target opens that copy. Decide then which of both keeps the queue
+- `forget` at the target opens that copy. Decide then which of both keeps the queue
 - Streams can come back to a former home. `run` first removes what is left of their records there, which takes the owner of the schema
 - For another login, targets answer `Unavailable` until a worker or relay of the owner has removed them
 - Targets without schedules, as after `fork`, refuse a queue that has some
@@ -593,7 +628,7 @@ fn can_restore(shop: RelayProgress, archive: &RelayProgress, mail: RelayProgress
 
 `Unsent` tells that app rows are lost while their jobs exist at the receiver. Nothing repeats. To compare a new primary after a failover, pass the progress of the former one as `former` and that of the new one as `copy`. Then `Unsent` lists what the former primary sent and the new one does not know. Relays draw numbers above all a receiver has seen and renumber what was sent before that exchange, so no message takes the number of a lost one.
 
-For the messages that never left the former primary, run `Schema::sent_since_statement` there with the transactions the new one lacks. Pass the IDs to `Schema::known_messages` of each database that serves. Those that nobody knows were never received, and their jobs do not run.
+For the messages that never left the former primary, run `Schema::sent_since_statement` there with the transactions the new one lacks. Pass the IDs to `Schema::known_messages` of each database that serves. Those that nobody knows were never received, and their jobs do not run. `Schema::relay_progress_statement` gives the progress of a server that only `psql` reaches, and `null` for a database without the schema.
 
 Positions cannot recover app writes or undo supplier calls.
 

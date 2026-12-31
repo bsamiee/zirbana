@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use backon::{ExponentialBuilder, Retryable};
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
@@ -14,7 +14,7 @@ use tokio::runtime::Handle;
 use tokio::time::{Instant, sleep};
 use zirbana_docker::containers::files::{Upload, UploadChange};
 use zirbana_docker::containers::{attachment::Attached, exec::Limits};
-use zirbana_docker::{Docker, DockerError, Namespace};
+use zirbana_docker::{Docker, DockerError, ProjectClient};
 use zirbana_registry::PinnedImage;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus};
@@ -24,7 +24,7 @@ use super::containers::{DATA_DIRECTORY, upload};
 use super::programs::{Session, with_container};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
-use crate::pgbackrest::{Archive, ArchiveError, Archiving, BackupKind, BaseBackup, Cluster, Fault, Reader, ServerWal, Stanza, StanzaLock, Writer};
+use crate::pgbackrest::{Archive, ArchiveError, Archiving, BackupKind, BaseBackup, Cluster, Fault, Reader, Stanza, StanzaLock, Writer};
 use crate::replication;
 use crate::server::execute;
 
@@ -50,6 +50,11 @@ impl<'run> Program<'run> {
 
     async fn prepare(self, source: &Source) -> Result<Vec<BaseBackup>, PostgresError> {
         const PATIENCE: Duration = Duration::from_secs(30);
+        const ARCHIVE_HISTORY: &[u8] = br"
+COPY (SELECT name FROM pg_ls_waldir() file WHERE name ~ '^[0-9A-F]{8}\.history$' AND size > 0
+    AND NOT EXISTS (SELECT FROM pg_ls_archive_statusdir() status WHERE status.name IN (file.name || '.ready', file.name || '.done')))
+TO PROGRAM 'set -e; cd pg_wal/archive_status; while read -r name; do : >$name.ready; done; sync .'";
+        Session { docker: self.docker, container: self.container, .. }.psql(ARCHIVE_HISTORY, &[]).await?;
         let command = match self.clusters().await?.pop() {
             Some(Cluster { system, version, backups, .. }) if (system, &version) == (source.writer.system, &source.version) => return Ok(backups),
             Some(_) => "stanza-upgrade",
@@ -106,7 +111,7 @@ exit "$status"
     }
 
     fn finished(self, command: &'static str, output: CommandOutput) -> Result<Vec<u8>, PostgresError> {
-        output.success(|| command.to_owned()).map_err(|error| {
+        output.success(command).map_err(|error| {
             let (code, output) = match error {
                 CommandError { status: ExitStatus::Exited(code), diagnostic, .. } => (Some(code), diagnostic),
                 CommandError { status: ExitStatus::Signalled(_), .. } => (None, error.to_string()),
@@ -118,8 +123,7 @@ exit "$status"
 
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveClient<'run> {
-    pub docker: &'run Docker,
-    pub namespace: &'run Namespace,
+    pub docker: &'run ProjectClient,
     pub image: &'run PinnedImage,
     pub archiving: &'run Archiving,
     pub network_mode: Option<&'run str> = None,
@@ -163,14 +167,14 @@ impl ArchiveClient<'_> {
     }
 
     async fn with_pgbackrest<T>(&self, run: impl AsyncFnOnce(Program<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let Self { docker, namespace, image, archiving, network_mode } = *self;
+        let Self { docker, image, archiving, network_mode } = *self;
         let host = HostConfig { network_mode: network_mode.map(str::to_owned), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(docker.acquire(image, None).await?.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
         let running = async |session: Session<'_>| {
             docker.upload(session.container, &archiving.uploads(DATA_DIRECTORY)?).await?;
             run(Program { docker, container: session.container, stanza: &archiving.stanza }).await
         };
-        with_container(docker, namespace, body, (ADMINISTRATOR, None), running).await
+        with_container(docker, body, (ADMINISTRATOR, None), running).await
     }
 }
 
@@ -224,23 +228,9 @@ impl Instance<'_> {
         self.program(&archiving.stanza, backing_up).await
     }
 
-    pub async fn push_missing_wal(&self, stanza: &Stanza) -> Result<Vec<String>, PostgresError> {
-        const QUERY: &str = "SELECT jsonb_build_object('system', system_identifier, 'current', pg_walfile_name(pg_current_wal_flush_lsn()), 'files', ARRAY(SELECT name FROM pg_ls_waldir()),
-            'history', pg_read_file(format('pg_wal/%s.history', left(pg_walfile_name(pg_current_wal_flush_lsn()), 8)), true)) FROM pg_control_system() WHERE NOT pg_is_in_recovery()";
-        let reading = self.with_cluster(self.administrator.database, None, async |connection| Ok(sqlx::query_scalar::<_, Json<ServerWal>>(QUERY).fetch_optional(connection).await?));
-        let Some(Json(server)) = reading.await? else { return Ok(Vec::new()) };
-        let pushing = async |program: Program<'_>| {
-            let missing = program.reader(self.concurrency).missing_wal(&server).await?;
-            let pushes = missing.iter().map(async |name| program.run("archive-push", &["--no-archive-async", &format!("{}/pg_wal/{name}", self.container.data_directory)]).await.err());
-            let failures = stream::iter(pushes).buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await;
-            PostgresError::all(failures.into_iter().flatten()).map(|()| missing)
-        };
-        self.program(stanza, pushing).await
-    }
-
     pub async fn archive_through(&self, instant: Timestamp, patience: Duration) -> Result<(), PostgresError> {
         const CLOSE: &str = "SELECT pg_switch_wal() WHERE NOT pg_is_in_recovery()";
-        self.with_cluster(self.administrator.database, None, async |connection| {
+        self.with_cluster(self.administrator.database, async |connection| {
             execute(&mut *connection, CLOSE.to_owned()).await?;
             let began = Instant::now();
             while began.elapsed() < patience && replication::archived_through(&mut *connection).await?.is_some_and(|through| through < instant) {
@@ -254,7 +244,7 @@ impl Instance<'_> {
     pub(super) async fn date_end(&self) -> Result<(), PostgresError> {
         const LAST_TRANSACTION: &str = "SELECT pg_current_xact_id() WHERE NOT pg_is_in_recovery()";
         match self.container.docker.container(&self.container.primary_name()).await? {
-            Some(serving) if serving.is_active() => self.with_cluster(self.administrator.database, None, async |connection| Ok(execute(connection, LAST_TRANSACTION.to_owned()).await?)).await,
+            Some(serving) if serving.is_active() => self.with_cluster(self.administrator.database, async |connection| Ok(execute(connection, LAST_TRANSACTION.to_owned()).await?)).await,
             Some(_) | None => Ok(()),
         }
     }
@@ -276,7 +266,7 @@ impl Instance<'_> {
             'version', (current_setting('server_version_num')::int / 10000)::text, 'time', statement_timestamp(), 'settings', (SELECT jsonb_object_agg(name, setting)::text
             FROM pg_settings WHERE name IN ('max_connections', 'max_locks_per_transaction', 'max_prepared_transactions', 'max_wal_senders', 'max_worker_processes', 'shared_preload_libraries')))
             FROM pg_control_system(), LATERAL (SELECT pg_walfile_name(pg_current_wal_insert_lsn())) wal(segment) WHERE NOT pg_is_in_recovery()"#;
-        self.with_cluster(self.administrator.database, None, async |connection| {
+        self.with_cluster(self.administrator.database, async |connection| {
             let Some(Json(source)) = sqlx::query_scalar::<_, Json<Source>>(QUERY).fetch_optional(&mut *connection).await? else { return Ok(None) };
             let archived_through = replication::archived_through(connection).await?;
             Ok(Some(Source { writer: Writer { archived_through, ..source.writer }, ..source }))

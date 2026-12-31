@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::future::{FutureExt, OptionFuture};
 use futures::stream::{self, StreamExt, TryStreamExt};
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,6 @@ pub enum Fault {
 }
 
 impl Fault {
-    #[must_use]
     pub fn at(self, call: usize) -> Arc<Failpoint> { Failpoint::new(Action::Fault { fault: self, at: call }) }
 
     const fn is_crash(self) -> bool { matches!(self, Self::CrashBefore | Self::CrashAfter) }
@@ -55,25 +54,24 @@ pub struct Failpoint {
     under_way: RwLock<()>,
     reached: CancellationToken,
     released: CancellationToken,
+    pub(super) silenced: Notify,
 }
 
 impl Failpoint {
-    fn new(action: Action) -> Arc<Self> { Arc::new(Self { action, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new() }) }
+    fn new(action: Action) -> Arc<Self> {
+        Arc::new(Self { action, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new(), silenced: Notify::new() })
+    }
 
-    #[must_use]
     pub fn off() -> Arc<Self> { Self::new(Action::Off) }
 
     // --- [OBSERVATIONS]
 
-    #[must_use]
     pub fn calls(&self) -> usize { self.calls.load(Ordering::Relaxed) }
 
-    #[must_use]
     pub fn is_reached(&self) -> bool { self.reached.is_cancelled() }
 
     pub async fn reached(&self) { self.reached.cancelled().await }
 
-    #[must_use]
     pub const fn is_crash(&self) -> bool { matches!(self.action, Action::Fault { fault, .. } if fault.is_crash()) }
 
     const fn is_cancellation(&self) -> bool { matches!(self.action, Action::Fault { fault: Fault::Cancellation, .. }) }
@@ -140,6 +138,10 @@ impl Failpoint {
         self.reached.cancel();
         self.released.cancelled().await;
     }
+
+    // --- [CONNECTIONS]
+
+    pub fn silence(&self) { self.silenced.notify_waiters(); }
 
     // --- [PROGRAMS]
 

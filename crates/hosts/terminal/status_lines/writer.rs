@@ -8,7 +8,6 @@ use std::sync::Arc;
 use tokio::io::AsyncWrite;
 use vte::{Params, Parser, Perform};
 
-use super::delivery::{Queue, Stream};
 use super::screen::Screen;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -72,33 +71,26 @@ impl Perform for PrintedLine<'_> {
 
 #[derive(Debug)]
 pub struct LineWriter {
-    screen: Option<&'static Screen>,
-    queue: Queue,
-    stream: Arc<Stream>,
+    screen: Arc<Screen>,
     format: Format,
     prefix: String,
     pending: Vec<u8>,
 }
 
 impl LineWriter {
-    pub(super) fn new(screen: Option<&'static Screen>, queue: Queue, stream: Stream, format: Format, prefix: String) -> Self {
-        Self { screen, queue, stream: Arc::new(stream), format, prefix, pending: Vec::new() }
-    }
+    pub(super) const fn new(screen: Arc<Screen>, format: Format, prefix: String) -> Self { Self { screen, format, prefix, pending: Vec::new() } }
 
     fn print(&mut self, length: usize) -> io::Result<()> {
-        let Self { screen, queue, stream, format, prefix, pending } = self;
+        let Self { screen, format, prefix, pending } = self;
         let complete = pending.drain(..length).collect::<Vec<_>>();
         let lines = complete.split_inclusive(|&byte| byte == b'\n').map(|line| line.strip_suffix(b"\n").unwrap_or(line));
         let text = lines.flat_map(|line| [prefix.as_bytes(), &format.apply(line), b"\n"].concat()).collect::<Vec<_>>();
-        match screen.filter(|screen| screen.print(&text)) {
-            Some(_) => Ok(()),
-            None => queue.write(stream, text),
-        }
+        screen.print(&text)
     }
 }
 
 impl Clone for LineWriter {
-    fn clone(&self) -> Self { Self { screen: self.screen, queue: self.queue.clone(), stream: self.stream.clone(), format: self.format.clone(), prefix: self.prefix.clone(), pending: Vec::new() } }
+    fn clone(&self) -> Self { Self { screen: self.screen.clone(), format: self.format.clone(), prefix: self.prefix.clone(), pending: Vec::new() } }
 }
 
 impl Drop for LineWriter {

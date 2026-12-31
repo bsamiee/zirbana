@@ -1,24 +1,23 @@
 use core::{future::ready, mem::DropGuard, ops::ControlFlow, pin::pin, time::Duration};
 use std::{env, error::Report};
 
+use bollard::container::LogOutput;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ExecConfig, ExecInspectResponse, HostConfig};
 use bollard::query_parameters::ResizeExecOptions;
-use bollard::{container::LogOutput, errors::Error};
-use futures::future::OptionFuture;
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use futures::future::{Either, OptionFuture};
+use futures::{FutureExt, StreamExt, TryStreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::console::{Console, OutputStreams};
+use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
 use zirbana_terminal::raw_mode::Terminal;
 
 use super::{Container, Signal, attachment::Attached, exit_code};
-use crate::client::{Docker, RESPONSE_LIMIT, pauses, within};
+use crate::client::{Docker, ProjectClient, RESPONSE_LIMIT, pauses, within};
 use crate::errors::DockerError;
-use crate::ownership::Namespace;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +35,7 @@ pub struct Limits {
 impl Docker {
     pub async fn output(&self, container: &str, config: ExecConfig) -> Result<Vec<u8>, DockerError> {
         let command = line(config.cmd.iter().flatten());
-        self.capture(container, config, None, Limits { .. }).await?.success(|| command).map_err(DockerError::exited(container))
+        self.capture(container, config, None, Limits { .. }).await?.success(command).map_err(DockerError::exited(container))
     }
 
     pub async fn attach_exec(&self, container: &str, config: ExecConfig) -> Result<Attached, DockerError> {
@@ -107,14 +106,16 @@ impl Docker {
             }
         }
     }
+}
 
-    pub async fn end_exec(&self, namespace: &Namespace, id: &str) -> Result<u32, DockerError> {
+impl ProjectClient {
+    pub async fn end_exec(&self, id: &str) -> Result<u32, DockerError> {
         const GRACE: Duration = Duration::from_secs(10);
         let ended_by = async |signal: Signal| {
             let ExecInspectResponse { running: Some(true), pid: Some(leader), container_id: Some(container), .. } = self.api().inspect_exec(id).await? else {
                 return self.exit_status(id).await.map(Some);
             };
-            let sent = self.signal_process(namespace, &container, -leader, signal).await;
+            let sent = self.signal_process(&container, -leader, signal).await;
             match timeout(GRACE, self.exit_status(id)).await {
                 Ok(ended) => ended.map(Some),
                 Err(_) => sent.map(|()| None),
@@ -128,14 +129,14 @@ impl Docker {
 
     // --- [SIGNALS]
 
-    pub async fn signal(&self, namespace: &Namespace, container: &str, signal: Signal) -> Result<(), DockerError> {
+    pub async fn signal(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
         let running = self.container(container).await?.filter(Container::is_running);
         let process =
             running.and_then(|running| running.inspection.state?.pid).filter(|process| *process > 0).ok_or_else(|| DockerError::missing(format!("running program of container {container}")))?;
-        self.signal_process(namespace, container, process, signal).await
+        self.signal_process(container, process, signal).await
     }
 
-    async fn signal_process(&self, namespace: &Namespace, container: &str, process: i64, signal: Signal) -> Result<(), DockerError> {
+    async fn signal_process(&self, container: &str, process: i64, signal: Signal) -> Result<(), DockerError> {
         let host = HostConfig {
             pid_mode: Some("host".to_owned()),
             userns_mode: Some("host".to_owned()),
@@ -145,21 +146,15 @@ impl Docker {
             ..HostConfig::default()
         };
         let command = ["kill", "-s", &signal.to_string(), &process.to_string()].map(str::to_owned).into();
-        self.run_beside(namespace, container, host, command, Limits { .. }).await.map(drop)
+        self.run_beside(container, host, command, Limits { .. }).await.map(drop)
     }
 }
 
 // --- [INTERACTION]
 
-impl Docker {
-    pub async fn interact(
-        &self,
-        namespace: &Namespace,
-        container: &str,
-        config: ExecConfig,
-        console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    ) -> Result<ExitStatus, DockerError> {
-        let size = console.terminal().map(Terminal::size).transpose()?;
+impl ProjectClient {
+    pub async fn interact(&self, container: &str, config: ExecConfig, console: Console<'_>) -> Result<ExitStatus, DockerError> {
+        let size = console.terminal.as_ref().map(Terminal::size).transpose()?;
         let is_terminal = size.is_some();
         let term = size.and_then(|_| env::var("TERM").ok()).filter(|term| !term.is_empty()).map(|term| format!("TERM={term}"));
         let config = ExecConfig {
@@ -169,13 +164,13 @@ impl Docker {
             env: Some(term.into_iter().chain(config.env.into_iter().flatten()).collect()),
             ..config
         };
-        let (docker, owner, subject) = (self.clone(), namespace.clone(), container.to_owned());
+        let (client, subject) = (self.clone(), container.to_owned());
         let starting = async move {
-            let attached = docker.attach_exec(&subject, config).await?;
+            let attached = client.attach_exec(&subject, config).await?;
             let (runtime, command) = (Handle::current(), attached.id.clone());
-            let unattended = DropGuard::new(docker, move |docker: Self| {
-                docker.release_later(&runtime, async move |docker: Self| {
-                    let ended = docker.end_exec(&owner, &command).await;
+            let unattended = DropGuard::new(client, move |client: Self| {
+                client.release_later(&runtime, async move |client: Self| {
+                    let ended = client.end_exec(&command).await;
                     ended.map_or_else(|error| tracing::warn!(error = %Report::new(error), command, "a command may go on in its container"), drop);
                 });
             });
@@ -184,7 +179,16 @@ impl Docker {
         let (Attached { id, input, output }, unattended) = self.finishing(Box::pin(starting)).await?;
         let relaying = console.interact(
             input,
-            async |streams| relay(output, streams, is_terminal).await,
+            async |console| {
+                let frames = output.try_filter_map(|frame| {
+                    ready(Ok(match frame {
+                        LogOutput::StdErr { message } => Some(Either::Right(message)),
+                        LogOutput::StdOut { message } | LogOutput::Console { message } => Some(Either::Left(message)),
+                        LogOutput::StdIn { .. } => None,
+                    }))
+                });
+                console.relay(frames.map_err(DockerError::from)).await
+            },
             async |window| {
                 let resized = self.api().resize_exec(&id, ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() }).await;
                 resized.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), "could not resize the terminal of a command"));
@@ -194,32 +198,9 @@ impl Docker {
         );
         let status = match relaying.await? {
             ControlFlow::Continue(()) => self.exit_status(&id).await?,
-            ControlFlow::Break(()) => self.end_exec(namespace, &id).await?,
+            ControlFlow::Break(()) => self.end_exec(&id).await?,
         };
         drop(DropGuard::dismiss(unattended));
         Ok(ExitStatus::Exited(status))
     }
-}
-
-async fn relay(
-    output: impl Stream<Item = Result<LogOutput, Error>>,
-    streams: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    is_terminal: bool,
-) -> Result<ControlFlow<()>, DockerError> {
-    let mut output = pin!(output);
-    while let Some(frame) = output.try_next().await? {
-        let written = match frame {
-            LogOutput::StdErr { message } => streams.stderr.write(&message).await,
-            LogOutput::StdOut { message } | LogOutput::Console { message } => streams.stdout.write(&message).await,
-            LogOutput::StdIn { .. } => Ok(()),
-        };
-        match written {
-            Err(error) if is_terminal => tracing::error!(error = %Report::new(error), "could not write to the terminal"),
-            written => written?,
-        }
-        if !is_terminal && streams.has_closed_stream() {
-            return Ok(ControlFlow::Break(()));
-        }
-    }
-    Ok(ControlFlow::Continue(()))
 }

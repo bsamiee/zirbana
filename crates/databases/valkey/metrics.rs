@@ -3,7 +3,7 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
-use zirbana_telemetry::metrics::{Series, metrics, number};
+use zirbana_telemetry::metrics::{Observation, metrics, number};
 
 use crate::ServerSample;
 
@@ -37,10 +37,12 @@ impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let reading = |field: &str| self.info.get(field)?.number();
         let started = reading("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub_unsigned(uptime)?).ok());
-        let series = |name, unit, instrument| Series { time: self.time, start: started.filter(|_| instrument == Counter), name, unit, instrument };
-        let server = READINGS.iter().filter_map(|&(name, unit, instrument, field)| Some(series(name, unit, instrument).point(number(reading(field)?), [])));
-        let keys = series("redis.db.keys", "{key}", Gauge);
-        let databases = self.databases.iter().map(|(id, database)| keys.point(number(database.keys), [KeyValue::new(DB_NAMESPACE, id.to_string())]));
+        let observation = Observation { time: self.time, start: started };
+        let server = observation.points([], READINGS.iter().map(|&(name, unit, instrument, field)| (name, unit, instrument, reading(field).map(number))));
+        let databases = self.databases.iter().flat_map(|(id, database)| {
+            let namespace = KeyValue::new(DB_NAMESPACE, id.to_string());
+            observation.points([namespace], [("redis.db.keys", "{key}", Gauge, Some(number(database.keys)))])
+        });
         metrics(server.chain(databases)).into_iter()
     }
 }

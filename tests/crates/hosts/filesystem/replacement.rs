@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof};
 use proptest::{property_test, sample::select};
+use rstest::rstest;
 use secrecy::ExposeSecret;
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
+use zirbana_filesystem::Owner;
 use zirbana_filesystem::replacement::{Content, Occupied, Placement, Source, place, rename, replace};
 
 use crate::folder_in_memory;
@@ -102,6 +104,8 @@ fn a_batch_reports_and_replaces_only_what_differs() -> io::Result<()> {
     assert_eq!([inode("one")?, inode("two")?, inode("box/three")?], before, "a file that was right already was replaced");
     replace(&at("source"), Some(0o600), b"one".as_slice())?;
     let upload = |mode| Content::File { source: Source::File(at("source")), mode, .. };
+    let folder = Content::File { source: Source::File(root.path().to_owned()), mode: 0o600, .. };
+    assert_matches!(place([(at("one"), folder)]), Err(refused) if refused.kind() == ErrorKind::InvalidInput, "only a regular file is copied");
     assert_eq!(
         [place_all(upload(0o600))?, place_all(upload(0o640))?, place_all(Content::file("other", 0o640))?, place_all(Content::Link("one".into()))?],
         [vec![], vec!["one"], vec!["one"], vec!["one"]].map(|paths| paths.into_iter().map(at).collect::<BTreeSet<_>>())
@@ -126,18 +130,6 @@ fn batches_refuse_writes_through_staged_symlinks_and_keep_moved_files_on_failure
     let left = entries(root.path())?;
     assert!(left.values().any(|entry| *entry == Entry::File { bytes: b"moved".to_vec(), mode: 0o600 }), "{left:?}");
     assert!(!left.values().any(|entry| *entry == Entry::File { bytes: b"private".to_vec(), mode: 0o600 }), "a file that was only staged stays: {left:?}");
-    Ok(())
-}
-
-#[test]
-fn a_file_is_only_copied_from_a_regular_file() -> io::Result<()> {
-    let root = TempDir::new()?;
-    let at = |path: &str| root.path().join(path);
-    replace(&at("kept"), Some(0o600), b"kept".as_slice())?;
-    let before = entries(root.path())?;
-    let copied = place([(at("kept"), Content::File { source: Source::File(root.path().to_owned()), mode: 0o600, .. })]);
-    assert_matches!(copied, Err(refused) if refused.kind() == ErrorKind::InvalidInput);
-    assert_eq!(entries(root.path())?, before);
     Ok(())
 }
 
@@ -188,5 +180,21 @@ fn a_replacement_without_a_mode_keeps_the_one_the_file_has() -> io::Result<()> {
     replace(&path, Some(0o640), b"second".as_slice())?;
     replace(&path, None, b"third".as_slice())?;
     assert_eq!(opened(&path)?, (0o640, "third".to_owned()));
+    Ok(())
+}
+
+#[rstest]
+fn text_that_names_no_account_is_refused(#[values("", ":tls", "mosquitto:", "mosquitto:tls:tls", "etc/mosquitto", "mosquitto tls", "4294967295", "4294967296", "0:4294967296")] text: &str) {
+    assert_matches!(text.parse::<Owner>(), Err(refused) if refused.kind() == ErrorKind::InvalidInput, "`{text}`");
+}
+
+#[rstest]
+fn a_file_keeps_its_owner_when_nobody_has_the_next_one(#[values("a-user-nobody-has", "0:a-group-nobody-has")] unknown: &str) -> io::Result<()> {
+    let file = NamedTempFile::new()?;
+    let owner = || file.as_file().metadata().map(|metadata| (metadata.uid(), metadata.gid()));
+    let (user, group) = owner()?;
+    format!("{user}:{group}").parse::<Owner>()?.give(file.path())?;
+    assert_matches!(unknown.parse::<Owner>()?.give(file.path()), Err(refused) if refused.kind() == ErrorKind::InvalidInput, "`{unknown}`");
+    assert_eq!(owner()?, (user, group));
     Ok(())
 }

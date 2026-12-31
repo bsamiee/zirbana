@@ -10,17 +10,15 @@ use nonempty_collections::NEVec;
 use zirbana::names::{DOTNET_MEMBERS, Key, csharp_identifier};
 use zirbana::reference::ProcessReference;
 use zirbana::resource::message::Reference;
+use zirbana_bindings::csharp::{Annotation, JSON, Spelling, documentation, literal};
+use zirbana_bindings::types::Type;
+use zirbana_bindings::{pascal, unique_name, unique_names};
 
-use super::messages::{Annotation, JSON, context, declarations, spelled};
-use super::{documentation, file, literal, namespace, template};
+use super::{file, namespace, serialized, template};
 use crate::access::Access;
 use crate::descriptions::Calls;
 use crate::errors::RenderError;
-use crate::names::{pascal, unique_name, unique_names};
-use crate::openapi::{
-    Answer, AnswerContent, Body, Client, Description, Encoding, Event, EventData, Field, FieldContent, Location, Operation, Parameter, PathPart, Payload, RequestContent, Results, Status,
-    StreamContent,
-};
+use crate::openapi::{self, Answer, Body, Client, Description, Encoding, Events, Field, FieldContent, Location, Operation, Parameter, Payload, RequestContent, Results, Status, StreamContent};
 use crate::writer::Files;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -194,8 +192,7 @@ impl<'app> Api<'app> {
             }
             $(for union in unions.iter().flatten() => $['\n']$(union.render()))
             $['\n']
-            $(declarations(types, json))
-            $(context(types, json, &[JSON, "string"]))
+            $(serialized(types, json, &[JSON, "string"]))
         }
     }
 
@@ -211,18 +208,13 @@ impl<'app> Api<'app> {
         });
         let Reading { returns, steps: reading, union } = self.reading(taken, name, results);
 
-        let template = path.iter().map(|part| match part {
-            PathPart::Text(text) => text.clone(),
-            PathPart::Argument(argument) => format!("{{{argument}}}"),
-        });
-        let template = template.collect::<String>();
         let steps = iter::zip(parameters, given).map(|(parameter, argument)| parameter_step(parameter, argument));
         let steps = steps.chain(body.as_ref().map(|body| body_steps(body, sent)));
         let steps = steps.chain(operation.accepted().map(|media_types| format!(".Accept({})", literal(&media_types))));
         let steps = steps.chain(failures.as_ref().map(|failures| format!(".OnFailure({}.Read)", failures.name))).chain([reading]);
-        let expression = iter::once(format!("Request({}, {})", literal(method.as_str()), literal(&template))).chain(steps).collect::<String>();
+        let expression = iter::once(format!("Request({}, {})", literal(method.as_str()), literal(path))).chain(steps).collect::<String>();
 
-        let summary = description.as_deref().filter(|text| !text.trim().is_empty()).map_or_else(|| format!("Calls `{method} {template}`."), str::to_owned);
+        let summary = description.as_deref().filter(|text| !text.trim().is_empty()).map_or_else(|| format!("Calls `{method} {path}`."), str::to_owned);
         let described = arguments.iter().filter_map(|argument| Some(documentation(&format!("param name=\"{}\"", argument.name.trim_start_matches('@')), argument.description?)));
         let refused = failures.as_ref().map(|failures| format!("/// <exception cref=\"ApiException{{TFailure}}\">Holds a <see cref=\"{}\"/>.</exception>", failures.name));
         let lines = iter::once(documentation("summary", &summary)).chain(described).chain(refused);
@@ -283,16 +275,14 @@ impl<'app> Api<'app> {
                         let line = Content::Json(self.received(schema));
                         (line.annotation(), "LinesAsync", format!("static line => line.{}", line.reading()), None)
                     }
-                    StreamContent::Events(events) => match events.iter().exactly_one() {
-                        Ok(Event { name: None, data }) => {
-                            let data = self.data(data);
-                            (format!("SseItem<{}>", data.annotation()), "EventsAsync", format!("static (_, data) => data.{}", data.reading()), None)
-                        }
-                        Ok(Event { name: Some(_), .. }) | Err(_) => {
-                            let union = self.events(taken, name, events);
-                            (format!("SseItem<{}>", union.name), "EventsAsync", format!("{}.Read", union.name), Some(union))
-                        }
-                    },
+                    StreamContent::Events(Events { named, others: Some(data) }) if named.is_empty() => {
+                        let data = self.content(data);
+                        (format!("SseItem<{}>", data.annotation()), "EventsAsync", format!("static (_, data) => data.{}", data.reading()), None)
+                    }
+                    StreamContent::Events(events) => {
+                        let union = self.events(taken, name, events);
+                        (format!("SseItem<{}>", union.name), "EventsAsync", format!("{}.Read", union.name), Some(union))
+                    }
                 };
                 Reading { returns: format!("IAsyncEnumerable<{item}>"), steps: format!("{}.{step}({}, {read}, {OPTIONS})", success_step(*status), literal(media_type)), union }
             }
@@ -319,39 +309,31 @@ impl<'app> Api<'app> {
         Union { name, summary, reading: "(ApiAnswer answer) => (int)answer.Status", cases: cases.collect() }
     }
 
-    fn events<'api>(&self, taken: &mut BTreeSet<String>, operation: &str, events: &'api NEVec<Event>) -> Union<'api> {
+    fn events<'api>(&self, taken: &mut BTreeSet<String>, operation: &str, Events { named, others }: &'api Events) -> Union<'api> {
         const OTHERS: [&str; 2] = ["Default", "Unrecognized"];
         let name = unique_name(taken, &format!("{operation}Event"));
-        let data = |data: &EventData| {
-            let content = self.data(data);
+        let data = |data: &openapi::Content| {
+            let content = self.content(data);
             Member { annotation: content.annotation(), name: "Data", value: format!("data.{}", content.reading()) }
         };
-        let named = events.iter().filter_map(|event| Some((event.name.as_deref()?, &event.data))).collect_vec();
-        let names = self.case_names([name.as_str(), "Data", "Name", "Read"].into_iter().chain(OTHERS), named.iter().map(|(word, _)| pascal(word)));
+        let names = self.case_names([name.as_str(), "Data", "Name", "Read"].into_iter().chain(OTHERS), named.keys().map(|word| pascal(word)));
         let cases = iter::zip(names, named).map(|(name, (word, content))| Case { name, description: None, pattern: Some(literal(word)), members: vec![data(content)] });
 
         let [default, unrecognized] = OTHERS;
-        let (other, description, content) = match events.iter().find(|event| event.name.is_none()) {
-            Some(event) => (default, "Event of any other name, whose data the description states.", &event.data),
-            None => (unrecognized, "Event of a name that the description does not state.", &EventData::Text),
+        let (other, description, content) = match others {
+            Some(content) => (default, "Event of any other name, whose data the description states.", content),
+            None => (unrecognized, "Event of a name that the description does not state.", &openapi::Content::Text),
         };
         let members = vec![Member { annotation: "string".to_owned(), name: "Name", value: "name".to_owned() }, data(content)];
         let other = Case { name: other.to_owned(), description: Some(description), pattern: None, members };
         Union { name, summary: format!("Events that the description of `{operation}Async` states."), reading: "(string name, ApiContent data) => name", cases: cases.chain([other]).collect() }
     }
 
-    fn content(&self, content: &AnswerContent) -> Content {
+    fn content(&self, content: &openapi::Content) -> Content {
         match content {
-            AnswerContent::Json(schema) => Content::Json(self.received(schema)),
-            AnswerContent::Text => Content::Text,
-            AnswerContent::Bytes => Content::Bytes,
-        }
-    }
-
-    fn data(&self, data: &EventData) -> Content {
-        match data {
-            EventData::Json(schema) => Content::Json(self.received(schema)),
-            EventData::Text => Content::Text,
+            openapi::Content::Json(schema) => Content::Json(self.received(schema)),
+            openapi::Content::Text => Content::Text,
+            openapi::Content::Bytes => Content::Bytes,
         }
     }
 
@@ -367,12 +349,14 @@ impl<'app> Api<'app> {
             FieldContent::Text(schema) | FieldContent::Json(schema) => self.sent(schema),
             FieldContent::Bytes => Annotation::new(bytes),
         };
-        if *is_repeated { Annotation::new(&format!("IReadOnlyList<{item}>")) } else { item }
+        if *is_repeated { Annotation::new(format!("IReadOnlyList<{item}>")) } else { item }
     }
 
-    fn sent(&self, schema: &Reference) -> Annotation { spelled(&self.calls.types, self.calls.sent(schema)) }
+    fn annotation(&self, annotation: &Type) -> Annotation { Spelling::new(&self.calls.types, "").annotation(annotation) }
 
-    fn received(&self, schema: &Reference) -> Annotation { spelled(&self.calls.types, self.calls.received(schema)) }
+    fn sent(&self, schema: &Reference) -> Annotation { self.annotation(self.calls.sent(schema)) }
+
+    fn received(&self, schema: &Reference) -> Annotation { self.annotation(self.calls.received(schema)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -401,12 +385,12 @@ pub(super) fn render(access: &Access<'_>, path: &Path) -> Files {
 
 // --- [STEPS]
 
-fn parameter_step(Parameter { argument, name, location, encoding, .. }: &Parameter, Argument { name: value, .. }: &Argument<'_>) -> String {
-    let (step, name, usual) = match location {
-        Location::Path => ("Path", argument, Encoding::Delimited),
-        Location::Query => ("Query", name, Encoding::Exploded),
-        Location::Header => ("Header", name, Encoding::Delimited),
-        Location::Cookie => ("Cookie", name, Encoding::Delimited),
+fn parameter_step(Parameter { name, location, encoding, .. }: &Parameter, Argument { name: value, .. }: &Argument<'_>) -> String {
+    let (step, usual) = match location {
+        Location::Path => ("Path", Encoding::Delimited),
+        Location::Query => ("Query", Encoding::Exploded),
+        Location::Header => ("Header", Encoding::Delimited),
+        Location::Cookie => ("Cookie", Encoding::Delimited),
     };
     let style = match encoding {
         Encoding::Delimited => "Delimited",

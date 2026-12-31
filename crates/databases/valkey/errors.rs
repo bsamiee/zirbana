@@ -60,7 +60,6 @@ pub enum ValkeyError {
 }
 
 impl ValkeyError {
-    #[must_use]
     pub fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Connection { source, .. } | Self::Snapshot { source } | Self::Transfer { source } => source.kind(),

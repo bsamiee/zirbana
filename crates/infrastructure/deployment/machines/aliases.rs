@@ -4,20 +4,20 @@ use std::collections::BTreeSet;
 use futures::future::{OptionFuture, join};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
+use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, HostIdentity, Machine, Reach};
 use zirbana::names::{Host, Name, UserName};
 use zirbana::reference::Segment;
-use zirbana_accounts::{ObjectReference, is_same};
+use zirbana_accounts::ObjectReference;
 use zirbana_provisioning::record::Record;
 use zirbana_ssh::keys::PublicKey;
 
 use crate::DeploymentError;
-use crate::accounts::compute::provider;
 use crate::errors::{both, unsupported_by};
-use crate::machines::connections::{Connections, enrolled_user};
+use crate::operator::Operator;
+use crate::state::work::Infrastructure;
 use crate::state::work::machines::MachineOrder;
-use crate::state::work::{Infrastructure, Resource, Settled};
 use crate::state::{ClaimStore, Observation, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -29,19 +29,18 @@ struct Native {
 
 impl Native {
     fn recorded(record: &Record<Infrastructure>) -> Option<Self> {
-        let (order, supplied) = (MachineOrder::work(&record.current.as_ref()?.work)?, record.outputs_of::<MachineOrder>()?);
+        let (order, supplied) = (record.work_of::<MachineOrder>()?, record.outputs_of::<MachineOrder>()?);
         Some(Self { capacity: order.capacity.clone(), object: Either::Right(supplied.object.clone()) })
     }
 
     fn id(&self) -> &str { self.object.as_ref().either(String::as_str, |object| object.identity.id.as_str()) }
 
     fn is_same(&self, other: &Self) -> bool {
-        let scopes = self.capacity.provider_scope().zip(other.capacity.provider_scope());
-        scopes.zip(provider(&self.capacity)).is_some_and(|((left, right), provider)| {
+        self.capacity.provider_scope().zip(other.capacity.provider_scope()).is_some_and(|(left, right)| {
             let objects = self.object.as_ref().right().zip(other.object.as_ref().right());
             let has_native_scopes = objects.is_some_and(|(one, two)| one.scope.is_some() && two.scope.is_some());
-            let shares_zone = left.location.zone().zip(right.location.zone()).is_none_or(|(one, two)| is_same(provider, one, two));
-            is_same(provider, self.id(), other.id()) && objects.is_none_or(|(one, two)| one.same_resource(provider, two)) && (has_native_scopes || left.shares_region(right) && shares_zone)
+            let shares_zone = left.location.zone().zip(right.location.zone()).is_none_or(|(one, two)| one == two);
+            self.id().eq_ignore_ascii_case(other.id()) && objects.is_none_or(|(one, two)| one.same_resource(two)) && (has_native_scopes || left.shares_region(right) && shares_zone)
         })
     }
 }
@@ -89,7 +88,7 @@ struct Server {
 impl Server {
     fn known(environment: &Name, is_claimed: bool, state: &Snapshot, declared: Option<&Environment>) -> Vec<Self> {
         let machines = declared.into_iter().chain(state.declared.as_deref()).flat_map(Environment::hosts);
-        let users = machines.clone().filter_map(|machine| Some((machine.id.name(), enrolled_user(state, machine)?))).into_grouping_map().collect::<BTreeSet<_>>();
+        let users = machines.clone().filter_map(|machine| Some((machine.id.name(), state.enrolled_user(machine)?))).into_grouping_map().collect::<BTreeSet<_>>();
         let stated = machines.flat_map(|machine| Identity::declared(machine).map(move |identity| (machine.id.name(), identity)));
         let keys = state.hosts.iter().filter_map(|(machine, key)| Some((machine.name(), Identity::HostKey(PublicKey::from_openssh(key).ok()?))));
         let natives = state.records.iter().filter_map(|(address, record)| match address.segments() {
@@ -111,9 +110,8 @@ pub(crate) struct Aliases {
 }
 
 impl Aliases {
-    pub(crate) async fn read(connections: &Connections<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
-        let (operator, environment) = (connections.operator, connections.environment);
-        let (document, name) = (operator.document, environment.id.name());
+    pub(crate) async fn read(operator: &Operator<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
+        let (document, environment, name) = (operator.document, operator.environment, operator.name());
         let main = OptionFuture::from(environment.preview.then(|| ClaimStore::declared(document, operator.host, Some(environment)))).await.transpose()?;
         let store = match &main {
             Some(store) => store,
@@ -123,14 +121,14 @@ impl Aliases {
         let (stored, temporary) = join(store.environments(), previews.environments()).await;
         let (stored, temporary) = both(stored.map_err(DeploymentError::from), temporary.map_err(DeploymentError::from))?;
         let named = document.environments.iter().map(|named| named.id.name().clone()).chain(stored).filter(|other| other != name).unique();
-        let named = named.map(|other| (store, document.environment(&other), other));
+        let named = named.map(|other| (store, document.environments.find(&other), other));
         let temporary = temporary.into_iter().map(|other| (&previews, None, other));
         let reading = stream::iter(named.chain(temporary)).map(async |(partition, declared, other)| {
             let Observation { snapshot, holders, .. } = partition.inspect(&other).await?;
             Ok::<_, DeploymentError>(Server::known(&other, !holders.is_empty(), &snapshot.unwrap_or_default(), declared))
         });
-        let others = reading.buffered(operator.parallel.get()).try_collect::<Vec<_>>().await?;
-        let own = Server::known(name, false, state, document.environment(name).or(Some(environment)));
+        let others = reading.buffered(operator.run.parallel.get()).try_collect::<Vec<_>>().await?;
+        let own = Server::known(name, false, state, document.environments.find(name).or(Some(environment)));
         Ok(Self { own, others: others.into_iter().flatten().filter(|server| server.environment != *name).collect() })
     }
 

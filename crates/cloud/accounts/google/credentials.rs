@@ -7,10 +7,12 @@ use google_cloud_gax::error::CredentialsError;
 use http::{Extensions, HeaderMap};
 use reqwest::Url;
 use serde_json::Value;
+use uuid::Uuid;
 
-use super::PROVIDER;
-use crate::errors::{ProviderError, causes};
-use crate::http::{Client, parse};
+use super::{Client, PROVIDER};
+use crate::errors::{ProviderError, Refusal, causes};
+use crate::http::{Cache, parse};
+use crate::provider::Login;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,25 +33,27 @@ pub(super) enum Principal {
     Configured(Option<String>),
 }
 
-impl Credential<'_> {
-    pub(super) fn connect(self) -> Result<(AccessTokenCredentials, Principal), ProviderError> {
+impl Client {
+    pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
         let decode = |json: &str| parse::<Value>(json.as_bytes()).map_err(ProviderError::sdk(PROVIDER, "decode credential"));
-        let (built, principal) = match self {
-            Self::ServiceAccount(json) => {
+        let (built, principal, login) = match credential {
+            Credential::ServiceAccount(json) => {
                 let key = decode(json)?;
                 let email = key.get("client_email").and_then(Value::as_str).map(str::to_owned);
                 let access = service_account::AccessSpecifier::from_scopes([SCOPE]);
-                (service_account::Builder::new(key).with_access_specifier(access).build_access_token_credentials(), Principal::Configured(email))
+                (service_account::Builder::new(key).with_access_specifier(access).build_access_token_credentials(), Principal::Configured(email), Ok(Login::ServiceAccount(json.into())))
             }
-            Self::ExternalAccount(json) => {
+            Credential::ExternalAccount(json) => {
                 let source = decode(json)?;
                 let impersonated = source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken"));
                 let principal = Principal::Configured(impersonated.map(str::to_owned));
-                (external_account::Builder::new(source).with_scopes([SCOPE]).build_access_token_credentials(), principal)
+                let refusal = Refusal::Unsupported("its login is an external account. Supply the key of a service account, or give the account to the machine");
+                (external_account::Builder::new(source).with_scopes([SCOPE]).build_access_token_credentials(), principal, Err(refusal))
             }
-            Self::ApplicationDefault => (ApplicationDefault::scoped(SCOPE), Principal::Ambient),
+            Credential::ApplicationDefault => (ApplicationDefault::scoped(SCOPE), Principal::Ambient, Ok(Login::Machine)),
         };
-        built.map(|credentials| (credentials, principal)).map_err(ProviderError::sdk(PROVIDER, "build credential"))
+        let credentials = built.map_err(ProviderError::sdk(PROVIDER, "build credential"))?;
+        Ok(Self { credentials, principal, credential_key: Uuid::new_v4().to_string().into(), login, cache: Cache::default() })
     }
 }
 
@@ -93,7 +97,7 @@ pub(super) async fn ambient_account() -> Result<Option<String>, ProviderError> {
     match Builder::default().with_scopes([SCOPE]).build_signer() {
         Err(unsigned) if unsigned.is_not_supported() => {
             let login = ApplicationDefault::scoped("https://www.googleapis.com/auth/userinfo.email").map_err(ProviderError::sdk(PROVIDER, NAME))?;
-            let client = Client::hosted(PROVIDER, "https://openidconnect.googleapis.com/v1")?.authorized("Bearer", &bearer(&login).await?)?;
+            let client = crate::http::Client::hosted(PROVIDER, "https://openidconnect.googleapis.com/v1")?.authorized("Bearer", &bearer(&login).await?)?;
             Ok(client.get::<Value>(["userinfo"], &[]).await?.get("email").and_then(Value::as_str).map(str::to_owned))
         }
         signer => signer.map_err(ProviderError::sdk(PROVIDER, NAME))?.client_email().await.map(Some).map_err(ProviderError::sdk(PROVIDER, NAME)),

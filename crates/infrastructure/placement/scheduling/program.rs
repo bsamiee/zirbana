@@ -183,18 +183,20 @@ impl<Limit> Program<Limit> {
 
     pub(super) fn refuted(&self, domain: &Domain) -> impl Iterator<Item = &Row<Limit>> { self.rows.iter().filter(|row| row.room(domain) < 0) }
 
-    pub(super) fn narrowed(&self, domain: &Domain, ranges: impl IntoIterator<Item = (Variable, Range)>) -> Narrowed<'_, Limit> {
+    pub(super) fn narrowed(&self, domain: &Domain, ranges: impl IntoIterator<Item = (Variable, Range)>) -> (Domain, Option<&Row<Limit>>) {
         let mut domain = domain.clone();
         let mut pending = ranges.into_iter().filter(|(variable, range)| domain.range(*variable) != *range).collect::<BTreeMap<_, _>>();
-        let mut changed = BTreeSet::new();
+        let mut touched = BTreeSet::<&usize>::new();
         while let Some((variable, range)) = pending.pop_first() {
             domain.0.get_mut(variable.0).into_iter().for_each(|held| *held = range);
-            changed.insert(variable);
-            let dependents = self.nodes.get(variable.0).into_iter().flat_map(|node| &node.dependents);
+            let node = self.nodes.get(variable.0);
+            touched.extend(node.into_iter().flat_map(|node| &node.rows));
+            let dependents = node.into_iter().flat_map(|node| &node.dependents);
             let derived = dependents.filter_map(|&dependent| Some((dependent, self.nodes.get(dependent.0)?.definition.range(&domain)?)));
             pending.extend(derived.filter(|(dependent, range)| domain.range(*dependent) != *range).collect_vec());
         }
-        Narrowed { program: self, domain, changed }
+        let refuted = touched.into_iter().filter_map(|&row| self.rows.get(row)).find(|row| row.room(&domain) < 0);
+        (domain, refuted)
     }
 
     pub(super) fn most(&self, domain: &Domain, variable: Variable) -> u32 {
@@ -232,20 +234,7 @@ impl<Limit> Program<Limit> {
 
     fn settled(&self, domain: &Domain, values: &[f64]) -> Domain {
         let counts = self.nodes.iter().zip(values).enumerate().filter(|(_, (node, _))| node.definition == Definition::Count);
-        self.narrowed(domain, counts.map(|(index, (_, value))| (Variable(index), Range::exactly(value.round().to_u32().unwrap_or_default())))).domain
-    }
-}
-
-pub(super) struct Narrowed<'program, Limit> {
-    program: &'program Program<Limit>,
-    pub domain: Domain,
-    pub changed: BTreeSet<Variable>,
-}
-
-impl<'program, Limit> Narrowed<'program, Limit> {
-    pub(super) fn refuted(&self) -> impl Iterator<Item = &'program Row<Limit>> {
-        let rows = self.changed.iter().filter_map(|variable| self.program.nodes.get(variable.0)).flat_map(|node| &node.rows).collect::<BTreeSet<_>>();
-        rows.into_iter().filter_map(|&row| self.program.rows.get(row)).filter(|row| row.room(&self.domain) < 0)
+        self.narrowed(domain, counts.map(|(index, (_, value))| (Variable(index), Range::exactly(value.round().to_u32().unwrap_or_default())))).0
     }
 }
 

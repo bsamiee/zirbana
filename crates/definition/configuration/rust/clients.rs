@@ -2,23 +2,22 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use heck::AsUpperCamelCase;
 use http::Method;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use strum::VariantArray;
 use zirbana::resource::message::Scalar;
+use zirbana_bindings::rust::{self, declarations, documentation, identifier};
+use zirbana_bindings::types::{self, Shape, Type};
+use zirbana_bindings::{pascal, unique_name, unique_names};
 use zirbana_resources::Module;
 
-use super::messages::{annotated, declarations, documentation};
-use super::{file, identifier};
+use super::file;
 use crate::access::{Access, Client, Library};
 use crate::descriptions::Calls;
 use crate::errors::RenderError;
-use crate::messages::{self, Type};
-use crate::names::{pascal, unique_name, unique_names};
-use crate::openapi::{
-    self, Answer, AnswerContent, Body, Description, Encoding, Event, EventData, Field, FieldContent, Location, Operation, Parameter, PathPart, Payload, RequestContent, Results, Status, StreamContent,
-};
+use crate::openapi::{self, Answer, Body, Content, Description, Encoding, Events, Field, FieldContent, Location, Operation, Parameter, Payload, RequestContent, Results, Status, StreamContent};
 use crate::protobuf::ProtoError;
 use crate::writer::Files;
 
@@ -103,16 +102,6 @@ impl Runtime {
             ],
             Self::Items => &[Dependency { name: "futures-core", features: &[] }],
             Self::Uploads => &[Dependency { name: "reqwest", features: &["multipart"] }],
-        }
-    }
-
-    const fn content(self) -> &'static str {
-        match self {
-            Self::Authority => "Certificate authorities of clients",
-            Self::Grpc => "Endpoints of gRPC clients",
-            Self::Http => "Requests and answers of clients",
-            Self::Items => "Streamed answers of clients",
-            Self::Uploads => "Uploads of clients",
         }
     }
 }
@@ -211,7 +200,7 @@ impl Client {{
     fn method(&mut self, operation: &'api Operation, name: &str) -> String {
         let title = pascal(&operation.name);
         let (placed, named): (Vec<_>, Vec<_>) = operation.parameters.iter().partition(|parameter| parameter.location == Location::Path);
-        let calls = [self.placed(&operation.path, &placed), self.named(name, &title, &named), operation.body.as_ref().map_or_default(|body| self.body(name, &title, body))];
+        let calls = [self.placed(&operation.path, placed), self.named(name, &title, &named), operation.body.as_ref().map_or_default(|body| self.body(name, &title, body))];
         let (result, results) = self.results(name, &title, &operation.results);
         let failure = self.failures(name, &title, &operation.failures);
 
@@ -221,11 +210,7 @@ impl Client {{
         let arguments = iter::once("&self".to_owned()).chain(calls.iter().flat_map(|call| &call.arguments).map(|argument| format!("{}: {}", argument.name, argument.annotation))).join(", ");
         let returned = iter::once(result.as_str()).chain(failure.iter().map(|(name, _)| name.as_str())).join(", ");
 
-        let path = operation.path.iter().map(|part| match part {
-            PathPart::Text(text) => text.clone(),
-            PathPart::Argument(argument) => format!("{{{argument}}}"),
-        });
-        let request = format!(".request({}, {:?})", method(&operation.method), path.collect::<String>());
+        let request = format!(".request({}, {:?})", method(&operation.method), operation.path);
         let accept = operation.accepted().map(|accepted| format!(".accept({accepted:?})"));
         let send = format!(".send::<{}>()", failure.as_ref().map_or("!", |(name, _)| name.as_str()));
         let steps = iter::once(request).chain(calls.into_iter().flat_map(|call| call.steps)).chain(accept).chain([send]).map(|step| format!("\n            {step}")).join("");
@@ -244,11 +229,10 @@ impl Client {{
 
     // --- [PARAMETERS]
 
-    fn placed(&self, path: &[PathPart], parameters: &[&'api Parameter]) -> Call<'api> {
-        let places = path.iter().filter_map(|part| if let PathPart::Argument(argument) = part { Some(argument) } else { None });
-        let ordered = places.unique().filter_map(|argument| parameters.iter().find(|parameter| parameter.argument == *argument)).collect_vec();
+    fn placed(&self, path: &str, parameters: Vec<&'api Parameter>) -> Call<'api> {
+        let ordered = parameters.into_iter().sorted_by_key(|parameter| path.find(&format!("{{{}}}", parameter.name))).collect_vec();
         let names = unique_names(["body", "form", "parameters"], ordered.iter().map(|parameter| identifier(&parameter.argument)));
-        let steps = iter::zip(&ordered, &names).map(|(Parameter { argument, encoding, .. }, name)| step(Location::Path, argument, *encoding, name)).collect();
+        let steps = iter::zip(&ordered, &names).map(|(parameter, name)| step(parameter, name)).collect();
         let arguments = iter::zip(&ordered, names).map(|(parameter, name)| {
             let annotation = self.borrowed(self.client.sent(&parameter.schema), "&");
             Argument { name, annotation, description: parameter.description.as_deref() }
@@ -260,14 +244,14 @@ impl Client {{
         let members = unique_names([], parameters.iter().map(|parameter| identifier(&parameter.argument)));
         let fields = iter::zip(parameters, &members).map(|(parameter, member)| {
             let annotation = self.client.sent(&parameter.schema);
-            let annotation = match self.resolved(annotation) {
+            let annotation = match self.client.types.resolved(annotation) {
                 _ if parameter.is_required => self.borrowed(annotation, "&'a "),
                 value => self.optional(value, parameter.encoding != Encoding::Json),
             };
             (parameter.description.as_deref(), member.as_str(), annotation)
         });
         let fields = fields.collect_vec();
-        let steps = iter::zip(parameters, &members).map(|(Parameter { location, encoding, name, .. }, member)| step(*location, name, *encoding, &format!("parameters.{member}"))).collect_vec();
+        let steps = iter::zip(parameters, &members).map(|(parameter, member)| step(parameter, &format!("parameters.{member}"))).collect_vec();
         let is_optional = parameters.iter().all(|parameter| !parameter.is_required);
         let arguments = (!fields.is_empty()).then(|| {
             let (declaration, annotation) = structure(&unique_name(&mut self.taken, title), &format!("Parameters of `{operation}`."), &fields, true, is_optional);
@@ -282,8 +266,7 @@ impl Client {{
     fn body(&mut self, operation: &str, title: &str, Body { description, is_required, payload: Payload { media_type, content } }: &'api Body) -> Call<'api> {
         let (name, annotation, step) = match content {
             RequestContent::Json(schema) => ("body", self.borrowed(self.client.sent(schema), "&"), format!(".json({media_type:?}, &body)")),
-            RequestContent::Text if media_type.contains(';') => ("body", "&str".to_owned(), format!(".body({media_type:?}, body.to_owned())")),
-            RequestContent::Text => ("body", "&str".to_owned(), format!(".body({:?}, body.to_owned())", format!("{media_type}; charset=utf-8"))),
+            RequestContent::Text => ("body", "&str".to_owned(), format!(".body({media_type:?}, body.to_owned())")),
             RequestContent::Bytes => ("body", "reqwest::Body".to_owned(), format!(".body({media_type:?}, body)")),
             RequestContent::Form(fields) => {
                 let (annotation, members) = self.form(operation, title, fields, ["&'a [u8]", "&'a [&'a [u8]]"]);
@@ -298,8 +281,7 @@ impl Client {{
                 let (annotation, members) = self.form(operation, title, fields, ["reqwest::multipart::Part", "Vec<reqwest::multipart::Part>"]);
                 let steps = iter::zip(fields, members).map(|(field, member)| {
                     let (step, values) = values(field, &member);
-                    let media_type = field.media_type.as_deref().or(matches!(field.content, FieldContent::Json(_)).then_some("application/json"));
-                    format!(".{step}({:?}, {media_type:?}, {values})", field.name)
+                    format!(".{step}({:?}, {:?}, {values})", field.name, field.media_type)
                 });
                 ("form", annotation, format!(".multipart(|upload| upload{})", steps.format("?")))
             }
@@ -313,8 +295,8 @@ impl Client {{
         let annotations = fields.iter().map(|Field { is_required, is_repeated, content: form, .. }| match form {
             FieldContent::Text(schema) | FieldContent::Json(schema) => {
                 let annotation = self.client.sent(schema);
-                match self.resolved(annotation) {
-                    _ if *is_repeated => format!("&'a [{}]", annotated(annotation)),
+                match self.client.types.resolved(annotation) {
+                    _ if *is_repeated => format!("&'a [{}]", rust::annotation(annotation)),
                     _ if *is_required => self.borrowed(annotation, "&'a "),
                     value => self.optional(value, false),
                 }
@@ -333,33 +315,27 @@ impl Client {{
 
     // --- [ANNOTATIONS]
 
-    fn resolved<'types>(&'types self, annotation: &'types Type) -> &'types Type {
-        match annotation {
-            Type::Named(name) if !self.client.types.is_recursive(name) => self.client.types.target(name).map_or(annotation, |target| self.resolved(target)),
-            annotation => annotation,
-        }
-    }
-
     fn borrowed(&self, annotation: &Type, reference: &str) -> String {
-        match self.resolved(annotation) {
-            Type::Scalar(Scalar::String) => format!("{reference}str"),
-            annotation @ (Type::Scalar(_) | Type::Constants(_) | Type::Word { .. }) => annotated(annotation),
-            Type::Nullable(value) => format!("Option<{}>", self.borrowed(value, reference)),
-            Type::List(item) => format!("{reference}[{}]", annotated(item)),
-            Type::Named(name) if self.is_copied(name) => name.clone(),
-            annotation @ (Type::Any | Type::Map { .. } | Type::Tuple { .. } | Type::Named(_)) => format!("{reference}{}", annotated(annotation)),
+        let value = self.client.types.resolved(annotation);
+        match &value.0 {
+            Shape::Scalar(Scalar::String) => format!("{reference}str"),
+            Shape::Scalar(_) | Shape::Constants(_) | Shape::Word { .. } => rust::annotation(value),
+            Shape::Nullable(inner) => format!("Option<{}>", self.borrowed(inner, reference)),
+            Shape::List { item, .. } => format!("{reference}[{}]", rust::annotation(item)),
+            Shape::Named(name) if self.is_copied(name) => name.clone(),
+            _ => format!("{reference}{}", rust::annotation(value)),
         }
     }
 
     fn optional(&self, value: &Type, is_absent_when_empty: bool) -> String {
-        match value {
-            Type::Nullable(value) => self.optional(self.resolved(value), is_absent_when_empty),
-            Type::List(_) if is_absent_when_empty => self.borrowed(value, "&'a "),
-            value => format!("Option<{}>", self.borrowed(value, "&'a ")),
+        match &value.0 {
+            Shape::Nullable(inner) => self.optional(self.client.types.resolved(inner), is_absent_when_empty),
+            Shape::List { .. } if is_absent_when_empty => self.borrowed(value, "&'a "),
+            _ => format!("Option<{}>", self.borrowed(value, "&'a ")),
         }
     }
 
-    fn is_copied(&self, name: &str) -> bool { self.client.types.declarations.get(name).is_some_and(|declaration| matches!(declaration.body, messages::Body::Words { is_open: false, .. })) }
+    fn is_copied(&self, name: &str) -> bool { self.client.types.declarations.get(name).is_some_and(|declaration| matches!(declaration.body, types::Body::Words { is_open: false, .. })) }
 
     // --- [ANSWERS]
 
@@ -368,9 +344,9 @@ impl Client {{
             Results::Whole(answers) if answers.len().get() == 1 => {
                 let Answer { status, payload, .. } = answers.first();
                 let (annotation, value) = match payload.as_ref().map(|payload| &payload.content) {
-                    Some(AnswerContent::Json(schema)) => (annotated(self.client.received(schema)), "reply.json().await"),
-                    Some(AnswerContent::Text) => ("String".to_owned(), "reply.text().await"),
-                    Some(AnswerContent::Bytes) => ("reqwest::Response".to_owned(), "Ok(reply.into_response())"),
+                    Some(Content::Json(schema)) => (rust::annotation(self.client.received(schema)), "reply.json().await"),
+                    Some(Content::Text) => ("String".to_owned(), "reply.text().await"),
+                    Some(Content::Bytes) => ("reqwest::Response".to_owned(), "Ok(reply.into_response())"),
                     None => ("()".to_owned(), "Ok(())"),
                 };
                 (*status, annotation, value.to_owned())
@@ -387,7 +363,7 @@ impl Client {{
             Results::Stream { status, payload: Payload { media_type, content } } => {
                 self.runtimes.insert(Runtime::Items);
                 let (item, read) = match content {
-                    StreamContent::Lines(schema) => (annotated(self.client.received(schema)), format!("lines({media_type:?})")),
+                    StreamContent::Lines(schema) => (rust::annotation(self.client.received(schema)), format!("lines({media_type:?})")),
                     StreamContent::Events(events) => {
                         let (data, read) = self.events(operation, title, events);
                         (format!("super::Event<{data}>"), format!("events({read})"))
@@ -410,9 +386,9 @@ impl Client {{
 
     fn content(&self, answer: &Answer) -> Option<(String, String)> {
         let (annotation, read) = match &answer.payload.as_ref()?.content {
-            AnswerContent::Json(schema) => (annotated(self.client.received(schema)), "json"),
-            AnswerContent::Text => ("String".to_owned(), "text"),
-            AnswerContent::Bytes => ("Vec<u8>".to_owned(), "bytes"),
+            Content::Json(schema) => (rust::annotation(self.client.received(schema)), "json"),
+            Content::Text => ("String".to_owned(), "text"),
+            Content::Bytes => ("Vec<u8>".to_owned(), "bytes"),
         };
         Some((annotation, format!("reply.{read}().await?")))
     }
@@ -433,22 +409,20 @@ impl Client {{
 
     // --- [EVENTS]
 
-    fn events(&mut self, operation: &str, title: &str, events: &NEVec<Event>) -> (String, String) {
-        let annotation = |data: &EventData| if let EventData::Json(schema) = data { annotated(self.client.received(schema)) } else { "String".to_owned() };
-        let events = events.iter().collect_vec();
-        if let [Event { name: None, data }] = events.as_slice() {
-            let read = if *data == EventData::Text { "Ok(data.to_owned())" } else { "serde_json::from_str(data)" };
+    fn events(&mut self, operation: &str, title: &str, Events { named, others }: &Events) -> (String, String) {
+        let annotation = |data: &Content| if let Content::Json(schema) = data { rust::annotation(self.client.received(schema)) } else { "String".to_owned() };
+        if let (true, Some(data)) = (named.is_empty(), others) {
+            let read = if let Content::Json(_) = data { "serde_json::from_str(data)" } else { "Ok(data.to_owned())" };
             return (annotation(data), format!("|_, data| {read}"));
         }
-        let (named, unnamed): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| event.name.is_some());
-        let (other, other_data) = unnamed.first().map_or(("Unrecognized", &EventData::Text), |event| ("Message", &event.data));
-        let variants = unique_names(["Self", other], named.iter().map(|event| pascal(event.name.as_deref().unwrap_or_default())));
-        let cases = iter::zip(named, variants).map(|(event, variant)| (format!("{:?}", event.name.as_deref().unwrap_or_default()), variant, &event.data));
-        let cases = cases.chain([("_".to_owned(), other.to_owned(), other_data)]).collect_vec();
+        let (other, data) = others.as_ref().map_or(("Unrecognized", &Content::Text), |data| ("Message", data));
+        let variants = unique_names(["Self", other], named.keys().map(|name| pascal(name)));
+        let cases = iter::zip(named, variants).map(|((name, data), variant)| (format!("{name:?}"), variant, data));
+        let cases = cases.chain([("_".to_owned(), other.to_owned(), data)]).collect_vec();
         let declared = cases.iter().map(|(_, variant, data)| format!("    {variant}({}),\n", annotation(data))).join("");
         let mut read = cases.iter().map(|(pattern, variant, data)| match data {
-            EventData::Json(_) => format!("            {pattern} => serde_json::from_str(data).map(Self::{variant}),\n"),
-            EventData::Text => format!("            {pattern} => Ok(Self::{variant}(data.to_owned())),\n"),
+            Content::Json(_) => format!("            {pattern} => serde_json::from_str(data).map(Self::{variant}),\n"),
+            Content::Text | Content::Bytes => format!("            {pattern} => Ok(Self::{variant}(data.to_owned())),\n"),
         });
         let read = read.join("");
         let name = unique_name(&mut self.taken, &format!("{title}Event"));
@@ -481,7 +455,7 @@ pub(super) fn render(path: &Path, access: &Access<'_>) -> Files {
     let runtimes = modules.iter().flat_map(|module| &module.runtimes).copied().collect::<BTreeSet<_>>();
     let folder = path.with_extension("");
     let beside = |module: &str| folder.join(module.trim_start_matches("r#")).with_extension("rs");
-    let runtime = runtimes.iter().map(|runtime| (beside(runtime.into_str()), file(access, runtime.content(), runtime.source())));
+    let runtime = runtimes.iter().map(|runtime| (beside(runtime.into_str()), file(access, "Runtime of the clients", runtime.source())));
     let clients = modules.iter().map(|module| (beside(&module.name), file(access, "Client", &module.text)));
     let entry = (path.to_owned(), file(access, "Clients", &entry(&runtimes, &modules, access.library)));
     Ok(iter::once(entry).chain(runtime).chain(clients).collect::<Vec<(PathBuf, String)>>())
@@ -517,20 +491,8 @@ fn method(method: &Method) -> String {
     if CONSTANTS.contains(method) { format!("reqwest::Method::{method}") } else { format!("reqwest::Method::from_bytes(b{:?}).map_err(super::Cause::from)?", method.as_str()) }
 }
 
-fn step(location: Location, name: &str, encoding: Encoding, value: &str) -> String {
-    let location = match location {
-        Location::Path => "path",
-        Location::Query => "query",
-        Location::Header => "header",
-        Location::Cookie => "cookie",
-    };
-    let (style, value) = match encoding {
-        Encoding::Delimited => ("Delimited", format!("&{value}")),
-        Encoding::Exploded => ("Exploded", format!("&{value}")),
-        Encoding::Verbatim => ("Verbatim", format!("&{value}")),
-        Encoding::Json => ("Delimited", format!("&http::Json(&{value})")),
-    };
-    format!(".{location}({name:?}, http::Style::{style}, {value})?")
+fn step(Parameter { location, name, encoding, .. }: &Parameter, value: &str) -> String {
+    format!(".{}({name:?}, http::Style::{}, &{value})?", location.into_str(), AsUpperCamelCase(encoding.into_str()))
 }
 
 fn values(Field { content, is_required, is_repeated, .. }: &Field, member: &str) -> (&'static str, String) {

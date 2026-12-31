@@ -1,21 +1,17 @@
-use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
-use core::pin::pin;
+use core::num::NonZero;
 use core::time::Duration;
 
-use futures::future::{Either, select};
-use http::{Request, header::HOST};
-use http_body_util::Empty;
-use hyper::{body::Bytes, client::conn::http1};
-use hyper_util::rt::TokioIo;
+use http::Request;
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Api;
 use kube::api::{Patch, PatchParams};
 use serde::Deserialize;
-use tokio::time::timeout;
+use tokio::time::Instant;
 use zirbana_kubernetes::{Cluster, KubernetesError};
-use zirbana_machine::Machine;
+use zirbana_machine::{Machine, MachineError};
+use zirbana_service_manager::supervision::Check;
 
 use crate::configuration::NodeName;
 use crate::errors::K3sError;
@@ -34,19 +30,13 @@ pub(crate) async fn members(cluster: &Cluster) -> Result<Vec<EtcdMember>, K3sErr
 }
 
 pub(crate) async fn is_ready(server: &Machine, loopback: IpAddr) -> bool {
-    const METRICS: u16 = 2381;
+    const METRICS: NonZero<u16> = const { NonZero::new(2381).unwrap() };
     const LIMIT: Duration = Duration::from_secs(5);
-    matches!(timeout(LIMIT, readiness(server, SocketAddr::new(loopback, METRICS))).await, Ok(Ok(true)))
-}
-
-async fn readiness(server: &Machine, address: SocketAddr) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let request = Request::get("/readyz").header(HOST, address.to_string()).body(Empty::<Bytes>::new())?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(server.connect(address).await?)).await?;
-    let answer = match select(pin!(sender.send_request(request)), pin!(connection)).await {
-        Either::Left((answer, _)) => answer,
-        Either::Right((_, answer)) => answer.await,
+    let connect = async |port: NonZero<u16>| {
+        let address = SocketAddr::new(loopback, port.get());
+        Ok::<_, MachineError>((address, server.connect(address).await?))
     };
-    Ok(answer?.status().is_success())
+    Check::Http { port: METRICS, path: "/readyz".to_owned() }.ask(Instant::now() + LIMIT, connect, async |_| Ok(())).await.is_ok()
 }
 
 pub(crate) async fn remove(cluster: &Cluster, node: &NodeName, EtcdMember { name, address, .. }: &EtcdMember) -> Result<(), K3sError> {

@@ -38,42 +38,48 @@ create or replace function jobs.end_expired(queues text[], most int) returns int
     select coalesce(sum(cardinality(e.ids)), 0)::int from ended e
 $$;
 
-create or replace function jobs.delete_expired(queues text[], most int) returns int language plpgsql as $$
-declare
-    clock constant timestamptz := jobs.now();
-    counts bigint[];
-begin
-    delete from jobs.worker w where w.present_until <= clock and (
+create or replace function jobs.delete_expired(queues text[], most int) returns int language sql as $$
+    with clock as materialized (select jobs.now() as at)
+    delete from jobs.worker w using clock where w.present_until <= clock.at and (
         exists (select from jobs.worker l where l.queue = w.queue and l.stream_group = w.stream_group and (l.present_until, l.id) > (w.present_until, w.id)
                     and (l.version, l.process, l.release) is not distinct from (w.version, w.process, w.release) and (l.settled > 0 or w.settled = 0))
-        or not exists (select from jobs.queue q where q.name = w.queue and w.present_until > clock - q.retention)
+        or not exists (select from jobs.queue q where q.name = w.queue and w.present_until > clock.at - q.retention)
            and not exists (select from jobs.job j where j.queue = w.queue and j.stream_group = w.stream_group and j.finished_at is null and j.run_version = w.version));
-    delete from jobs.draining_origin o where o.drained_at < clock - (select max(q.retention) from jobs.queue q where q.stored)
+    delete from jobs.draining_origin o where o.drained_at < jobs.now() - (select max(q.retention) from jobs.queue q where q.stored)
         and not exists (select from jobs.worker w where (w.process, w.release) = (o.process, o.release));
-    with due as (select c.queue, c.key from jobs.key_claim c where c.expires_at <= clock and c.queue = any(queues) order by c.expires_at limit most for update skip locked),
-         gone as (delete from jobs.key_claim c using due d where (c.queue, c.key) = (d.queue, d.key) returning c.key)
-    select array_append(counts, count(*)) into counts from gone;
-    with gone as (delete from jobs.job j where j.id = any(array(select e.id from jobs.queue q cross join lateral (
-                      select e.id from jobs.job e where e.queue = q.name and jobs.is_expired(e, q) order by e.finished_at limit most for update skip locked) e where q.name = any(queues) limit most)) returning j.id)
-    select array_append(counts, count(*)) into counts from gone;
-    with due as (select s.queue, s.name, s.sent_at + q.retention as ends_at, q.retention from jobs.signal s join jobs.queue q on q.name = s.queue
-                 where s.expires_at < clock and q.name = any(queues) order by s.expires_at limit most for update of s skip locked),
-         judged as (merge into jobs.signal s using (
-                        select d.*, exists (select from jobs.job j where j.queue = d.queue and j.finished_at is null and j.enqueued_at <= d.ends_at)
-                                 or exists (select from jobs.job j where j.queue = d.queue and j.outcome >= 'failed' and j.enqueued_at <= d.ends_at) as is_needed from due d) d on s.queue = d.queue and s.name = d.name
-                    when matched and d.is_needed then update set expires_at = clock + d.retention
-                    when matched then delete returning s.name)
-    select array_append(counts, count(*)) into counts from judged;
-    with due as (select o.id from jobs.installation i cross join jobs.queue q cross join lateral (
-                     select o.id from jobs.outbox o where o.queue = q.name
-                         and q.retention is not null and o.acknowledged_at < least(statement_timestamp() - q.retention, q.recoverable_since, i.recoverable_since)
-                     order by o.acknowledged_at limit most for update skip locked) o where not q.stored and q.name = any(queues) limit most),
-         gone as (delete from jobs.outbox o using due d where o.id = d.id returning o.queue, o.position, o.accepted_position),
-         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position), pruned_accepted_position = greatest(q.pruned_accepted_position, g.accepted)
-                    from (select queue, max(position) as position, max(accepted_position) as accepted from gone group by queue) g where q.name = g.queue)
-    select array_append(counts, count(*)) into counts from gone;
-    return (select max(c.count) from unnest(counts) c (count));
-end $$;
+    with clock as materialized (select jobs.now() as at), claim as (
+        delete from jobs.key_claim c using (
+            select c.queue, c.key from clock join jobs.key_claim c on c.expires_at <= clock.at where c.queue = any(queues) order by c.expires_at limit most for update of c skip locked) d
+            where (c.queue, c.key) = (d.queue, d.key) returning c.key
+    ), finished as (
+        delete from jobs.job j where j.id = any(array(
+            select e.id from jobs.queue q cross join lateral (
+                select e.id from jobs.job e where e.queue = q.name and jobs.is_expired(e, q) order by e.finished_at limit most for update skip locked) e where q.name = any(queues) limit most)) returning j.id
+    ), due as (
+        select s.queue, s.name, s.sent_at from clock join jobs.signal s on s.expires_at < clock.at where s.queue = any(queues) order by s.expires_at limit most for update of s skip locked
+    ), oldest as materialized (
+        select q.name as queue, q.retention, least((select min(j.enqueued_at) from jobs.job j where j.queue = q.name and j.finished_at is null),
+                                                   (select min(j.enqueued_at) from jobs.job j where j.queue = q.name and j.outcome >= 'failed' and not jobs.is_expired(j, q))) as enqueued_at
+        from jobs.queue q where q.name in (select d.queue from due d)
+    ), signal as (
+        merge into jobs.signal s using (select d.queue, d.name, clock.at + o.retention as renewed_at, o.enqueued_at <= d.sent_at + o.retention as is_needed from clock cross join due d join oldest o on o.queue = d.queue) d
+            on (s.queue, s.name) = (d.queue, d.name)
+            when matched and d.is_needed then update set expires_at = d.renewed_at
+            when matched then delete returning s.name
+    ), message as (
+        delete from jobs.outbox o using (
+            select o.id from jobs.installation i cross join jobs.queue q cross join lateral (
+                select o.id from jobs.outbox o where o.queue = q.name
+                    and q.retention is not null and o.acknowledged_at < least(statement_timestamp() - q.retention, i.recoverable_since, (
+                        select l.acknowledged_at from jobs.outbox l where l.queue = q.name and l.accepted_position >= jobs.microseconds(q.recoverable_since - timestamptz 'epoch') order by l.accepted_position limit 1))
+                order by o.acknowledged_at limit most for update skip locked) o where not q.stored and q.name = any(queues) limit most) d
+            where o.id = d.id returning o.queue, o.position, o.accepted_position
+    ), pruned as (
+        update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position), pruned_accepted_position = greatest(q.pruned_accepted_position, g.accepted)
+            from (select queue, max(position) as position, max(accepted_position) as accepted from message group by queue) g where q.name = g.queue
+    )
+    select greatest((select count(*) from claim), (select count(*) from finished), (select count(*) from signal), (select count(*) from message))::int
+$$;
 
 create or replace function jobs.expire_records(named jobs.queue, most int) returns int language plpgsql set plan_cache_mode = force_custom_plan as $$
 declare

@@ -1,30 +1,30 @@
-use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use itertools::chain;
 use opentelemetry::KeyValue;
+use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_semantic_conventions::attribute::{DB_NAMESPACE, SERVER_ADDRESS};
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use url::Host;
-use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_docker::Docker;
+use zirbana_docker::ProjectClient;
+use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::unbracketed;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::connection::{Connection, Tls};
 use zirbana_postgres::statistics::{DatabaseSample, Sample};
-use zirbana_ssh::Endpoint;
 use zirbana_telemetry::ServiceIdentity;
 
-use super::{Reading, Sampler, Sources, Subject};
-use crate::observation::monitoring;
-use crate::plan::inventory::each;
+use super::containers::system;
+use super::{Reading, Sampler, Source, Subject};
+use crate::host::each;
+use crate::operator::Operator;
 use crate::services::ServiceTarget;
 use crate::services::postgres::queues::{exchange::messaging, session};
 use crate::state::Snapshot;
@@ -42,12 +42,6 @@ pub(super) struct Hosted {
     tls: Tls,
     pub(super) readers: Vec<Login>,
     pub(super) relays: Vec<Login>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sampled {
-    Database,
-    Queues,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -80,26 +74,28 @@ pub(super) fn logins(instance: &Instance, role: EngineRole) -> Vec<Login> {
     logins.collect()
 }
 
-pub(super) fn hosted(environment: &Environment, state: &Snapshot, collector: &Id<{ Kind::Machine }>, declared: impl IntoIterator<Item = Address>) -> BTreeMap<Name, Result<Hosted, String>> {
-    let is_hosted = |address: &&Address| state.hosted_server(address).is_some();
-    let runtimes = state.records.keys().filter(is_hosted).cloned().chain(declared).collect::<BTreeSet<_>>();
-    let assigned = runtimes.into_iter().filter_map(|address| {
-        let recorded = state.hosted_server(&address);
-        let assignee = recorded.map_or_else(|| monitoring::machines(environment).next(), |database| database.collector(environment));
-        let name = recorded.map(HostedServer::name).or_else(|| address.root().try_as_instance_ref())?.clone();
-        (assignee == Some(collector)).then_some((name, address))
-    });
-    let located = assigned.map(|(name, address)| {
-        let [readers, relays] = [EngineRole::Reader, EngineRole::Mover].map(|role| state.services.instances.get(&name).map_or_default(|instance| logins(instance, role)));
-        let endpoint = state.outputs::<HostedServer>(&address).and_then(|serving| serving.details.endpoint.clone());
-        let server = match endpoint {
-            _ if readers.is_empty() => Err(format!("no database readers of {address} are recorded")),
-            None => Err(format!("no public endpoint of {address} is recorded. `apply` records it")),
-            Some(PublicEndpoint { host, port, tls }) => Ok(Hosted { host, port, tls, readers, relays }),
-        };
-        (name, server)
-    });
-    located.collect()
+impl Operator<'_> {
+    pub(super) fn hosted_servers(&self, state: &Snapshot, collector: &Id<{ Kind::Machine }>, declared: impl IntoIterator<Item = Address>) -> BTreeMap<Name, Result<Hosted, String>> {
+        let is_hosted = |address: &&Address| state.hosted_server(address).is_some();
+        let runtimes = state.records.keys().filter(is_hosted).cloned().chain(declared).collect::<BTreeSet<_>>();
+        let assigned = runtimes.into_iter().filter_map(|address| {
+            let recorded = state.hosted_server(&address);
+            let assignee = recorded.map_or_else(|| self.environment.hosts().next().map(|machine| &machine.id), |database| database.collector(self.environment));
+            let name = recorded.map(HostedServer::name).or_else(|| address.root().try_as_instance_ref())?.clone();
+            (assignee == Some(collector)).then_some((name, address))
+        });
+        let located = assigned.map(|(name, address)| {
+            let [readers, relays] = [EngineRole::Reader, EngineRole::Mover].map(|role| state.services.instances.get(&name).map_or_default(|instance| logins(instance, role)));
+            let endpoint = state.outputs::<HostedServer>(&address).and_then(|serving| serving.details.endpoint.clone());
+            let server = match endpoint {
+                _ if readers.is_empty() => Err(format!("no database readers of {address} are recorded")),
+                None => Err(format!("no public endpoint of {address} is recorded. `apply` records it")),
+                Some(PublicEndpoint { host, port, tls }) => Ok(Hosted { host, port, tls, readers, relays }),
+            };
+            (name, server)
+        });
+        located.collect()
+    }
 }
 
 // --- [SAMPLES]
@@ -107,70 +103,64 @@ pub(super) fn hosted(environment: &Environment, state: &Snapshot, collector: &Id
 impl Sampler<'_> {
     fn database(&self, instance: &Name, name: &str, server: Option<String>) -> Subject {
         let identity = ServiceIdentity { name: Some(instance.to_string()), instance: Some(name.to_owned()), ..self.identity.clone() };
-        Subject::new(identity, chain!([KeyValue::new(DB_NAMESPACE, name.to_owned())], server.map(|address| KeyValue::new(SERVER_ADDRESS, address))))
+        Subject::new(identity, chain!(system(&Engine::Postgres(None)), [KeyValue::new(DB_NAMESPACE, name.to_owned())], server.map(|address| KeyValue::new(SERVER_ADDRESS, address))))
     }
 
-    pub(super) async fn queues(&self, docker: &Docker, Sources { servers, queues, .. }: &Sources) -> Vec<Reading> {
-        let schema = Schema::default();
-        let sampling = each(queues, self.sampling.parallel, async |Database { instance, name }| {
+    pub(super) async fn queues(&self, docker: &ProjectClient, servers: &Record, queues: &BTreeSet<Database>) -> Vec<Reading> {
+        let sampling = each(queues, self.parallel, async |Database { instance, name }| {
+            let subject = self.database(instance, name, None);
             let work = async {
-                let target = ServiceTarget { docker, project: self.project, stored: servers.only(instance)?, bound: self.sampling.parallel };
-                session(&*target.postgres()?, name, None, async |connection| schema.statistics(connection).await).await
+                let target = ServiceTarget { docker, stored: servers.only(instance)? };
+                session(&*target.postgres()?, name, statistics).await
             };
-            let sampled = self.sampling.within("sample queues", work).await;
-            self.database(instance, name, None).reading("queue", sampled.map(|statistics| statistics.metrics().collect::<Vec<_>>()))
+            subject.reading(Source::Queue, self.within(Source::Queue, work).await)
         });
         sampling.await
     }
 
     pub(super) async fn hosted(&self, servers: &BTreeMap<Name, Result<Hosted, String>>) -> Vec<Reading> {
-        let databases = servers.iter().flat_map(|(instance, server)| match server {
-            Ok(hosted) => {
-                let readers = hosted.readers.iter().map(|reader| (Sampled::Database, reader));
-                readers.chain(hosted.relays.iter().map(|relay| (Sampled::Queues, relay))).map(|login| (instance, Ok((hosted, login)))).collect()
-            }
-            Err(reason) => vec![(instance, Err(reason))],
+        let unread = servers.iter().filter_map(|(instance, server)| {
+            let identity = ServiceIdentity { name: Some(instance.to_string()), ..self.identity.clone() };
+            Some(Subject::new(identity, []).failed(Source::HostedPostgres, DeploymentError::reported(FailureClass::Unavailable, server.as_ref().err()?)))
         });
-        let sampled = each(databases, self.sampling.parallel, async |(instance, server)| match server {
-            Ok((hosted, login)) => self.hosted_database(instance, hosted, login).await,
-            Err(reason) => {
-                let identity = ServiceIdentity { name: Some(instance.to_string()), ..self.identity.clone() };
-                vec![Subject::new(identity, []).failed("hosted-postgres", DeploymentError::reported(FailureClass::Unavailable, reason))]
-            }
-        });
-        sampled.await.into_iter().flatten().collect()
+        let logins = |of: fn(&Hosted) -> &[Login]| {
+            let reached = servers.iter().filter_map(|(instance, server)| Some((instance, server.as_ref().ok()?)));
+            reached.flat_map(move |(instance, hosted)| of(hosted).iter().map(move |login| (instance, hosted, login)))
+        };
+        let (databases, queues) = tokio::join!(
+            each(logins(|hosted| &hosted.readers), self.parallel, async |login| {
+                self.hosted_database(login, Source::HostedPostgres, async |connection| Ok(DatabaseSample::observe(connection).await?.metrics().collect())).await
+            }),
+            each(logins(|hosted| &hosted.relays), self.parallel, async |login| self.hosted_database(login, Source::Queue, async |connection| Ok(statistics(connection).await?)).await),
+        );
+        chain!(unread, databases.into_iter().flatten(), queues.into_iter().flatten()).collect()
     }
 
-    async fn hosted_database(&self, instance: &Name, Hosted { host, port, tls, .. }: &Hosted, (sampled, Login { user, object, password }): (Sampled, &Login)) -> Vec<Reading> {
+    async fn hosted_database(
+        &self,
+        (instance, Hosted { host, port, tls, .. }, Login { user, object, password }): (&Name, &Hosted, &Login),
+        source: Source,
+        observe: impl AsyncFn(&mut PgConnection) -> Result<Vec<Metric>, DeploymentError>,
+    ) -> Vec<Reading> {
         let subject = self.database(instance, object, Some(unbracketed(host)));
-        let source = match sampled {
-            Sampled::Database => "hosted-postgres",
-            Sampled::Queues => "queue",
-        };
         let forwarding = async {
-            let Some(connection) = self.machine.client() else { return Ok(None) };
-            connection.forward_local(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), Endpoint::Tcp { host: unbracketed(host).into(), port: port.get() }).await.map(Some)
+            let remote = Some(&self.machine).filter(|machine| !machine.is_local());
+            OptionFuture::from(remote.map(|machine| machine.forward((unbracketed(host), port.get())))).await.transpose()
         };
-        let tunnel = match self.sampling.within("reach hosted PostgreSQL through SSH", forwarding).await {
+        let tunnel = match self.within(source, forwarding).await {
             Ok(tunnel) => tunnel,
             Err(error) => return vec![subject.failed(source, error)],
         };
-        let observe = async |connection: &mut PgConnection| {
-            Ok::<_, DeploymentError>(match sampled {
-                Sampled::Database => DatabaseSample::observe(connection).await?.metrics().collect::<Vec<_>>(),
-                Sampled::Queues => Schema::default().statistics(connection).await?.metrics().collect(),
-            })
-        };
-        let login = Connection { host, address: tunnel.as_ref().map(|forward| *forward.address()), port: *port, tls, user, password, database: object };
+        let login = Connection { host, address: tunnel.as_ref().map(|forward| forward.address), port: *port, tls, user, password, database: object };
         let session = async { Ok::<_, DeploymentError>(login.with_session(async |connection| Ok(observe(connection).await)).await) };
-        let (online, measured) = match self.sampling.within("sample hosted PostgreSQL", session).await {
+        let (online, measured) = match self.within(source, session).await {
             Ok(Ok(measured)) => (Some(true), measured),
             Ok(Err(unreached)) => (Some(false), Err(unreached.into())),
             Err(elapsed) => (None, Err(elapsed)),
         };
-        let closed = OptionFuture::from(tunnel.map(|forward| self.sampling.within("close the PostgreSQL tunnel", forward.close()))).await;
-        let measured = DeploymentError::cleaned(measured, closed.unwrap_or(Ok(())));
-        let online = online.filter(|_| sampled == Sampled::Database);
+        let online = online.filter(|_| source == Source::HostedPostgres);
         chain!(online.map(|is_online| subject.online(is_online)), [subject.reading(source, measured)]).collect()
     }
 }
+
+async fn statistics(connection: &mut PgConnection) -> Result<Vec<Metric>, JobsError> { Ok(Schema::default().statistics(connection).await?.metrics().collect()) }

@@ -7,6 +7,11 @@ use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use url::Url;
+#[cfg(feature = "accounts")]
+use zirbana_accounts::{
+    Login, Provider, ProviderError, Refusal,
+    object_store::{Bucket, Service},
+};
 
 use crate::errors::{Cause, PostgresError};
 
@@ -41,7 +46,6 @@ impl Archiving {
     #[cfg(feature = "docker")]
     pub(crate) const FILES: [&str; 3] = [CONFIGURATION, AUTHORITY, SERVICE_ACCOUNT];
 
-    #[must_use]
     pub fn settings(&self) -> [(&'static str, String); 3] {
         [
             ("archive_mode", "on".to_owned()),
@@ -50,7 +54,6 @@ impl Archiving {
         ]
     }
 
-    #[must_use]
     pub fn restore_command(&self) -> String { format!("pgbackrest --stanza={} archive-get %f \"%p\" || exit $(($? == 1 ? 1 : 255))", self.stanza) }
 
     pub fn files(&self, data_directory: &str) -> Result<[(&'static str, SecretString); 3], PostgresError> {
@@ -135,9 +138,9 @@ impl StanzaLock for LocalLock {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
-    pub objective: Duration,
-    pub every: Duration,
-    pub full: Duration,
+    pub objective: Duration = Duration::from_mins(5),
+    pub every: Duration = Duration::from_hours(24),
+    pub full: Duration = Duration::from_hours(7 * 24),
     pub keep: Duration,
 }
 
@@ -148,7 +151,6 @@ impl Policy {
 
     fn retention(&self) -> Duration { Self::DAY.saturating_mul(u32::try_from(self.keep.as_secs().div_ceil(Self::DAY.as_secs())).unwrap_or(u32::MAX).clamp(1, 9_999_999)) }
 
-    #[must_use]
     pub fn next_backup(&self, backups: &[BaseBackup], now: Timestamp) -> Option<BackupKind> {
         let elapsed = |backup: &BaseBackup| Duration::try_from(now.duration_since(backup.started)).unwrap_or_default();
         let mut usable = backups.iter().filter(|backup| !backup.is_damaged);
@@ -255,6 +257,26 @@ impl Store {
     }
 }
 
+#[cfg(feature = "accounts")]
+impl TryFrom<&Bucket> for Store {
+    type Error = ProviderError;
+
+    fn try_from(bucket: &Bucket) -> Result<Self, ProviderError> {
+        let (provider, name) = (bucket.provider, bucket.name.clone());
+        let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(provider, "address the bucket"))?;
+        let uri_style = if provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
+        match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(&name, refusal))?) {
+            (Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
+                Ok(Self::S3 { endpoint, region: region.clone(), bucket: name, uri_style, login: S3Login::AccessKey { id: id.into(), secret, token: None } }),
+            (Service::S3 { region, .. }, Login::Machine) => Ok(Self::S3 { endpoint, region: region.clone(), bucket: name, uri_style, login: S3Login::InstanceRole }),
+            (Service::Azure { account, .. }, Login::Machine) => Ok(Self::Azure { endpoint, account: account.clone(), container: name, login: AzureLogin::ManagedIdentity }),
+            (Service::Google(_), Login::ServiceAccount(key)) => Ok(Self::Google { endpoint, bucket: name, login: GoogleLogin::ServiceAccount(key) }),
+            (Service::Google(_), Login::Machine) => Ok(Self::Google { endpoint, bucket: name, login: GoogleLogin::Instance }),
+            _ => Err(provider.refuse(&name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "lowercase")]
@@ -297,13 +319,11 @@ pub struct ArchiveError {
 }
 
 impl ArchiveError {
-    #[must_use]
     pub fn new(stanza: &Stanza, command: &'static str, code: Option<u32>, output: String) -> Self {
         let error = code.and_then(ErrorType::from_repr).or_else(|| ErrorType::reported(&output));
         Self { stanza: stanza.clone(), command, fault: error.map_or(Fault::Other, Fault::from), source: Diagnostic(output) }
     }
 
-    #[must_use]
     pub fn damaged(stanza: &Stanza, command: &'static str, report: String) -> Self { Self { stanza: stanza.clone(), command, fault: Fault::Damaged, source: Diagnostic(report) } }
 }
 
@@ -407,5 +427,5 @@ fn origin(endpoint: &Url) -> Result<String, PostgresError> {
 
 pub use self::archive::{Archive, BackupKind, BaseBackup, Cluster, InvalidSegment, Problem, Segment, Timeline, Writer};
 pub use self::intervals::Interval;
-pub use self::reading::{Reader, ServerWal};
+pub use self::reading::Reader;
 pub use self::targets::{Recovery, Target, Unrecoverable, Window};

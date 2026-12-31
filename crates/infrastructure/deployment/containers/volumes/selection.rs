@@ -8,20 +8,21 @@ use zirbana_docker::{Project, volumes};
 
 use super::records::{Receipt, VolumeIdentity};
 use super::{Declaration, allocation, available, device, matches, prefix};
+use crate::state::Snapshot;
 use crate::state::volumes::{NamedVolume, VolumeEntry};
 use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Selection<'known, Origin> {
+pub(super) struct Selection<'known> {
     pub(super) record: Option<VolumeEntry<'known>>,
-    pub(super) receipt: Option<Receipt<Origin>>,
+    pub(super) receipt: Option<Receipt>,
     pub(super) observed: Option<&'known Volume>,
     pub(super) name: String,
     pub(super) identity: VolumeIdentity,
 }
 
-impl<Origin> Selection<'_, Origin> {
+impl Selection<'_> {
     pub(super) fn require_unchanged(&self, project: &Project, current: Option<&Volume>, directory: Option<&Path>) -> Result<(), RecordError> {
         let difference = match (self.observed, current) {
             (None, None) => None,
@@ -49,14 +50,14 @@ impl VolumeIdentity {
 }
 
 impl<M> Declaration<'_, M> {
-    pub(super) fn select<'known, 'receipt, Origin: Clone + 'receipt>(
+    pub(super) fn select<'known, 'receipt>(
         &'known self,
-        receipts: impl IntoIterator<Item = &'receipt Receipt<Origin>>,
+        state: &'known Snapshot,
+        receipts: impl IntoIterator<Item = &'receipt Receipt>,
         root: Option<&Path>,
-    ) -> Result<Selection<'known, Origin>, DeploymentError> {
-        let state = self.state;
+    ) -> Result<Selection<'known>, DeploymentError> {
         let id = &self.volume.id;
-        let prefix = prefix(self.project);
+        let prefix = prefix(&self.docker.project);
         let owner = Address::from(id);
         let archive = state.archive_owners.get(&owner);
         let unrecorded = |owner: Id<{ Kind::Volume }>| {
@@ -75,7 +76,7 @@ impl<M> Declaration<'_, M> {
                     .ok_or_else(|| self.refuse(format!("the receipt of volume {} and the deployment disagree about its owner", recorded.volume)))?;
                 Some((recorded.volume.clone(), written.cloned().unwrap_or_else(|| VolumeIdentity { owner: id.clone(), archive: recorded.archive.clone() })))
             }
-            None => self.survivor(&names, &receipts, &volumes, root, unrecorded)?,
+            None => self.survivor(state, &names, &receipts, &volumes, root, unrecorded)?,
         };
         let (name, former) = survivor.unwrap_or_else(|| {
             let unused = match root {
@@ -96,23 +97,24 @@ impl<M> Declaration<'_, M> {
         Ok(Selection { record: record.map(VolumeEntry::from), receipt: receipts.get(name.as_str()).map(|receipt| (*receipt).clone()), observed: volumes.get(name.as_str()).copied(), name, identity })
     }
 
-    fn survivor<Origin>(
+    fn survivor(
         &self,
+        state: &Snapshot,
         names: &[Id<{ Kind::Volume }>],
-        receipts: &BTreeMap<&str, &Receipt<Origin>>,
+        receipts: &BTreeMap<&str, &Receipt>,
         volumes: &BTreeMap<&str, &Volume>,
         root: Option<&Path>,
         unrecorded: impl Fn(Id<{ Kind::Volume }>) -> VolumeIdentity,
     ) -> Result<Option<(String, VolumeIdentity)>, DeploymentError> {
         self.observed.volumes_complete.ok_or_else(|| self.refuse("Docker could not list all volumes for recovery"))?;
-        let prefix = prefix(self.project);
+        let prefix = prefix(&self.docker.project);
         let registered = receipts.iter().map(|(name, receipt)| (*name, receipt.identity.clone(), true));
         let unregistered = volumes.iter().filter(|(name, _)| !receipts.contains_key(*name)).filter_map(|(name, volume)| {
             let (allocated, _) = allocation(&prefix, name)?;
             let is_here = root.map_or(device(volume).is_none(), |root| device(volume).is_some_and(|device| device.starts_with(root)));
             Some((*name, unrecorded(Id::parse_name(allocated).ok()?), is_here))
         });
-        let survivors = registered.chain(unregistered).filter(|(name, identity, _)| names.contains(&identity.owner) && self.state.volumes.find(name).is_none());
+        let survivors = registered.chain(unregistered).filter(|(name, identity, _)| names.contains(&identity.owner) && state.volumes.find(name).is_none());
         let (here, elsewhere): (Vec<_>, Vec<_>) = survivors.partition(|(.., is_here)| *is_here);
         match (here.as_slice(), elsewhere.as_slice()) {
             ([], []) => Ok(None),

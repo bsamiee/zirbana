@@ -89,7 +89,7 @@ impl Content {
             Self::Join(parts) => Part::list(parts, &place.at("join").at("parts")).tagged("parts").tagged("join"),
             Self::Declared(declaration) => declaration.write(place),
             Self::Handle(declaration) => declaration.refer(place),
-            Self::Child(child) => place.written(child.address().map(Value::from)),
+            Self::Reference(address) => place.written(address.clone().map(Value::from)),
             Self::Output(producer, field) => place.output(producer.address(field, place), field),
             Self::Setting(declaration) => place.output(declaration.requested(&declaration.name(), place), "value"),
             Self::Invalid(text) => place.refuse(text),
@@ -131,12 +131,25 @@ impl Declaration {
     }
 }
 
+impl Declaration {
+    pub(crate) fn requested_address(&self) -> io::Result<String> { self.reference().map_or_else(|| self.requested(&self.name(), &Place::default()), Ok).map_err(unresolved) }
+}
+
 impl Producer {
     fn address(&self, field: &str, place: &Place<'_>) -> Result<String, String> {
         match self {
-            Self::Child(child) => child.address(),
+            Self::Address(address) => address.clone(),
             Self::Declared(declaration) => declaration.address().map_or_else(|| declaration.requested(&format!("{}.{field}", declaration.name()), place), |address| Ok(address.to_owned())),
         }
+    }
+}
+
+impl Content {
+    pub(crate) fn document(&self) -> io::Result<Value> { self.evaluate().map(|(content, _)| content) }
+
+    fn evaluate(&self) -> io::Result<(Value, Vec<Value>)> {
+        let Part { content, positions, refusals } = self.write(&Place::default());
+        if refusals.is_empty() { Ok((content, positions)) } else { Err(io::Error::other(refusals.join("\n"))) }
     }
 }
 
@@ -144,9 +157,7 @@ impl Termination for Backend {
     #[expect(clippy::print_stderr, reason = "The engine reads why a definition failed from standard error")]
     #[expect(clippy::disallowed_methods, reason = "The engine passes the folder for the document as the only argument")]
     fn report(self) -> ExitCode {
-        let Part { content, positions, refusals } = Content::declared(self).write(&Place::default());
-        let written = if refusals.is_empty() { write(env::args_os().nth(1).map(PathBuf::from), &content, &positions) } else { Err(io::Error::other(refusals.join("\n"))) };
-        written.map_or_else(
+        Content::declared(self).evaluate().and_then(|(content, positions)| write(env::args_os().nth(1).map(PathBuf::from), &content, &positions)).map_or_else(
             |error| {
                 eprintln!("{error}");
                 ExitCode::FAILURE
@@ -157,6 +168,11 @@ impl Termination for Backend {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn unresolved(mut reason: String) -> io::Error {
+    reason.insert_str(0, "no single address belongs to ");
+    io::Error::other(reason)
+}
 
 fn under(keys: &[&str], advice: &str) -> String { if keys.is_empty() { "under no key".to_owned() } else { format!("as {}. {advice}", keys.join(" and ")) } }
 

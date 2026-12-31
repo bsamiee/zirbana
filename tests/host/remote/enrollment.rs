@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use zirbana::decoding::read;
 use zirbana::names::Name;
-use zirbana_deployment::controller::{MachineStatus, RefusedEngine, Request, Status};
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::controller::{ControllerReport, RefusedEngine, Request, Status};
+use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_filesystem::digest;
 
 use crate::support::checkout::with;
@@ -25,7 +25,7 @@ const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
 
 fn revision<const MACHINES: usize>(shop: &Deployment<MACHINES>, on: &Machine) -> Result<(Timestamp, String), Box<dyn Error>> {
     const LINK: &str = r#"stat --format=%.6Y "$0" && readlink "$0""#;
-    let link = EngineHome::System.path(Location::Directory(Directory::Controllers)).join(&shop.project.name).join("current");
+    let link = EngineHome::System.path(Location::Controllers).join(&shop.project.name).join("current");
     let shown = on.exec(&["sh", "-c", LINK, &link.display().to_string()])?;
     let [moved, target] = shown.split_ascii_whitespace().collect::<Vec<_>>().try_into().map_err(|words| format!("no installed engine on {}: {words:?}", on.name()))?;
     let (seconds, micros) = moved.split_once('.').ok_or("no time of the link")?;
@@ -33,13 +33,15 @@ fn revision<const MACHINES: usize>(shop: &Deployment<MACHINES>, on: &Machine) ->
 }
 
 fn refusal<'status>(status: &'status Status, on: &Machine) -> Option<&'status RefusedEngine> {
-    match status.machines.get(on.name())? {
-        MachineStatus::Reported { refused, .. } => refused.as_ref(),
+    match &status.machines.get(on.name())?.report {
+        ControllerReport::Reported { refused, .. } => refused.as_ref(),
         _ => None,
     }
 }
 
-fn has_reported(status: &Status, machine: &str, since: Timestamp) -> bool { matches!(status.machines.get(machine), Some(MachineStatus::Reported { last_seen, .. }) if *last_seen > since) }
+fn has_reported(status: &Status, machine: &str, since: Timestamp) -> bool {
+    matches!(status.machines.get(machine).map(|status| &status.report), Some(ControllerReport::Reported { last_seen, .. }) if *last_seen > since)
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -73,10 +75,7 @@ async fn an_engine_that_fails_replaces_nothing_a_good_one_goes_to_the_leader_las
     assert_eq!((revisions()?, shop.leadership().await?), (installed.clone(), elected), "the engine that was refused replaced nothing");
 
     let install = ["controller", "install", "production", "machine:web", "--credentials", "/root/controller.env"];
-    let requested = |status: &Status, on: &Machine| match status.machines.get(on.name()) {
-        Some(MachineStatus::Reported { requested, .. }) => requested.clone(),
-        _ => None,
-    };
+    let requested = |status: &Status, on: &Machine| status.machines.get(on.name())?.requested.clone();
     let refused = shop.engine(&install).env(ASSETS, &failing).output().await?;
     assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::Unavailable), "an installation whose service does not start: {refused:?}");
     let returned = Timestamp::now();
@@ -111,8 +110,12 @@ async fn a_silent_controller_is_named_comes_back_on_a_new_server_and_leaves_with
     const CREDENTIALS: [&str; 2] = ["cat", "/root/controller.env"];
     let shop = Deployment::on("replaced", ["edge", "spare", "web"]).await?.with_shared_state().await?;
     let [former, next, leader] = &shop.machines;
-    let edge = |machine: &Machine| with(machine.declaration(), &json!({ "id": "machine:edge" }));
-    let define = |others: Option<Value>| shop.define(&json!([]), &json!({ "machines": others.into_iter().chain([leader.declaration()]).collect::<Vec<_>>() }));
+    let edge = |machine: &Machine| with(machine.declaration(), &json!({ "id": "machine:edge", "upkeep": { "firewall": true } }));
+    let define = |others: Option<Value>| {
+        let machines = others.into_iter().chain([leader.declaration()]).collect::<Vec<_>>();
+        shop.define(&json!([]), &json!({ "machines": machines, "operators": [shop.network.subnet().to_string()] }))
+    };
+    let rules = |machine: &Machine| machine.exec(&["nft", "list", "table", "inet", "host-firewall"]);
     define(Some(edge(former)))?;
     shop.converge().await?;
     shop.install_controller(leader).await?;
@@ -128,6 +131,7 @@ async fn a_silent_controller_is_named_comes_back_on_a_new_server_and_leaves_with
     let status = shop.controllers_until(|status| has_reported(status, "edge", replaced)).await?;
     assert!(status.silent.is_empty(), "{status:?}");
     assert_eq!(next.exec(&CREDENTIALS)?, leader.exec(&CREDENTIALS)?, "the new server has the credentials of the leader");
+    assert_eq!(rules(next)?, rules(former)?, "the new server has the rules of the former one");
 
     define(None)?;
     shop.converge().await?;

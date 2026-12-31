@@ -1,18 +1,14 @@
-use core::{
-    error::Error,
-    fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZero,
-};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
+use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::networks::{Attachment, Carrier, Host, Interface, Link, Opening, Topology};
+use crate::networks::{Attachment, Carrier, Interface, Opening, Reach, Route, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,87 +28,6 @@ pub struct Caller<'caller, H, P> {
     pub project: &'caller P,
 }
 
-// --- [ROUTES]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[display(rename_all = "lowercase")]
-pub enum Reach {
-    Machine,
-    Mesh,
-    Private,
-    Internet,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Route<H> {
-    Bridge,
-    Loopback,
-    Own {
-        to: Attachment,
-        #[schemars(with = "Option<String>")]
-        from: Option<IpNet>,
-    },
-    Link(Link<H>),
-    Internet {
-        #[schemars(with = "Option<BTreeSet<String>>")]
-        from: Option<BTreeSet<IpNet>>,
-    },
-}
-
-impl<H> Route<H> {
-    #[must_use]
-    pub fn identified<I>(self, by: impl FnOnce(H) -> I) -> Route<I> {
-        match self {
-            Self::Bridge => Route::Bridge,
-            Self::Loopback => Route::Loopback,
-            Self::Own { to, from } => Route::Own { to, from },
-            Self::Link(Link { carrier, to, from }) => Route::Link(Link { carrier: carrier.identified(by), to, from }),
-            Self::Internet { from } => Route::Internet { from },
-        }
-    }
-
-    #[must_use]
-    pub const fn reach(&self) -> Reach {
-        match self {
-            Self::Bridge | Self::Loopback | Self::Own { .. } => Reach::Machine,
-            Self::Link(Link { carrier: Carrier::Mesh { .. }, .. }) => Reach::Mesh,
-            Self::Link(Link { carrier: Carrier::Network { .. } | Carrier::Peering { .. } | Carrier::Gateway { .. }, .. }) => Reach::Private,
-            Self::Internet { .. } => Reach::Internet,
-        }
-    }
-
-    #[must_use]
-    pub fn sources(&self) -> BTreeSet<IpNet> {
-        match self {
-            Self::Bridge | Self::Loopback => BTreeSet::new(),
-            Self::Own { from, .. } => from.iter().copied().collect(),
-            Self::Link(link) => [link.from.extent()].into(),
-            Self::Internet { from } => from.iter().flatten().copied().collect(),
-        }
-    }
-
-    #[must_use]
-    pub fn opening(&self) -> Option<Opening> {
-        match self {
-            Self::Own { to, from } => Some(Opening { source: from.filter(|from| *from != to.extent())?, device: None, address: to.address? }),
-            Self::Link(link) => link.opening(),
-            Self::Bridge | Self::Loopback | Self::Internet { .. } => None,
-        }
-    }
-}
-
-impl<H: fmt::Display> fmt::Display for Route<H> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bridge | Self::Loopback | Self::Own { .. } => write!(out, "on the same machine"),
-            Self::Link(link) => write!(out, "{}", link.carrier),
-            Self::Internet { .. } => write!(out, "over the internet"),
-        }
-    }
-}
-
 // --- [SERVERS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -124,34 +39,30 @@ pub enum Binding<P: Ord> {
     Internet { admits: Option<BTreeSet<IpNet>> },
 }
 
-impl<P: Ord> Binding<P> {
-    fn admission<H>(&self, route: &Route<H>, project: &P) -> Option<Admission> {
-        let filtered = |admits: &Option<BTreeSet<IpNet>>| match (admits, NEBTreeSet::try_from_set(route.sources())) {
-            (None, _) => Admission::Open,
-            (Some(_), None) if matches!(route, Route::Internet { from: Some(_) }) => Admission::Private,
-            (Some(_), None) => Admission::Unreported,
-            (Some(ranges), Some(sources)) if sources.iter().all(|source| ranges.iter().any(|range| range.contains(source))) => Admission::Open,
-            (Some(_), Some(sources)) => Admission::Ranges(sources),
-        };
-        match (self, route) {
-            (Self::Loopback, Route::Loopback) => Some(Admission::Open),
-            (Self::Bridge { projects }, Route::Bridge) if projects.contains(project) => Some(Admission::Open),
-            (Self::Bridge { .. }, Route::Bridge) => Some(Admission::Project),
-            (Self::Address { address, .. }, Route::Own { to, from: Some(from) }) if *from == to.extent() => (address.extent() == *from).then_some(Admission::Open),
-            (Self::Address { address, admits }, Route::Own { to, .. } | Route::Link(Link { to, .. })) => (address.extent() == to.extent()).then(|| filtered(admits)),
-            (Self::Internet { admits }, Route::Internet { .. }) => Some(filtered(admits)),
-            (Self::Loopback | Self::Bridge { .. } | Self::Address { .. } | Self::Internet { .. }, Route::Loopback | Route::Bridge | Route::Own { .. } | Route::Link(_) | Route::Internet { .. }) =>
-                None,
-        }
-    }
+impl<H, P: Ord> From<&Interface<H>> for Binding<P> {
+    fn from(interface: &Interface<H>) -> Self { Self::Address { address: interface.attachment, admits: None } }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Audience {
-    #[default]
-    Callers,
-    Networks,
+impl<P: Ord> Binding<P> {
+    fn admission<H>(&self, route: &Route<H>, project: &P) -> Option<Admission> {
+        let filtered = |admits: &Option<BTreeSet<IpNet>>| match (admits, route.from.clone().map(NEBTreeSet::try_from_set)) {
+            (None, _) => Admission::Open,
+            (Some(_), None) => Admission::Unreported,
+            (Some(_), Some(None)) => Admission::Private,
+            (Some(ranges), Some(Some(sources))) if sources.iter().all(|source| ranges.iter().any(|range| range.contains(source))) => Admission::Open,
+            (Some(_), Some(Some(sources))) => Admission::Ranges(sources),
+        };
+        match self {
+            Self::Loopback => (route.carrier == Carrier::Loopback).then_some(Admission::Open),
+            Self::Bridge { projects } => (route.carrier == Carrier::Bridge).then(|| if projects.contains(project) { Admission::Open } else { Admission::Project }),
+            Self::Address { address, admits } => {
+                let dialed = route.to.map(|to| to.extent()).filter(|dialed| *dialed == address.extent())?;
+                let is_itself = route.carrier == Carrier::Own && route.from.iter().flatten().eq([&dialed]);
+                Some(if is_itself { Admission::Open } else { filtered(admits) })
+            }
+            Self::Internet { admits } => (route.carrier == Carrier::Internet).then(|| filtered(admits)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,12 +92,10 @@ pub struct Port {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listener<P: Ord> {
     pub binding: Binding<P>,
-    pub audience: Audience,
     pub ports: NEBTreeMap<String, Port>,
 }
 
 impl<P: Ord> Listener<P> {
-    #[must_use]
     pub fn endpoints(&self) -> BTreeMap<String, Endpoint> {
         let host = match &self.binding {
             Binding::Loopback => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -212,6 +121,12 @@ pub struct Server<H, P: Ord> {
     pub listeners: Vec<Listener<P>>,
 }
 
+impl<H, P: Ord> Server<H, P> {
+    pub fn listening(host: Option<H>, bindings: impl IntoIterator<Item = Binding<P>>, ports: &NEBTreeMap<String, Port>) -> Self {
+        Self { host, listeners: bindings.into_iter().map(|binding| Listener { binding, ports: ports.clone() }).collect() }
+    }
+}
+
 // --- [PATHS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -222,14 +137,12 @@ pub struct Socket {
 }
 
 impl Socket {
-    #[must_use]
     pub fn address(&self) -> Option<SocketAddr> {
-        let address = match self.host {
-            url::Host::Ipv4(address) => Some(IpAddr::V4(address)),
-            url::Host::Ipv6(address) => Some(IpAddr::V6(address)),
+        match self.host {
+            url::Host::Ipv4(address) => Some((address, self.port.get()).into()),
+            url::Host::Ipv6(address) => Some((address, self.port.get()).into()),
             url::Host::Domain(_) => None,
-        };
-        address.map(|address| SocketAddr::new(address, self.port.get()))
+        }
     }
 }
 
@@ -276,13 +189,7 @@ pub enum Encryption {
 }
 
 impl Encryption {
-    #[must_use]
-    pub const fn is_protected(self) -> bool {
-        match self {
-            Self::Local | Self::Mesh | Self::Tls => true,
-            Self::Unverified | Self::None => false,
-        }
-    }
+    pub fn is_protected(self) -> bool { self <= Self::Tls }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +200,6 @@ pub struct Path<H> {
 }
 
 impl<H> Path<H> {
-    #[must_use]
     pub fn encryption(&self) -> Encryption {
         let transported = self.endpoints.values().map(|endpoint| match endpoint.transport {
             Transport::Plain => Encryption::None,
@@ -312,7 +218,11 @@ impl<H> Path<H> {
         self.route.opening().into_iter().cartesian_product(ports)
     }
 
-    #[must_use]
+    pub fn sockets(&self) -> impl Iterator<Item = SocketAddr> {
+        let endpoints = self.endpoints.values().filter(|_| self.route.reach() != Reach::Machine);
+        endpoints.filter_map(|endpoint| endpoint.socket.as_ref()?.address())
+    }
+
     pub fn can_replace(&self, preferred: &Self) -> bool { self.encryption().is_protected() || !preferred.encryption().is_protected() }
 }
 
@@ -327,73 +237,38 @@ impl<H: fmt::Display> fmt::Display for Path<H> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::From)]
-pub struct Connection<H>(pub NEVec<Path<H>>);
-
-impl<H> Connection<H> {
-    #[must_use]
-    pub fn encryption(&self) -> Encryption { self.0.nonempty_iter().map(Path::encryption).max() }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no network connects {} with {server}", .callers.iter().format(" and "))]
+pub struct Unreachable {
+    pub callers: NEVec<String>,
+    pub server: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unreachable<H> {
-    pub callers: NEVec<Position<H>>,
-    pub server: Position<H>,
-}
-
-impl<H: fmt::Display> fmt::Display for Unreachable<H> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "no network connects {} with {}", self.callers.iter().format(" and "), self.server) }
-}
-
-impl<H: fmt::Debug + fmt::Display> Error for Unreachable<H> {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Position<H> {
-    pub host: Option<H>,
-    pub attachments: String,
-}
-
-impl<H: fmt::Display> fmt::Display for Position<H> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.host {
-            Some(host) => write!(out, "{host} ({})", self.attachments),
-            None => write!(out, "a server that listens nowhere"),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{socket} did not answer: {reason}")]
+pub struct Unanswered {
+    pub socket: SocketAddr,
+    pub reason: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<H: Clone + Ord> Topology<H> {
-    pub fn paths<P: Ord>(&self, caller: &Caller<'_, H, P>, server: &Server<H, P>) -> Result<NEVec<Path<H>>, Box<Unreachable<H>>> {
+impl<H: Clone + Ord + fmt::Display> Topology<H> {
+    pub fn paths<P: Ord>(&self, caller: &Caller<'_, H, P>, server: &Server<H, P>) -> Result<NEVec<Path<H>>, Unreachable> {
         let routes = self.routes(caller, server);
         let paths = server.listeners.iter().flat_map(|listener| listener.paths(&routes, caller.project));
-        let paths = paths.sorted_by(|one, two| self.rank([(caller.host, one)]).cmp(&self.rank([(caller.host, two)])));
-        NEVec::try_from_vec(paths.collect()).ok_or_else(|| Box::new(Unreachable { callers: NEVec::new(self.position(Some(caller.host))), server: self.position(server.host.as_ref()) }))
+        let paths = paths.sorted_by_cached_key(|path| self.rank([(caller.host, path)]));
+        NEVec::try_from_vec(paths.collect()).ok_or_else(|| self.apart(NEVec::new(caller.host), server))
     }
 
-    pub fn common_paths<P: Ord>(&self, callers: &NEVec<Caller<'_, H, P>>, server: &Server<H, P>) -> Result<NEVec<NEVec<Path<H>>>, Box<Unreachable<H>>> {
+    pub fn common_paths<P: Ord>(&self, callers: &NEVec<Caller<'_, H, P>>, server: &Server<H, P>) -> Result<NEVec<NEVec<Path<H>>>, Unreachable> {
         let routed = callers.iter().map(|caller| (caller, self.routes(caller, server))).collect::<Vec<_>>();
         let shared = server.listeners.iter().filter_map(|listener| {
-            let paths = routed.iter().map(|(caller, routes)| {
-                let paths = listener.paths(routes, caller.project);
-                paths.min_by(|one, two| self.rank([(caller.host, one)]).cmp(&self.rank([(caller.host, two)])))
-            });
+            let paths = routed.iter().map(|(caller, routes)| listener.paths(routes, caller.project).min_by_key(|path| self.rank([(caller.host, path)])));
             NEVec::try_from_vec(paths.collect::<Option<Vec<_>>>()?)
         });
-        let hosts = || callers.iter().map(|caller| caller.host);
-        let ranked = shared.sorted_by(|one, two| self.rank(hosts().zip(one)).cmp(&self.rank(hosts().zip(two))));
-        let apart = || Unreachable { callers: callers.nonempty_iter().map(|caller| self.position(Some(caller.host))).collect(), server: self.position(server.host.as_ref()) };
-        NEVec::try_from_vec(ranked.collect()).ok_or_else(|| Box::new(apart()))
-    }
-
-    pub fn visitors<P: Ord>(&self, server: &Server<H, P>) -> BTreeSet<(Opening, NonZero<u16>)> {
-        let host = server.host.as_ref().and_then(|host| self.host(host));
-        let visited = server.listeners.iter().filter(|listener| listener.audience == Audience::Networks).flat_map(|listener| {
-            let visitors = host.into_iter().flat_map(Host::visitors).filter(|opening| matches!(&listener.binding, Binding::Address { address, .. } if address.address == Some(opening.address)));
-            visitors.flat_map(|opening| listener.ports.iter().filter_map(move |(_, port)| Some((opening.clone(), port.number?))))
-        });
-        visited.collect()
+        let ranked = shared.sorted_by_cached_key(|paths| self.rank(callers.iter().map(|caller| caller.host).zip(paths)));
+        NEVec::try_from_vec(ranked.collect()).ok_or_else(|| self.apart(callers.nonempty_iter().map(|caller| caller.host).collect(), server))
     }
 
     fn routes<P: Ord>(&self, caller: &Caller<'_, H, P>, server: &Server<H, P>) -> Vec<Route<H>> {
@@ -403,40 +278,63 @@ impl<H: Clone + Ord> Topology<H> {
             let from = match caller.namespace {
                 Namespace::Host => Some(interface.attachment.extent()),
                 Namespace::Container => None,
+                Namespace::Pod { range } if range.addr().is_ipv4() != interface.is_ipv4() => return None,
                 Namespace::Pod { range } => Some(range),
             };
-            Route::Own { to: interface.attachment, from }
+            Some(Route { to: Some(interface.attachment), from: from.map(|range| [range].into()), ..Route::new(Carrier::Own) })
         };
         let local = match caller.namespace {
-            Namespace::Host => Some(Route::Loopback),
-            Namespace::Container => Some(Route::Bridge),
+            Namespace::Host => Some(Route::new(Carrier::Loopback)),
+            Namespace::Container => Some(Route::new(Carrier::Bridge)),
             Namespace::Pod { .. } => None,
         };
-        let is_reached = |interface: &&Interface<H>| !matches!(caller.namespace, Namespace::Pod { range } if range.addr().is_ipv4() != interface.is_ipv4());
-        let beside = local.into_iter().chain(near.into_iter().flat_map(|host| &host.interfaces).filter(is_reached).map(own)).filter(|_| is_beside);
-        let links = server.host.iter().filter(|_| !is_beside).flat_map(|server| self.between(caller.host, server)).map(Route::Link);
+        let beside = local.into_iter().chain(near.into_iter().flat_map(|host| &host.interfaces).filter_map(own)).filter(|_| is_beside);
+        let links = server.host.iter().filter(|_| !is_beside).flat_map(|server| self.between(caller.host, server));
         let egress = near.and_then(|host| host.egress.as_ref());
         let families = egress.into_iter().flatten().copied().into_group_map_by(|range| range.addr().is_ipv4());
         let families = families.into_values().map(|from| Some(from.into_iter().collect())).pad_using(1, |_| egress.cloned());
-        beside.chain(links).chain(families.map(|from| Route::Internet { from })).collect()
+        beside.chain(links).chain(families.map(|from| Route { from, ..Route::new(Carrier::Internet) })).collect()
     }
 
-    fn rank<'caller, 'path>(&self, paths: impl IntoIterator<Item = (&'caller H, &'path Path<H>)>) -> (bool, bool, Vec<(Reach, Option<(bool, usize)>, &'path Route<H>)>)
-    where H: 'caller {
+    fn rank<'path>(&self, paths: impl IntoIterator<Item = (&'path H, &'path Path<H>)>) -> (bool, bool, Vec<(Reach, Option<(bool, usize)>, Route<H>)>)
+    where H: 'path {
         let paths = paths.into_iter().collect::<Vec<_>>();
         let is_open = paths.iter().any(|(_, path)| !path.encryption().is_protected());
         let is_refused = paths.iter().any(|(_, path)| path.admission != Admission::Open);
-        let routes = paths.into_iter().map(|(caller, Path { route, .. })| (route.reach(), self.mesh_order(caller, route), route));
-        (is_open, is_refused, routes.sorted_by(|one, two| two.cmp(one)).collect())
+        let routes = paths.into_iter().map(|(caller, Path { route, .. })| (route.reach(), self.mesh_order(caller, route), route.clone()));
+        (is_open, is_refused, routes.sorted().rev().collect())
     }
 
     fn mesh_order(&self, caller: &H, route: &Route<H>) -> Option<(bool, usize)> {
-        let Route::Link(Link { carrier: Carrier::Mesh { network, .. }, to, .. }) = route else { return None };
+        let Carrier::Mesh { network, .. } = &route.carrier else { return None };
         let interfaces = &self.host(caller)?.interfaces;
-        Some((to.address.is_none(), interfaces.iter().position(|interface| interface.network.is_encrypted() && interface.network.name == *network)?))
+        Some((route.to?.address.is_none(), interfaces.iter().position(|interface| interface.network.is_encrypted() && interface.network.name == *network)?))
     }
 
-    fn position(&self, host: Option<&H>) -> Position<H> {
-        Position { host: host.cloned(), attachments: host.and_then(|host| self.host(host)).map_or_else(|| "no reported address".to_owned(), Host::to_string) }
+    fn apart<P: Ord>(&self, callers: NEVec<&H>, server: &Server<H, P>) -> Unreachable {
+        let located = |id: &H| self.host(id).map_or_else(|| format!("{id} (no reported address)"), |host| format!("{id} ({host})"));
+        Unreachable { callers: callers.into_nonempty_iter().map(located).collect(), server: server.host.as_ref().map_or_else(|| "a server that listens nowhere".to_owned(), located) }
     }
+}
+
+pub async fn select<K: Ord, H, E: From<Unanswered>>(
+    candidates: BTreeMap<K, NEVec<Path<H>>>,
+    dial: impl AsyncFnOnce(BTreeSet<SocketAddr>) -> Result<BTreeMap<SocketAddr, String>, E>,
+) -> Result<BTreeMap<K, Path<H>>, E> {
+    let candidates = candidates.into_iter().map(|(server, paths)| {
+        let (first, others) = paths.into_nonempty_iter().next();
+        let others = others.filter(|other| other.can_replace(&first)).collect::<Vec<_>>();
+        (server, NEVec::from((first, others)))
+    });
+    let candidates = candidates.collect::<BTreeMap<_, _>>();
+    let sockets = candidates.values().flatten().flat_map(Path::sockets).collect::<BTreeSet<_>>();
+    let silent = if sockets.is_empty() { BTreeMap::new() } else { dial(sockets).await? };
+    let selected = candidates.into_iter().map(|(server, paths)| {
+        let answers = paths.into_nonempty_iter().map(|path| {
+            let unanswered = path.sockets().find_map(|socket| silent.get_key_value(&socket));
+            unanswered.map_or(Ok(path), |(&socket, reason)| Err(Unanswered { socket, reason: reason.clone() }))
+        });
+        Ok((server, answers.reduce(|first, next| first.or_else(|failure| next.map_err(|_| failure)))?))
+    });
+    selected.collect()
 }

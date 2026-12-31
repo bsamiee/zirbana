@@ -9,6 +9,7 @@ use std::sync::nonpoison::Mutex;
 use uuid::Uuid;
 
 use crate::image;
+use crate::images::reference;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,28 +30,31 @@ impl fmt::Display for Object<'_> {
     }
 }
 
-struct Reaper {
+pub(crate) struct Reaper {
     client: Child,
     input: ChildStdin,
     answers: BufReader<ChildStdout>,
 }
 
 impl Reaper {
-    fn start(engine: Option<&str>) -> io::Result<Self> {
-        let (image, standard) = (image("curl")?, Path::new("/var/run/docker.sock"));
+    pub(crate) fn command(engine: Option<&str>) -> io::Result<Command> {
+        let (image, standard) = (reference("curl")?, Path::new("/var/run/docker.sock"));
         let socket = match engine {
             None if cfg!(target_os = "linux") => engine_socket()?,
             _ => standard,
         };
         let mount = format!("type=bind,src={},dst={}", socket.display(), standard.display());
-        let mut client = Command::new("docker")
+        let mut command = Command::new("docker");
+        command
             .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", &mount, "--entrypoint=sh", &image, "-c"])
             .arg(include_str!("../../../../crates/containers/docker/projects/reaper.sh"))
-            .envs(engine.map(|engine| ("DOCKER_HOST", engine)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .envs(engine.map(|engine| ("DOCKER_HOST", engine)));
+        Ok(command)
+    }
+
+    fn start(engine: Option<&str>) -> io::Result<Self> {
+        image("curl")?;
+        let mut client = Self::command(engine)?.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (input, output) = client.stdin.take().zip(client.stdout.take()).ok_or_else(|| io::Error::other("the reaper opened no streams"))?;
         Ok(Self { client, input, answers: BufReader::new(output) })
     }

@@ -28,6 +28,7 @@ use zirbana::reference::{Address, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts_tests::{Outcome, Shelf};
 use zirbana_deployment::host::progress::{Phase, Progress, RunEvent};
+use zirbana_deployment::inspection::ClaimRemoval;
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_deployment::state::work;
 use zirbana_docker_tests::{Network, Outage};
@@ -38,11 +39,11 @@ use zirbana_state::{Scope, StateFailure};
 use zirbana_state_tests::holder;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{APPLY, Deployment, Plan, WITHIN, answering, app, eventually, internet, undisturbed};
+use crate::support::deployment::{APPLY, Deployment, Plan, answering, app, eventually, internet, undisturbed};
 use crate::support::machines::{Machine, private_url, starts_a_container, writes_the_routes};
 use crate::support::names::{AUTHORITY, Names, TTL, Visitors, connecting, is_proxied, text};
 use crate::support::suppliers::Incus;
-use crate::support::{BUSYBOX, Report, signal_worker};
+use crate::support::{BUSYBOX, Report, WITHIN, signal_worker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -110,12 +111,12 @@ impl Applying {
     }
 
     async fn interrupted(self) -> Outcome<Output> {
-        signal_worker(&self.command, Signal::INT)?;
+        signal_worker(self.command.id(), Signal::INT)?;
         self.ended(<Stop>::GRACE / 2).await
     }
 
     async fn killed(self) -> Outcome {
-        signal_worker(&self.command, Signal::KILL)?;
+        signal_worker(self.command.id(), Signal::KILL)?;
         self.ended(WITHIN).await.map(drop)
     }
 
@@ -206,7 +207,7 @@ pub(super) fn with_names<const MACHINES: usize>(shop: &Deployment<MACHINES>, run
 }
 
 async fn expire_answers<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome {
-    let claim = shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("resolvers")).await?;
+    let claim = shop.store.open(&literal!(Name, "production"), Scope::everything(), &holder("resolvers")).await?;
     let expiring = claim.update(|state| {
         let publications = state.operations.values_mut().filter_map(|record| match &mut record.outputs_mut()?.values {
             work::Outputs::Route(records) => Some(&mut records.publication),
@@ -275,8 +276,8 @@ fn a_name_answers_at_every_moment_it_moves_between_its_address_and_a_tunnel() ->
 
         let superseding = visitors.during(async {
             let applying = site.start()?.waiting().await?;
-            let unlocked = shop.answer::<Value>(&["state", "unlock", "production"]).await?;
-            assert_matches!(unlocked.pointer("/removed").and_then(Value::as_array).map(Vec::as_slice), Some([_, ..]), "{unlocked}");
+            let unlocked: ClaimRemoval = shop.answer(&["state", "unlock", "production"]).await?;
+            assert!(!unlocked.removed.is_empty(), "{unlocked:?}");
             applying.ended(WITHIN).await
         });
         let superseded = superseding.await?;

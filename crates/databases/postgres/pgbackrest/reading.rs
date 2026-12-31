@@ -41,14 +41,6 @@ pub struct Reader<'run, Run> {
     pub run: Run,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ServerWal {
-    pub system: u64,
-    pub current: Segment,
-    pub history: Option<String>,
-    pub files: Vec<String>,
-}
-
 #[derive(Clone, Copy, Default, Deserialize)]
 struct Times {
     before: Option<Timestamp>,
@@ -193,17 +185,6 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
         Ok(names.iter().filter_map(|name| history(name).or_else(|| Segment::first_in(name).map(|directory| directory.timeline))).collect())
     }
 
-    pub async fn missing_wal(&self, server: &ServerWal) -> Result<Vec<String>, PostgresError> {
-        let cluster = self.clusters().await?.pop().filter(|cluster| cluster.system == server.system);
-        let folder = self.folder(&cluster.ok_or_else(|| PostgresError::refused("archive", "has no stanza of this cluster yet"))?);
-        let names = self.names(&[&folder]).await?;
-        let (listed, local) = (directories(&names), server.files.iter().filter_map(|name| name.get(..16)).collect::<BTreeSet<_>>());
-        let oldest = listed.iter().copied().min_by_key(|directory| directory.number);
-        let shared = listed.into_iter().filter(|&directory| Some(directory) == oldest || local.contains(directory.directory().as_str()));
-        let nested = self.nested(&folder, shared).await?;
-        Ok(server.missing(&names.into_iter().chain(nested).collect_vec()).into_iter().map(str::to_owned).collect())
-    }
-
     // --- [LISTINGS]
 
     async fn timelines_of(&self, cluster: &Cluster, known: Option<&Cluster>) -> Result<BTreeMap<u32, Timeline>, PostgresError> {
@@ -343,22 +324,5 @@ impl Timeline {
         });
         let through = iter::chain(fork, ends).map(|(&position, &through)| (position, through)).collect();
         Self { began: known.began, through, ..self }
-    }
-}
-
-// --- [WAL_OF_A_SERVER]
-
-impl ServerWal {
-    fn missing(&self, names: &[String]) -> Vec<&str> {
-        let forks = self.history.as_deref().and_then(forks).unwrap_or_default();
-        let (histories, segments) = (names.iter().filter_map(|name| history(name)).collect::<BTreeSet<_>>(), stored(names).map(|(segment, _)| segment).collect::<BTreeSet<_>>());
-        let oldest = segments.iter().map(|segment| segment.number).min().unwrap_or_default();
-        let end = |timeline: u32| if timeline == self.current.timeline { Some(self.current.number) } else { forks.get(&timeline).map(|&fork| Segment::number_of(fork)) };
-        let is_missing = |name: &&str| match (history(name), name.parse::<Segment>()) {
-            (Some(timeline), _) => !histories.contains(&timeline) && end(timeline).is_some_and(|end| end >= oldest),
-            (None, Ok(segment)) => (oldest..end(segment.timeline).unwrap_or_default()).contains(&segment.number) && !segments.contains(&segment),
-            (None, Err(_)) => false,
-        };
-        self.files.iter().map(String::as_str).filter(is_missing).sorted_by_key(|name| (!name.ends_with(".history"), *name)).collect()
     }
 }

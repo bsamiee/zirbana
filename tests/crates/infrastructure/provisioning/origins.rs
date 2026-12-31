@@ -11,16 +11,26 @@ use zirbana_provisioning::execution::{Execution, Run, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::Record;
+use zirbana_provisioning::resources::Resources;
 use zirbana_provisioning::supplier::Origin;
 use zirbana_state::{Claim, Scope};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::servers::{Server, Servers, Update};
-use crate::{TestError, TestResources, change, claim_state};
+use crate::{TestError, change, claim_state};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Machines = TestResources<String, Declared, (), Acquired>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Machines;
+
+impl Resources for Machines {
+    type Address = String;
+    type Work = Declared;
+    type Outputs = Option<ObjectReference>;
+
+    fn object(outputs: &Outputs<Self>) -> Option<&ObjectReference> { outputs.values.as_ref() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Declared {
@@ -31,15 +41,6 @@ enum Declared {
     Removed,
     Adopt(String),
     Existing(String),
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Acquired(Option<ObjectReference>);
-
-impl<'outputs> TryFrom<&'outputs Acquired> for &'outputs ObjectReference {
-    type Error = ();
-
-    fn try_from(Acquired(object): &'outputs Acquired) -> Result<Self, ()> { object.as_ref().ok_or(()) }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -56,7 +57,7 @@ async fn apply(claim: &Claim<String, Record<Machines>>, servers: &Servers, decla
     let graph = Graph::new([Change { basis, ..change(address(), action, declared) }], claim.state().iter())?;
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), .. };
     let execution = graph.execute(&run, async |step| {
-        let (declared, held) = (&step.change.work, step.current().and_then(|outputs| outputs.values.0.clone()));
+        let (declared, held) = (&step.change.work, step.current().and_then(|outputs| outputs.values.clone()));
         let (origin, current) = match declared {
             Declared::Create | Declared::CreateThenResize => (Origin::Create, held),
             Declared::ReplaceThenResize => (Origin::Create, None),
@@ -72,11 +73,11 @@ async fn apply(claim: &Claim<String, Record<Machines>>, servers: &Servers, decla
         if matches!(declared, Declared::CreateThenResize | Declared::ReplaceThenResize | Declared::AdoptThenResize(_)) {
             step.change(servers, &object, Update::Resize(2), None).await?;
         }
-        Ok(Outputs::new(Acquired(Some(object))))
+        Ok(Outputs::new(object))
     });
     let Execution { mut completed, mut unfinished } = execution.await;
     match (completed.remove(&address()), unfinished.remove(&address())) {
-        (Some(Outputs { values: Acquired(Some(object)), .. }), _) => Ok(object),
+        (Some(Outputs { values: Some(object), .. }), _) => Ok(object),
         (_, Some(Unfinished::Pending(failure) | Unfinished::Failed(failure))) => Err(failure),
         (Some(_) | None, _) => Err(TestError::Fixture),
     }

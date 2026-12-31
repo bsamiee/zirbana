@@ -53,7 +53,7 @@ Plans note when one place takes the quorum with it, judged by `site` of a machin
 
 ```sh
 zirbana cluster status production
-zirbana cluster rotate production own --apply
+zirbana cluster rotate production cluster:own --apply
 ```
 
 `status` lists the members with their release, whether they vote, and the snapshots of the cluster.
@@ -101,7 +101,7 @@ One rule places an app with its tasks and the volumes its programs mount. Until 
 |  [08]   | Daemon                        | Not possible. It stays with the [supervisor](processes.md#05-host_supervisors) |
 
 Self-hosted databases, caches and buckets stay on machines. Files do not move with an app. Plans refuse a program in a cluster that mounts a volume of a machine, and the other way round, as it would start on an empty one. Move the files through an archive:
-1. Archive them with `zirbana backup create production --resource volume:uploads`
+1. Archive them with `zirbana backup create production volume:uploads`
 2. Take the app and its volume out of the definition and apply
 3. Remove the volume with `zirbana destroy production --delete volume:uploads --apply`
 4. Declare both again with the rule for the new place, and apply
@@ -207,7 +207,7 @@ Keep the kubeconfig of a cluster set until nothing of the environment is left th
 Volumes in a cluster belong to the [backups](backup-and-movement.md) of the environment. `backup create` reads them at once, and a [controller](releases.md#041-controllers) follows `schedule`, as no machine has their files. Restores work as for a volume on a machine:
 
 ```sh
-zirbana backup restore production --resource volume:uploads --keep-until 2027-02-01T00:00:00Z --apply
+zirbana backup restore production volume:uploads --keep-until 2027-02-01T00:00:00Z --apply
 ```
 
 - Archives are loaded beside the present files while programs go on. Free as much space in the claim, or raise its `size`
@@ -230,8 +230,8 @@ With `backup` in the environment, it also uploads them to that store, below `<pr
 State records the list after each `apply` and `cluster snapshot`, and the controller does so every 12 hours. If all servers are lost, a later snapshot is missing from it.
 
 ```sh
-zirbana cluster snapshot production own
-zirbana cluster recover production own <snapshot>
+zirbana cluster snapshot production cluster:own
+zirbana cluster recover production cluster:own <snapshot>
 ```
 
 `snapshot` takes one now and prints its name. `recover` shows what it would do, and does it with `--apply`:

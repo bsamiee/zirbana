@@ -5,27 +5,27 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, PgPool};
 use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, QueueStorage, Schema, StreamStorage};
-use zirbana_postgres_tests::SharedServer;
+use zirbana_postgres_tests::{Database, SharedServer};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [DEFINITIONS]
 
-#[must_use]
 pub fn stored(name: &str, stream: Option<StreamStorage>) -> QueueDefinition<QueueStorage> {
     QueueDefinition { name: name.to_owned(), address: None, senders: Vec::new(), location: QueueStorage { retention: PositiveDuration::week(), stream } }
 }
 
-#[must_use]
 pub fn local(name: &str) -> QueueDefinition {
     let QueueDefinition { name, address, senders, location } = stored(name, None);
     QueueDefinition { name, address, senders, location: QueueLocation::Local(location) }
 }
 
-#[must_use]
-pub fn remote(name: &str) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { destination: Some("mail".to_owned()), receiver: None, is_stream: false }, ..local(name) } }
+pub fn remote(name: &str) -> QueueDefinition { relayed_to("mail", name) }
 
-#[must_use]
+pub fn relayed_to(destination: &str, name: &str) -> QueueDefinition {
+    QueueDefinition { location: QueueLocation::Remote { destination: Some(destination.to_owned()), receiver: None, is_stream: false }, ..local(name) }
+}
+
 pub fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
     QueueDefinition { location: QueueLocation::Local(QueueStorage { retention: PositiveDuration::week(), stream: Some(storage) }), ..local(name) }
 }
@@ -33,13 +33,10 @@ pub fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
 // --- [DATABASES]
 
 pub async fn receiver(source: &PgPool, target: &PgPool, destination: &str) -> Result<String, sqlx::Error> {
-    let routes = sqlx::query_scalar::<_, String>("SELECT jobs.routes($1)::text").bind(destination).fetch_one(source).await?;
-    let answer = sqlx::query_scalar::<_, String>("SELECT jobs.receiver($1::json)::text").bind(routes).fetch_one(target).await?;
-    sqlx::query("SELECT jobs.open_routes($1::json)").bind(&answer).execute(source).await?;
-    Ok(answer)
+    let asked = sqlx::query_scalar::<_, String>("SELECT batch::text FROM jobs.next_batch($1, NULL)").bind(destination).fetch_one(source).await?;
+    sqlx::query_scalar("SELECT jobs.accept_messages($1::json)::text").bind(asked).fetch_one(target).await
 }
 
-#[must_use]
 pub fn trusted(port: NonZero<u16>, database: &str) -> PgPool {
     let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port.get()).username("postgres").database(database).ssl_mode(PgSslMode::Disable);
     PgPoolOptions::new().max_connections(4).connect_lazy_with(options)
@@ -53,11 +50,11 @@ pub async fn created(port: NonZero<u16>, database: &str, queue: &QueueDefinition
     Ok(pool)
 }
 
-pub async fn installed(server: &SharedServer, purpose: &str, queues: &[QueueDefinition]) -> Result<PgPool, Box<dyn Error>> {
-    let (pool, schema) = (server.pool(purpose).await?, Schema::default());
-    schema.install(&mut *pool.acquire().await?).await?;
+pub async fn installed(server: &SharedServer, purpose: &str, queues: &[QueueDefinition]) -> Result<Database, Box<dyn Error>> {
+    let (database, schema) = (server.database(purpose).await?, Schema::default());
+    schema.install(&mut *database.pool.acquire().await?).await?;
     for queue in queues {
-        schema.define(&pool, queue).await?;
+        schema.define(&database.pool, queue).await?;
     }
-    Ok(pool)
+    Ok(database)
 }

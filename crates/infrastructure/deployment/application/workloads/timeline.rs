@@ -8,8 +8,7 @@ use zirbana::reference::Address;
 use zirbana::schedule::{Overlap, Schedule};
 use zirbana_jobs::Cron;
 
-use super::Withdrawal;
-use crate::state::invocations::{Calendar, Invocation, Skip, Status, Stop, Timeline, WorkloadRun};
+use crate::state::invocations::{Calendar, Invocation, Skip, Status, Stop, Timeline, Withdrawal, WorkloadRun};
 use crate::state::work::registration::{Executable, Registration};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -63,22 +62,12 @@ impl Invocation {
     }
 
     pub(super) const fn withdrawn(&self) -> Option<Status> {
-        match self.run.status {
-            Status::Stopping { reason: Stop::Removed, .. } => Some(Status::Skipped { reason: Skip::Removed }),
-            Status::Stopping { reason: Stop::Recovery, .. } => Some(Status::Skipped { reason: Skip::Recovery }),
-            Status::Stopping { reason: Stop::Timeout, .. }
-            | Status::Queued
-            | Status::Starting { .. }
-            | Status::Running { .. }
-            | Status::Exited { .. }
-            | Status::Skipped { .. }
-            | Status::Unknown { .. } => None,
-        }
+        if let Status::Stopping { reason: Stop::Withdrawn(withdrawal), .. } = self.run.status { Some(Status::Skipped { reason: Skip::Withdrawn(withdrawal) }) } else { None }
     }
 
     fn lost(&self) -> Status {
         match self.run.status {
-            Status::Queued => Status::Skipped { reason: Skip::Removed },
+            Status::Queued => Status::Skipped { reason: Skip::Withdrawn(Withdrawal::Removed) },
             Status::Starting { .. } | Status::Running { .. } | Status::Stopping { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } =>
                 Status::Unknown { reason: "the place it was sent to is no longer recorded".to_owned(), output: None },
         }
@@ -208,7 +197,7 @@ impl Timeline {
 
     pub(super) fn reconcile(&mut self, current: Option<&Registration>) {
         let is_obsolete = |invocation: &Invocation| matches!(invocation.run.status, Status::Queued) && !invocation.is_registered(current);
-        self.transition(|invocation| is_obsolete(invocation).then_some(Status::Skipped { reason: Skip::Removed }));
+        self.transition(|invocation| is_obsolete(invocation).then_some(Status::Skipped { reason: Skip::Withdrawn(Withdrawal::Removed) }));
         self.calendar.take_if(|_| current.is_none_or(|registration| registration.schedule.is_none()));
     }
 
@@ -219,9 +208,9 @@ impl Timeline {
 
     pub(super) fn withdraw(&mut self, withdrawal: Withdrawal) {
         self.transition(|invocation| match invocation.run.status {
-            Status::Queued => Some(Status::Skipped { reason: withdrawal.into() }),
-            Status::Starting { .. } => Some(Status::Stopping { began: None, reason: withdrawal.into() }),
-            Status::Running { began } => Some(Status::Stopping { began: Some(began), reason: withdrawal.into() }),
+            Status::Queued => Some(Status::Skipped { reason: Skip::Withdrawn(withdrawal) }),
+            Status::Starting { .. } => Some(Status::Stopping { began: None, reason: Stop::Withdrawn(withdrawal) }),
+            Status::Running { began } => Some(Status::Stopping { began: Some(began), reason: Stop::Withdrawn(withdrawal) }),
             Status::Stopping { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => None,
         });
         self.calendar.take_if(|_| withdrawal == Withdrawal::Removed);

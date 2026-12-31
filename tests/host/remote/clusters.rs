@@ -8,11 +8,11 @@ use std::io;
 use std::process::Output;
 
 use itertools::Itertools;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 use zirbana_accounts_tests::Outcome;
+use zirbana_deployment::requests::clusters::TakenSnapshot;
 use zirbana_docker_tests::SystemContainer;
 use zirbana_k3s_tests::{Hosts, MODULES, NEWER, OLDER};
 use zirbana_placement::catalog::ServiceEngine;
@@ -20,11 +20,11 @@ use zirbana_placement::catalog::ServiceEngine;
 use super::backups::{archived_at, archives, finished, in_an_hour, run_in};
 use super::lost_machines::copies;
 use crate::support::checkout::with;
-use crate::support::deployment::{APPLY, Deployment, answering, app, eventually, internet, run_to_end, undisturbed};
+use crate::support::deployment::{APPLY, Deployment, answering, app, eventually, internet, undisturbed};
 use crate::support::machines::Machine;
-use crate::support::stores::archive_store;
+use crate::support::stores::{Archives, archive_store};
 use crate::support::suppliers::Incus;
-use crate::support::{BUSYBOX, Report, succeeded};
+use crate::support::{BUSYBOX, Invocation, Report, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,13 +49,6 @@ const SERVE: &str = "app:web/process:serve";
 const KEEP: &str = "app:notes/process:keep";
 
 const NOTES: &str = "volume:notes";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Snapshot {
-    name: String,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -119,7 +112,7 @@ async fn vote(server: &SystemContainer, names: [&str; 3], version: &impl Display
 // --- [RELEASES]
 
 async fn applied<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<Report> {
-    let applied = run_to_end(shop.engine(APPLY).envs(internet()), MOVING).await.map_err(|error| format!("{}: {error}", shop.project.name))?;
+    let applied = shop.engine(APPLY).within(MOVING).await.map_err(|error| format!("{}: {error}", shop.project.name))?;
     fs_err::write(shop.path(TOLD), &applied.stderr)?;
     Report::read(&applied)
 }
@@ -227,7 +220,7 @@ async fn an_app_moves_into_the_cluster_of_its_team_and_back_while_it_serves_and_
     neighbor(team, "neighbors")?;
     let before = objects(team)?;
     let mut shop = Deployment::over(hosts.network.clone(), "clusters", ["web", "data"]).await?;
-    shop.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
+    shop.author.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
     let [web, data] = &shop.machines;
     let define = |place: &str, sell: &Value| {
         let environment = json!({
@@ -385,12 +378,12 @@ async fn a_cluster_of_the_engine_returns_to_a_snapshot_with_its_app() -> Outcome
     eventually(async || page(web, "page").await).await?;
     let server = &web.system;
     kubectl(server, "create configmap kept")?;
-    let Snapshot { name } = shop.answer(&["cluster", "snapshot", "production", "own"]).await?;
+    let TakenSnapshot { name, .. } = shop.answer(&["cluster", "snapshot", "production", "cluster:own"]).await?;
     kubectl(server, "create configmap late")?;
     let [namespace, _] = pods(server, "web--serve-")?.into_iter().next().ok_or("the app does not run in the cluster")?;
     kubectl(server, &format!("delete namespace {namespace} --timeout=60s"))?;
 
-    let recover = async |applying: &[&str]| succeeded(timeout(MOVING, shop.engine(&[&["cluster", "recover", "production", "own", &name, "--json"][..], applying].concat()).output()).await??);
+    let recover = async |applying: &[&str]| succeeded(timeout(MOVING, shop.engine(&[&["cluster", "recover", "production", "cluster:own", &name, "--json"][..], applying].concat()).output()).await??);
     let marks = || {
         kubectl(server, "get configmaps --namespace=default --no-headers --output=custom-columns=:metadata.name").map(|marks| marks.lines().filter(|mark| ["kept", "late"].contains(mark)).join(" "))
     };
@@ -412,9 +405,9 @@ async fn files_archived_on_a_machine_come_back_in_a_cluster_and_those_of_the_clu
     const CLUSTER: &str = "cluster:main";
     let (hosts, kubeconfig) = team().await?;
     let team = hosts.system("team")?;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let mut shop = Deployment::over(hosts.network.clone(), "notes", ["web"]).await?;
-    shop.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
+    shop.author.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
     let [web] = &shop.machines;
     let define = |on: Option<&str>| {
         let keep = json!({ "keep": { "entry": ["sleep", "infinity"], "mounts": { "/notes": NOTES }, "keep": { "stop": { "signal": "KILL" } } } });
@@ -443,10 +436,10 @@ async fn files_archived_on_a_machine_come_back_in_a_cluster_and_those_of_the_clu
         let [namespace, pod] = pods(team, "notes--keep-")?.into_iter().next().ok_or("the app does not run in the cluster")?;
         Ok(kubectl(team, &format!("exec --namespace={namespace} {pod} -- sh -c '{script}'"))?.trim().to_owned())
     };
-    let archive = async || -> Outcome<Uuid> { Ok(archives(shop.engine(&["backup", "create", "--json", "production", "--resource", NOTES]), writer).await?.into_iter().exactly_one()?.id) };
+    let archive = async || -> Outcome<Uuid> { Ok(archives(shop.engine(&["backup", "create", "--json", "production", NOTES]), writer).await?.into_iter().exactly_one()?.id) };
     let restore = async |archive: Uuid| -> Outcome {
         let (archive, until) = (archive.to_string(), in_an_hour());
-        succeeded(finished(shop.engine(&["backup", "restore", "production", "--resource", NOTES, "--archive", &archive, "--keep-until", &until, "--apply"]), writer).await?).map(drop)
+        succeeded(finished(shop.engine(&["backup", "restore", "production", NOTES, &archive, "--keep-until", &until, "--apply"]), writer).await?).map(drop)
     };
     let holds = async |on: &str, expected: &str| {
         let read = async || {

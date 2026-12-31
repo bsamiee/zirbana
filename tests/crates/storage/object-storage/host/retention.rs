@@ -1,5 +1,4 @@
 use core::{num::NonZero, time::Duration};
-use std::io;
 use std::sync::Arc;
 
 use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut;
@@ -11,17 +10,17 @@ use aws_sdk_s3::types::{ObjectLockRetention, ObjectLockRetentionMode};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal, Scope, Supplier};
-use zirbana_docker_tests::Service;
 use zirbana_faults::Failpoint;
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{BucketSpec, Versions};
 use zirbana_object_storage::servers::{Engine, Server};
 
-use super::{Failure, config, every_fault, intact, s3};
+use super::{Failure, config, every_fault, intact, s3, start};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const LOGIN: [&str; 2] = ["administrator", "administrator-secret"];
+const ID: &str = "administrator";
+const SECRET: &str = "administrator-secret";
 const KEY: &str = "ledger";
 const DAY: i64 = Duration::from_hours(24).as_secs().cast_signed();
 
@@ -39,10 +38,7 @@ impl Intercept for SmallPages {
     }
 }
 
-fn storage(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage {
-    let [id, secret] = LOGIN;
-    aws_sdk_s3::Client::from_conf(s3(&config(endpoint, id, secret, point).build()).interceptor(SmallPages).build()).into()
-}
+fn storage(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage { aws_sdk_s3::Client::from_conf(s3(&config(endpoint, ID, SECRET, point).build()).interceptor(SmallPages).build()).into() }
 
 async fn apply_retention(storage: &ObjectStorage, name: &str, days: u16) -> Result<(), ProviderError> {
     let bucket = storage.bucket(name).await?.ok_or_else(|| storage.provider().refuse(name, Refusal::Absent))?;
@@ -71,12 +67,9 @@ async fn read_retention(s3: &aws_sdk_s3::Client, name: &str, (id, begun): &(Stri
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::seaweedfs(Service::seaweedfs)]
-#[case::rustfs(Service::rustfs)]
 #[tokio::test]
-async fn a_lock_cut_at_any_request_holds_every_version_for_its_days_and_shortens_no_hold(#[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let [login, secret] = LOGIN;
-    let endpoint = start(login, secret)?.url();
+async fn a_lock_cut_at_any_request_holds_every_version_for_its_days_and_shortens_no_hold(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let endpoint = start(engine, ID, SECRET)?;
     let whole = storage(&endpoint, &intact());
     let s3 = whole.s3();
     let before = [None, Some((Governance, 10)), Some((Governance, 50)), Some((Compliance, 5)), Some((Compliance, 90))];
@@ -105,14 +98,12 @@ async fn a_lock_cut_at_any_request_holds_every_version_for_its_days_and_shortens
 }
 
 #[rstest]
-#[case::seaweedfs(Service::seaweedfs)]
-#[case::rustfs(Service::rustfs)]
 #[tokio::test]
-async fn a_lock_waits_for_open_uploads_and_a_longer_one_covers_what_was_written_under_the_shorter(#[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let [login, secret] = LOGIN;
-    let whole = storage(&start(login, secret)?.url(), &intact());
+async fn a_lock_waits_for_open_uploads_covers_former_versions_and_goes_with_its_emptied_bucket(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let whole = Server::new(engine, &config(&start(engine, ID, SECRET)?, ID, SECRET, &intact()).build()).storage().clone();
     let (s3, name) = (whole.s3(), create_lockable_bucket(whole.s3()).await?);
-    let upload = s3.create_multipart_upload().bucket(&name).key("open").send().await?.upload_id.ok_or("an open upload")?;
+    let begin = async || s3.create_multipart_upload().bucket(&name).key("open").send().await;
+    let upload = begin().await?.upload_id.ok_or("an open upload")?;
     let refused = apply_retention(&whole, &name, 1).await.map_err(|refused| refused.refusal());
     assert!(matches!(refused, Err(Some(Refusal::State(_)))), "an open upload would escape the lock: {refused:?}");
     s3.abort_multipart_upload().bucket(&name).key("open").upload_id(upload).send().await?;
@@ -120,27 +111,13 @@ async fn a_lock_waits_for_open_uploads_and_a_longer_one_covers_what_was_written_
     apply_retention(&whole, &name, 1).await?;
     let version = put_version(s3, &name).await?;
     apply_retention(&whole, &name, 7).await?;
-    assert_eq!(read_retention(s3, &name, &version).await?, (Governance, 7));
-    Ok(())
-}
+    assert_eq!(read_retention(s3, &name, &version).await?, (Governance, 7), "a longer lock covers what was written under the shorter");
 
-#[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
-#[tokio::test]
-async fn an_emptied_bucket_loses_held_versions_markers_and_uploads_and_can_go(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let [login, secret] = LOGIN;
-    let whole = Server::new(engine, &config(&start(login, secret)?.url(), login, secret, &intact()).build()).storage().clone();
-    let (s3, name) = (whole.s3(), create_lockable_bucket(whole.s3()).await?);
-    for _ in 0..3 {
-        put_version(s3, &name).await?;
-    }
-    apply_retention(&whole, &name, 30).await?;
     s3.delete_object().bucket(&name).key(KEY).send().await?;
-    s3.create_multipart_upload().bucket(&name).key("open").send().await?;
+    begin().await?;
     whole.empty(&name).await?;
     let bucket = whole.bucket(&name).await?.ok_or("the bucket is gone")?;
     whole.delete(&bucket, Uuid::new_v4()).await?;
-    assert!(whole.bucket(&name).await?.is_none());
+    assert!(whole.bucket(&name).await?.is_none(), "held versions, markers and uploads go with their bucket");
     Ok(())
 }

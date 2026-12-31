@@ -11,30 +11,21 @@ use zirbana::provider::Store;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 use zirbana_state::Readers;
 
-use super::{Answered, Operation, Reply, Single, declared, operations};
-use crate::host::{Host, Run};
-use crate::{DeploymentError, inspection};
+use super::{At, Partial, Unary, operations, request};
+use crate::DeploymentError;
+use crate::inspection::{Adoption, Certificates, ClaimRemoval, History, Inspection, Recovery, Requests, Rewritten};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+// --- [READING]
+
+#[request(Target::Local)]
 pub struct Inspect {
     #[arg(help = "The environment, such as production or local")]
     pub environment: Name,
 }
 
-impl Operation for Inspect {
-    type Answer<'answer> = Single<inspection::Inspection>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment } = self;
-        reply.send(&declared(lifetime, host, Some(&environment), async |run, document| inspection::inspect(run, document, host, &environment).await).await?)
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct Revisions {
     #[arg(help = "The environment, such as production or local")]
     pub environment: Name,
@@ -42,58 +33,22 @@ pub struct Revisions {
     pub limit: Option<NonZero<usize>>,
 }
 
-impl Operation for Revisions {
-    type Answer<'answer> = Single<inspection::History>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, limit } = self;
-        reply.send(&declared(lifetime, host, Some(&environment), async |run, document| inspection::history(run, document, host, &environment, limit).await).await?)
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct Authority {
-    #[arg(help = "The named environment, such as production")]
+    #[arg(help = "The environment, such as production")]
     pub environment: Name,
 }
 
-impl Operation for Authority {
-    type Answer<'answer> = Single<inspection::AuthorityReport>;
+// --- [RECOVERY]
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment } = self;
-        reply.send(&declared(lifetime, host, Some(&environment), async |run, document| inspection::authority(run, document, host, &environment).await).await?)
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct Repair {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(long, help = "Limit recovery to this machine, such as machine:web-1, and its assigned operations")]
     pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
-impl Operation for Repair {
-    type Answer<'answer> = Single<inspection::RepairReport>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, machine } = self;
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let repaired = Box::pin(inspection::repair(run, document, host, &environment, machine.as_ref().map(Id::name))).await?;
-            reply.send_partial(repaired, |repaired| repaired.is_partial().then_some(DeploymentError::Unresolved("state recovery operations")))
-        })
-        .await
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct Settle {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(help = "The open request, as `state inspect` lists it")]
     pub request: Uuid,
     #[arg(long, value_name = "OBJECT", help = "The native ID of the object the request made. It is recorded once its supplier shows it")]
@@ -108,40 +63,30 @@ pub struct Settle {
     pub absent: bool,
 }
 
-impl Operation for Settle {
-    type Answer<'answer> = Single<inspection::Decision>;
+impl Unary for Settle {
+    type Answer = Partial<Recovery>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, request, id, absent } = self;
-        (absent == id.is_none()).ok_or_else(|| DeploymentError::Destination { name: request.to_string(), reason: "name the object with `id`, or state that it is `absent`".to_owned() })?;
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let decided = Box::pin(inspection::decide(run, document, host, &environment, request, id.as_deref())).await?;
-            reply.send_partial(decided, |decided| decided.settlement.is_open().then_some(DeploymentError::Unresolved("state recovery operations")))
-        })
-        .await
+    async fn answer(self, operator: At<'_, Self>) -> Result<Self::Answer, DeploymentError> {
+        let Self { request, id: object, absent, .. } = self;
+        (absent == object.is_none()).ok_or_else(|| DeploymentError::Destination { name: request.to_string(), reason: "name the object with `id`, or state that it is `absent`".to_owned() })?;
+        Box::pin(operator.settle(Requests::One { request, object })).await.map(Into::into)
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+impl From<Recovery> for Partial<Recovery> {
+    fn from(recovery: Recovery) -> Self {
+        let unresolved = recovery.is_partial().then_some(DeploymentError::Unresolved("state recovery operations"));
+        Self::new(recovery, unresolved)
+    }
+}
+
+#[request(environment)]
 pub struct Adopt {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(help = "The declared machine to adopt, such as machine:web-1")]
     pub machine: Id<{ Kind::Machine }>,
 }
 
-impl Operation for Adopt {
-    type Answer<'answer> = Single<inspection::Adoption>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, machine } = self;
-        reply.send(&declared(lifetime, host, Some(&environment), async |run, document| Box::pin(inspection::adopt(run, document, host, &environment, machine.name())).await).await?)
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct Unlock {
     #[arg(help = "The environment, such as production or local. A local one ends the claims of stopped commands itself")]
     pub environment: Name,
@@ -150,14 +95,7 @@ pub struct Unlock {
     pub addresses: Vec<Address>,
 }
 
-impl Operation for Unlock {
-    type Answer<'answer> = Single<inspection::ClaimRemoval>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, addresses } = self;
-        reply.send(&declared(lifetime, host, Some(&environment), async |run, document| inspection::unlock(run, document, host, environment.clone(), &addresses).await).await?)
-    }
-}
+// --- [STORES]
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -180,53 +118,52 @@ impl FromStr for Destination {
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct Move {
     #[arg(long, value_name = "STORE", help = r#"The new store in JSON as the definition's `state` holds it, such as {"aws.s3":{"bucket":"studio-state"}}, or `local` for the files of this computer"#)]
     pub to: Destination,
 }
 
-impl Operation for Move {
-    type Answer<'answer> = Single<inspection::Rewritten>;
+impl Unary for Move {
+    type Answer = Partial<Rewritten>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let to = match self.to {
+    async fn answer(self, context: At<'_, Self>) -> Result<Partial<Rewritten>, DeploymentError> {
+        let store = match self.to {
             Destination::Local => None,
             Destination::Store(store) => Some(store),
         };
-        let (report, failures) = declared(lifetime, host, None, async |run, document| Box::pin(inspection::transfer(run, document, host, to)).await).await?;
-        reply.send_partial(report, |_| failures)
+        Box::pin(context.move_state(store)).await.map(Into::into)
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Target::Local)]
 pub struct Share {
     #[arg(value_name = "FILE", value_hint = ValueHint::FilePath, help = "The age recipients of every reader, one on each line, as `age-keygen -y` prints them")]
     pub readers: PathBuf,
 }
 
-impl Operation for Share {
-    type Answer<'answer> = Single<inspection::Rewritten>;
+impl Unary for Share {
+    type Answer = Partial<Rewritten>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let readers = lifetime.bounded(async || fs_err::tokio::read_to_string(host.root.join(self.readers)).await.map_err(DeploymentError::from)).await?.parse::<Readers>()?;
-        let (report, failures) = declared(lifetime, host, None, async |run, document| Box::pin(inspection::share(run, document, host, readers)).await).await?;
-        reply.send_partial(report, |_| failures)
+    async fn answer(self, context: At<'_, Self>) -> Result<Partial<Rewritten>, DeploymentError> {
+        let reading = context.run.bounded(async || fs_err::tokio::read_to_string(context.host.root.join(self.readers)).await.map_err(DeploymentError::from));
+        let readers = reading.await?.parse::<Readers>()?;
+        Box::pin(context.share_state(readers)).await.map(Into::into)
     }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
-    state inspect: Read Inspect, "Read stored release identities, claims, assignments and operation receipts";
-    state history: Read Revisions, "List retained deployment revisions with the newest first";
-    state authority: Read Authority, "Print the certificate authority of an environment, for browsers and programs outside it to import";
-    state repair: Change Repair, "Settle interrupted operations from their recorded and native evidence";
+    state inspect: Read Inspect(environment) = context.inspect(&environment) => Inspection, "Read stored release identities, claims, assignments and operation receipts";
+    state history: Read Revisions(environment, limit) = context.history(environment, limit) => History, "List retained deployment revisions with the newest first";
+    state authority: Read Authority(environment) = context.authority(&environment) => Certificates, "Print the certificate authority of an environment, for browsers and programs outside it to import";
+    state repair: Change Repair(machine) = operator.settle(machine.map_or(Requests::All, Requests::Machine)) => Partial<Recovery>,
+        "Settle interrupted operations from their recorded and native evidence";
     state settle: Change Settle, "Decide a request with a lost reply after looking at its supplier";
-    state adopt: Change Adopt, "Record the native identity of a declared existing machine";
-    state unlock: Replace Unlock, "Release the claim on an environment's state after the previous holder has stopped";
+    state adopt: Change Adopt(machine) = operator.adopt(&machine) => Adoption, "Record the native identity of a declared existing machine";
+    state unlock: Replace Unlock(environment, addresses) = context.unlock(&environment, &addresses) => ClaimRemoval,
+        "Release the claim on an environment's state after the previous holder has stopped";
     state move: Replace Move, "Move the state of every environment from the declared store to another one and close the old store";
     state share: Replace Share, "Seal the state of every environment, and the plans saved after it, to the readers in a file";
 }

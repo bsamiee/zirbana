@@ -6,11 +6,10 @@ use bollard::query_parameters::EventsOptions;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use jiff::{SignedDuration, Timestamp};
 
-use super::{Exit, ExitCause};
-use crate::client::Docker;
+use super::{Exit, ExitCause, instant};
 use crate::client::subscription::{Interruption, Subscription, subscribe};
+use crate::client::{Docker, ProjectClient};
 use crate::errors::DockerError;
-use crate::ownership::Project;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -114,8 +113,7 @@ impl Subscription for Events {
     }
 
     async fn resume(&mut self, docker: &Docker, _: Interruption) -> Result<ControlFlow<Vec<ContainerEvent>, Vec<ContainerEvent>>, DockerError> {
-        let options = EventsOptions { since: Some(unix(Timestamp::UNIX_EPOCH)), until: Some(unix(Timestamp::now())), filters: None };
-        let oldest = pin!(docker.api().events(Some(options))).try_next().await?.and_then(|oldest| oldest.time_nano);
+        let oldest = docker.oldest_event(None).await?.and_then(|oldest| oldest.time_nano);
         let is_complete = oldest.is_some_and(|oldest| i128::from(oldest) <= self.latest.as_nanosecond());
         is_complete.ok_or(DockerError::EventsLost { since: self.latest }).map(|()| ControlFlow::Continue(Vec::new()))
     }
@@ -123,17 +121,26 @@ impl Subscription for Events {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Docker {
-    pub fn events(&self, project: &Project, since: Timestamp) -> impl futures::Stream<Item = Result<ContainerEvent, DockerError>> + Send + use<> {
+impl ProjectClient {
+    pub fn events(&self, since: Timestamp) -> impl futures::Stream<Item = Result<ContainerEvent, DockerError>> + Send + use<> {
         let selected = [("event", Events::ACTIONS.map(str::to_owned).into()), ("type", vec!["container".to_owned()])].map(|(key, values)| (key.to_owned(), values));
-        let filters = project.filter().into_iter().chain(selected).collect();
+        let filters = self.project.filter().into_iter().chain(selected).collect();
         subscribe(self, Events { filters, since, latest: since, recent: BTreeSet::new(), out_of_memory: BTreeSet::new() })
     }
+}
 
+impl Docker {
     pub(super) async fn has_started(&self, id: &str) -> Result<bool, DockerError> {
         let filters = HashMap::from([("container".to_owned(), vec![id.to_owned()]), ("event".to_owned(), vec!["start".to_owned()])]);
-        let options = EventsOptions { until: Some(unix(Timestamp::now())), filters: Some(filters), ..EventsOptions::default() };
-        Ok(pin!(self.api().events(Some(options))).try_next().await?.is_some())
+        Ok(self.oldest_event(Some(filters)).await?.is_some())
+    }
+
+    async fn oldest_event(&self, filters: Option<HashMap<String, Vec<String>>>) -> Result<Option<EventMessage>, DockerError> {
+        const CLOCK: &str = "system time of the engine";
+        let now = instant(self.api().info().await?.system_time.as_deref()).map_err(|source| DockerError::malformed(CLOCK, source))?;
+        let until = now.map(unix).ok_or_else(|| DockerError::missing(CLOCK))?;
+        let options = EventsOptions { since: Some(unix(Timestamp::UNIX_EPOCH)), until: Some(until), filters };
+        Ok(pin!(self.api().events(Some(options))).try_next().await?)
     }
 }
 

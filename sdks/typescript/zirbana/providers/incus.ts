@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type Endpoint = { readonly unix: string } | { readonly https: string };
 
@@ -33,7 +34,7 @@ export type MachineOptions = {
 };
 
 /** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
-export interface Machine extends Declared<"incus.machine"> {}
+export interface Machine extends values.Declared<"incus.machine"> {}
 
 /** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
 function machine(options: MachineOptions): Machine;

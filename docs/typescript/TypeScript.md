@@ -15,7 +15,7 @@ Our sources compile with the nightly of the native compiler that the [workspace 
 |  [05]   | 27           | `Math.sumPrecise`, `Iterator.zip`, iterator methods `join` and `includes`                                            |
 |  [06]   | None         | `Promise.allKeyed`, iterator methods `chunks` and `windows`                                                          |
 
-Readers generated into an app use row 01 alone. All browsers have it since June 2024, and row 02 since March 2025, which is too new for some visitors. Browsers also lack `process` and every `node:` module. [Clients of described processes](../design/definition.md#063-typed_clients) run in Node alone, so they use row 02 and `node:https` too. The compiler of an app skips their runtime (`@ts-nocheck`), as its `lib` can be older than its Node. Our own case for these clients removes that line and holds the runtime to its types.
+Readers generated into an app use row 01 alone. All browsers have it since June 2024, and row 02 since March 2025, which is too new for some visitors. Browsers also lack `process` and every `node:` module. [Clients of described processes](../design/definition.md#063-typed_clients) run in Node alone, so they use row 02 and `node:https` too. The compiler of a TypeScript app checks their runtime, so its `lib` needs the members of row 02 too. JavaScript apps skip that check (`@ts-nocheck`).
 
 Declarations of the compiler do not follow the runtime. `target` is unset, so the SDK sees ES2026 and the DOM: `Math.sumPrecise` and `document` compile there and throw on Node 26. Tests set `lib: ["esnext"]`, which also declares `Temporal`, `Iterator.zip`, `chunks` and `Promise.allKeyed`. As development runs on 27, no test here reports a member that 26 lacks.
 

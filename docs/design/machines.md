@@ -60,7 +60,7 @@ AWS, Azure and Google Cloud bill the boot disk and the public address beside the
 
 AWS prices include the license of Red Hat, SUSE and Ubuntu Pro images. Azure and Google Cloud name no fee for the license of an image, and the plan notes that. Marketplace software with a price of its own gives `cost: unknown`.
 
-Plans state prices per hour, so those of different suppliers add up. Prices per month are spread over 730 hours. DigitalOcean charges no more than its monthly cap for a server that runs on. [`zirbana cost`](observability.md#05-cost) shows both, and a `spend` per month goes by the cap. Hostinger terms are paid ahead, so the plan states their amount and length.
+Plans state prices per hour, so those of different suppliers add up. Prices per month are spread over 730 hours. DigitalOcean charges no more than its monthly cap for a server that runs on. A plan names the cap beside the hourly price and adds up only prices with the same cap, so servers of different sizes stand in separate totals. [`zirbana cost`](observability.md#05-cost) shows both and gives one total per hour for each currency, and a `spend` per month goes by the cap. Hostinger terms are paid ahead, so the plan states their amount and length.
 
 `apply` allows 15 minutes for a server to run and 15 more for SSH, cloud-init and Docker. What cloud-init reports as an error ends `apply` with its words, and warnings go to the log. If the server takes no login within that time, its console at the supplier shows them. A timeout can leave a billable server. Repeat `apply` to continue with it or [resolve an unanswered order](providers.md#04-lost_replies). Hostinger can require payment or setup in hPanel. After a cancellation or refund, `apply` can buy again.
 
@@ -103,7 +103,7 @@ Google Cloud projects with `enable-oslogin` in their metadata ignore SSH keys in
 |  [09]   | Monitoring service                                  | This machine evaluates alerts                          |
 |  [10]   | Mount and automount units                           | [Disk](#05-disks_and_addresses) with a filesystem      |
 
-Docker comes from its own signed repository for Debian, Ubuntu, Fedora, RHEL and the distributions built on them. It replaces packages of the distribution that conflict with it. Another file in `/etc/sysctl.d` that sets the same kernel value otherwise is an error that names both files, unless a number begins its name.
+Docker comes from its own signed repository for Debian, Ubuntu, Fedora, RHEL and the distributions built on them. Docker publishes none for Amazon Linux. A plan refuses a machine with it that has no Docker, and `apply` stops at a new server with such an image after the order, so choose another image. Docker's packages replace packages of the distribution that conflict with them. Another file in `/etc/sysctl.d` that sets the same kernel value otherwise is an error that names both files, unless a number begins its name.
 
 Docker needs access to the image registries and `quay.io` for the HTTP, TCP and draining helper. The controller, route probes and monitoring service need the host’s trusted root certificates to start their HTTP clients. On a minimal Debian installation, include `ca-certificates` in [upkeep](#031-upkeep).
 
@@ -168,18 +168,21 @@ Reports have the last outcome of each host in this window under `hosts`, the hos
 
 Drift covers both the current declaration and the last applied settings. Editing the definition alone leaves the recorded values unchanged.
 
-- Sizes match by the rule of the provider, as Azure ignores case. A plan that resizes or starts a server reads the same answer
+- Sizes match without regard to case. A plan that resizes or starts a server reads the same answer
+- Disks, hosted filesystems and their mount targets differ in `ready` until their supplier has them in service
 - Packages report whether each name is installed
 - Files report mode and content at each path. A symlink or directory counts as an absent file
 - Drift normalizes whitespace in live kernel values and compares the project's boot profile even after removal of the last setting
 
 For file and profile contents, the report shows `declared` or `recorded` for a match and `changed` for other contents. It omits both text and digests.
 
-For the [host firewall](networks.md#021-host_firewall), the report compares this environment's declared policy, the policies recorded by `apply` and those on the host. The record can include both old and new policies until withdrawal succeeds. After the last policy for this environment is withdrawn, its reappearance counts as drift.
+For the [host firewall](networks.md#021-host_firewall), the report compares this environment's declared policy, the policies recorded by `apply` and those on the host. The recorded policy admits what the old and the new one admit until withdrawal succeeds. After the last policy for this environment is withdrawn, its reappearance counts as drift.
 
 While this environment has a policy on the host, drift compares the saved rules with the combined policies of all owners. It checks the systemd unit's contents, loaded file, unit-specific overrides, pending reload and enablement, and the drop-in that loads the rules again after `nftables.service`.
 
 Live comparison covers only the engine's nftables table and names each rule that is missing or foreign. The engine loads the recorded policies into a private network namespace and compares what nftables lists there with the live table, so an update of nftables is no drift.
+
+When somebody removed or changed rules on the host, `apply` installs them again, and `plan` names the fields that differ at `machine:web/runtime`. Rules of a process with copies come back at the end of a whole-environment apply. A host whose rules nobody could read keeps what it has.
 
 If the table remains without its file, drift reports the firewall under `unread`. Restore `/etc/nftables.d/host-firewall.nft` before applying changes. A missing policy record for an applied firewall or a host without `nft` also appears under `unread`.
 
@@ -217,7 +220,8 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 `zirbana machine drain production machine:web` takes a machine out of service. Its routes are withdrawn, copies move to machines with room under the budgets of their processes, and a standby takes over from a database that writes there. Data of the machine stays, with the workloads that need it. New work goes elsewhere until `zirbana machine return production machine:web`.
 
 - `--off` switches the server off once its work has left, and `machine return` starts it again. No `apply` starts it before that
-- Machines without a supplier are shut down over SSH. Only you can switch them on again, and `machine return` waits for that
+- Machines without a supplier are shut down over SSH. One that still answers after 15 minutes needs you, and `machine status` says so
+- Only you can switch machines without a supplier on again, and `machine return` waits for that
 - Without a machine that has room, copies stay where they are. A single container moves with the next `apply`, and a daemon stays with its machine
 - Programs that are still there stand in the report. With `--off`, they are down until the machine returns
 - Its declaration, addresses and recorded volumes stay
@@ -362,9 +366,9 @@ Files between your machines go through their [mesh](networks.md#04-private_paths
 Publish a folder of your computer as a version, or a folder of another volume such as `volume:uploads/2026-12-29`. Without `--apply`, the command shows the size of the version, how much of it is new on the filesystem and which programs change to it.
 
 ```sh
-zirbana volume publish production dataset ./dataset --apply
-zirbana volume versions production dataset
-zirbana volume select production dataset 3f2a90c1 --apply
+zirbana volume publish production volume:dataset ./dataset --apply
+zirbana volume versions production volume:dataset
+zirbana volume select production volume:dataset 3f2a90c1 --apply
 ```
 
 Versions have the digest of their files as their name, so the same folder is the same version. Each version is a whole folder of its own. Files it shares with the version before are linked there and not sent again.
@@ -373,19 +377,19 @@ Versions have the digest of their files as their name, so the same folder is the
 
 [Rollbacks](releases.md#05-rollback) of an app leave its data as it is. `volume select` returns to a former version, named by its first digits. A version stays while it is selected or a program reads it, and then for the time in `keep`. The next `apply`, `volume publish` or `volume select` after that deletes it. `volume versions` lists the readers of each version and the end of that time.
 
-All files in a [backup](backup-and-movement.md#01-coverage) of a volume on a shared filesystem are from one moment. The programs that write to it stand still on every machine until a snapshot exists, for at most a minute. A disk of yours with XFS clones the files for it on the machine that serves it. Any other filesystem gets a copy beside them, which takes the space of the volume once more and stays for the next backup. If a look at all files takes longer than a minute, the backup fails without stopping a program. The leading [controller](releases.md#041-controllers) follows the schedule for these volumes. Without a controller, run `zirbana backup create production --resource volume:uploads`. A restore stops the programs of every machine first. Of a volume with versions, the selected one gets an archive while programs read it, and no other archive as long as it stays selected. `zirbana volume publish production dataset archive:latest --apply` brings it back, also on a new filesystem.
+All files in a [backup](backup-and-movement.md#01-coverage) of a volume on a shared filesystem are from one moment. The programs that write to it stand still on every machine until a snapshot exists, for at most a minute. If a program writes to more than one volume, it stands still for each of them, one after the other. One that somebody paused could go on at any moment. The backup then waits a little longer than a minute, in which it pauses nobody. If the container stays paused, the backup names it and leaves the volume out. Unpause or stop it first. A disk of yours with XFS clones the files for it on the machine that serves it. Any other filesystem gets a copy beside them, which takes the space of the volume once more and stays for the next backup. If a look at all files takes longer than a minute, the backup fails without stopping a program. The leading [controller](releases.md#041-controllers) follows the schedule for these volumes. Without a controller, run `zirbana backup create production --resource volume:uploads`. A restore stops the programs of every machine first. Of a volume with versions, the selected one gets an archive while programs read it, and no other archive as long as it stays selected. `zirbana volume publish production volume:dataset archive:latest --apply` brings it back, also on a new filesystem.
 
 To take a volume with versions to another shared filesystem, state that one as its `storage` and run `apply`. This mounts it on the machines of the volume, and the plan names the move that is due. The versions stay where they are until you move them:
 
 ```sh
-zirbana volume move production dataset
-zirbana volume move production dataset --apply
-zirbana volume move production dataset --forget --apply
+zirbana volume move production volume:dataset
+zirbana volume move production volume:dataset --apply
+zirbana volume move production volume:dataset --forget --apply
 ```
 
 Without a flag, the command shows how much there is to copy, the free space and which programs change. With `--apply`, one machine that mounts both filesystems copies every version, each under its name and with its date. Only then do the programs change to the new place, one copy after the other, so each reads whole versions throughout. The former filesystem keeps its versions until `--forget --apply` deletes them there. Until then the volume does not move again, and nobody can delete it or either filesystem.
 
-While a move is open, `volume publish` and `volume select` are refused. When a program does not start at the new place, the command fails and the others go on where they are. Repeat the command to finish, or add `--withdraw --apply` to lead every program back and delete the copy. Containers outside an app change with the next `apply`, so run it before `--forget`.
+While a move is open, `volume publish` and `volume select` are refused. When a program does not start at the new place, the command fails and the others go on where they are. Repeat the command to finish, or add `--withdraw --apply` to lead every program back and delete the copy. If one started meanwhile on a machine that does not mount the former filesystem, the command names that machine, and the next `apply` mounts it there. Containers outside an app change with the next `apply`, so run it before `--forget`.
 
 `automaticBackups` of `aws.efs` is separate from these archives: AWS makes such backups every day and charges for them, and you restore them at AWS. Omit it to leave the choice to AWS, which makes them for a new filesystem in one `zone` and for no other. AWS keeps each for 35 days, also after you turn them off or delete the filesystem.
 
@@ -405,13 +409,13 @@ While a move is open, `volume publish` and `volume select` are refused. When a p
 
 Copies that share a machine since another was drained or lost part again once it is back. A copy moves only when its process gains a place, never for balance.
 
-Where not all copies of a range (`replicas: { autoscale: … }`) fit, it gets fewer, down to its `min`. The plan then says for each machine what is in the way: a resource, a port, a quota, the `spend` or the most members of a pool, or a price nobody knows. Once it runs, the connections of a database limit a range too, also in a cluster: the last `apply` set how many copies its apps can have, a release included, and the controller starts no more. A process whose range starts at zero reserves nothing while it has no copy, but the plan refuses it when no machine lets it reach what it uses.
+Where not all copies of a range (`replicas: { autoscale: … }`) fit, it gets fewer, down to its `min`. The plan then says for each machine what is in the way: a resource, a port, a quota, the `spend` or the most members of a pool, or a price nobody knows. Once it runs, the connections of a database limit a range too, also in a cluster: the last `apply` set how many copies its apps can have, a release included, and the controller starts no more. A process whose range starts at zero reserves nothing while it has no copy, but the plan refuses it when no machine and no cluster lets it reach what it uses.
 
 Members of a `machinePools` entry take continuous processes that keep no data on a machine, unless the pool serves `builds` alone. Other workloads go there when `place` names the pool. Members beyond the `min` of their pool serve demand alone. Copies do not spread to them, and leave them once the other machines have room. Where the work needs more than one of them, its copies still stand in different zones and on different members. A pool keeps `min` of the members it has while the work fits without them, first those that something runs on. `spend` counts every member that costs already, also one that is leaving. The leader begins to order or give back a member within a second, also while another server starts. It gives back a server of a build too whose computer died before the server was there. AWS, Azure and Google Cloud charge for the boot disk apart, so a pool with `spend` states its `boot` there.
 
 PostgreSQL servers with `standbys` each take a machine of their own, and their clients need a path to each of them. The machine that relays the messages of a database needs a path to the server of their receiver. For a hosted database those are the machines of its app's processes.
 
-In an environment with a second machine or a cluster, each machine in service where a caller of another process may run also holds 64 MiB for the proxy that leads there. A new member of a pool starts with it, before its first copy. The plan is refused where such a machine has no room for it. State `on` for the caller to leave that machine out.
+In an environment with a second machine or a cluster, each machine in service where a caller of another process may run also holds 64 MiB for the proxy that leads there. A new member of a pool starts with it, before its first copy. The plan is refused where such a machine has no room for it. State `on` for the caller to leave that machine out. The name of such a proxy, `reverse-proxy-<machine>`, is taken for every machine, so no instance can have it.
 
 For a member of a [K3s cluster](clusters.md#02-k3s), placement counts the CPU and memory of workloads beside the pods. A process with a range counts there with its even part of the most copies, and gets no more of them on that member. PostgreSQL without a declared memory limit gets its least there. An `apply` holds that amount back from the scheduler of the cluster, and restarts K3s on the member when it changes.
 
@@ -518,7 +522,9 @@ After a reinstall by the supplier, the server presents another SSH key. Confirm 
 - Images that only the lost machine had are [built again from the released files alone](releases.md#02-apply)
 - While the checkout has other files than the release, an app that needs such a build waits and everything else starts
 - Continuous archives are read from your computer, which needs Docker for it, as their server is gone
-- Data without an archive stops the replacement. Bring the server back, or give up single addresses with `--abandon app:shop/volume:cache`
+- Data without an archive stops the replacement, and so does a data server that no app uses
+- Bring the machine back then, or give up single addresses with `--abandon app:shop/volume:cache` or `--abandon instance:main`
+- Lost data returns to a server with the same engine and storage. Declare both as they were until the restore ends
 - If local data was lost, suppliers that can keep the former boot disk do so. Look there for Docker volumes that no archive has
 - [Fence](#07-loss) a server that may still run first. Replace one that its supplier no longer has at once
 - Settle [unfinished orders](providers.md#04-lost_replies) of the machine first

@@ -5,8 +5,6 @@ use bollard::models::{Mount, MountType, MountVolumeOptions, Volume};
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, FormerAddress, Id, Kind, Segment};
@@ -17,15 +15,14 @@ use zirbana_volumes::VersionId;
 
 use super::Claim;
 use super::release::Replica;
-use super::work::Rewrite;
+use super::work::{Infrastructure, stored};
 use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ANONYMOUS_VOLUMES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(PartialOrd, Ord, schemars::JsonSchema)]
 pub struct MountPoint {
     pub replica: Replica,
     pub path: String,
@@ -35,8 +32,7 @@ impl fmt::Display for MountPoint {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}` of {}", self.path, self.replica) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct AnonymousVolume {
     pub volume: String,
     #[schemars(with = "Option<String>")]
@@ -49,37 +45,119 @@ impl AnonymousVolume {
 
 // --- [NAMED_VOLUMES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct NamedVolume {
     pub volume: String,
-    pub archive: Option<FormerAddress>,
-    pub storage: NamedStorage,
+    pub archive: Option<FormerAddress> = None,
+    pub place: Place,
+    pub on: BTreeSet<ComputeTarget> = BTreeSet::new(),
+}
+
+#[stored(schemars::JsonSchema)]
+#[schemars(rename = "VolumePlace")]
+pub enum Place {
+    Docker {
+        #[schemars(with = "String")]
+        created: Timestamp,
+    },
+    Claim {
+        uid: String,
+    },
+    Directory {
+        storage: Storage,
+        id: Uuid,
+        layout: Layout,
+    },
+}
+
+#[stored(Copy, schemars::JsonSchema)]
+#[schemars(rename = "VolumeLayout")]
+pub enum Layout {
+    Files { folder: Uuid, several: bool },
+    Versions { published: Option<Published> },
+}
+
+#[stored(Copy, schemars::JsonSchema)]
+pub struct Published {
+    pub version: VersionId,
+    pub folder: Uuid,
 }
 
 impl NamedVolume {
-    #[must_use]
     pub fn source(&self) -> VolumeSource {
-        let (folder, read_only) = match &self.storage {
-            NamedStorage::Disk { folder, .. } | NamedStorage::Shared { mounts: Mounts::Single { folder, .. } | Mounts::Several { folder, .. }, .. } => (Some(*folder), false),
-            NamedStorage::Shared { mounts: Mounts::Versions { published, .. }, .. } => (Some(published.map_or(Uuid::nil(), |published| published.folder)), true),
-            NamedStorage::Machine { .. } | NamedStorage::Cluster { .. } => (None, false),
-        };
-        let subpath = folder.map(|folder| zirbana_volumes::subpath(folder).display().to_string());
-        VolumeSource { volume: self.volume.clone(), subpath, read_only }
+        let has_versions = matches!(self.layout(), Some(Layout::Versions { .. }));
+        let folder = self.folder().or_else(|| has_versions.then(Uuid::nil));
+        VolumeSource { volume: self.volume.clone(), subpath: folder.map(|folder| zirbana_volumes::subpath(folder).display().to_string()), read_only: has_versions }
     }
 
-    pub(crate) const fn awaits_version(&self) -> bool { matches!(&self.storage, NamedStorage::Shared { mounts: Mounts::Versions { published: None, .. }, .. }) }
+    // --- [STORAGE]
+
+    pub(crate) const fn storage(&self) -> Option<&Storage> { if let Place::Directory { storage, .. } = &self.place { Some(storage) } else { None } }
+
+    pub(crate) fn shared(&self) -> Option<(&Id<{ Kind::SharedFilesystem }>, Uuid)> {
+        let Place::Directory { storage, id, .. } = &self.place else { return None };
+        Some((storage.try_as_filesystem_ref()?, *id))
+    }
+
+    pub(crate) fn claim(&self) -> Option<(&Id<{ Kind::Cluster }>, &str)> {
+        let Place::Claim { uid } = &self.place else { return None };
+        Some((self.on.iter().find_map(ComputeTarget::try_as_cluster_ref)?, uid))
+    }
+
+    // --- [LAYOUT]
+
+    pub(crate) const fn layout(&self) -> Option<Layout> { if let Place::Directory { layout, .. } = self.place { Some(layout) } else { None } }
+
+    pub(crate) fn folder(&self) -> Option<Uuid> {
+        match self.layout()? {
+            Layout::Files { folder, .. } => Some(folder),
+            Layout::Versions { published } => published.map(|published| published.folder),
+        }
+    }
+
+    pub(crate) const fn published(&self) -> Option<Published> { if let Some(Layout::Versions { published }) = self.layout() { published } else { None } }
+
+    pub(crate) const fn awaits_version(&self) -> bool { matches!(self.layout(), Some(Layout::Versions { published: None })) }
+
+    pub(crate) const fn publish(&mut self, version: Option<Published>) {
+        if let Place::Directory { layout: Layout::Versions { published }, .. } = &mut self.place {
+            *published = version;
+        }
+    }
+
+    // --- [MOUNTS]
+
+    pub(crate) const fn takes_several(&self) -> bool { matches!(self.layout(), Some(Layout::Files { several: true, .. } | Layout::Versions { .. })) }
+
+    pub(crate) fn join(&mut self, on: ComputeTarget) {
+        if !self.takes_several() {
+            self.on.clear();
+        }
+        self.on.insert(on);
+    }
+
+    pub(crate) fn leave(&mut self, machine: &Name) {
+        if self.shared().is_some() {
+            self.on.retain(|on| on.try_as_machine_ref().is_none_or(|on| on.name() != machine));
+        }
+    }
+
+    pub(crate) fn mounted_on(mut self, machine: Id<{ Kind::Machine }>, volume: &Volume) -> Option<Self> {
+        self.volume.clone_from(&volume.name);
+        self.join(machine.into());
+        match self.place {
+            Place::Docker { .. } => Some(Self { place: Place::Docker { created: created(volume)? }, ..self }),
+            Place::Claim { .. } => None,
+            Place::Directory { .. } => Some(self),
+        }
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct VolumeSource {
     pub volume: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subpath: Option<String>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub read_only: bool,
+    pub subpath: Option<String> = None,
+    pub read_only: bool = false,
 }
 
 impl VolumeSource {
@@ -99,132 +177,35 @@ impl fmt::Display for VolumeSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum NamedStorage {
-    Machine {
-        machine: Option<Id<{ Kind::Machine }>>,
-        #[schemars(with = "String")]
-        created: Timestamp,
-    },
-    Cluster {
-        cluster: Id<{ Kind::Cluster }>,
-        uid: String,
-    },
-    Disk {
-        disk: Id<{ Kind::Disk }>,
-        directory: Uuid,
-        folder: Uuid,
-        machine: Id<{ Kind::Machine }>,
-    },
-    Shared {
-        filesystem: Id<{ Kind::SharedFilesystem }>,
-        directory: Uuid,
-        mounts: Mounts,
-    },
-}
+// --- [MOVES]
 
-impl NamedStorage {
-    pub(crate) fn matches(&self, declared: Option<&Storage>) -> bool {
-        match (self, declared) {
-            (Self::Machine { .. } | Self::Cluster { .. }, None) => true,
-            (Self::Disk { disk, .. }, Some(Storage::Disk(declared))) => disk == declared,
-            (Self::Shared { filesystem, .. }, Some(Storage::Filesystem(declared))) => filesystem == declared,
-            (Self::Machine { .. } | Self::Cluster { .. } | Self::Disk { .. } | Self::Shared { .. }, _) => false,
-        }
-    }
-
-    pub(crate) fn targets(&self) -> BTreeSet<ComputeTarget> {
-        match self {
-            Self::Machine { machine, .. } => machine.iter().cloned().map(ComputeTarget::from).collect(),
-            Self::Cluster { cluster, .. } => BTreeSet::from([cluster.clone().into()]),
-            Self::Disk { machine, .. } => BTreeSet::from([machine.clone().into()]),
-            Self::Shared { mounts, .. } => mounts.targets().cloned().collect(),
-        }
-    }
-
-    pub(crate) fn leave(&mut self, machine: &Name) {
-        match self {
-            Self::Shared { mounts, .. } => mounts.leave(machine),
-            Self::Machine { .. } | Self::Cluster { .. } | Self::Disk { .. } => (),
-        }
-    }
-
-    pub(crate) fn mounted_on(self, machine: Id<{ Kind::Machine }>, volume: &Volume) -> Option<Self> {
-        match self {
-            Self::Machine { .. } => Some(Self::Machine { machine: Some(machine), created: created(volume)? }),
-            Self::Cluster { .. } => None,
-            Self::Disk { disk, directory, folder, .. } => Some(Self::Disk { disk, directory, folder, machine }),
-            Self::Shared { filesystem, directory, mounts } => Some(Self::Shared { filesystem, directory, mounts: mounts.with(machine.into()) }),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Mounts {
-    Single { folder: Uuid, target: Option<ComputeTarget> },
-    Several { folder: Uuid, targets: BTreeSet<ComputeTarget> },
-    Versions { targets: BTreeSet<ComputeTarget>, published: Option<Published> },
-}
-
-impl Mounts {
-    pub(crate) fn folder(&self) -> Option<Uuid> {
-        match self {
-            Self::Single { folder, .. } | Self::Several { folder, .. } => Some(*folder),
-            Self::Versions { published, .. } => published.map(|published| published.folder),
-        }
-    }
-
-    fn targets(&self) -> impl Iterator<Item = &ComputeTarget> {
-        match self {
-            Self::Single { target, .. } => Either::Left(target.iter()),
-            Self::Several { targets, .. } | Self::Versions { targets, .. } => Either::Right(targets.iter()),
-        }
-    }
-
-    fn with(self, target: ComputeTarget) -> Self {
-        match self {
-            Self::Single { folder, .. } => Self::Single { folder, target: Some(target) },
-            Self::Several { folder, targets } => Self::Several { folder, targets: targets.into_iter().chain([target]).collect() },
-            Self::Versions { targets, published } => Self::Versions { targets: targets.into_iter().chain([target]).collect(), published },
-        }
-    }
-
-    pub(crate) fn leave(&mut self, machine: &Name) {
-        let has_left = |target: &ComputeTarget| target.try_as_machine_ref().is_some_and(|on| on.name() == machine);
-        match self {
-            Self::Single { target, .. } => drop(target.take_if(|target| has_left(target))),
-            Self::Several { targets, .. } | Self::Versions { targets, .. } => targets.retain(|target| !has_left(target)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
-pub struct Published {
-    pub version: VersionId,
-    pub folder: Uuid,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Move {
-    pub id: Uuid,
     pub to: Id<{ Kind::SharedFilesystem }>,
     #[schemars(with = "String")]
     pub since: Timestamp,
-    pub former: Option<NamedVolume>,
-    #[schemars(with = "Option<String>")]
-    pub ended: Option<Timestamp>,
+    pub beside: NamedVolume,
+    pub stage: MoveStage,
+}
+
+#[stored(Copy, schemars::JsonSchema)]
+#[schemars(rename = "VolumeMoveStage")]
+pub enum MoveStage {
+    Copying,
+    Following,
+    Moved {
+        #[schemars(with = "String")]
+        at: Timestamp,
+    },
 }
 
 impl fmt::Display for Move {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { to, since, ended, .. } = self;
-        match ended {
-            None => write!(out, "moves to {to} since {since}. `zirbana volume move` with `--apply` finishes that, and with `--withdraw --apply` takes it back"),
-            Some(ended) => write!(out, "moved to {to} at {ended}, and its versions are still on its former filesystem as well. `zirbana volume move` with `--forget --apply` deletes them there"),
+        let Self { to, since, stage, .. } = self;
+        match stage {
+            MoveStage::Copying | MoveStage::Following => write!(out, "moves to {to} since {since}. `zirbana volume move` with `--apply` finishes that, and with `--withdraw --apply` takes it back"),
+            MoveStage::Moved { at } =>
+                write!(out, "moved to {to} at {at}, and its versions are still on its former filesystem as well. `zirbana volume move` with `--forget --apply` deletes them there"),
         }
     }
 }
@@ -267,30 +248,21 @@ impl<'state> VolumeEntry<'state> {
 
     // --- [STORAGE]
 
-    pub(crate) const fn is_local(self) -> bool {
-        match self {
-            Self::Anonymous(..) | Self::Named(_, NamedVolume { storage: NamedStorage::Machine { .. }, .. }) => true,
-            Self::Named(_, NamedVolume { storage: NamedStorage::Cluster { .. } | NamedStorage::Disk { .. } | NamedStorage::Shared { .. }, .. }) => false,
-        }
-    }
+    pub(crate) const fn is_local(self) -> bool { matches!(self, Self::Anonymous(..) | Self::Named(_, NamedVolume { place: Place::Docker { .. }, .. })) }
 
-    pub(crate) const fn disk(self) -> Option<&'state Id<{ Kind::Disk }>> {
-        match self {
-            Self::Named(_, NamedVolume { storage: NamedStorage::Disk { disk, .. }, .. }) => Some(disk),
-            Self::Anonymous(..) | Self::Named(_, NamedVolume { storage: NamedStorage::Machine { .. } | NamedStorage::Cluster { .. } | NamedStorage::Shared { .. }, .. }) => None,
-        }
-    }
+    pub(crate) fn disk(self) -> Option<&'state Id<{ Kind::Disk }>> { self.named()?.1.storage()?.try_as_disk_ref() }
 
-    pub(crate) const fn shared_filesystem(self) -> Option<&'state Id<{ Kind::SharedFilesystem }>> {
-        if let Self::Named(_, NamedVolume { storage: NamedStorage::Shared { filesystem, .. }, .. }) = self { Some(filesystem) } else { None }
-    }
+    pub(crate) fn shared(self) -> Option<(&'state Id<{ Kind::SharedFilesystem }>, Uuid)> { self.named()?.1.shared() }
+
+    pub(crate) fn shared_filesystem(self) -> Option<&'state Id<{ Kind::SharedFilesystem }>> { self.shared().map(|(filesystem, _)| filesystem) }
 
     pub(crate) fn directory(self) -> Option<(Address, Uuid)> {
-        match &self.named()?.1.storage {
-            NamedStorage::Disk { disk, directory, .. } => Some((disk.into(), *directory)),
-            NamedStorage::Shared { filesystem, directory, .. } => Some((filesystem.into(), *directory)),
-            NamedStorage::Machine { .. } | NamedStorage::Cluster { .. } => None,
-        }
+        let Place::Directory { storage, id, .. } = &self.named()?.1.place else { return None };
+        let filesystem = match storage {
+            Storage::Disk(disk) => disk.into(),
+            Storage::Filesystem(filesystem) => filesystem.into(),
+        };
+        Some((filesystem, *id))
     }
 
     pub(crate) fn filesystem(self) -> Option<Address> { self.directory().map(|(filesystem, _)| filesystem) }
@@ -298,39 +270,26 @@ impl<'state> VolumeEntry<'state> {
     pub(crate) const fn created(self) -> Option<Timestamp> {
         match self {
             Self::Anonymous(_, volume) => volume.created,
-            Self::Named(_, NamedVolume { storage: NamedStorage::Machine { created, .. }, .. }) => Some(*created),
-            Self::Named(_, NamedVolume { storage: NamedStorage::Cluster { .. } | NamedStorage::Disk { .. } | NamedStorage::Shared { .. }, .. }) => None,
+            Self::Named(_, NamedVolume { place: Place::Docker { created }, .. }) => Some(*created),
+            Self::Named(..) => None,
         }
     }
 
     // --- [MOUNTS]
 
     pub(crate) fn machines(self) -> impl Iterator<Item = &'state Name> {
-        match self {
-            Self::Named(_, NamedVolume { storage: NamedStorage::Shared { mounts, .. }, .. }) => Either::Left(mounts.targets().filter_map(ComputeTarget::try_as_machine_ref).map(Id::name)),
-            Self::Anonymous(..) | Self::Named(..) => Either::Right(self.host().into_iter()),
-        }
+        let on = match self {
+            Self::Anonymous(point, _) => Either::Left(point.replica.target.iter()),
+            Self::Named(_, volume) => Either::Right(volume.on.iter()),
+        };
+        on.filter_map(ComputeTarget::try_as_machine_ref).map(Id::name)
     }
 
-    pub(crate) fn machine(self) -> Option<&'state Name> {
-        match self {
-            Self::Named(_, NamedVolume { storage: NamedStorage::Shared { mounts: Mounts::Single { target, .. }, .. }, .. }) => target.as_ref()?.try_as_machine_ref().map(Id::name),
-            Self::Anonymous(..) | Self::Named(..) => self.host(),
-        }
-    }
+    pub(crate) fn machine(self) -> Option<&'state Name> { self.machines().next().filter(|_| self.named().is_none_or(|(_, volume)| !volume.takes_several())) }
 
-    pub(crate) fn host(self) -> Option<&'state Name> {
-        match self {
-            Self::Anonymous(point, _) => point.replica.machine(),
-            Self::Named(_, volume) => match &volume.storage {
-                NamedStorage::Machine { machine, .. } => machine.as_ref().map(Id::name),
-                NamedStorage::Disk { machine, .. } => Some(machine.name()),
-                NamedStorage::Cluster { .. } | NamedStorage::Shared { .. } => None,
-            },
-        }
-    }
+    pub(crate) fn host(self) -> Option<&'state Name> { self.machine().filter(|_| self.shared().is_none()) }
 
-    pub(crate) fn local_machine(self) -> Option<&'state Name> { self.host().filter(|_| self.is_local()) }
+    pub(crate) fn local_machine(self) -> Option<&'state Name> { self.machine().filter(|_| self.is_local()) }
 
     // --- [LOSS]
 
@@ -355,7 +314,7 @@ impl fmt::Display for VolumeEntry<'_> {
             Self::Anonymous(point, _) => write!(out, "{point}"),
             Self::Named(id, volume) => {
                 write!(out, "{id}")?;
-                iter::zip(volume.storage.targets(), iter::once(" on ").chain(iter::repeat(", "))).try_for_each(|(target, lead)| write!(out, "{lead}{target}"))
+                iter::zip(&volume.on, iter::once(" on ").chain(iter::repeat(", "))).try_for_each(|(target, lead)| write!(out, "{lead}{target}"))
             }
         }
     }
@@ -368,7 +327,6 @@ pub enum Loss {
 }
 
 impl Loss {
-    #[must_use]
     pub fn of(expected: Option<Timestamp>, observed: Option<&Volume>) -> Option<Self> {
         let expected = expected?;
         match observed.map(created) {
@@ -380,18 +338,13 @@ impl Loss {
 
 // --- [VOLUMES]
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(default, deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Volumes {
     #[schemars(with = "Vec<(MountPoint, AnonymousVolume)>")]
     #[serde_as(as = "Vec<(_, _)>")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub anonymous: BTreeMap<MountPoint, AnonymousVolume>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub named: BTreeMap<Id<{ Kind::Volume }>, NamedVolume>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub moves: BTreeMap<Id<{ Kind::Volume }>, Move>,
+    pub anonymous: BTreeMap<MountPoint, AnonymousVolume> = BTreeMap::new(),
+    pub named: BTreeMap<Id<{ Kind::Volume }>, NamedVolume> = BTreeMap::new(),
+    pub moves: BTreeMap<Id<{ Kind::Volume }>, Move> = BTreeMap::new(),
 }
 
 impl<'state> FromIterator<VolumeEntry<'state>> for Volumes {
@@ -405,25 +358,23 @@ impl<'state> FromIterator<VolumeEntry<'state>> for Volumes {
 }
 
 impl Volumes {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.anonymous.is_empty() && self.named.is_empty() && self.moves.is_empty() }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = VolumeEntry<'_>> { iter::chain(self.anonymous.iter().map(VolumeEntry::from), self.named.iter().map(VolumeEntry::from)) }
 
-    pub(crate) fn with_former(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.iter().chain(self.moves.iter().filter_map(|(id, moving)| Some(VolumeEntry::Named(id, moving.former.as_ref()?)))) }
+    pub(crate) fn places(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.iter().chain(self.moves.iter().map(|(id, moving)| VolumeEntry::Named(id, &moving.beside))) }
 
     // --- [LOOKUPS]
 
-    pub(crate) fn find(&self, name: &str) -> Option<VolumeEntry<'_>> { self.with_former().find(|volume| volume.name() == name) }
+    pub(crate) fn find(&self, name: &str) -> Option<VolumeEntry<'_>> { self.places().find(|volume| volume.name() == name) }
 
-    pub(crate) fn filesystems(&self) -> impl Iterator<Item = (Address, Address)> {
-        let targets = self.moves.iter().map(|(id, moving)| (id.into(), (&moving.to).into()));
-        self.with_former().filter_map(|volume| Some((volume.owner(), volume.filesystem()?))).chain(targets)
-    }
+    pub(crate) fn filesystems(&self) -> impl Iterator<Item = (Address, Address)> { self.places().filter_map(|volume| Some((volume.owner(), volume.filesystem()?))) }
 
-    pub(crate) fn publish(&mut self, volume: &Id<{ Kind::Volume }>, version: Published) {
-        if let Some(NamedStorage::Shared { mounts: Mounts::Versions { published, .. }, .. }) = self.named.get_mut(volume).map(|recorded| &mut recorded.storage) {
-            *published = Some(version);
+    pub(crate) fn switch(&mut self, id: &Id<{ Kind::Volume }>, published: Option<Published>, stage: MoveStage) {
+        if let Some((volume, moving)) = self.named.get_mut(id).zip(self.moves.get_mut(id)) {
+            mem::swap(volume, &mut moving.beside);
+            volume.publish(published);
+            moving.stage = stage;
         }
     }
 
@@ -444,11 +395,13 @@ impl Volumes {
 
     pub(crate) fn selected<'state>(&'state self, address: &Address) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.is_selected(address)) }
 
-    pub(crate) fn on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.with_former().filter(move |volume| volume.machines().any(|on| on == machine)) }
+    pub(crate) fn on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.places().filter(move |volume| volume.machines().any(|on| on == machine)) }
 
     pub(crate) fn stored_on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.host() == Some(machine)) }
 
     pub(crate) fn local_to<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.local_machine() == Some(machine)) }
+
+    pub(crate) fn owners_on(&self, machine: &Name) -> BTreeSet<Address> { self.local_to(machine).map(VolumeEntry::owner).collect() }
 
     // --- [OWNERSHIP]
 
@@ -479,8 +432,8 @@ impl Volumes {
     }
 
     pub(crate) fn leave(&mut self, machine: &Name) {
-        let former = self.moves.values_mut().filter_map(|moving| moving.former.as_mut());
-        self.named.values_mut().chain(former).for_each(|volume| volume.storage.leave(machine));
+        let moving = self.moves.values_mut().map(|moving| &mut moving.beside);
+        self.named.values_mut().chain(moving).for_each(|volume| volume.leave(machine));
     }
 
     // --- [ANONYMOUS]
@@ -508,6 +461,8 @@ impl Volumes {
         })
     }
 }
+
+zirbana::Rewrite! { Infrastructure: VersionId }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

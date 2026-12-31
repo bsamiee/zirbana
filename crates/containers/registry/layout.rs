@@ -148,10 +148,8 @@ impl Layout {
         Ok(stream::iter(members).then(|(path, id, blob)| member(path, id, blob)).try_flatten().chain(stream::iter([Ok(Bytes::from_static(&[0; 1024]))])))
     }
 
-    #[must_use]
     pub const fn digest(&self) -> &Digest { &self.root.digest }
 
-    #[must_use]
     pub fn names(&self) -> &[String] { &self.names }
 
     pub fn variant(&self, machine: &Platform) -> Result<&Variant, RegistryError> { Variant::best(&self.variants, machine) }

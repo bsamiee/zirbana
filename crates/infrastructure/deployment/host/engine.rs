@@ -8,7 +8,11 @@ use bytes::Bytes;
 use futures::future::{OptionFuture, join_all};
 use hex::FromHex;
 use itertools::Itertools;
-use object::{Object, ReadCache};
+use object::{Endianness, ReadCache, ReadRef};
+#[cfg(not(target_vendor = "apple"))]
+use object::{elf::ELF_NOTE_GNU, elf::FileHeader64, elf::NT_GNU_BUILD_ID, read::elf::FileHeader, read::elf::ProgramHeader};
+#[cfg(target_vendor = "apple")]
+use object::{macho::MachHeader64, read::macho::MachHeader};
 use oci_spec::image::Arch;
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
@@ -233,17 +237,32 @@ impl Release {
 
 fn build_id(mut executable: &fs_err::File) -> io::Result<String> {
     let headers = ReadCache::new(executable);
-    let linked = object::File::parse(&headers).ok().and_then(|file| {
-        let build = file.build_id().ok().flatten().map(hex::encode);
-        build.or_else(|| file.mach_uuid().ok().flatten().map(hex::encode))
-    });
-    linked.map_or_else(
+    let linked = cfg_select! {
+        target_vendor = "apple" => mach_uuid(&headers),
+        _ => gnu_note(&headers),
+    };
+    linked.ok().flatten().map_or_else(
         || {
             executable.rewind()?;
             zirbana_filesystem::digest(executable).map(hex::encode)
         },
         Ok,
     )
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn gnu_note<'data>(executable: impl ReadRef<'data>) -> object::read::Result<Option<String>> {
+    let header = FileHeader64::<Endianness>::parse(executable)?;
+    let endian = header.endian()?;
+    let notes = header.program_headers(endian, executable)?.iter().filter_map(|segment| segment.notes(endian, executable).transpose());
+    let notes = notes.flatten_ok().map(Result::flatten);
+    notes.filter_ok(|note| note.name() == ELF_NOTE_GNU && note.n_type(endian) == NT_GNU_BUILD_ID).map_ok(|note| hex::encode(note.desc())).next().transpose()
+}
+
+#[cfg(target_vendor = "apple")]
+fn mach_uuid<'data>(executable: impl ReadRef<'data>) -> object::read::Result<Option<String>> {
+    let header = MachHeader64::<Endianness>::parse(executable, 0)?;
+    Ok(header.uuid(header.endian()?, executable, 0)?.map(hex::encode))
 }
 
 const fn is_executable(mode: u32) -> bool { mode & 0o555 == 0o555 }

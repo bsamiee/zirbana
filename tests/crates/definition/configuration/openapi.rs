@@ -10,8 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana::resource::message::{Reference, Subschema};
 use zirbana_configuration::openapi::{
-    Answer, AnswerContent, Body, Description, DocumentError, Documents, Encoding, Event, EventData, Field, FieldContent, Location, Omission, Parameter, PathPart, Payload, Reason, RequestContent,
-    Results, Status, StreamContent,
+    Answer, Body, Content, Description, DocumentError, Documents, Encoding, Events, Field, FieldContent, Location, Omission, Parameter, Payload, Reason, RequestContent, Results, Status, StreamContent,
 };
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -37,7 +36,7 @@ fn schema(stated: &Value) -> Result<Subschema, serde_json::Error> { Subschema::d
 
 fn place(operation: &str, name: &str) -> Reference { Reference::new([operation, name]) }
 
-fn whole(description: &Description, name: &str) -> Vec<Option<AnswerContent>> {
+fn whole(description: &Description, name: &str) -> Vec<Option<Content>> {
     let operation = description.operations.iter().find(|operation| operation.name == name);
     let answers = operation.and_then(|operation| if let Results::Whole(answers) = &operation.results { Some(answers) } else { None });
     answers.into_iter().flat_map(NEVec::iter).map(|answer| answer.payload.as_ref().map(|payload| payload.content.clone())).collect()
@@ -46,6 +45,10 @@ fn whole(description: &Description, name: &str) -> Vec<Option<AnswerContent>> {
 fn stream(description: &Description, name: &str) -> Option<StreamContent> {
     let operation = description.operations.iter().find(|operation| operation.name == name)?;
     if let Results::Stream { payload, .. } = &operation.results { Some(payload.content.clone()) } else { None }
+}
+
+fn events<const COUNT: usize>(named: [(&str, Content); COUNT], others: Option<Content>) -> StreamContent {
+    StreamContent::Events(Events { named: named.map(|(name, data)| (name.to_owned(), data)).into(), others })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -120,11 +123,10 @@ components:
         Parameter { schema: Reference::definition("line"), ..parameter("filter", "filter", Location::Query, false, Encoding::Json) },
         parameter("session", "session", Location::Cookie, false, Encoding::Verbatim),
     ];
-    let json = |media_type: &str, schema| Some(Payload { media_type: media_type.to_owned(), content: AnswerContent::Json(schema) });
+    let json = |media_type: &str, schema| Some(Payload { media_type: media_type.to_owned(), content: Content::Json(schema) });
     let answer = |status, description: &str, payload| Answer { status, description: Some(description.to_owned()), payload };
-    let path = vec![PathPart::Text("/v2/orders/".to_owned()), PathPart::Argument("id".to_owned())];
 
-    assert_eq!((operation.name.as_str(), operation.method, operation.path), ("find_lines", Method::from_bytes(b"QUERY")?, path));
+    assert_eq!((operation.name.as_str(), operation.method, operation.path.as_str()), ("find_lines", Method::from_bytes(b"QUERY")?, "/v2/orders/{id}"));
     assert_eq!(operation.parameters, parameters);
     assert_eq!(operation.results, Results::Whole(nev![answer(Status::Code(StatusCode::OK), "Lines", json("application/json", place("find_lines", "result")))]));
     assert_eq!(operation.failures, [
@@ -163,21 +165,21 @@ fn answers_count_by_their_status() -> Result<(), Box<dyn Error>> {
     let description = described(&json!({ "/orders": { "post": { "operationId": "order", "responses": responses }, "get": { "operationId": "orders", "responses": default } } }), &json!({}))?;
     let failures = |name: &str| description.operations.iter().filter(|operation| operation.name == name).flat_map(|operation| &operation.failures).map(|answer| answer.status).collect_vec();
 
-    let bodies = ["Ok", "Created"].map(|status| Some(AnswerContent::Json(Reference::new(["order", status, "body"]))));
+    let bodies = ["Ok", "Created"].map(|status| Some(Content::Json(Reference::new(["order", status, "body"]))));
     assert_eq!(whole(&description, "order"), bodies.into_iter().chain([None]).collect_vec());
     assert_eq!(failures("order"), [Status::Code(StatusCode::NOT_MODIFIED), Status::Class(4)]);
-    assert_eq!((whole(&description, "orders"), failures("orders")), (vec![Some(AnswerContent::Text)], vec![Status::Code(StatusCode::CONFLICT), Status::Default]));
+    assert_eq!((whole(&description, "orders"), failures("orders")), (vec![Some(Content::Text)], vec![Status::Code(StatusCode::CONFLICT), Status::Default]));
     Ok(())
 }
 
 // --- [PAYLOADS]
 
 #[rstest]
-#[case::any_json("application/json", json!({}), AnswerContent::Json(place("orders", "result")), Some(json!({})))]
-#[case::spring_states_any_media_type("*/*", json!({ "schema": { "type": "object" } }), AnswerContent::Json(place("orders", "result")), Some(json!({ "type": "object" })))]
-#[case::image("image/png", json!({}), AnswerContent::Bytes, None)]
-#[case::xml("application/xml", json!({ "schema": { "type": "object" } }), AnswerContent::Text, None)]
-fn an_answer_is_read_in_the_form_of_its_media_type(#[case] media_type: &str, #[case] media: Value, #[case] content: AnswerContent, #[case] stated: Option<Value>) -> Result<(), Box<dyn Error>> {
+#[case::any_json("application/json", json!({}), Content::Json(place("orders", "result")), Some(json!({})))]
+#[case::spring_states_any_media_type("*/*", json!({ "schema": { "type": "object" } }), Content::Json(place("orders", "result")), Some(json!({ "type": "object" })))]
+#[case::image("image/png", json!({}), Content::Bytes, None)]
+#[case::xml("application/xml", json!({ "schema": { "type": "object" } }), Content::Text, None)]
+fn an_answer_is_read_in_the_form_of_its_media_type(#[case] media_type: &str, #[case] media: Value, #[case] content: Content, #[case] stated: Option<Value>) -> Result<(), Box<dyn Error>> {
     let description = described(&answered(media_type, &media), &json!({}))?;
     let schemas = stated.iter().map(|stated| Ok((place("orders", "result"), schema(stated)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
     assert_eq!((whole(&description, "orders"), description.answers), (vec![Some(content)], schemas));
@@ -204,9 +206,9 @@ fn json_lines_are_a_stream_of_their_items(#[case] media_type: &str, #[case] medi
 #[case::json_without_a_schema(json!({ "itemSchema": { "properties": { "data": { "type": "string", "contentMediaType": "application/json" } } } }), Some(json!({})))]
 fn events_without_a_name_have_one_type(#[case] media: Value, #[case] data: Option<Value>) -> Result<(), Box<dyn Error>> {
     let description = described(&answered("text/event-stream", &media), &json!({}))?;
-    let content = data.as_ref().map_or(EventData::Text, |_| EventData::Json(place("orders", "event")));
+    let content = data.as_ref().map_or(Content::Text, |_| Content::Json(place("orders", "event")));
     let schemas = data.iter().map(|data| Ok((place("orders", "event"), schema(data)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
-    assert_eq!((stream(&description, "orders"), description.answers), (Some(StreamContent::Events(nev![Event { name: None, data: content }])), schemas));
+    assert_eq!((stream(&description, "orders"), description.answers), (Some(events([], Some(content))), schemas));
     Ok(())
 }
 
@@ -224,10 +226,9 @@ fn events_of_the_specification_differ_by_name() -> Result<(), Box<dyn Error>> {
             { "properties": { "event": { "const": "addJson" }, "data": { "contentMediaType": "application/json", "contentSchema": content } } }
         ]
     });
-    let named = |name: &str, data| Event { name: Some(name.to_owned()), data };
-    let events = nev![named("addString", EventData::Text), named("addInt64", EventData::Text), named("addJson", EventData::Json(place("orders", "addJson")))];
+    let events = events([("addString", Content::Text), ("addInt64", Content::Text), ("addJson", Content::Json(place("orders", "addJson")))], None);
     let description = described(&answered("text/event-stream", &json!({ "itemSchema": item })), &json!({ "Event": event }))?;
-    assert_eq!((stream(&description, "orders"), description.answers), (Some(StreamContent::Events(events)), [(place("orders", "addJson"), schema(&content)?)].into()));
+    assert_eq!((stream(&description, "orders"), description.answers), (Some(events), [(place("orders", "addJson"), schema(&content)?)].into()));
     Ok(())
 }
 
@@ -237,9 +238,9 @@ fn events_of_one_name_are_one_event_whose_data_has_the_type_of_any() -> Result<(
     let event = |name: &str, content: &Value| json!({ "properties": { "event": { "const": name }, "data": { "contentMediaType": "application/json", "contentSchema": content } } });
     let item = json!({ "oneOf": [event("change", &added), event("change", &removed), event("last", &added), event("change", &added)] });
     let description = described(&answered("text/event-stream", &json!({ "itemSchema": item })), &json!({}))?;
-    let named = |name: &str| Event { name: Some(name.to_owned()), data: EventData::Json(place("orders", name)) };
+    let events = events(["change", "last"].map(|name| (name, Content::Json(place("orders", name)))), None);
     let schemas = [(place("orders", "change"), schema(&json!({ "anyOf": [added, removed] }))?), (place("orders", "last"), schema(&added)?)].into();
-    assert_eq!((stream(&description, "orders"), description.answers), (Some(StreamContent::Events(nev![named("change"), named("last")])), schemas));
+    assert_eq!((stream(&description, "orders"), description.answers), (Some(events), schemas));
     Ok(())
 }
 
@@ -263,10 +264,10 @@ fn a_stream_beside_a_whole_answer_is_an_operation_of_its_own() -> Result<(), Box
     let taken = json!({ "operationId": "create_stream", "responses": { "200": { "description": "" } } });
 
     let description = described(&json!({ "/chats": { "post": create } }), &json!({}))?;
-    assert_eq!(whole(&description, "create"), [Some(AnswerContent::Json(place("create", "result")))]);
+    assert_eq!(whole(&description, "create"), [Some(Content::Json(place("create", "result")))]);
     let opened = description.operations.iter().find(|operation| operation.name == "create_stream").map(|operation| (&operation.results, operation.accepted()));
     assert_matches!(opened, Some((Results::Stream { status: Status::Code(StatusCode::OK), .. }, Some(accepted))) if accepted == "text/event-stream");
-    assert_eq!(stream(&description, "create_stream"), Some(StreamContent::Events(nev![Event { name: None, data: EventData::Json(place("create", "event")) }])));
+    assert_eq!(stream(&description, "create_stream"), Some(events([], Some(Content::Json(place("create", "event"))))));
     assert_eq!((description.operations.iter().map(|operation| operation.failures.len()).collect_vec(), description.omissions), (vec![1, 1], Vec::new()));
 
     let description = described(&json!({ "/chats": { "post": create }, "/streams": { "get": taken } }), &json!({}))?;
@@ -295,10 +296,20 @@ fn a_form_sends_each_field_by_its_type() -> Result<(), Box<dyn Error>> {
     let fields = vec![
         Field { is_required: true, ..field("file", FieldContent::Bytes) },
         Field { is_repeated: true, media_type: Some("image/png".to_owned()), ..field("images", FieldContent::Bytes) },
-        field("meta", FieldContent::Json(sent("meta"))),
+        Field { media_type: Some("application/json".to_owned()), ..field("meta", FieldContent::Json(sent("meta"))) },
         field("note", FieldContent::Text(sent("note"))),
     ];
     assert_eq!(body, Some(Body { description: None, is_required: true, payload: Payload { media_type: "multipart/form-data".to_owned(), content: RequestContent::Multipart(fields) } }));
+    Ok(())
+}
+
+#[rstest]
+#[case::plain("text/plain", "text/plain; charset=utf-8")]
+#[case::another_charset("Text/CSV; header=present; charset=iso-8859-1", "text/csv; charset=utf-8")]
+#[case::any_text("text/*", "text/plain; charset=utf-8")]
+fn a_text_is_sent_in_the_one_charset_that_clients_write(#[case] media_type: &str, #[case] sent_type: &str) -> Result<(), Box<dyn Error>> {
+    let body = described(&sent(media_type, &json!({ "schema": { "type": "string" } })), &json!({}))?.operations.into_iter().exactly_one()?.body;
+    assert_eq!(body, Some(Body { description: None, is_required: true, payload: Payload { media_type: sent_type.to_owned(), content: RequestContent::Text } }));
     Ok(())
 }
 

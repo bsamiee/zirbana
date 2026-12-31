@@ -21,9 +21,8 @@ const ANSWERING: Duration = Duration::from_secs(15);
 
 pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 
-pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
+pub(crate) const SESSION_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
-    ("lock_timeout", "0"),
     ("transaction_timeout", "0"),
     IDLE_IN_TRANSACTION,
     ("idle_session_timeout", "0"),
@@ -32,11 +31,11 @@ pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("tcp_keepalives_interval", "10"),
     ("tcp_keepalives_count", "3"),
     ("default_transaction_read_only", "off"),
-    ("local_preload_libraries", ""),
-    ("role", "none"),
     ("search_path", "public,pg_temp"),
     ("standard_conforming_strings", "on"),
 ];
+
+pub(crate) const LOGIN_SETTINGS: &[(&str, &str)] = &[("lock_timeout", "0"), ("local_preload_libraries", ""), ("role", "none")];
 
 pub(crate) const LOCAL_COMMIT: &str = "SET LOCAL synchronous_commit = local";
 
@@ -56,7 +55,6 @@ impl Hosting {
         }
     }
 
-    #[must_use]
     pub const fn pooler(self) -> Option<NonZero<u16>> {
         match self {
             Self::Managed => None,
@@ -79,7 +77,6 @@ pub struct Server<'server> {
 }
 
 impl Server<'_> {
-    #[must_use]
     pub const fn direct(mut self) -> Self {
         if let Hosting::SelfHosted { pooler } = &mut self.hosting {
             *pooler = None;
@@ -100,10 +97,10 @@ impl Server<'_> {
         self.with_options(self.options(database)?, run).await
     }
 
-    pub async fn with_cluster<T>(&self, database: &str, target: Option<u64>, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+    pub async fn with_cluster<T>(&self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let session = async |connection: &mut PgConnection| {
-            if self.system.is_some() || target.is_some() {
-                self.cluster(connection, target).await?;
+            if self.system.is_some() {
+                self.cluster(connection, None).await?;
             }
             run(connection).await
         };
@@ -128,10 +125,7 @@ impl Server<'_> {
 
     pub(crate) async fn with_options<T>(&self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         cfg_select! {
-            feature = "docker" => match self.container.zip(NonZero::new(options.get_port())) {
-                Some((Container { docker, .. }, port)) => docker.with_loopback(port, async |local| with_connection(&options.port(local.get()), run).await).await,
-                None => with_connection(&options, run).await,
-            },
+            feature = "docker" => with_container_connection(self.container, &options, run).await,
             _ => with_connection(&options, run).await,
         }
     }
@@ -164,7 +158,7 @@ impl Connection<'_> {
 
     pub fn maintenance_options(&self, lock_timeout: Duration) -> Result<PgConnectOptions, PostgresError> {
         let bounds = [("default_transaction_isolation", "read committed".to_owned()), ("lock_timeout", format!("{}ms", milliseconds(lock_timeout)))];
-        Ok(self.options()?.options(MAINTENANCE_SETTINGS.iter().copied()).options(bounds))
+        Ok(self.options()?.options(SESSION_SETTINGS.iter().chain(LOGIN_SETTINGS).copied()).options(bounds))
     }
 
     pub async fn with_session<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> { with_connection(&self.options()?, run).await }
@@ -196,6 +190,18 @@ pub(crate) async fn with_connection<T>(options: &PgConnectOptions, run: impl Asy
         outcome
     };
     session.await.map_err(|failure: PostgresError| failure.with_session_context(options.get_username(), options.get_database().unwrap_or_default()))
+}
+
+#[cfg(feature = "docker")]
+pub(crate) async fn with_container_connection<T>(
+    container: Option<Container<'_>>,
+    options: &PgConnectOptions,
+    run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>,
+) -> Result<T, PostgresError> {
+    match container.zip(NonZero::new(options.get_port())) {
+        Some((Container { docker, .. }, port)) => docker.with_loopback(port, async |local| with_connection(&options.clone().port(local.get()), run).await).await,
+        None => with_connection(options, run).await,
+    }
 }
 
 // --- [WAITS]

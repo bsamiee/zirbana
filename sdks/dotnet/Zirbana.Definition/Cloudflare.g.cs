@@ -55,7 +55,7 @@ public static class Cloudflare
         new(new Call("Cloudflare.R2", new(sourceFilePath, sourceLineNumber)) { Tag = "cloudflare.r2", Fields = [("bucket", bucket), ("credential", credential)] });
 
     /// <summary>Cloudflare zone located by exact domain and optional account.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     /// <param name="account">The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>

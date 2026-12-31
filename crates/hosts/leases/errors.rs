@@ -5,52 +5,36 @@ use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
+use jsonrpsee_types::error::CALL_EXECUTION_FAILED_CODE;
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio_util::codec::LinesCodecError;
+
+use crate::protocol::read;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}{}", data.as_ref().and_then(Value::as_str).map_or_default(|subject| format!(" ({subject})")))]
-pub struct Refusal {
-    pub code: i32,
-    pub message: String,
-    pub data: Option<Value>,
-}
+#[derive(Debug, Clone, PartialEq, derive_more::Deref, derive_more::From, derive_more::Into, thiserror::Error)]
+#[error("{}{}", .0.message(), .0.data().and_then(|data| read::<String>(data.get()).ok()).map_or_default(|subject| format!(" ({subject})")))]
+#[from(ErrorCode, ErrorObjectOwned)]
+pub struct Refusal(ErrorObjectOwned);
 
 impl Refusal {
-    #[must_use]
-    pub fn new(error: impl Error, data: &impl Serialize) -> Self {
-        const SERVER_ERROR: i32 = -32000;
-        serde_json::to_value(data).map_or_else(Self::internal, |data| Self { code: SERVER_ERROR, message: Report::new(error).to_string(), data: Some(data) })
-    }
+    pub fn new(error: impl Error, data: &impl Serialize) -> Self { Self(ErrorObject::owned(CALL_EXECUTION_FAILED_CODE, Report::new(error).to_string(), Some(data))) }
 
-    #[must_use]
-    pub fn internal(error: impl Error) -> Self { Self { code: ErrorCode::InternalError.code(), message: Report::new(error).to_string(), data: None } }
+    pub fn internal(error: impl Error) -> Self { Self(ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>)) }
 
-    #[must_use]
-    pub fn data<T: DeserializeOwned>(&self) -> Option<T> { serde::Deserialize::deserialize(self.data.as_ref()?).ok() }
+    pub fn data<T: DeserializeOwned>(&self) -> Option<T> { read(self.0.data()?.get()).ok() }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
-        match self.code.into() {
+        match self.0.code().into() {
             ErrorCode::ParseError | ErrorCode::OversizedRequest | ErrorCode::InvalidRequest | ErrorCode::InvalidParams => ErrorKind::InvalidInput,
             ErrorCode::MethodNotFound => ErrorKind::Unsupported,
             ErrorCode::ServerIsBusy => ErrorKind::ResourceBusy,
             ErrorCode::InternalError | ErrorCode::ServerError(_) => ErrorKind::Other,
         }
     }
-}
-
-impl From<ErrorCode> for Refusal {
-    fn from(code: ErrorCode) -> Self { Self { code: code.code(), message: code.message().to_owned(), data: None } }
-}
-
-impl From<Refusal> for ErrorObjectOwned {
-    fn from(Refusal { code, message, data }: Refusal) -> Self { ErrorObject::owned(code, message, data) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,7 +65,6 @@ pub enum LeaseError {
 }
 
 impl LeaseError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Closed => ErrorKind::ConnectionAborted,

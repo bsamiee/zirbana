@@ -63,12 +63,6 @@ pub struct Task {
     attempt: Attempt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dispatch {
-    Start,
-    Retire,
-}
-
 // --- [PROGRESS]
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -185,7 +179,6 @@ impl Exit {
 // --- [PREPARATION]
 
 impl Namespace {
-    #[must_use]
     pub fn task(&self, attempt: Attempt) -> Task { Task { namespace: self.clone(), attempt } }
 
     pub async fn tasks(&self) -> Result<Vec<(Task, Progress)>, KubernetesError> {
@@ -247,7 +240,6 @@ pub(crate) fn gated(name: &str, PodTemplateSpec { metadata, spec }: PodTemplateS
 // --- [OBSERVATION]
 
 impl Task {
-    #[must_use]
     pub const fn attempt(&self) -> &Attempt { &self.attempt }
 
     pub async fn progress(&self) -> Result<Progress, KubernetesError> {
@@ -426,3 +418,7 @@ impl Task {
 }
 
 fn elapsed(from: Timestamp, until: Timestamp) -> Duration { Duration::try_from(until.duration_since(from)).unwrap_or_default() }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_service_manager::supervision::Dispatch;

@@ -33,9 +33,10 @@ use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Outcome, Reply, Request, online, reply};
 use zirbana_backup::Archive;
+use zirbana_deployment::Failure;
 use zirbana_deployment::state::work;
 use zirbana_deployment::state::work::servers::AdmittedMachine;
-use zirbana_docker_tests::{Endpoint, Network, docker, engine_socket};
+use zirbana_docker_tests::{Endpoint, Network, docker, engine_socket, machine_image};
 use zirbana_object_storage::REGION;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::PORT;
@@ -46,11 +47,11 @@ use zirbana_state_tests::holder;
 
 use super::grants::{Consumer, DATABASE, ROWS};
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, Plan, REGISTRIES, WITHIN, app, eventually};
+use crate::support::deployment::{Deployment, Plan, REGISTRIES, app, authorities, eventually};
 use crate::support::machines::{Machine, creates_a_component};
 use crate::support::names::text;
-use crate::support::stores::archive_store;
-use crate::support::{Report, succeeded, variant};
+use crate::support::stores::{Archives, archive_store, archive_store_on};
+use crate::support::{Report, WITHIN, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -160,7 +161,7 @@ impl Host {
                     }}",
                     self.address
                 );
-                let (network, machine) = (format!("--network=container:{}", self.container), env::var("ZIRBANA_TESTS_MACHINE").map_err(io::Error::other)?);
+                let (network, machine) = (format!("--network=container:{}", self.container), machine_image()?);
                 docker(&["run", "--rm", "--interactive", "--cap-add=NET_ADMIN", &network, "--entrypoint=nft", &machine, "--file", "-"], &table).map(drop)
             }
             Change::Pools(pools) => {
@@ -250,7 +251,7 @@ impl Digitalocean {
             }
             ("GET", ["databases", "options"]) => {
                 let offered = json!({ "regions": ["nyc3"], "versions": ["18", "19"], "layouts": [{ "num_nodes": 1, "sizes": [SIZE] }] });
-                done(&json!({ "options": { "pg": offered } }))
+                done(&json!({ "options": { "pg": offered }, "version_availability": { "pg": [] } }))
             }
             ("GET", ["databases"]) => done(&json!({ "databases": clusters.iter().map(|(id, cluster)| shown(id, cluster)).collect::<Vec<_>>() })),
             ("POST", ["databases"]) => {
@@ -353,7 +354,7 @@ struct Reading {
     source: String,
     instance: Option<String>,
     sample: Option<IgnoredAny>,
-    failure: Option<String>,
+    failure: Option<Failure>,
 }
 
 // --- [ARCHIVES]
@@ -406,7 +407,7 @@ impl<const MACHINES: usize> Managed<'_, MACHINES> {
         self.supplier.readdress(&current, former);
         let admitted = AdmittedMachine::deserialize(json!({ "server": null, "sources": [{ "network": format!("{former}/32") }] }))?;
         let (server, id) = ("instance:rows/runtime".parse::<Address>()?, format!("machine:{}", machine.name()).parse()?);
-        let claim = self.shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("apply")).await?;
+        let claim = self.shop.store.open(&literal!(Name, "production"), Scope::everything(), &holder("apply")).await?;
         let recording = claim.update(|state| {
             let recorded = state.records.get_mut(&server).and_then(Record::outputs_mut).map(|outputs| &mut outputs.values);
             Ok::<_, StateFailure>(if let Some(work::Outputs::HostedServer(serving)) = recorded { serving.details.machines.insert(id, admitted) } else { None })
@@ -417,16 +418,9 @@ impl<const MACHINES: usize> Managed<'_, MACHINES> {
         Ok(())
     }
 
-    async fn duplicate(&self) -> Result<OwnServer, Box<dyn Error>> {
-        let copy = OwnServer::start(image("postgres")?, &BTreeMap::new()).await?;
-        let contents = docker(&["exec", &self.own.container(), "pg_dumpall", "--username=postgres"], "")?;
-        docker(&["exec", "--interactive", &copy.container(), "psql", "--username=postgres", "--dbname=postgres", "--quiet", "--output=/dev/null"], &contents)?;
-        Ok(copy)
-    }
-
     async fn copied_for_programs(&self) -> Result<OwnServer, Box<dyn Error>> {
         const BRIDGE: &str = "bridge";
-        let copy = self.duplicate().await?;
+        let copy = duplicate(self.own).await?;
         docker(&["network", "connect", BRIDGE, &copy.container()], "")?;
         let address = docker(&["inspect", "--format", "{{.NetworkSettings.Networks.bridge.IPAddress}}", &copy.container()], "")?.parse()?;
         let programs = docker(&["network", "inspect", "--format", "{{(index .IPAM.Config 0).Subnet}}", BRIDGE], "")?;
@@ -436,7 +430,7 @@ impl<const MACHINES: usize> Managed<'_, MACHINES> {
     }
 
     async fn back_up(&self) -> Result<(OwnServer, Endpoint), Box<dyn Error>> {
-        let copy = self.duplicate().await?;
+        let copy = duplicate(self.own).await?;
         let endpoint = self.shop.network.join(&copy.container())?;
         self.supplier.hosts.lock().insert(REPLACEMENT, Host::prepare(&copy, endpoint.address)?);
         Ok((copy, endpoint))
@@ -479,7 +473,12 @@ fn administer(own: &OwnServer, database: &str, statements: &str) -> io::Result<V
     Ok(printed.lines().map(str::to_owned).collect())
 }
 
-fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
+async fn duplicate(own: &OwnServer) -> Result<OwnServer, Box<dyn Error>> {
+    let copy = OwnServer::start(image("postgres")?, &BTreeMap::new()).await?;
+    let contents = docker(&["exec", &own.container(), "pg_dumpall", "--username=postgres"], "")?;
+    docker(&["exec", "--interactive", &copy.container(), "psql", "--username=postgres", "--dbname=postgres", "--quiet", "--output=/dev/null"], &contents)?;
+    Ok(copy)
+}
 
 fn managed(purpose: &str, existing: Option<Value>, work: impl AsyncFnOnce(Managed<'_>) -> Outcome) -> Outcome { managed_on(purpose, ["web"], existing, work) }
 
@@ -587,8 +586,8 @@ fn an_environment_without_a_machine_sanitizes_its_database_on_a_copy_that_goes_a
     const EMAILS: &str = "SELECT email FROM customers";
     managed("managed-sanitized", None, async |rig| {
         let Managed { shop, own, supplier, .. } = &rig;
-        let (_storage, store, [writer, _]) = archive_store("archives", false).await?;
-        let folder = shop.author.path().join("sanitize");
+        let Archives { endpoint: store, writer, .. } = archive_store("archives", false).await?;
+        let folder = shop.root.path().join("sanitize");
         fs_err::create_dir(&folder)?;
         fs_err::write(folder.join("customers.sql"), "UPDATE customers SET email = 'somebody';")?;
         let customers = with(consumer("web", &json!({})), &json!({ "resources": { "db": { "postgres": { "copies": { "sanitize": "sanitize" } } } } }));
@@ -617,7 +616,7 @@ fn an_environment_without_a_machine_sanitizes_its_database_on_a_copy_that_goes_a
 
         supplier.refuses_deletion.store(true, Ordering::Relaxed);
         let (status, kept) = sanitize().await?;
-        assert_eq!((status, kept.archives.len(), kept.copies.len(), kept.failures.len()), (Ok(ExitCode::Unavailable), 1, 0, 1), "the archive counts although its copy stays: {kept:?}");
+        assert_eq!((status, kept.archives.len(), kept.copies.len(), kept.failures.len()), (Ok(ExitCode::NoPerm), 1, 0, 1), "the archive counts although its copy stays: {kept:?}");
         let both = BTreeSet::from([CLUSTER, REPLACEMENT].map(str::to_owned));
         assert_eq!((servers(), is_named().await?), (both, true), "the supplier refused to delete the copy, and the state names what is still paid for");
 
@@ -629,6 +628,57 @@ fn an_environment_without_a_machine_sanitizes_its_database_on_a_copy_that_goes_a
         assert_eq!(read_there, [[ORIGINAL], ["somebody"]], "rows change on the copy alone");
         let admitted = supplier.admitted.lock().last().and_then(Value::as_array).map(|rules| rules.iter().map(|rule| text(rule, "value").to_owned()).collect::<BTreeSet<_>>());
         assert_eq!(admitted, Some(supplier.rules()), "once the work ended, the copy admitted those its server admits");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_leader_stopped_while_it_works_on_the_copy_of_a_server_archives_it_at_once_when_it_leads_again() -> Outcome {
+    const CUSTOMERS: &str = r"SELECT format('SET ROLE %I', pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database() \gexec
+        CREATE TABLE customers AS SELECT 'ada@shop.example' AS email";
+    let systems = Runtime::new()?;
+    let starting = async {
+        let mut shop = Deployment::over(Network::public()?, "managed-led", ["web"]).await?.with_shared_state().await?;
+        let archives = archive_store_on(&shop.network, "archives").await?;
+        shop.author.credentials.extend(archives.writer.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        let own = OwnServer::start(image("postgres")?, &BTreeMap::new()).await?;
+        let endpoint = shop.network.join(&own.container())?;
+        Ok::<_, Box<dyn Error>>((shop, archives, own, endpoint))
+    };
+    let (shop, archives, own, endpoint) = systems.block_on(starting)?;
+    let supplier = Digitalocean::in_front_of(&own, endpoint.address, shop.network.gateway(), None)?;
+    shop.supplied(supplier.clone(), "DIGITALOCEAN_TOKEN", async || {
+        let [web] = &shop.machines;
+        let customers = with(consumer("web", &json!({})), &json!({ "resources": { "db": { "postgres": { "copies": {} } } } }));
+        let serving = json!({ "instances": [rows(&["app:web"], &[RANGE])] });
+        shop.define(&json!([customers]), &serving)?;
+        shop.converge().await?;
+        administer(&own, "web_db", CUSTOMERS)?;
+        let copy = duplicate(&own).await?;
+        let joined = shop.network.join(&copy.container())?;
+        let programs = [(supplier.operator.to_string(), format!("{}/32", web.address()))].into();
+        supplier.hosts.lock().insert(REPLACEMENT, Host { translated: programs, ..Host::prepare(&copy, joined.address)? });
+        shop.install_controller(web).await?;
+
+        let policy = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": archives.endpoint, "region": REGION } }, "sanitized": { "every": "1d", "keep": "30d" } });
+        shop.define(&json!([customers]), &with(serving, &json!({ "backup": policy })))?;
+        shop.converge().await?;
+        let servers = || supplier.clusters.lock().keys().cloned().collect::<BTreeSet<_>>();
+        let made = async || Ok::<_, Box<dyn Error>>(shop.answer::<Sanitized>(&["backup", "list", "production", "--sanitized"]).await?.archives.len());
+        eventually(async || Ok(servers().contains(REPLACEMENT).ok_or("the leader ordered no copy")?)).await.map_err(|error| format!("{error}\n{}", shop.controller_journals()))?;
+        let silent = supplier.changing.lock().await;
+        shop.stop_controller(web, || drop(silent)).await?;
+        assert_eq!(made().await?, 0, "the leader ended before the copy was archived\n{}", shop.controller_journals());
+
+        web.exec(&["systemctl", "start", &shop.controller_unit()])?;
+        let whole = async || {
+            let (made, servers) = (made().await?, servers());
+            let is_whole = made == 1 && servers == BTreeSet::from([CLUSTER.to_owned()]);
+            Ok(is_whole.ok_or_else(|| format!("{made} archives, and {servers:?} at the supplier. A stopped run is no attempt that waits for the next day"))?)
+        };
+        drop(eventually(&whole).await);
+        eventually(whole).await.map_err(|error| format!("{error}\n{}", shop.controller_journals()))?;
+        assert!(shop.state().await?.record(&"operation/instance:rows".parse()?).is_none(), "the state names no copy any more");
         Ok(())
     })
 }
@@ -830,7 +880,7 @@ fn queues_reach_and_leave_a_managed_database_in_the_transactions_of_its_app_and_
         let measured = rig.execute(&["metrics", "--json", "production"]).await?;
         let Sampled { machines } = read(&measured.stdout).map_err(|error| format!("{error}: {measured:?}"))?;
         let readings = machines.into_values().flat_map(|sample| sample.readings).filter(|reading| reading.source == "queue");
-        let queues = readings.map(|reading| (reading.instance, (reading.sample.is_some(), reading.failure))).collect::<BTreeMap<_, _>>();
+        let queues = readings.map(|reading| (reading.instance, (reading.sample.is_some(), reading.failure.map(|failure| failure.message)))).collect::<BTreeMap<_, _>>();
         assert_eq!(queues, ["mail_db", "web_db"].map(|database| (Some(database.to_owned()), (true, None))).into(), "queues that are measured on the machine and at the supplier");
 
         let pools = supplier.pools();
@@ -903,7 +953,7 @@ fn a_database_ordered_at_a_provider_waits_for_its_authority_and_admits_the_engin
         let measured = rig.execute(&["metrics", "--json", "production"]).await?;
         let Sampled { mut machines } = read(&measured.stdout).map_err(|error| format!("{error}: {measured:?}"))?;
         let readings = machines.remove("web").map_or_default(|sample| sample.readings).into_iter().filter(|reading| reading.source == "hosted-postgres");
-        let outcomes = readings.map(|reading| (reading.instance, reading.sample.is_some(), reading.failure)).collect::<Vec<_>>();
+        let outcomes = readings.map(|reading| (reading.instance, reading.sample.is_some(), reading.failure.map(|failure| failure.message))).collect::<Vec<_>>();
         assert_eq!(outcomes, [(Some("web_db".to_owned()), true, None)], "the server is measured from outside its declared ranges");
 
         let known = supplier.replace_authority(authority()?.pem()).ok_or("the supplier has no server")?;

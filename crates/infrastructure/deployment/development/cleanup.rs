@@ -1,46 +1,45 @@
-use core::fmt;
-use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use core::{fmt, future::pending, iter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::os::unix::fs::FileTypeExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::nonpoison::Mutex;
 
-use futures::future;
-use futures::future::join_all;
+use backon::{ConstantBuilder, Retryable};
+use futures::future::{OptionFuture, join_all};
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task;
+use tokio::time::Instant;
 use zirbana::names::Name;
 use zirbana_build::Archives;
 use zirbana_docker::containers::files::Contents;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::projects::plan::{Desired, at_once};
+use zirbana_docker::{Docker, DockerError, Project, ProjectClient};
+use zirbana_filesystem::Cache;
 use zirbana_filesystem::locks::{Access, LockFile};
-use zirbana_filesystem::{Cache, entries, existing};
+use zirbana_filesystem::replacement::{Content, place};
 use zirbana_service_manager::ServiceId;
 
+use super::checkouts::CheckoutError;
+use super::sessions::{SessionScope, members};
+use crate::DeploymentError;
 use crate::application::workloads::revisions;
-use crate::development::{checkouts, sessions};
 use crate::errors::both;
 use crate::host::docker::LocalEngine;
 use crate::host::ownership::{NAMESPACE, home_identity};
 use crate::host::paths::{EngineHome, Location};
 use crate::host::processors;
 use crate::machines::bootstrap::{cleanup_name, prune};
-use crate::state::checkouts::Records;
-use crate::{DeploymentError, FailureClass};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECONNECTING: Duration = Duration::from_mins(1);
-
-const PAUSE: Duration = Duration::from_secs(2);
+use crate::machines::daemons::service_prefix;
+use crate::state::checkouts::{Records, recorded};
+use crate::state::copies::DataCopy;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,6 +60,127 @@ impl fmt::Display for Removed {
     }
 }
 
+impl Removed {
+    fn and(mut self, Self { engines, checkouts, readings, failures }: Self) -> Self {
+        self.engines.extend(engines);
+        self.checkouts.extend(checkouts);
+        self.failures.extend(failures);
+        Self { readings: self.readings + readings, ..self }
+    }
+}
+
+struct Collection<'home> {
+    home: EngineHome<'home>,
+    now: Timestamp,
+    deadline: Instant,
+    removals: UnboundedSender<Removed>,
+}
+
+impl Collection<'_> {
+    fn record(&self, removed: Removed) { drop(self.removals.send(removed)); }
+
+    fn settle<T: Default>(&self, outcome: Result<T, impl Into<DeploymentError>>) -> T {
+        outcome.unwrap_or_else(|failure| {
+            self.record(Removed { failures: vec![failure.into()], ..Removed::default() });
+            T::default()
+        })
+    }
+
+    async fn while_reconnecting<T>(&self, work: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let has_lost_docker = |failure: &DeploymentError| failure.leaves(None).any(|(_, leaf)| leaf.find::<DockerError>().is_some_and(DockerError::is_disconnected));
+        let pauses = ConstantBuilder::default().with_delay(Duration::from_secs(2)).without_max_times();
+        (|| work()).retry(pauses).when(|failure| has_lost_docker(failure) && Instant::now() < self.deadline).await
+    }
+
+    async fn engines(&self) { self.record(self.settle(prune(self.home).await.map(|(engines, failures)| Removed { engines, failures, ..Removed::default() }))); }
+
+    async fn readings(&self) {
+        for location in [Location::Readings, Location::Descriptions] {
+            self.record(Removed { readings: self.settle(Cache::prune(self.home.path(location)).await), ..Removed::default() });
+        }
+    }
+
+    async fn objects(&self) {
+        let (&Self { home, now, .. }, bound) = (self, processors());
+        let selecting = async || {
+            let answering = async {
+                let docker = LocalEngine::find(home)?.host().answer(Duration::ZERO).await?;
+                Ok::<_, DockerError>((docker.daemon_id().await?, docker))
+            };
+            match answering.await {
+                Err(failure) if failure.is_stopped() => Ok(None),
+                answered => Ok::<_, DeploymentError>(Some(answered?)),
+            }
+        };
+        let selected = self.settle(self.while_reconnecting(selecting).await);
+        let (records, failures) = Records::read(home).await.unwrap_or_else(|failure| (Records::default(), vec![failure]));
+        self.record(Removed { failures, ..Removed::default() });
+        let (engines, _) = self.settle(reach(home, &records, selected).await);
+        let expiring = self.while_reconnecting(async || {
+            let (identity, deadlines, engines) = (home_identity(home)?, home.path(Location::Deadlines), engines.values().cloned().collect::<Vec<_>>());
+            Ok(Sweep { engines: &engines, namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }.remove_expired().await?)
+        });
+        let (expired, ended) = tokio::join!(expiring, self.while_reconnecting(async || SessionScope::clear_ended(home, &engines).await));
+        self.settle(expired);
+        self.settle(ended);
+        let discarding = stream::iter(records.unfinished).for_each_concurrent(bound.get(), async |folder| self.settle(fs_err::tokio::remove_dir_all(folder).await));
+        let retiring = stream::iter(records.projects).for_each_concurrent(bound.get(), async |(project, _)| {
+            let project = Project::new(NAMESPACE, project);
+            let retired = self.settle(self.while_reconnecting(async || self.retire(&engines, &project).await).await);
+            self.record(Removed { checkouts: retired.into_iter().collect(), ..Removed::default() });
+        });
+        tokio::join!(discarding, retiring);
+    }
+
+    async fn retire(&self, engines: &BTreeMap<String, Docker>, project: &Project) -> Result<Option<PathBuf>, DeploymentError> {
+        let (&Self { home, now, .. }, bound) = (self, processors());
+        let Some(holding) = LockFile::new(home.path(Location::CheckoutLock { project: &project.name })).try_lock(Access::Exclusive)? else { return Ok(None) };
+        let state = recorded(home, &project.name).await?;
+        let Some(checkout) = &state.checkout else { return Ok(None) };
+        let root = Path::new(&checkout.folder);
+        let engine = checkout.docker.as_ref().and_then(|docker| engines.get(&docker.daemon)).map(|docker| docker.project(project, bound));
+        let is_expired = state.copy.as_ref().and_then(DataCopy::published).and_then(|copy| copy.expires).is_some_and(|expires| expires <= now);
+        if !is_expired && !checkout.is_gone().await? {
+            let discarding = engine.as_ref().map(|docker| discard_builds(docker, home));
+            return OptionFuture::from(discarding).await.transpose().map(|_| None);
+        }
+        let None = members(home, &project.name).await? else { return Ok(None) };
+        let incomplete = |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune`", root.display()));
+        let observed = match &engine {
+            None => checkout.require(None).map(|()| None)?,
+            Some(docker) => Some((docker, docker.observe().await.map_err(|failures| incomplete(failures.into()))?)),
+        };
+        home.services().reconcile(&service_prefix(project), &[], |_| true, bound).await?;
+        let records = home.path(Location::Checkout { project: &project.name });
+        if let Some((docker, inventory)) = observed {
+            let expired = inventory.volumes.iter().filter(|volume| is_expired && project.owns(Some(&volume.labels)));
+            let desired = Desired { removed_volumes: expired.map(|volume| volume.name.clone()).collect(), .. };
+            let removing = async {
+                docker.apply(docker.plan(&desired, &inventory)?, at_once).await.into_result()?;
+                discard_builds(docker, home).await
+            };
+            removing.await.map_err(incomplete)?;
+            inventory.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records: records.clone() })?;
+            match inventory.volumes.iter().map(|volume| &volume.name).join(" ") {
+                _ if is_expired => tracing::warn!(folder = %root.display(), "the copy in this checkout reached its expiry, so its data is removed"),
+                volumes if volumes.is_empty() => (),
+                volumes => {
+                    tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
+                    return Ok(None);
+                }
+            }
+        }
+        let receipts = state.volumes.named.values().map(|volume| home.path(Location::Volumes).join(&volume.volume));
+        let forgotten = receipts.chain([records]).map(|path| (path, Content::Absent)).collect::<Vec<_>>();
+        let forgetting = task::spawn_blocking(move || {
+            let _holding = holding;
+            place(forgotten)
+        });
+        forgetting.await.map_err(io::Error::from)??;
+        Ok(Some(root.to_owned()))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [COLLECTION]
@@ -73,124 +193,64 @@ pub(crate) async fn collect_if_due(folder: &Path) {
     });
     match timer {
         Some(timer) if timer.is_active() && timer.enabled != Some(false) => (),
-        _ => {
-            let collected = Box::pin(collect(home, &CancellationToken::new())).await.and_then(|removed| DeploymentError::all(removed.failures));
+        Some(_) | None => {
+            let collected = Box::pin(collect(home, pending::<()>())).await.and_then(|(removed, _)| DeploymentError::all(removed.failures));
             collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
         }
     }
 }
 
-pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<Removed, DeploymentError> {
-    let bound = processors();
+pub async fn collect<Stop>(home: EngineHome<'_>, stop: impl Future<Output = Stop>) -> Result<(Removed, Option<Stop>), DeploymentError> {
     let lock = home.path(Location::MaintenanceLock);
     let Some(_holding) = LockFile::new(&lock).try_lock(Access::Exclusive)? else {
         tracing::info!(lock = %lock.display(), "cleanup is running");
-        return Ok(Removed::default());
+        return Ok((Removed::default(), None));
     };
-    let now = Timestamp::now();
-    let caches = Cache::prune(home.path(Location::Readings));
-    let reaching = async || {
-        let selecting = async { checkouts::identified(LocalEngine::find(home)?.host().answer(Duration::ZERO).await?).await };
-        let (selected, unreachable) = match selecting.await {
-            Ok(docker) => (Some(docker), None),
-            Err(failure) if failure.is_stopped() => (None, None),
-            Err(failure) => (None, Some(DeploymentError::from(failure))),
+    let patience = match home {
+        EngineHome::System => Duration::from_mins(1),
+        EngineHome::User(_) => Duration::ZERO,
+    };
+    let (removals, mut removed) = unbounded_channel();
+    let collection = Collection { home, now: Timestamp::now(), deadline: Instant::now() + patience, removals };
+    let collecting = async { tokio::join!(collection.engines(), collection.readings(), Box::pin(collection.objects())) };
+    let stopped = tokio::select! {
+        biased;
+        stopped = stop => Some(stopped),
+        ((), (), ()) = collecting => None,
+    };
+    Ok((iter::from_fn(|| removed.try_recv().ok()).fold(Removed::default(), Removed::and), stopped))
+}
+
+// --- [ENGINES]
+
+pub(super) async fn reach(home: EngineHome<'_>, records: &Records, selected: Option<(String, Docker)>) -> io::Result<(BTreeMap<String, Docker>, BTreeMap<PathBuf, DockerError>)> {
+    let current = selected.as_ref().and_then(|(_, docker)| docker.host().local_socket());
+    let bound = records.projects.iter().filter_map(|(_, checkout)| Some(checkout.docker.as_ref()?.socket.clone()));
+    let mut sockets = SessionScope::docker_sockets(home).await?;
+    sockets.extend(bound);
+    sockets.retain(|socket| Some(socket.as_path()) != current);
+    let reaching = sockets.into_iter().map(async |socket| {
+        let answer = async {
+            let docker = Docker::connect(zirbana_docker::Host::socket(&socket))?;
+            Ok::<_, DockerError>((docker.daemon_id().await?, docker))
         };
-        let (records, unread) = Records::read(home).await.unwrap_or_else(|failure| (Records::default(), vec![failure]));
-        let (engines, unread_endpoints) = records.engines(home, selected).await;
-        let connected = engines.values().cloned().collect::<Vec<_>>();
-        let (expired, sessions) = tokio::join!(expire(&connected, home, now, bound), collect_sessions(&engines, home, bound));
-        let failures = unreachable.into_iter().chain(unread_endpoints).chain(unread).chain(expired.err()).chain(sessions.err()).collect::<Vec<_>>();
-        (records, engines, failures)
-    };
-    let objects = async {
-        let patience = if matches!(home, EngineHome::System) { RECONNECTING } else { Duration::ZERO };
-        let (deadline, mut removed) = (Instant::now() + patience, Vec::new());
-        loop {
-            let (records, engines, unfinished) = stop.run_until_cancelled(Box::pin(reaching())).await.unwrap_or_default();
-            let (checkouts, kept) = records.collect(&engines, home, now, bound, stop).await;
-            removed.extend(checkouts);
-            let failures = unfinished.into_iter().chain(kept).collect::<Vec<_>>();
-            let is_final = !failures.iter().any(has_lost_docker) || Instant::now() >= deadline;
-            if is_final || stop.run_until_cancelled(sleep(PAUSE)).await.is_none() {
-                break (removed, failures);
-            }
-        }
-    };
-    let (engines, caches, (checkouts, unfinished)) = tokio::join!(stop.run_until_cancelled(prune(home)), stop.run_until_cancelled(caches), Box::pin(objects));
-    let (engines, failed) = engines.map_or_default(|pruned| pruned.unwrap_or_else(|failure| (BTreeSet::new(), vec![failure])));
-    let (readings, unread) = caches.map_or_default(|pruned| pruned.map_or_else(|failure| (0, Some(failure.into())), |readings| (readings, None)));
-    Ok(Removed { engines, checkouts, readings, failures: failed.into_iter().chain(unread).chain(unfinished).collect() })
-}
-
-fn has_lost_docker(failure: &DeploymentError) -> bool { failure.leaves(None).any(|(_, leaf)| leaf.find::<DockerError>().is_some_and(DockerError::is_disconnected)) }
-
-async fn expire(engines: &[Docker], home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let (identity, deadlines) = (home_identity(home)?, home.path(Location::Deadlines));
-    Ok(Sweep { engines, namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }.remove_expired().await?)
-}
-
-pub(super) async fn remembered(home: EngineHome<'_>) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
-    let listed = entries(home.path(Location::Sessions)).await?;
-    let receipts = listed.iter().filter(|(path, metadata)| metadata.is_symlink() && path.extension() == Some("docker".as_ref()));
-    let reading = receipts.map(async |(path, _)| existing(fs_err::tokio::read_link(path).await).map_err(DeploymentError::from));
-    Ok(join_all(reading).await.into_iter().filter_map(Result::transpose).partition_result())
-}
-
-pub(super) async fn collect_sessions<'held>(engines: impl IntoIterator<Item = (&'held String, &'held Docker)>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let identity = home_identity(home)?;
-    let listing = join_all(engines.into_iter().map(async |(daemon, docker)| {
-        let prefix = sessions::prefix(daemon);
-        let mut scopes = docker.engines(const { &NAMESPACE }, &identity).await?;
-        scopes.retain(|name| name.starts_with(&prefix));
-        Ok::<_, DeploymentError>((prefix, docker, scopes))
-    }));
-    let (sockets, listed) = future::join(entries(home.path(Location::Sessions)), listing).await;
-    let sockets = sockets?;
-    let sockets = sockets.iter().filter_map(|(path, metadata)| {
-        let name = path.file_name()?.to_str()?;
-        match metadata.file_type() {
-            kind if kind.is_socket() => name.strip_suffix(".sock"),
-            kind if kind.is_symlink() => name.strip_suffix(".docker"),
-            _ => None,
-        }
+        let answered = answer.await;
+        answered.map_err(|silence| {
+            tracing::debug!(error = %Report::new(&silence), socket = %socket.display(), "the engine of a checkout does not answer");
+            (socket, silence)
+        })
     });
-    let (held, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-    let scopes = held.iter().flat_map(|(_, _, scopes)| scopes).map(String::as_str).chain(sockets).filter(|name| sessions::is_scope(name)).unique();
-    let ending = scopes.map(async |name| {
-        let endpoint = sessions::endpoint(home, name);
-        let locks = endpoint.try_reclaim().map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source))?;
-        let engine = held.iter().find(|(prefix, ..)| name.starts_with(prefix));
-        let cleaning = locks.zip(engine).map(async |(_locks, (_, docker, running))| {
-            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine: name, session: None };
-            future::OptionFuture::from(running.contains(name).then(|| docker.remove_scope(scope, bound))).await.transpose()?;
-            sessions::discard_apps(home, name, docker, bound).await?;
-            existing(fs_err::tokio::remove_file(endpoint.socket.with_extension("docker")).await)?;
-            Ok::<_, DeploymentError>(())
-        });
-        future::OptionFuture::from(cleaning).await.transpose().map(drop)
-    });
-    let ended = join_all(ending).await;
-    DeploymentError::all(unread.into_iter().chain(ended.into_iter().filter_map(Result::err)))
+    let (answering, silent): (Vec<_>, Vec<_>) = join_all(reaching).await.into_iter().partition_result();
+    Ok((answering.into_iter().chain(selected).collect(), silent.into_iter().collect()))
 }
 
 // --- [BUILDS]
 
-pub(super) async fn discard_builds(docker: &Docker, home: EngineHome<'_>, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(super) async fn discard_builds(docker: &ProjectClient, home: EngineHome<'_>) -> Result<(), DeploymentError> {
+    let project = &docker.project;
     let archives = Archives::new(home.path(Location::Revisions { project: &project.name }));
-    let images = discard_images(docker, project, &archives, bound).await;
-    let discarding = async {
-        let observing = async { Ok::<_, DeploymentError>(docker.observe_project(project, bound).await?) };
-        let (observed, registered) = tokio::join!(observing, revisions(home, project));
-        let (observed, registered) = both(observed, registered)?;
-        let running = observed.contents.values().filter_map(Contents::revision);
-        Ok::<_, DeploymentError>(archives.retain(running.chain(&registered)).await?)
-    };
-    both(images, discarding.await).map(drop)
-}
-
-async fn discard_images(docker: &Docker, project: &Project, archives: &Archives, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (folder, released) = (format!("{NAMESPACE}/{}/", project.name), Mutex::new(Vec::new()));
+    let is_built = |name: &str| name.parse::<Reference>().ok().filter(|image| image.tag().is_some() && image.repository().strip_prefix(&*folder).is_some_and(|app| app.parse::<Name>().is_ok()));
     let is_held = |image: Reference| match archives.release_image(&image) {
         Ok(None) => true,
         Ok(Some(lock)) => {
@@ -202,8 +262,16 @@ async fn discard_images(docker: &Docker, project: &Project, archives: &Archives,
             true
         }
     };
-    let built = |name: &str| name.parse::<Reference>().ok().filter(|image| image.tag().is_some() && image.repository().strip_prefix(&*folder).is_some_and(|app| app.parse::<Name>().is_ok()));
-    let pruned = docker.prune_images(|_, name| built(name).is_none_or(is_held), bound).await?;
-    tracing::info!(project = project.name, images = pruned.len(), "removed the images that no session needs");
+    let images = docker.prune_images(|_, name| is_built(name).is_none_or(is_held), docker.concurrency).await;
+    drop(released);
+    let retaining = async {
+        let observing = async { Ok::<_, DeploymentError>(docker.observe().await?) };
+        let (observed, registered) = tokio::join!(observing, revisions(home, project));
+        let (observed, registered) = both(observed, registered)?;
+        let running = observed.contents.values().filter_map(Contents::revision);
+        Ok::<_, DeploymentError>(archives.retain(running.chain(&registered)).await?)
+    };
+    let (images, ()) = both(images.map_err(DeploymentError::from), retaining.await)?;
+    tracing::info!(project = project.name, images = images.len(), "removed the images that no session needs");
     Ok(())
 }

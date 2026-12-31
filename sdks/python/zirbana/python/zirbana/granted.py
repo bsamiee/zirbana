@@ -4,9 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Recorded, build
+from zirbana import _values
 lazy import zirbana
-lazy from typing import Literal
+lazy from zirbana._lists import ListOf
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
     "Bucket",
@@ -26,7 +29,7 @@ __all__ = [
 ]
 
 
-class Bucket(Recorded):
+class Bucket(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -71,10 +74,10 @@ class Bucket(Recorded):
 
 def bucket(address: str, /) -> Bucket:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Bucket, {"address": address}, reference=address)
+    return _values.build(Bucket, {"address": address}, reference=address)
 
 
-class Cache(Recorded):
+class Cache(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -115,10 +118,10 @@ class Cache(Recorded):
 
 def cache(address: str, /) -> Cache:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Cache, {"address": address}, reference=address)
+    return _values.build(Cache, {"address": address}, reference=address)
 
 
-class Container(Recorded):
+class Container(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -131,10 +134,10 @@ class Container(Recorded):
 
 def container(address: str, /) -> Container:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Container, {"address": address}, reference=address)
+    return _values.build(Container, {"address": address}, reference=address)
 
 
-class Database(Recorded):
+class Database(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -183,10 +186,10 @@ class Database(Recorded):
 
 def database(address: str, /) -> Database:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Database, {"address": address}, reference=address)
+    return _values.build(Database, {"address": address}, reference=address)
 
 
-class Kv(Recorded):
+class Kv(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -227,10 +230,10 @@ class Kv(Recorded):
 
 def kv(address: str, /) -> Kv:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Kv, {"address": address}, reference=address)
+    return _values.build(Kv, {"address": address}, reference=address)
 
 
-class Machine(Recorded):
+class Machine(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -243,10 +246,10 @@ class Machine(Recorded):
 
 def machine(address: str, /) -> Machine:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Machine, {"address": address}, reference=address)
+    return _values.build(Machine, {"address": address}, reference=address)
 
 
-class Process(Recorded):
+class Process(_values.Recorded):
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
 
     __slots__ = ()
@@ -259,4 +262,4 @@ class Process(Recorded):
 
 def process(address: str, /) -> Process:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
-    return build(Process, {"address": address}, reference=address)
+    return _values.build(Process, {"address": address}, reference=address)

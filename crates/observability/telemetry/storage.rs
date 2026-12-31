@@ -23,9 +23,9 @@ mod database;
 mod delivery;
 mod journal;
 mod queries;
-mod queue;
 mod records;
 mod retention;
+mod subscriptions;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,7 +55,6 @@ pub enum StoreError {
     },
     #[error("observation query: {0}")]
     Query(String),
-    #[cfg(feature = "receive")]
     #[error("query the shared observation store")]
     Receiver(#[source] Box<dyn core::error::Error + Send + Sync>),
     #[error("the compressed {signal} batch exceeds its retention limit of {limit} bytes")]
@@ -70,12 +69,11 @@ pub enum StoreError {
 }
 
 impl StoreError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Query(_) | Self::Oversized { .. } => ErrorKind::InvalidInput,
             Self::Displaced { .. } => ErrorKind::Interrupted,
-            _ => ErrorKind::Other,
+            Self::Open { .. } | Self::Receiver(_) | Self::Database { .. } => ErrorKind::Other,
         }
     }
 }
@@ -85,7 +83,6 @@ impl From<sqlx::Error> for StoreError {
 }
 
 impl TelemetryStore {
-    #[must_use]
     pub fn new(path: &Path) -> Self {
         let database = Database::new(path, include_str!("storage.sql")).with_derived_schema(include_str!("storage/index.sql"));
         Self { database, arrivals: watch::Sender::new(0) }
@@ -109,7 +106,7 @@ impl TelemetryStore {
         let compressed = spawn_blocking(move || read(ZlibEncoder::new(&*message, Compression::new(3))));
         let rows = batch.rows(received);
         let payload = compressed.await.unwrap_or_else(|stopped| Err(stopped.into())).map_err(sqlx::Error::Io)?;
-        let (signal, mut transaction) = (Text(batch.signal()), self.indexed_writer().await?);
+        let (signal, mut transaction) = (Text(batch.signal()), self.begin().await?);
         if let Some((source, position)) = checkpoint {
             let saved = sqlx::query("INSERT INTO telemetry_checkpoint (source, position) VALUES (?, ?) ON CONFLICT DO UPDATE SET position = excluded.position");
             saved.bind(source).bind(position).execute(&mut *transaction).await?;
@@ -123,6 +120,9 @@ impl TelemetryStore {
         limit.filter(|limit| bytes > *limit).map_or(Ok(()), |limit| Err(StoreError::Oversized { signal: batch.signal(), limit }))?;
         let stored = sqlx::query_as::<_, (i64, bool)>(
             "
+            DELETE FROM telemetry_delivery WHERE outcome IS NULL AND destination IN (SELECT value FROM json_each(?9)) AND batch IN (
+                SELECT sequence FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR coalesce(origin, received) <= ?8)
+            );
             DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR coalesce(origin, received) <= ?8);
             INSERT INTO telemetry_batch (signal, identity, payload, received, first, last, origin) VALUES (?1, ?2, ?3, ?4, ?6, ?7, ?8)
             ON CONFLICT (signal, identity) DO UPDATE SET refreshed = iif(?5, max(retention_start, excluded.received), refreshed),
@@ -133,7 +133,7 @@ impl TelemetryStore {
         );
         let stored = stored.bind(signal).bind(Text(identity.unwrap_or_else(Uuid::now_v7))).bind(payload).bind(UnixNanos::from(received));
         let stored = stored.bind(refresh).bind(rows.iter().map(|row| row.first).min()).bind(rows.iter().map(|row| row.last).max());
-        let Some((sequence, is_new)) = stored.bind(UnixNanos::from(origin)).fetch_optional(&mut *transaction).await? else { return Ok(None) };
+        let Some((sequence, is_new)) = stored.bind(UnixNanos::from(origin)).bind(Json(destinations)).fetch_optional(&mut *transaction).await? else { return Ok(None) };
         if is_new {
             index_batch(&mut transaction, sequence, &rows).await?;
         }
@@ -151,10 +151,9 @@ impl TelemetryStore {
         Ok(is_new.then_some(sequence))
     }
 
-    async fn indexed_writer(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
-        let writer = self.database.writer().await?;
+    async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
         loop {
-            let mut transaction = writer.begin_with("BEGIN IMMEDIATE").await?;
+            let mut transaction = self.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
             let Some(row) = previous_unindexed_batch(&mut *transaction).await? else { break Ok(transaction) };
             let batch = decode_stored_batch(&row)?;
             index_batch(&mut transaction, row.try_get("sequence")?, &batch.rows(row.try_get::<UnixNanos, _>("received")?.into())).await?;
@@ -162,16 +161,14 @@ impl TelemetryStore {
         }
     }
 
-    async fn indexed_snapshot(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
-        let reader = self.database.reader().await?;
-        loop {
-            let mut snapshot = reader.begin().await?;
-            if previous_unindexed_batch(&mut *snapshot).await?.is_none() {
-                break Ok(snapshot);
-            }
-            snapshot.rollback().await?;
-            self.indexed_writer().await?.rollback().await?;
+    async fn snapshot(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
+        let mut snapshot = self.database.reader().await?.begin().await?;
+        let unindexed = previous_unindexed_batch(&mut *snapshot).await?;
+        if unindexed.is_none() {
+            return Ok(snapshot);
         }
+        drop(snapshot);
+        self.begin().await
     }
 }
 
@@ -186,20 +183,19 @@ fn encoding(source: serde_json::Error) -> sqlx::Error { sqlx::Error::Encode(sour
 
 fn decode_stored_batch(row: &SqliteRow) -> sqlx::Result<Batch> {
     let Text(signal) = row.try_get("signal")?;
-    Batch::decode(signal, Protocol::HttpProtobuf, &content(row)?).map_err(sqlx::Error::Decode)
+    let message = read(ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?))?;
+    Batch::decode(signal, Protocol::HttpProtobuf, &message).map_err(sqlx::Error::Decode)
 }
-
-fn content(row: &SqliteRow) -> sqlx::Result<Vec<u8>> { Ok(read(ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?))?) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use self::database::{Database, UnixNanos};
 #[cfg(feature = "export")]
-pub use self::delivery::{Export, ExportFailure, RefusedBatch};
+pub use self::delivery::{Export, RefusedBatch};
 pub use self::journal::JournalEntry;
 pub use self::queries::{
-    BatchFilter, CopyFilter, CopyUsage, ErrorFilter, ErrorGroup, Exception, Filter, Latency, Omitted, Outcomes, Page, Query, QueryKind, ReleaseFilter, ReleaseStatistics, Request, RequestPeriod,
-    RequestSource, RouteFilter, RouteStatistics, Sample, SeriesFilter, ServiceFilter, StoredBatch, StoredSeries, Trace, TraceEvent, TraceFilter, TraceSpan,
+    BatchFilter, CopyFilter, CopyUsage, ErrorFilter, ErrorGroup, Exception, Filter, FilterVisitor, Latency, Omitted, Page, Query, QueryKind, QueryReport, QueueFilter, QueueStatus, ReleaseFilter,
+    ReleaseStatistics, RequestPeriod, RequestSource, RouteFilter, RouteStatistics, Sample, SeriesFilter, ServiceFilter, StoredBatch, StoredSeries, Trace, TraceEvent, TraceFilter, TraceSpan,
 };
-pub use self::queue::{QueueQuery, QueueStatus, Queues, Subscription};
 pub use self::retention::Retention;
+pub use self::subscriptions::Subscription;

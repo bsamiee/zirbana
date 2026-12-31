@@ -1,9 +1,8 @@
+use core::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
@@ -11,26 +10,22 @@ use zirbana_postgres::replication::{Loss, Position, Promotion, Quorum};
 use zirbana_state::StateFailure;
 
 use super::availability::Evidence;
-use super::work::Rewrite;
+use super::work::{Infrastructure, stored};
 use super::{Claim, Snapshot};
 use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Replication {
     pub writer: Id<{ Kind::Machine }>,
     pub system: u64,
     pub timeline: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub quorum: Option<Quorum>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failovers: Vec<Failover>,
+    pub failovers: Vec<Failover> = Vec::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Failover {
     pub former: Id<{ Kind::Machine }>,
     #[schemars(with = "String")]
@@ -44,15 +39,15 @@ pub struct Failover {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReplicationClaim<'claim>(pub(super) &'claim Claim);
 
+zirbana::Rewrite! { Infrastructure: Loss, Position, Quorum }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [WRITERS]
 
 impl Replication {
-    #[must_use]
     pub const fn new(writer: Id<{ Kind::Machine }>, Position { system, timeline, .. }: Position) -> Self { Self { writer, system, timeline, quorum: None, failovers: Vec::new() } }
 
-    #[must_use]
     pub fn promoted(self, writer: Id<{ Kind::Machine }>, Promotion { end, position, loss, .. }: &Promotion, evidence: Evidence, at: Timestamp) -> Self {
         let failover = Failover { former: self.writer, divergence: *end, loss: *loss, evidence, at };
         Self { writer, timeline: position.timeline, quorum: None, failovers: self.failovers.into_iter().chain([failover]).collect(), ..self }
@@ -102,8 +97,12 @@ impl ReplicationClaim<'_> {
 }
 
 impl Claim {
-    pub(crate) async fn replicating<T>(&self, instances: &BTreeSet<Address>, work: impl AsyncFnOnce(ReplicationClaim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let operations = instances.iter().map(Address::operation).filter(|operation| !self.writes(operation)).collect::<BTreeSet<_>>();
+    pub(crate) async fn replicating<T>(
+        &self,
+        instances: impl IntoIterator<Item: Borrow<Address>>,
+        work: impl AsyncFnOnce(ReplicationClaim<'_>) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        let operations = instances.into_iter().map(|instance| instance.borrow().operation()).filter(|operation| !self.writes(operation)).collect::<BTreeSet<_>>();
         if operations.is_empty() {
             return work(ReplicationClaim(self)).await;
         }

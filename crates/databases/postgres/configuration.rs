@@ -17,6 +17,8 @@ pub struct SettingChanges {
     pub reload: BTreeSet<String>,
     pub restart: BTreeSet<String>,
     pub reconnect: BTreeSet<String>,
+    #[serde(default, rename = "afterReplay", skip_serializing_if = "BTreeSet::is_empty")]
+    pub after_replay: BTreeSet<String>,
     #[serde(default)]
     pub loaded: bool,
     #[serde(default, skip_serializing)]
@@ -41,9 +43,9 @@ pub(crate) fn lines<'setting>(settings: impl IntoIterator<Item = (&'setting str,
     settings.into_iter().map(|(name, value)| format!("{name} = '{}'\n", literal(value))).join("")
 }
 
-pub(crate) fn render(inherited: &[&str], settings: &BTreeMap<String, String>) -> Vec<u8> {
-    let included = inherited.iter().map(|&file| ("include_if_exists", file));
-    let body = lines(included.chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str()))));
+pub(crate) fn render(inherited: &[&str], settings: &BTreeMap<String, String>, overriding: &[&str]) -> Vec<u8> {
+    let [inherited, overriding] = [inherited, overriding].map(|files| files.iter().map(|&file| ("include_if_exists", file)));
+    let body = lines(inherited.chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str()))).chain(overriding));
     let revision = hex::encode(Sha256::digest(&body));
     format!("{body}{REVISION} = '{revision}'\n").into_bytes()
 }
@@ -62,7 +64,8 @@ pub(crate) async fn plan(connection: &mut PgConnection, desired: &BTreeMap<Strin
 pub(crate) async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
     let settings = sqlx::query_scalar::<_, Json<_>>(
         "WITH files AS MATERIALIZED (
-             SELECT lower(name) AS name, setting, applied FROM pg_file_settings WHERE sourcefile = current_setting('config_file')
+             SELECT lower(name) AS name, setting, applied FROM pg_file_settings
+             WHERE lower(name) IN (SELECT lower(name) FROM pg_file_settings WHERE sourcefile = current_setting('config_file'))
          ), pending AS (
              SELECT lower(name) AS name, current_setting(name) AS running FROM pg_settings WHERE pending_restart AND EXISTS (SELECT FROM files)
          )

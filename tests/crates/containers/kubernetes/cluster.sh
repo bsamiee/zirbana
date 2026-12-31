@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-set -meuo pipefail
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
-name=zirbana-tests.$NEXTEST_RUN_ID.kubernetes
-tools=$(grep -oP '^debian = "\K[^"]+' tests/crates/containers/docker/images.toml)
+machine=$1 releases=$2 tools=$3
 
 IFS= read -rd '' install <<'INSTALL' || :
 set -e
@@ -47,28 +45,23 @@ INSTALL
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
-on() { docker exec --interactive "$name" "$@"; }
+on() { docker exec --interactive "$0" "$@"; }
+
+grant() {
+    on k3s kubectl create clusterrole "$1" --verb="$2" --resource="$3" >/dev/null
+    on k3s kubectl create clusterrolebinding "$1" --clusterrole="$1" --user=limited >/dev/null
+}
 
 # --- [ENTRY_POINTS] ---------------------------------------------------------------------
 
-tests/crates/containers/docker/images.sh <(printf '%s\n' "$tools")
-tests/crates/containers/docker/machines.sh clusters
-. "$NEXTEST_ENV"
-
-{
-    tail --pid="$PPID" -f /dev/null
-    docker rm --force --volumes "$name"
-    timeout 60 bash -c 'until docker network rm --force "$0" && docker volume rm --force "$0"; do sleep 1; done' "$name"
-} </dev/null &>/dev/null &
-
 for range in 198.18 198.19; do
-    docker network create --label=zirbana-tests --subnet "$range.0.0/16" "$name" >/dev/null && break
+    docker network create --label=zirbana-tests --subnet "$range.0.0/16" "$0" >/dev/null && break
 done
 address=$range.0.2
-docker run --detach --name "$name" --hostname server --network "$name" --ip "$address" --privileged --cgroupns=private \
+docker run --detach --name "$0" --hostname server --network "$0" --ip "$address" --privileged --cgroupns=private \
     --tmpfs=/run --tmpfs=/run/lock --env=container=docker --env=AUTHORIZED_KEY=none \
     --volume=/var/lib/containerd --volume=/var/lib/docker --volume=/var/lib/rancher \
-    --volume="$ZIRBANA_TESTS_CLUSTERS:/srv/clusters:ro" --volume="$name:/srv/cluster" "$ZIRBANA_TESTS_MACHINE" >/dev/null
+    "$releases" --volume="$0:/srv/cluster" "$machine" >/dev/null
 on sh -c 'cat >/srv/cluster/install' <<<"$install"
 on sh -c 'cat >/srv/cluster/server.yaml' <<SERVER
 token: zirbana-trial
@@ -86,14 +79,9 @@ on sh -c 'mkdir -p /srv/small && mount -t tmpfs -o size=8m none /srv/small'
 on sh /srv/cluster/install server
 on k3s kubectl wait --for=create node/server --timeout=60s >/dev/null
 on k3s kubectl wait --for=condition=Ready node/server --timeout=60s >/dev/null
+grant limited-anything '*' pods,services,poddisruptionbudgets.policy
+grant limited-without-creation get,list,watch,patch,delete deployments.apps
 on sh -c 'k3s ctr --namespace=k8s.io images export /srv/cluster/images.tar $(k3s ctr --namespace=k8s.io images list --quiet | grep -E "(busybox|pause):")' >/dev/null
 docker save "${tools%@*}" | on k3s ctr --namespace=k8s.io images import --digests --base-name "${tools%%:*}" - >/dev/null
-{
-    printf 'ZIRBANA_TESTS_KUBERNETES_TOOLS='
-    on k3s ctr --namespace=k8s.io images list --quiet "name~=${tools%%:*}@" | head -n 1
-    printf 'ZIRBANA_TESTS_KUBERNETES_IMAGE='
-    on k3s ctr --namespace=k8s.io images list --quiet 'name~=busybox@'
-    printf 'ZIRBANA_TESTS_KUBECONFIG='
-    on k3s kubectl config view --raw --output=json | sed "s/127\.0\.0\.1/$address/" | tr -d '\n'
-    echo
-} >>"$NEXTEST_ENV"
+images() { on k3s ctr --namespace=k8s.io images list --quiet "name~=$1@" | head -n 1; }
+printf '["%s", "%s", "%s", %s]' "$0" "$(images busybox)" "$(images "${tools%%:*}")" "$(on k3s kubectl config view --raw --output=json | sed "s/127\.0\.0\.1/$address/")"

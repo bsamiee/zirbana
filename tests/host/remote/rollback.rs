@@ -5,35 +5,22 @@ use std::io;
 use hyper::{Method, Uri};
 use rstest::rstest;
 use rustix::process::Signal;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::host::Run;
-use zirbana_deployment::releases::rollback::{self, RestoreError, Restored, Rollback};
+use zirbana_deployment::inspection::History;
+use zirbana_deployment::releases::redeployment::{RedeploymentError, Resumed, VersionChange, VersionPlan};
 use zirbana_deployment::state::Committed;
 use zirbana_faults::Fault;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, internet, unrouted};
+use crate::support::deployment::{Deployment, answering, app, internet, unrouted};
 use crate::support::machines::{creates_a_component, writes_the_routes};
-use crate::support::{interrupt_worker, succeeded, variant};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct History {
-    revisions: Vec<Committed>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Resumed {
-    rollback: Option<Uuid>,
-}
+use crate::support::{WITHIN, interrupt_worker, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -78,16 +65,15 @@ pub(super) async fn roll_back(shop: &Deployment, arguments: &[&str]) -> Result<(
     succeeded(timeout(WITHIN, command.envs(internet()).output()).await??).map(drop)
 }
 
-async fn require_refusal(shop: &Deployment, release: Uuid, is_expected: impl Fn(&RestoreError) -> bool) -> Result<(), Box<dyn Error>> {
+async fn require_refusal(shop: &Deployment, release: Uuid, is_expected: impl Fn(&RedeploymentError) -> bool) -> Result<(), Box<dyn Error>> {
     let host = shop.host()?;
     let run = Run::new("rollback", host.started);
     let definition = Definition::load(&run, &host).await?;
-    let planned = Box::pin(rollback::plan(&run, definition.document(), &literal!(Name, "production"), &host, Some(release))).await;
-    matches!(&planned, Err(DeploymentError::Foreign(error)) if error.downcast_ref().is_some_and(&is_expected))
-        .ok_or_else(|| format!("expected a refused rollback to {release}, got {planned:?}").into())
+    let planned = Box::pin(definition.operate(&run, &host, &literal!(Name, "production"), async |operator| operator.rollback(Some(release)).await)).await;
+    matches!(&planned, Err(error) if error.find::<RedeploymentError>().is_some_and(&is_expected)).ok_or_else(|| format!("expected a refused rollback to {release}, got {planned:?}").into())
 }
 
-fn refused_by(task: &Address) -> impl Fn(&RestoreError) -> bool { move |refusal| matches!(refusal, RestoreError::UnresolvedEffects(owner) if **owner == *task) }
+fn refused_by(task: &Address) -> impl Fn(&RedeploymentError) -> bool { move |refusal| matches!(refusal, RedeploymentError::UnresolvedEffects(owner) if **owner == *task) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -153,17 +139,17 @@ async fn a_rollback_to_the_release_that_runs_brings_back_a_lost_copy_and_holds_t
     let [web] = &shop.machines;
     define(&shop, "first", &json!({}))?;
     shop.converge().await?;
-    let History { revisions } = shop.answer(&["state", "history", "production"]).await?;
+    let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
     let current = revisions.iter().find_map(|committed| committed.apps.get(&"app:web".parse::<Id<{ Kind::App }>>().ok()?).copied()).ok_or_else(|| format!("no release of the app in {revisions:?}"))?;
     web.docker.remove(&web.copy(SERVE).await?).await?;
 
     roll_back(&shop, &["--to", &current.to_string()]).await?;
     web.copy(SERVE).await?;
     assert_eq!(web.served(HOST).await?, "first");
-    let History { revisions } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
+    let History { revisions, .. } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
     let [Committed { release, .. }] = revisions.as_slice() else { return Err(format!("expected the newest release, found {revisions:?}").into()) };
     assert_eq!(release.restores, Some(current), "the history tells the rollback from an apply");
-    let Resumed { rollback } = shop.answer(&["release", "resume", "production"]).await?;
+    let Resumed { rollback, .. } = shop.answer(&["release", "resume", "production"]).await?;
     assert_eq!(rollback, Some(release.revision.id), "no delivery replaces what an operator chose until they allow it");
     Ok(())
 }
@@ -180,7 +166,7 @@ async fn an_app_returns_to_a_release_unless_a_later_task_of_its_own_can_have_cha
     let [web_task, feed_task] = ["app:web/process:migrate", "app:feed/process:migrate"].try_map(str::parse::<Address>)?;
     release(json!([plain("one"), migrating("web", "one", 0), migrating("feed", "one", 0)]))?;
     shop.converge().await?;
-    let History { revisions } = shop.answer(&["state", "history", "production"]).await?;
+    let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
     let [Committed { apps, .. }] = revisions.as_slice() else { return Err(format!("expected one release, found {revisions:?}").into()) };
     let [api_release, web_release, feed_release] = [&api, &web, &feed].try_map(|app| apps.get(app).copied().ok_or_else(|| format!("the release misses {app}: {apps:?}")))?;
 
@@ -188,8 +174,8 @@ async fn an_app_returns_to_a_release_unless_a_later_task_of_its_own_can_have_cha
     let report = shop.apply().await?;
     assert!(report.released.iter().eq(["api", "feed"]), "the failed task holds back its own app alone: {report:?}");
     let mut returning = shop.engine(&["rollback", "production", "--to", &api_release.to_string(), "--json"]);
-    let returning: Rollback = variant(succeeded(timeout(WITHIN, returning.envs(internet()).output()).await??)?.as_bytes())?;
-    assert_matches!(returning.apps().get(&api), Some(&Restored { from: Some(from), to: Some(to) }) if from != to && to == api_release);
+    let returning: VersionPlan = zirbana::decoding::read(succeeded(timeout(WITHIN, returning.envs(internet()).output()).await??)?.as_bytes())?;
+    assert_matches!(returning.apps.get(&api), Some(&VersionChange { from: Some(from), to: Some(to) }) if from != to && to == api_release);
     require_refusal(&shop, web_release, refused_by(&web_task)).await?;
     require_refusal(&shop, feed_release, refused_by(&feed_task)).await?;
 
@@ -205,7 +191,7 @@ async fn a_rollback_leaves_the_schema_and_returns_only_a_release_that_works_with
     const UNAPPLIED: &str = "create table note (id int primary key, body text, unapplied text);";
     let shop = Deployment::start("schema").await?;
     let [web] = &shop.machines;
-    let folder = shop.author.path().join("sql");
+    let folder = shop.root.path().join("sql");
     fs_err::create_dir(&folder)?;
     let write = |schema: &str| fs_err::write(folder.join("note.sql"), schema);
     let resources = json!({ "db": { "postgres": { "structure": { "folder": "sql" } } } });
@@ -231,7 +217,7 @@ async fn a_rollback_leaves_the_schema_and_returns_only_a_release_that_works_with
     shop.converge().await?;
     assert_eq!(columns().await?, "1|id\n2|body", "a rollback led to the second release until this one ran, so its column stayed");
     shop.converge().await?;
-    let History { revisions } = shop.answer(&["state", "history", "production"]).await?;
+    let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
     let app = "app:web".parse::<Id<{ Kind::App }>>()?;
     let second = revisions.iter().rev().nth(1).and_then(|committed| committed.apps.get(&app)).ok_or_else(|| format!("the history misses the second release: {revisions:?}"))?;
     let refused = timeout(WITHIN, shop.engine(&["rollback", "production", "--to", &second.to_string(), "--apply"]).envs(internet()).output()).await??;

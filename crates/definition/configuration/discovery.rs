@@ -121,7 +121,7 @@ impl<'app> Project<'app> {
             Self::Built(base) => {
                 let project = &origin.join(&*base.package().path);
                 match base {
-                    Base::Node(_) => typescript::locate(workspace, project).await,
+                    Base::Node(_) => typescript::locate(workspace, project, matches!(app.source, Source::Files(_))).await,
                     Base::Python(_) => python::locate(workspace, project, has_clients).await,
                     Base::Rust(package) => cargo::locate(workspace, project, package.bin.as_ref().map(AsRef::as_ref), app).await,
                     Base::Dotnet(_) => dotnet::locate(workspace, project, &build_secrets(app, project, secret)?, app).await,
@@ -170,11 +170,11 @@ impl Workspace<'_> {
 
     async fn run(&self, command: Command, input: &[u8], project: &Path, tool: &'static str, environment: &[(&str, &str)]) -> Result<Vec<u8>, ProjectError> {
         let _permit = self.slots.acquire().await.map_err(|error| inaccessible(project)(io::Error::other(error)))?;
+        let program = command.get_program().to_owned();
         let mut command = tokio::process::Command::from(command);
         command.envs(self.toolchain.path.map(|path| ("PATH", path))).envs(environment.iter().copied());
-        let process = Process::spawn(&mut command).map_err(|source| match source.kind() {
-            ErrorKind::NotFound =>
-                ProjectError::Unavailable { tool, project: project.into(), reason: format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display()) },
+        let process = Process::<io::Error>::spawn(command).map_err(|source| match source.kind() {
+            ErrorKind::NotFound => ProjectError::Unavailable { tool, project: project.into(), reason: format!("{source}. Install `{}`, or add its folder to the search path", program.display()) },
             _ => inaccessible(project)(source),
         })?;
         let CommandOutput { status, stdout, stderr } = process.output(input).await.map_err(inaccessible(project))?;
@@ -193,7 +193,8 @@ impl Reader {
     async fn inside(self, root: &Path) -> Result<Self, ProjectError> {
         let (tree, file) = (root.to_owned(), self.path.clone());
         let path = spawn_blocking(move || relative(&tree, &file)).await.map_err(|error| inaccessible(root)(error.into()))??;
-        Ok(Self { path, ..self })
+        let incomplete_config = self.incomplete_config.map(|config| config.strip_prefix(root).map(Path::to_owned).unwrap_or(config));
+        Ok(Self { path, incomplete_config, ..self })
     }
 }
 

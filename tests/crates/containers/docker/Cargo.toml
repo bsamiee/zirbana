@@ -12,17 +12,21 @@ doctest = false
 bench   = false
 
 [dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
 fs-err.workspace = true
 hex.workspace = true
 http.workspace = true
 ipnet.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
+itertools.workspace = true
 object_store = { workspace = true, features = ["azure"] }
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

@@ -113,7 +113,7 @@ fn write_apps(folder: &Path, (language, library): (Language, Library), apps: &[A
             Language::Python => format!("{name}/__init__.py"),
             Language::Rust => format!("{name}/mod.rs"),
             Language::CSharp => format!("{name}/Zirbana.g.cs"),
-            Language::TypeScript | Language::JavaScript => format!("{name}.{}", extension(language)),
+            Language::TypeScript | Language::JavaScript => format!("{name}.ts"),
         };
         let files = Reader { path: path.into(), language, library, .. }.render(&document(apps), app, Inputs { .. });
         write_files(folder, files.map_err(|refusals| io::Error::other(format!("{refusals:?}")))?)
@@ -255,9 +255,9 @@ await work(getInbox(), (job) => void job.payload.total);
 )]
 #[case::javascript(
     (Language::JavaScript, Library::Referenced),
-    r#"import { getInbox } from "./orders.js";
+    r#"import { getInbox } from "./orders.ts";
 
-/** @import { EventsMessage, EventsMessageMoved, ReceiptsMessage } from "./messages.js" */
+/** @import { EventsMessage, EventsMessageMoved, ReceiptsMessage } from "./messages.ts" */
 /** @import { Receiver } from "zirbana/connections" */
 
 /** @type {ReceiptsMessage} */
@@ -412,6 +412,25 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
     ]);
     assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, expected);
     Ok(())
+}
+
+#[test]
+fn a_script_of_a_site_gets_its_types_from_the_file_beside_its_reader() -> Result<(), Failure> {
+    const SCRIPT: &str = r#"import { getDb, loadResources } from "./guide.js";
+
+/** @type {Promise<{ readonly title: string }>} */
+export const site = loadResources();
+/** @type {string | null} */
+export const authority = getDb({}).authority;
+// @ts-expect-error
+/** @type {string} */ export const leaked = getDb({}).password;
+"#;
+    let project = TempDir::new()?;
+    let guide = reading::app_definitions()?.into_iter().filter(|app| app.id.name().as_ref() == "guide").collect::<Vec<_>>();
+    write_apps(project.path(), (Language::JavaScript, Library::Embedded), &guide)?;
+    let config = json!({ "compilerOptions": { "checkJs": true, "module": "nodenext", "strict": true, "types": [] } });
+    write_files(project.path(), vec![("main.js".into(), SCRIPT.to_owned()), ("jsconfig.json".into(), config.to_string()), ("package.json".into(), json!({ "type": "module" }).to_string())])?;
+    run_command(Command::new(Path::new(ROOT).join("node_modules/.bin/tsc")).arg("-p").arg(project.path().join("jsconfig.json"))).map(drop)
 }
 
 #[test]

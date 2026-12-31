@@ -9,9 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::decoding::{Either, OneOrMore};
-use crate::errors::{Refusal, Site, listed, prefixed};
+use crate::errors::prefixed;
 use crate::names::{Email, Hostname, HttpsEndpoint, Name, RoutePath, VariableName, domain, text};
-use crate::network::host_bits;
 use crate::provider::{DnsZone, ProviderName, cloudflare};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ResourceOptions};
@@ -49,14 +48,9 @@ impl Route {
     pub(crate) const fn is_direct(&self) -> bool { matches!(self, Self { target: Target::Declared(_), visibility: Visibility::Public, edge: None, .. }) }
 
     pub(crate) fn is_wildcard(&self) -> bool { self.subdomain.as_ref().is_some_and(|subdomain| subdomain.as_ref().starts_with('*')) }
-
-    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
-        let subdomain = self.subdomain.as_ref().filter(|_| self.target == Target::Identity && self.is_wildcard())?;
-        Some(at.key("subdomain").refuse(format!("apps know `identity` by one hostname, and `{subdomain}` stands for many. State one name")))
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct Addressed {
     pub hostname: Hostname,
     pub zone: DnsZone,
@@ -64,13 +58,11 @@ pub struct Addressed {
 }
 
 impl Addressed {
-    #[must_use]
     pub fn published<'routes>(routes: impl IntoIterator<Item = &'routes Self>) -> BTreeMap<&'routes Hostname, Visibility> {
         let named = routes.into_iter().filter(|routed| routed.is_published()).map(|routed| (&routed.hostname, routed.route.visibility));
         named.into_grouping_map().min().into_iter().collect()
     }
 
-    #[must_use]
     pub fn is_published(&self) -> bool { self.route.visibility == Visibility::Public || self.zone.managed().is_some() }
 
     pub(crate) const fn claim(&self) -> (Visibility, &Hostname) { (self.route.visibility, &self.hostname) }
@@ -102,7 +94,6 @@ pub enum Target {
 }
 
 impl Target {
-    #[must_use]
     pub const fn declared(&self) -> Option<&Address> {
         match self {
             Self::Declared(address) => Some(address),
@@ -168,15 +159,6 @@ impl Ingress {
     pub fn gateways(&self) -> impl Iterator<Item = &Gateway> + Clone { self.entrances.iter().filter_map(Entrance::try_as_gateway_ref) }
 
     pub(crate) fn is_clustered(&self) -> bool { self.machines().next().is_none() }
-
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let Self { entrances, certificates, trusted_proxies, .. } = self;
-        let twice = listed(&at.key("entrances"), entrances.iter().map(|entrance| entrance.machine().map_or_else(|| entrance.to_string(), ToString::to_string)));
-        let unused = [("certificates", certificates.is_some()), ("trustedProxies", !trusted_proxies.is_empty())].into_iter().filter(|(_, is_stated)| self.is_clustered() && *is_stated);
-        let unused = unused.map(|(field, _)| at.key(field).refuse("holds for machines, and every entrance here is a gateway, which your team configures in its cluster"));
-        let ranges = at.rows("trustedProxies", trusted_proxies).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?)));
-        twice.into_iter().chain(unused).chain(ranges).collect()
-    }
 }
 
 impl fmt::Display for Ingress {
@@ -201,7 +183,6 @@ pub enum Entrance {
 }
 
 impl Entrance {
-    #[must_use]
     pub const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> {
         match self {
             Self::Machine(machine) | Self::Translated(Translation { machine, .. }) => Some(machine),

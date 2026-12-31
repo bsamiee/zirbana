@@ -1,332 +1,207 @@
 use core::{iter, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use hex::FromHex;
-use http::Method;
-use itertools::Itertools;
-use jiff::fmt::serde::unsigned_duration;
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use itertools::{Itertools, chain};
+use jiff::Timestamp;
+use secrecy::SecretSlice;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use serde_path_to_error::Track;
-use sha2::{Digest, Sha256};
 use url::Host;
+use zirbana_certificates::Domain;
 
 use super::RouteError;
-use super::routes::{Endpoint, attribution};
+use super::health::{Check, Probe};
+use super::routes::{Backend, Endpoint, Http, Route, Routes};
+use super::startup::Tls;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Routes {
-    #[serde(skip_serializing_if = "Section::is_empty")]
-    pub(super) http: Section,
-    #[serde(skip_serializing_if = "Section::is_empty")]
-    pub(super) tcp: Section,
-}
-
-impl Routes {
-    #[must_use]
-    pub fn is_empty(&self) -> bool { *self == Self::default() }
-
-    #[must_use]
-    pub fn with_backends_of(self, other: &Self) -> Self { Self { http: self.http.with_backends_of(&other.http), tcp: self.tcp.with_backends_of(&other.tcp) } }
-
-    pub(super) fn routers(&self) -> BTreeSet<&str> { iter::chain(self.http.routers.keys(), self.tcp.routers.keys()).map(String::as_str).collect() }
-
-    // --- [FILES]
-
-    pub(super) fn file_name(file: &str) -> String { format!("{file}.yml") }
-
-    pub(super) fn read(contents: &[u8]) -> Result<Self, RouteError> { decode(contents) }
-
-    pub fn render(&self, file: &str) -> Result<Vec<u8>, RouteError> {
-        let marked = Section { services: BTreeMap::from([(Self::file_name(file), self.marker()?)]), ..Section::default() };
-        Ok(render(&Self { http: self.http.clone().joined(marked), tcp: self.tcp.clone() })?.into_bytes())
-    }
-
-    pub(super) fn contents(&self, file: &str) -> Result<Option<Vec<u8>>, RouteError> { (!self.is_empty()).then(|| self.render(file)).transpose() }
-
-    pub(super) fn marker(&self) -> Result<Service, RouteError> { Ok(Service::marker([hex::encode(Sha256::digest(render(self)?))])) }
-
-    pub(super) fn without_marker(mut self, file: &str) -> Self {
-        drop(self.http.services.remove(&Self::file_name(file)));
-        self
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct Section {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) routers: BTreeMap<String, Router>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) middlewares: BTreeMap<String, Middleware>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) services: BTreeMap<String, Service>,
-    #[serde(rename = "serversTransports", skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) transports: BTreeMap<String, Transport>,
-}
-
-impl Section {
-    fn is_empty(&self) -> bool { *self == Self::default() }
-
-    pub(super) fn joined(self, other: Self) -> Self {
-        Self {
-            routers: self.routers.into_iter().chain(other.routers).collect(),
-            middlewares: self.middlewares.into_iter().chain(other.middlewares).collect(),
-            services: self.services.into_iter().chain(other.services).collect(),
-            transports: self.transports.into_iter().chain(other.transports).collect(),
-        }
-    }
-
-    pub(super) fn routed(self) -> Self {
-        let kept = reached(self.routers.values().map(|router| router.service.as_str()), |name| self.services.get(name)).into_keys().map(str::to_owned).collect::<BTreeSet<_>>();
-        let used = self.routers.values().flat_map(|router| &router.middlewares).cloned().collect::<BTreeSet<_>>();
-        let services = self.services.into_iter().filter(|(name, _)| kept.contains(name)).collect::<BTreeMap<_, _>>();
-        let transported = services.values().filter_map(Service::transport).map(str::to_owned).collect::<BTreeSet<_>>();
-        Self {
-            middlewares: self.middlewares.into_iter().filter(|(name, _)| used.contains(name)).collect(),
-            services,
-            transports: self.transports.into_iter().filter(|(name, _)| transported.contains(name)).collect(),
-            ..self
-        }
-    }
-
-    // --- [BACKENDS]
-
-    fn with_backends_of(self, other: &Self) -> Self {
-        let retries = other.middlewares.iter().filter(|(_, middleware)| middleware.is_retry()).map(|(name, retry)| (name.clone(), retry.clone())).collect::<BTreeMap<_, _>>();
-        let routers = self.routers.into_iter().map(|(name, router)| {
-            let retry = Middleware::retry_name(&router.service);
-            let own = router.middlewares.into_iter().filter(|middleware| *middleware != retry);
-            (name, Router { middlewares: own.chain(retries.contains_key(&retry).then(|| retry.clone())).collect(), ..router })
-        });
-        let routers = routers.collect();
-        let transports = self.transports.into_iter().map(|(name, transport)| (name.clone(), transport.dialing_as(other.transports.get(&name)))).collect();
-        let middlewares = self.middlewares.into_iter().filter(|(_, middleware)| !middleware.is_retry()).chain(retries).collect();
-        Self { routers, middlewares, services: other.services.clone(), transports }
-    }
-
-    pub(super) fn monitored(&self) -> impl Iterator<Item = (&str, &Server, &Health)> {
-        let balancers = self.services.iter().filter_map(|(name, service)| Some((name.as_str(), service.servers(), service.health()?)));
-        balancers.flat_map(|(name, servers, health)| servers.iter().map(move |server| (name, server, health)))
-    }
-
-    pub(super) fn backends(&self, route: &str) -> impl Iterator<Item = (&str, &Server, Option<&Health>)> {
-        let own = self.services.iter().filter_map(move |(name, service)| attribution(name).filter(|(owner, _)| *owner == route).map(|(_, revision)| (revision, service)));
-        own.flat_map(|(revision, service)| service.servers().iter().map(move |server| (revision, server, service.health())))
-    }
-}
-
-// --- [ROUTERS]
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct Router {
-    pub(super) entry_points: BTreeSet<String>,
-    pub(super) rule: String,
-    pub(super) priority: usize,
-    pub(super) service: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) middlewares: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) tls: Option<Tls>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) responding_timeouts: Option<RespondingTimeouts>,
-}
+// --- [FILES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct RespondingTimeouts {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) read_timeout: Option<String>,
+pub(super) enum Marker {
+    Routes(Routes),
+    Certificate { name: Option<String>, fingerprint: String, chain: String },
+    Order { host: Domain, at: Option<Timestamp> },
+    Unreadable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Tls {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cert_resolver: Option<String>,
+impl Marker {
+    pub(super) const fn routes(&self) -> Option<&Routes> { if let Self::Routes(routes) = self { Some(routes) } else { None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub(super) enum Middleware {
-    Headers { custom_request_headers: BTreeMap<String, String> },
-    Retry { attempts: usize },
+#[derive(Debug)]
+pub(super) struct File {
+    pub(super) contents: SecretSlice<u8>,
+    pub(super) marker: Marker,
 }
 
-impl Middleware {
-    pub(super) fn retry_name(route: &str) -> String { format!("{route}_retry") }
-
-    const fn is_retry(&self) -> bool { matches!(self, Self::Retry { .. }) }
-}
-
-// --- [SERVICES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub(super) enum Service {
-    LoadBalancer {
-        #[serde(default)]
-        servers: Vec<Server>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        servers_transport: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        health_check: Option<Health>,
-    },
-    Weighted {
-        #[serde(default)]
-        services: Vec<WeightedService>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        health_check: Option<WeightedHealth>,
-    },
-}
-
-impl Service {
-    pub(super) fn marker(digests: impl IntoIterator<Item = String>) -> Self {
-        Self::LoadBalancer { servers: digests.into_iter().map(|url| Server::Http { url }).collect(), servers_transport: None, health_check: None }
-    }
-
-    pub(super) fn endpoints(&self) -> impl Iterator<Item = Endpoint> { self.servers().iter().filter_map(Server::endpoint) }
-
-    pub(super) const fn servers(&self) -> &[Server] {
-        match self {
-            Self::LoadBalancer { servers, .. } => servers.as_slice(),
-            Self::Weighted { .. } => &[],
+impl File {
+    pub(super) fn new(name: &str, marker: Marker, contents: impl Serialize) -> Self {
+        #[derive(Serialize)]
+        struct Marked<T> {
+            #[serde(flatten)]
+            contents: T,
+            udp: Value,
         }
-    }
-
-    pub(super) fn transport(&self) -> Option<&str> {
-        match self {
-            Self::LoadBalancer { servers_transport, .. } => servers_transport.as_deref(),
-            Self::Weighted { .. } => None,
-        }
-    }
-
-    pub(super) const fn health(&self) -> Option<&Health> {
-        match self {
-            Self::LoadBalancer { health_check, .. } => health_check.as_ref(),
-            Self::Weighted { .. } => None,
-        }
-    }
-
-    fn children(&self) -> impl Iterator<Item = &str> {
-        let services = match self {
-            Self::Weighted { services, .. } => services.as_slice(),
-            Self::LoadBalancer { .. } => &[],
-        };
-        services.iter().map(|child| without_provider(&child.name))
+        let udp = json!({ "services": { name: { "loadBalancer": { "servers": [{ "address": json!(marker).to_string() }] } } } });
+        Self { contents: json!(Marked { contents, udp }).to_string().replace("{{", r"{\u007b").into_bytes().into(), marker }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct WeightedService {
-    pub(super) name: String,
-    pub(super) weight: usize,
+// --- [DOCUMENTS]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Configuration {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) http: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) tcp: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[expect(clippy::empty_structs_with_brackets, reason = "Traefik enables health propagation with an empty JSON object")]
-pub(super) struct WeightedHealth {}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(untagged)]
-pub(super) enum Server {
-    Http { url: String },
-    Tcp { address: String },
-}
-
-impl Server {
-    pub(super) const fn key(&self) -> &str {
-        match self {
-            Self::Http { url: key } | Self::Tcp { address: key } => key.as_str(),
-        }
+impl Configuration {
+    pub(super) fn elements(&self) -> impl Iterator<Item = ((&str, &str), &Value)> {
+        iter::chain(&self.http, &self.tcp).flat_map(|(section, elements)| elements.iter().map(move |(name, element)| ((section.as_str(), name.as_str()), element)))
     }
-
-    pub(super) fn endpoint(&self) -> Option<Endpoint> { Endpoint::parse(self.key().split_once("://").map_or(self.key(), |(_, authority)| authority)) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Mode {
-    Http,
-    Grpc,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct Health {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) mode: Option<Mode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) hostname: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) status: Option<u16>,
-    #[serde(serialize_with = "Health::duration", deserialize_with = "unsigned_duration::required::deserialize")]
-    pub(super) interval: Duration,
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "Health::duration", deserialize_with = "unsigned_duration::optional::deserialize")]
-    pub(super) unhealthy_interval: Option<Duration>,
-    #[serde(serialize_with = "Health::duration", deserialize_with = "unsigned_duration::required::deserialize")]
-    pub(super) timeout: Duration,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) follow_redirects: Option<bool>,
-}
-
-impl Health {
-    pub(super) fn hastened(&self) -> Self { Self { interval: self.interval / 10, unhealthy_interval: Some(self.interval), ..self.clone() } }
-
-    pub(super) fn regular(&self) -> Self { Self { interval: self.unhealthy_interval.unwrap_or(self.interval), unhealthy_interval: None, ..self.clone() } }
-
-    fn duration<S: Serializer>(value: &(impl Copy + Into<Option<Duration>>), serializer: S) -> Result<S::Ok, S::Error> {
-        match Into::<Option<Duration>>::into(*value) {
-            Some(duration) => serializer.collect_str(&format_args!("{}ns", duration.as_nanos())),
-            None => serializer.serialize_none(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged, rename_all_fields = "camelCase")]
-pub(super) enum Transport {
-    Http { max_idle_conns_per_host: i32, forwarding_timeouts: ForwardingTimeouts },
-    Tcp { termination_delay: String },
-}
-
-impl Transport {
-    fn dialing_as(self, other: Option<&Self>) -> Self {
-        match (self, other) {
-            (Self::Http { max_idle_conns_per_host, forwarding_timeouts }, Some(Self::Http { forwarding_timeouts: ForwardingTimeouts { dial, .. }, .. })) =>
-                Self::Http { max_idle_conns_per_host, forwarding_timeouts: ForwardingTimeouts { dial: dial.clone(), ..forwarding_timeouts } },
-            (transport @ (Self::Http { .. } | Self::Tcp { .. }), _) => transport,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ForwardingTimeouts {
-    #[serde(rename = "dialTimeout", skip_serializing_if = "Option::is_none")]
-    pub(super) dial: Option<String>,
-    #[serde(rename = "responseHeaderTimeout", skip_serializing_if = "Option::is_none")]
-    pub(super) response_header: Option<String>,
-    #[serde(rename = "idleConnTimeout")]
-    pub(super) idle_connection: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [ROUTES]
+
+impl Routes {
+    pub fn configuration(&self) -> Configuration {
+        let [http, tcp] = <[Vec<_>; 2]>::from(self.iter().partition(|(_, route)| route.http.is_some())).map(|routes| {
+            let elements = routes.into_iter().flat_map(|(name, route)| route.elements(name)).map(|(section, name, element)| (section.to_owned(), (name, element)));
+            elements.into_grouping_map().collect::<BTreeMap<_, _>>().into_iter().collect()
+        });
+        Configuration { http, tcp }
+    }
+
+    pub(super) fn file(&self, name: &str) -> File { File::new(name, Marker::Routes(self.clone()), self.configuration()) }
+
+    pub fn render(&self, file: &str) -> SecretSlice<u8> { self.file(file).contents }
+}
+
+impl Route {
+    fn elements(&self, name: &str) -> Vec<(&'static str, String, Value)> {
+        let dial = self.backends().filter_map(|backend| backend.probe.as_ref()).map(|probe| probe.timeout).max().map(nanoseconds);
+        let (rule, priority, middlewares, transport) = match &self.http {
+            Some(http) => {
+                let (rule, priority) = self.matcher(http);
+                let answer = http.response_timeout.filter(|limit| !limit.is_zero() && i64::try_from(limit.as_nanos()).is_ok()).map(nanoseconds);
+                let timeouts = json!({ "dialTimeout": dial, "responseHeaderTimeout": answer, "idleConnTimeout": "1s" });
+                (rule, priority, self.middlewares(name, http), json!({ "maxIdleConnsPerHost": u16::MAX, "forwardingTimeouts": timeouts }))
+            }
+            None => (r#"HostSNI("*")"#.to_owned(), 1, Vec::new(), json!({ "dialTimeout": dial, "terminationDelay": "-1ns" })),
+        };
+        let secured = || Some(json!({}));
+        let sides = match self.entry_point.tls {
+            Tls::Disabled | Tls::Redirect { .. } => vec![("", None)],
+            Tls::Optional => vec![("", None), ("/tls", secured())],
+            Tls::Terminated => vec![("", secured())],
+        };
+        let applied = (!middlewares.is_empty()).then(|| middlewares.iter().map(|(name, _)| format!("{name}@file")).collect::<Vec<_>>());
+        let unlimited = self.http.as_ref().map(|_| json!({ "readTimeout": "0s" }));
+        let routers = sides.into_iter().map(|(suffix, tls)| {
+            let router = json!({
+                "entryPoints": [self.entry_point.name],
+                "rule": rule,
+                "priority": priority,
+                "middlewares": applied,
+                "service": format!("{name}@file"),
+                "respondingTimeouts": unlimited,
+                "tls": tls,
+            });
+            ("routers", format!("{name}{suffix}"), router)
+        });
+        let named = |section: &'static str| move |(name, element): (String, Value)| (section, name, element);
+        chain!(routers, middlewares.into_iter().map(named("middlewares")), self.services(name).into_iter().map(named("services")), [("serversTransports", name.to_owned(), transport)]).collect()
+    }
+
+    fn middlewares(&self, name: &str, http: &Http) -> Vec<(String, Value)> {
+        let removed = self.entry_point.removed_headers.iter().map(|header| (header, "")).collect::<BTreeMap<_, _>>();
+        let stated = http.request_headers.iter().map(|(header, value)| (header, value.as_deref().unwrap_or_default())).collect::<BTreeMap<_, _>>();
+        let headers = [("removed", removed), ("headers", stated)].into_iter().filter(|(_, headers)| !headers.is_empty());
+        let headers = headers.map(|(kind, headers)| (format!("{name}/{kind}"), json!({ "headers": { "customRequestHeaders": headers } })));
+        let attempts = self.backends().count();
+        headers.chain((attempts > 1).then(|| (format!("{name}/retry"), json!({ "retry": { "attempts": attempts } })))).collect()
+    }
+
+    fn matcher(&self, http: &Http) -> (String, usize) {
+        let (path, host, methods) = (http.prefix(), http.host.as_deref().map(normalize_hostname), http.methods.as_slice());
+        let prefix = normalize_path(path);
+        let specificity = host.as_deref().map_or(0, |name| 2 * name.trim_start_matches('*').len() + usize::from(name.starts_with("*.")));
+        let matchers = [
+            host.as_deref().map(host_rule),
+            (path != "/" || host.is_none() && methods.is_empty()).then(|| path_rule(&prefix)),
+            (!methods.is_empty()).then(|| format!("({})", methods.iter().map(|method| format!("Method({})", literal(method.as_str().as_bytes()))).join(" || "))),
+            self.entry_point.requires_proxy.then(|| "(HeaderRegexp(`X-Forwarded-For`, `.`) || Header(`X-Forwarded-Proto`, `https`))".to_owned()),
+        ];
+        (matchers.iter().flatten().join(" && "), 2 * ((specificity << 20) + prefix.len()) + usize::from(!methods.is_empty()))
+    }
+
+    // --- [SERVICES]
+
+    fn services(&self, name: &str) -> Vec<(String, Value)> {
+        let led = self.revisions.iter().filter(|(_, revision)| !revision.backends.is_empty());
+        let common = led.clone().map(|(_, revision)| revision.backends.len()).product::<usize>();
+        let balancers = led.flat_map(|(label, revision)| {
+            let backends = revision.backends.iter().sorted_by_key(|backend| (!backend.is_silent, &backend.probe)).collect::<Vec<_>>();
+            let weight = revision.weight.get() as usize * (common / backends.len());
+            let groups = backends.chunk_by(|one, other| (one.is_silent, &one.probe) == (other.is_silent, &other.probe)).enumerate().map(|(index, group)| {
+                let (service, servers) = (format!("{name}/{index}/{label}"), group.iter().map(|backend| self.server(backend)).collect::<Vec<_>>());
+                let health = group.first().and_then(|backend| self.health(backend));
+                let balancer = json!({ "loadBalancer": { "servers": servers, "serversTransport": format!("{name}@file"), "healthCheck": health } });
+                (json!({ "name": format!("{service}@file"), "weight": weight * group.len() }), (service, balancer))
+            });
+            groups.collect::<Vec<_>>()
+        });
+        let (weighted, balancers): (Vec<_>, Vec<_>) = balancers.unzip();
+        let is_watched = self.backends().all(|backend| self.health(backend).is_some());
+        let split = json!({ "weighted": { "services": weighted, "healthCheck": is_watched.then(|| json!({})) } });
+        balancers.into_iter().chain([(name.to_owned(), split)]).collect()
+    }
+
+    fn server(&self, Backend { endpoint, protocol, .. }: &Backend) -> Value {
+        match self.http {
+            Some(_) => json!({ "url": format!("{protocol}://{endpoint}") }),
+            None => json!({ "address": endpoint.to_string() }),
+        }
+    }
+
+    fn health(&self, backend: &Backend) -> Option<Value> {
+        let Probe { check, interval, timeout } = backend.probe.as_ref()?;
+        let (mode, path, status) = match (&self.http, check) {
+            (Some(_), Check::Http { path, expected }) => (Some("http"), Some(path), expected.status()),
+            (Some(_), Check::Grpc { .. }) => (Some("grpc"), None, None),
+            (Some(_), Check::Connection) => return None,
+            (None, Check::Http { .. } | Check::Grpc { .. } | Check::Connection) => (None, None, None),
+        };
+        Some(json!({
+            "mode": mode,
+            "path": path,
+            "hostname": self.http.as_ref().and_then(Http::hostname).filter(|_| path.is_some()),
+            "status": status,
+            "interval": nanoseconds(if backend.is_silent { *interval / 10 } else { *interval }),
+            "unhealthyInterval": backend.is_silent.then(|| nanoseconds(*interval)),
+            "timeout": nanoseconds(*timeout),
+            "followRedirects": mode.map(|_| false),
+        }))
+    }
+}
+
+fn nanoseconds(duration: Duration) -> String { format!("{}ns", duration.as_nanos()) }
+
 // --- [NAMES]
 
-pub(super) fn without_provider(name: &str) -> &str { name.strip_suffix("@file").unwrap_or(name) }
+pub(super) fn owner(name: &str) -> &str { name.split_once('/').map_or(name, |(route, _)| route) }
 
-pub(super) fn reached<'services>(roots: impl IntoIterator<Item = &'services str>, find: impl Fn(&str) -> Option<&'services Service>) -> BTreeMap<&'services str, &'services Service> {
-    let found = |name| Some((name, find(name)?));
-    let roots = roots.into_iter().map(without_provider).filter_map(found).collect::<BTreeMap<_, _>>();
-    let children = roots.values().copied().flat_map(Service::children).filter_map(found).collect::<Vec<_>>();
-    roots.into_iter().chain(children).collect()
-}
+pub(super) fn endpoint(server: &str) -> Option<Endpoint> { server.split_once("://").map_or(server, |(_, authority)| authority).parse().ok() }
 
 // --- [RULES]
 
@@ -342,8 +217,6 @@ pub(super) fn normalize_hostname(host: &str) -> String {
 
 pub(super) fn host_rule(host: &str) -> String { format!("Host({})", literal(host.as_bytes())) }
 
-pub(super) fn method_rule(methods: &[Method]) -> String { format!("({})", methods.iter().format_with(" || ", |method, write| write(&format_args!("Method({})", literal(method.as_str().as_bytes()))))) }
-
 pub(super) fn normalize_path(path: &str) -> Vec<u8> {
     let mut components = path.split('%');
     let first = components.next().unwrap_or_default();
@@ -355,16 +228,14 @@ pub(super) fn normalize_path(path: &str) -> Vec<u8> {
     first.bytes().chain(decoded).collect()
 }
 
-pub(super) fn path_rule(prefix: &[u8]) -> String {
+fn path_rule(prefix: &[u8]) -> String {
     match prefix {
         [.., b'/'] => format!("PathPrefix({})", literal(prefix)),
         exact => format!("(Path({}) || PathPrefix({}))", literal(exact), literal(&[exact, b"/"].concat())),
     }
 }
 
-// --- [DOCUMENTS]
-
-pub(super) fn render(document: &impl Serialize) -> Result<String, RouteError> { Ok(serde_json::to_string(document)?.replace("{{", r"{\u007b")) }
+// --- [ANSWERS]
 
 pub(super) fn decode<T: DeserializeOwned>(answer: &[u8]) -> Result<T, RouteError> {
     let mut json = serde_json::Deserializer::from_slice(answer);

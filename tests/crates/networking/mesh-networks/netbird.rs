@@ -53,12 +53,12 @@ impl State {
         let joined = match segments.next() {
             Some("resources") => {
                 let groups = object.get("groups").and_then(Value::as_array).into_iter().flatten();
-                Some(("groups", groups.map(|group| json!({ "id": group })).collect()))
+                vec![("groups", groups.map(|group| json!({ "id": group })).collect())]
             }
-            Some("networks") => Some(("routers", self.list(&format!("{path}/routers")).iter().filter_map(|router| router.get("id").cloned()).collect())),
-            Some("groups") => Some(("peers", peers().filter(|(_, peer)| is_member(peer)).map(|(path, _)| json!({ "id": path.trim_start_matches("peers/") })).collect())),
-            Some("setup-keys") => Some(("key", "nb-setup-secret".into())),
-            _ => None,
+            Some("networks") => ["routers", "resources"].map(|kind| (kind, self.list(&format!("{path}/{kind}")).iter().filter_map(|record| record.get("id").cloned()).collect())).into(),
+            Some("groups") => vec![("peers", peers().filter(|(_, peer)| is_member(peer)).map(|(path, _)| json!({ "id": path.trim_start_matches("peers/") })).collect())],
+            Some("setup-keys") => vec![("key", "nb-setup-secret".into())],
+            _ => Vec::new(),
         };
         let fields = object.as_object().into_iter().flatten().map(|(field, value)| (field.as_str(), value.clone()));
         fields.chain([("id", id.into())]).chain(joined).collect()
@@ -84,9 +84,9 @@ impl Cloud for ManagementApi {
         let path = request.uri().path().trim_start_matches("/api/");
         let body = http::parse::<Value>(request.body()).unwrap_or_default();
         let response = match (request.method().as_str(), path) {
-            ("GET", "networks/routers") => {
-                let routers = state.objects.iter().filter(|(record, _)| record.contains("/routers/"));
-                routers.map(|(record, router)| state.response(record, router)).collect()
+            ("GET", "networks/routers" | "networks/resources") => {
+                let within = format!("{}/", path.trim_start_matches("networks"));
+                state.objects.iter().filter(|(path, _)| path.contains(&within)).map(|(path, record)| state.response(path, record)).collect()
             }
             ("GET", "groups") => {
                 let listed = state.list("groups").into();

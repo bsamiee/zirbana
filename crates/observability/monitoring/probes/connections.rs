@@ -28,12 +28,11 @@ pub(crate) fn http_client(
     configure: impl FnOnce(ClientBuilder) -> ClientBuilder,
 ) -> Result<Client, InvalidSetting> {
     let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
-    let is_loopback = match endpoint.host() {
-        Some(Host::Domain(domain)) => domain == "localhost",
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    };
+    let is_loopback = endpoint.host().is_some_and(|host| match host {
+        Host::Domain(domain) => domain == "localhost",
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    });
     let client = if is_loopback { client.no_proxy() } else { client };
     let client = match endpoint.scheme() {
         "http" => Ok(match tls_config(certificates, protocols) {

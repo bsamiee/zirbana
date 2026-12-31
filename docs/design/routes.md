@@ -207,7 +207,7 @@ To move a zone to another supplier, create it there, declare it in place of the 
 3. Both copies answer until resolvers have forgotten the former delegation
 4. Hostnames then belong to the new copy
 
-For step 2, the engine changes a parent zone that the environment declares. Otherwise `apply` names the servers to enter at your registrar. During step 3, records of routes and proofs for certificates go to both copies, so apps are released, entrances change and certificates renew.
+For step 2, the engine changes a parent zone that the environment declares. Otherwise `apply` names the servers to enter at your registrar. During step 3, records of routes and proofs for certificates go to both copies, so apps are released, entrances change and certificates renew. An order that began before the move goes on in the new copy.
 
 `apply` does not wait for the end. A [controller](releases.md#041-controllers) goes on with the move, and without one each further `apply` does. How far it is stands in the state at `operation/zone:<domain>`. Until it has ended, `plan` shows the hostnames of the zone as a change.
 
@@ -216,6 +216,9 @@ Declare the former supplier again to turn back. The move then leads the other wa
 - `destroy` withdraws a hostname from both copies. The move ends with the last hostname of the zone
 - Delete the zone at the former supplier once the move has ended, as the engine deletes nothing there
 - Changes of hostnames fail if that zone goes before the move has ended
+- When requests to a supplier fail during the move, one copy can keep a record that the engine no longer takes for its own
+- `apply` then refuses the hostname as held by another owner, or the record stays after the hostname has left
+- Delete such a record at that supplier and run `apply` again
 - Zones behind a [tunnel](#05-tunnels) first lead their routes directly. Add a tunnel to a zone that comes to Cloudflare after the move has ended
 - Plans refuse to move an adopted zone. First [give it back](definition.md#03-existing_objects) with its ID as `existing`
 - Adopt the new zone once the move has ended, as an adopted zone cannot turn back
@@ -233,7 +236,7 @@ K3s on your machines answers at that port at the private address of each member.
 
 Same-machine routes follow containers across address changes on restart. They stay with the specific copy when the internal process name starts reaching a replacement. Docker keeps a remote binding for the container's lifetime. Planning requires a private path from each entrance to every remote copy. When a host gets another private address, a [controller](releases.md#041-controllers) replaces the copies there within a lease, one after another and without a release, and the routes follow. A copy that has to stop before its successor starts, such as one with a fixed port, stays until its app is released, and `controller status` names it meanwhile. Without a controller, run `apply` again.
 
-Before publication, the engine asks each new copy from the network of every proxy, with the route hostname. It can reuse recorded health settings for unchanged backends. Each new request must receive a complete response within 2 seconds. A stalled or truncated body fails the request even after a successful status.
+Before publication, the engine asks each new copy from the network of every proxy, with the route hostname. It can reuse recorded health settings for unchanged backends. Each new request must receive a complete response within 2 seconds. A stalled or truncated body fails the request even after a successful status. Copies that leave are asked only where no other one answers, so a release away from a copy that is gone waits for nobody.
 
 | [INDEX] | [PATH]                                                   | [REQUIRED_RESPONSE]                |
 | :-----: | :------------------------------------------------------- | :--------------------------------- |
@@ -241,7 +244,7 @@ Before publication, the engine asks each new copy from the network of every prox
 |  [02]   | Copy declares gRPC readiness on the serving port         | `SERVING` from its health service  |
 |  [03]   | Otherwise, the route prefix or `/`                       | 2xx, 3xx or 4xx except 408 and 429 |
 
-Traefik probes the backends every five seconds without following redirects. It skips unhealthy copies until they recover. A request that cannot reach its copy goes to another one, so a copy that is gone costs no visitor an answer. With more than one copy, informational answers such as 103 stop at the proxy.
+Traefik probes the backends every five seconds without following redirects. It skips unhealthy copies until they recover. A connection to a copy has 2 seconds to open. A request that cannot reach its copy goes to another one, so a copy that is gone costs no visitor an answer. With more than one copy, informational answers such as 103 stop at the proxy.
 
 When the first answer on a fallback path is a 4xx, that exact status becomes the expected response for that backend. Use an explicit HTTP readiness path when success has a narrower meaning or the route streams a response.
 
@@ -352,7 +355,7 @@ For a lost machine, each tunnel gets a new token in step 3, the other entrances 
 - Hostnames lead to that entrance again once its proxy answers with all routes
 - Entrances that only this computer cannot reach can still serve visitors, so `apply` changes nothing and names them
 
-Proxies that close finish what they already answer, such as a download, also when the last route of the environment goes. Each ends once no request runs through it, or once the longest `keep.drain` of the routes that went has passed. Previews can share a proxy, which stays for the others and gives the one that leaves the same time. A proxy that another one replaces has 10 seconds, as both need the same ports. Connectors get the same time and end before the proxy, after 3 minutes at most, as `cloudflared` allows no more.
+Proxies that close finish what they already answer, such as a download, also when the last route of the environment goes. Each ends once no request runs through it, or once the longest `keep.drain` of the routes that went has passed. Previews can share a proxy, which stays for the others and gives the one that leaves the same time. A proxy that another one replaces has 10 seconds, as both need the same ports. Connectors get the same time and end before the proxy, after 3 minutes at most, as `cloudflared` allows no more. A connector that another one replaces also has 3 minutes, from the moment Cloudflare counts the new one as connected. When its machine shuts down, a connector has 30 seconds, so that no machine waits for minutes.
 
 When an entrance comes back, it does so as a whole. Its proxy gets the present certificates and routes, and route files that nobody recorded go. The other entrances change nothing for that. During a release it gets the former version as well, at the port that version listens on, so the way back stays open.
 

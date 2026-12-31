@@ -28,7 +28,7 @@ pub struct Machine {
 impl Machine {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Incus { endpoint: &self.endpoint, project: &self.project } },
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Incus { endpoint: &self.endpoint, project: &self.project }, placement: self.pool.as_deref() },
             launches: self.launch.is_some(),
             private: true,
             assets: &[Kind::Disk, Kind::Snapshot, Kind::Image],

@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -16,7 +17,6 @@ use zirbana_postgres::installation::POOLER_PORT;
 use zirbana_postgres_tests::sqlstate;
 
 use crate::support::checkout::Checkout;
-use crate::support::endpoint::local_docker;
 use crate::support::services::{database_server, recorded_port};
 use crate::support::stores::{Answer, Bucket, Tenant};
 use crate::support::succeeded;
@@ -32,7 +32,7 @@ impl Connections {
         let mut variables = BTreeMap::new();
         for (name, _) in apps {
             fs_err::create_dir(backend.root.path().join(name))?;
-            let printed = backend.engine(&["exec", &format!("app:{name}"), "--", "node", "--print", "JSON.stringify(process.env)"])?.output().await?;
+            let printed = backend.engine(&["exec", &format!("app:{name}"), "--", "node", "--print", "JSON.stringify(process.env)"]).output().await?;
             let own = read::<BTreeMap<String, String>>(succeeded(printed)?.as_bytes())?;
             variables.extend(own.into_iter().filter_map(|(variable, value)| Some((format!("{}_{}", name.to_uppercase(), variable.strip_prefix("ZIRBANA_")?), value))));
         }
@@ -105,7 +105,7 @@ fn files(bucket: &Value) -> Value { json!({ "files": { "bucket": bucket } }) }
 
 #[tokio::test]
 async fn each_app_enters_its_own_databases_alone_directly_through_the_pooler_and_as_a_reader() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "access")?;
+    let backend = Checkout::new("access").await?;
     let connections = Connections::deployed(&backend, &exchanging()).await?;
 
     let mut entered = BTreeMap::new();
@@ -115,7 +115,7 @@ async fn each_app_enters_its_own_databases_alone_directly_through_the_pooler_and
     let own = iproduct!(LOGINS, ["URL", "POOL_URL"]).map(|((request, role, database), route)| ((request, route), Ok(marked(&[format!("{role}/{role}@{database}").as_str()]))));
     assert_eq!(entered, own.collect(), "login and database behind each direct and pooled connection");
     for (address, identity) in [("app:api/database:db", "api_db/api_db@api_db"), ("app:notify/queue:outgoing", "notify_outgoing/notify_outgoing@media_store")] {
-        let mut client = backend.engine(&["connect", address])?.stdin(Stdio::piped()).spawn()?;
+        let mut client = backend.engine(&["connect", address]).stdin(Stdio::piped()).spawn()?;
         client.stdin.take().ok_or("`connect` has no input")?.write_all(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{IDENTITY};\n").as_bytes()).await?;
         assert_eq!(succeeded(client.wait_with_output().await?)?.trim(), identity, "`connect {address}`");
     }
@@ -138,7 +138,7 @@ async fn each_app_enters_its_own_databases_alone_directly_through_the_pooler_and
 
 #[tokio::test]
 async fn a_direct_connection_keeps_its_session_and_a_pooled_one_is_lent_to_the_next_client() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "session")?;
+    let backend = Checkout::new("session").await?;
     let connections = Connections::deployed(&backend, &[("api", json!({ "db": { "postgres": {} } }))]).await?;
     let mut listener = PgListener::connect(connections.url("API_DB_URL")?).await?;
     listener.listen("ready").await?;
@@ -158,7 +158,7 @@ async fn a_direct_connection_keeps_its_session_and_a_pooled_one_is_lent_to_the_n
 
 #[tokio::test]
 async fn an_app_sends_and_receives_at_the_queues_it_declares_and_at_no_other() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "queues")?;
+    let backend = Checkout::new("queues").await?;
     let connections = Connections::deployed(&backend, &exchanging()).await?;
     let sent = |queue: &str, from: &str| format!("SELECT '{from}' FROM jobs.send('{queue}', '\"{from}\"')");
     let received = |queue: &str| format!("SELECT payload #>> '{{}}' FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL) ORDER BY 1");
@@ -187,7 +187,7 @@ async fn an_app_sends_and_receives_at_the_queues_it_declares_and_at_no_other() -
 #[case::redis_and_rustfs(json!(["redis", "rustfs"]))]
 #[tokio::test]
 async fn an_app_that_leaves_loses_its_access_alone_and_finds_its_data_when_it_returns(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "retired")?;
+    let backend = Checkout::new("retired").await?;
     let declare = |names: &[&str]| {
         let apps = names.iter().map(|&name| (name, Tenant::resources(&json!({})))).collect::<Vec<_>>();
         define(&backend, (&self_hosted, &SERVERS), &apps, &[])
@@ -230,7 +230,7 @@ async fn an_app_that_leaves_loses_its_access_alone_and_finds_its_data_when_it_re
 #[case::rustfs(json!(["rustfs"]))]
 #[tokio::test]
 async fn a_locked_bucket_keeps_its_first_contents_from_each_of_its_apps_until_its_own_lock_goes(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "locks")?;
+    let backend = Checkout::new("locks").await?;
     let (locked, kept) = (|| json!({ "lock": true }), || Err::<(), _>("PreconditionFailed".to_owned()));
     let deploy = async |portfolio: Value, shop: Value| {
         define(&backend, (&self_hosted, &SERVERS[2..]), &[("portfolio", files(&portfolio)), ("press", files(&json!({}))), ("shop", files(&shop))], &[("press", "shop-files")])?;
@@ -245,7 +245,7 @@ async fn a_locked_bucket_keeps_its_first_contents_from_each_of_its_apps_until_it
 
     deploy(json!({ "expire": "12d" }), locked()).await?;
     assert_eq!([portfolio.put("second").await, shop.put("second").await], [Ok(()), kept()], "a bucket whose lock is gone, and the one of its neighbor");
-    let rules = Bucket::administrator(&state, "shop", "portfolio")?.storage().s3().get_bucket_lifecycle_configuration().bucket(portfolio.name()).send().await?;
+    let rules = Bucket::administrator(&backend.docker, &state, "shop", "portfolio").await?.storage().s3().get_bucket_lifecycle_configuration().bucket(portfolio.name()).send().await?;
     assert_eq!(rules.rules().iter().map(|rule| rule.expiration().and_then(LifecycleExpiration::days)).collect::<Vec<_>>(), [Some(12)], "days until its files go");
 
     deploy(locked(), json!({})).await?;
@@ -255,12 +255,27 @@ async fn a_locked_bucket_keeps_its_first_contents_from_each_of_its_apps_until_it
 }
 
 #[tokio::test]
-async fn a_bucket_that_does_not_exist_holds_back_its_own_app_alone() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "absent")?;
-    define(&backend, (&json!([]), &SERVERS[2..]), &[("gallery", files(&json!({}))), ("shop", files(&json!({})))], &[("gallery", "made-elsewhere")])?;
-    let report = backend.apply().await?;
-    let named = report.failures.iter().map(|failure| failure.contains("app:gallery/bucket:files")).collect::<Vec<_>>();
-    assert_eq!((named, report.withheld.is_empty()), (vec![true], true), "{report:?}");
-    assert_eq!(Bucket::recorded(&backend.state().await?, "shop")?.put("first").await, Ok(()), "a write of the app beside it");
+async fn a_bucket_that_is_missing_or_closed_to_everybody_holds_back_the_apps_that_use_it_alone() -> Result<(), Box<dyn Error>> {
+    const SHARED: &str = "made-elsewhere";
+    let backend = Checkout::new("absent").await?;
+    let deployed = async |beside: &[&str]| {
+        let apps = iter::chain(["gallery", "press"], beside.iter().copied()).map(|name| (name, files(&json!({})))).collect::<Vec<_>>();
+        define(&backend, (&json!([]), &SERVERS[2..]), &apps, &[("gallery", SHARED), ("press", SHARED)])?;
+        let report = backend.apply().await?;
+        let told = ["gallery", "press"].map(|app| report.failures.iter().filter(|failure| failure.contains(&format!("app:{app}/bucket:files"))).count());
+        assert_eq!((told, report.failures.len(), report.withheld.is_empty()), ([1, 1], 2, true), "beside {beside:?}: {report:?}");
+        backend.state().await
+    };
+    let written_twice = async |bucket: Bucket| [bucket.put("first").await, bucket.put("second").await];
+
+    let state = deployed(&["shop"]).await?;
+    assert_eq!(written_twice(Bucket::recorded(&state, "shop")?).await, [Ok(()), Ok(())], "writes of an app beside a missing bucket");
+
+    let store = Bucket::administrator(&backend.docker, &state, "shop", "shop").await?.storage();
+    store.s3().create_bucket().bucket(SHARED).send().await?;
+    let closed = json!({ "Effect": "Deny", "Principal": "*", "Action": "s3:ListBucket", "Resource": format!("arn:aws:s3:::{SHARED}") });
+    store.s3().put_bucket_policy().bucket(SHARED).policy(json!({ "Version": "2012-10-17", "Statement": [closed] }).to_string()).send().await?;
+    let state = deployed(&["blog", "shop"]).await?;
+    assert_eq!(written_twice(Bucket::recorded(&state, "blog")?).await, [Ok(()), Ok(())], "writes of a new app beside a bucket that nobody may read, the engine included");
     Ok(())
 }

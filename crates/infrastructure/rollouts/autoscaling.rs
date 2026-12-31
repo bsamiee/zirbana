@@ -118,13 +118,10 @@ impl<Time: Copy + Into<Duration>> Policy<Time> {
 }
 
 impl<Time> Policy<Time> {
-    #[must_use]
     pub const fn min(&self) -> u16 { self.min }
 
-    #[must_use]
     pub const fn max(&self) -> NonZero<u16> { self.max }
 
-    #[must_use]
     pub const fn targets(&self) -> &NEVec<Target<Time>> { &self.targets }
 
     fn bounded(&self, copies: usize) -> usize { copies.clamp(self.min.into(), self.max.get().into()) }
@@ -227,17 +224,14 @@ pub struct Autoscaler {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Autoscaler {
-    #[must_use]
     pub fn new<Time: Copy + Into<Duration>>(policy: &Policy<Time>, recorded: Option<Desired>, serving: usize, now: Timestamp) -> Self {
         let recorded = recorded.unwrap_or(Desired { copies: serving, since: now, cause: Cause::Declared });
         let desired = recorded.changed(Desired { copies: policy.bounded(recorded.copies), since: now, cause: Cause::Declared });
         Self { policy: policy.resolved(), desired, recommendations: vec![Desired { since: now, ..desired }] }
     }
 
-    #[must_use]
     pub const fn desired(&self) -> Desired { self.desired }
 
-    #[must_use]
     pub fn advance(self, load: &Load, now: Timestamp) -> Self {
         let Self { policy, desired, recommendations } = self;
         let needs = policy.targets.iter().map(|&target| (target, load.need(target, desired.copies))).collect_vec();

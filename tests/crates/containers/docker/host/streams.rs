@@ -7,26 +7,26 @@ use zirbana_docker::containers::events::Action;
 use zirbana_docker::containers::logs::Selection;
 use zirbana_docker::output::{self, Stream};
 
-use super::{ENDING, Outcome, echoing, engine, project, with_settings};
+use super::{ENDING, Outcome, echoing, project, with_settings};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn events_and_logs_follow_a_container_through_each_of_its_runs() -> Outcome<()> {
-    let (docker, project, since) = (engine()?, project("runs")?, Timestamp::now());
+    let (engine, since) = (project("runs")?, Timestamp::now());
     let long = "a".repeat(40_000);
     let body = json!({
         "Entrypoint": ["sh", "-c", "head -c \"$1\" /dev/zero | tr '\\0' a; echo; echo failed >&2; exit 3", "command", long.len().to_string()],
         "HostConfig": { "RestartPolicy": { "Name": "on-failure", "MaximumRetryCount": 1 } }
     });
-    let id = docker.create(&with_settings(echoing(&project, "run"), body)?).await?;
-    docker.launch(&id).await?;
+    let id = engine.create(&with_settings(echoing(&engine.project, "run"), body)?).await?;
+    engine.launch(&id).await?;
     let failed = |restarts| Action::Exited { exit: Exit { status: 3, cause: None }, restarts };
     let expected = [Action::Created, Action::Started, failed(true), Action::Started, failed(false)];
-    let events = docker.events(&project, since).take(expected.len()).try_collect::<Vec<_>>();
-    let lines = docker.logs(&id, Selection { follow: true, .. }).try_collect::<Vec<_>>();
+    let events = engine.events(since).take(expected.len()).try_collect::<Vec<_>>();
+    let lines = engine.logs(&id, Selection { follow: true, .. }).try_collect::<Vec<_>>();
     let (events, lines) = timeout(ENDING, future::join(events, lines)).await?;
-    docker.remove(&id).await?;
+    engine.remove(&id).await?;
     assert_eq!(events?.into_iter().map(|event| event.action).collect::<Vec<_>>(), expected, "events of {id}");
     let mut printed = lines?.iter().map(|line| (line.stream, output::text(&line.bytes))).collect::<Vec<_>>();
     printed.sort_unstable();

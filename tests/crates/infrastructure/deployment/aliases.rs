@@ -1,22 +1,17 @@
-use std::collections::BTreeSet;
-use std::sync::Arc;
-
-use object_store::path::Path;
 use rstest::rstest;
-use serde_json::{Value, json};
 use zirbana::literal;
-use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Segment};
-use zirbana::{Document, Project, project::Version};
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{Backend, HostIdentity, Machine, MachineConnection};
+use zirbana_declarations::{backend, environment, machine, ssh};
 use zirbana_deployment::FailureClass;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::rotation::{Requested, rotate};
+use zirbana_deployment::rotation::Requested;
 use zirbana_deployment::state::Snapshot;
-use zirbana_state::{Files, Partition, Scope, StateFailure};
+use zirbana_project_tests::document;
+use zirbana_state::Scope;
 
 use crate::environments::{Checkout, holder};
+use crate::rotation::rotate;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,19 +19,19 @@ pub(crate) const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFrGTZGI
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn document(environments: &Value) -> Outcome<Document> {
-    let declared = json!({ "schema": Version::VERSION, "backend": "tools", "environments": environments });
-    Ok(Project::from_json(&serde_json::to_vec(&declared)?)?.into_document())
+fn beside_production(name: &str, machines: impl IntoIterator<Item = Machine>) -> Backend {
+    backend("tools").environments((environment("production").machines(machine("web", ssh("203.0.113.7"))), environment(name).machines(machines)))
 }
 
-fn declared(machine: &Name, host: &str) -> Value { json!({ "id": format!("machine:{machine}"), "capacity": { "ssh": { "host": host } } }) }
-
 impl Checkout {
-    async fn is_login_shared(&self, environment: &Name, machine: Name) -> Outcome<bool> {
-        let machine = Address::from(Segment::Machine(machine));
-        let requested = Requested { addresses: BTreeSet::from([machine.clone()]), ..Requested::default() };
-        let rotated = Box::pin(rotate(&Run::new("rotate", self.host.started), &self.document, &self.host, environment, requested)).await;
-        match rotated {
+    async fn enroll(&self, machine: &str) -> Outcome {
+        self.update(|state| state.hosts.insert(literal!(Id<Machine>, machine), HOST_KEY.to_owned())).await?;
+        Ok(())
+    }
+
+    async fn is_login_shared(&self, machine: &str) -> Outcome<bool> {
+        let machine = machine.parse::<Address>()?;
+        match rotate(self, Requested { addresses: [machine.clone()].into(), ..Requested::default() }).await {
             Ok((receipt, _)) => Ok(receipt.unsupported.into_keys().eq([machine])),
             Err(failure) if failure.class() == FailureClass::Refused => Ok(false),
             Err(failure) => Err(failure.into()),
@@ -47,48 +42,50 @@ impl Checkout {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::by_the_login_of_its_next_apply(json!([{ "id": "machine:api", "capacity": { "ssh": { "host": "web.example.com", "user": "deploy" } } }]), "root", true)]
-#[case::by_no_login_before_its_first_apply(json!([]), "deploy", false)]
+#[case::at_the_same_address(machine("api", ssh("::ffff:203.0.113.7")), true)]
+#[case::with_the_same_host_key(machine("api", ssh("web.example.com")).connection(MachineConnection::new().host(HostIdentity::host_key(HOST_KEY))), true)]
+#[case::under_another_user(machine("api", ssh("203.0.113.7").user("deploy")), false)]
+#[case::behind_another_port(machine("api", ssh("203.0.113.7").port(2222)), false)]
 #[tokio::test]
-async fn a_server_known_by_its_host_key_is_shared_through_every_login_of_its_machine(#[case] applied: Value, #[case] next: &str, #[case] is_shared: bool) -> Outcome {
-    let staging = |machines: Value| json!({ "id": "environment:staging", "machines": machines });
-    let (web, next) = (literal!(Name, "web"), staging(json!([{ "id": "machine:api", "capacity": { "ssh": { "host": "web.example.com", "user": next } } }])));
-    let trial = Checkout::of(document(&json!([{ "id": "environment:production", "machines": [declared(&web, "203.0.113.7")] }, next]))?)?;
-    let (enrolled, api) = (Id::try_from(web.clone())?, "machine:api".parse()?);
-    trial.update(|state| state.hosts.insert(enrolled, HOST_KEY.to_owned())).await?;
-    let applied = document(&json!([staging(applied)]))?.environments.pop().ok_or("the applied definition holds no environment")?;
-    let claim = trial.store.open(&literal!(Name, "staging"), Scope::everything(), &holder()).await?;
-    claim
-        .update(|state| {
-            state.declared = Some(Box::new(applied));
-            Ok::<_, StateFailure>(state.hosts.insert(api, HOST_KEY.to_owned()))
-        })
-        .await?;
-    claim.release().await?;
-    assert_eq!(trial.is_login_shared(&trial.environment, web).await?, is_shared);
+async fn a_login_that_another_environment_uses_is_never_rotated(#[case] other: Machine, #[case] is_shared: bool) -> Outcome {
+    let checkout = Checkout::declaring(&beside_production("staging", [other]))?;
+    checkout.enroll("web").await?;
+    assert_eq!(checkout.is_login_shared("machine:web").await?, is_shared);
     Ok(())
 }
 
 #[rstest]
-#[case::by_their_host_key(Some(HOST_KEY), true)]
-#[case::and_never_itself(None, false)]
+#[case::by_the_login_of_its_next_apply(Some(machine("api", ssh("web.example.com").user("deploy"))), "root", true)]
+#[case::by_no_login_before_its_first_apply(None, "deploy", false)]
 #[tokio::test]
-async fn a_preview_finds_the_servers_that_production_recorded(#[case] recorded: Option<&str>, #[case] is_shared: bool) -> Outcome {
-    let (web, preview) = (literal!(Name, "web"), literal!(Name, "pr-7"));
-    let (standing, passing) = (declared(&web, "203.0.113.7"), declared(&preview, "web.example.com"));
-    let mut document = document(&json!([{ "id": "environment:production", "machines": [standing] }, { "id": "environment:pr-7", "machines": [passing] }]))?;
-    document.environments.iter_mut().filter(|named| *named.id.name() == preview).for_each(|named| named.preview = true);
-    let trial = Checkout::of(document)?;
-    let web = Id::try_from(web)?;
-    trial.update(|state| state.hosts.extend(recorded.map(|key| (web, key.to_owned())))).await?;
+async fn a_server_known_by_its_host_key_is_shared_through_every_login_of_its_machine(#[case] applied: Option<Machine>, #[case] next: &str, #[case] is_shared: bool) -> Outcome {
+    let checkout = Checkout::declaring(&beside_production("staging", [machine("api", ssh("web.example.com").user(next))]))?;
+    checkout.enroll("web").await?;
+    let applied = document(&beside_production("staging", applied))?;
+    let mut staging = checkout.beside(applied.clone())?;
+    staging.environment = literal!(Name, "staging");
+    staging.enroll("api").await?;
+    staging.update(|state| state.declared = applied.environments.into_iter().next_back().map(Box::new)).await?;
+    assert_eq!(checkout.is_login_shared("machine:web").await?, is_shared);
+    Ok(())
+}
 
-    let root = Path::from(trial.document.backend.as_ref()).join(".previews").join(preview.as_ref());
-    let state = Partition { store: Arc::new(Files::new(EngineHome::User(&trial.host.home).path(Location::Store))), root, .. };
-    let claim = state.claim::<Address, Snapshot>(Scope::everything(), &holder()).await?;
+#[rstest]
+#[case::by_their_host_key(&["web"], true)]
+#[case::and_never_itself(&[], false)]
+#[tokio::test]
+async fn a_preview_finds_the_servers_that_production_recorded(#[case] recorded: &[&str], #[case] is_shared: bool) -> Outcome {
+    let (mut checkout, preview) = (Checkout::declaring(&beside_production("pr-7", [machine("pr-7", ssh("web.example.com"))]))?, literal!(Name, "pr-7"));
+    checkout.document.environments.iter_mut().filter(|named| *named.id.name() == preview).for_each(|named| named.preview = true);
+    for machine in recorded {
+        checkout.enroll(machine).await?;
+    }
+    let claim = checkout.partition([checkout.document.backend.as_ref(), ".previews", preview.as_ref()]).claim::<Address, Snapshot>(Scope::everything(), &holder()).await?;
     let mut enrolled = Snapshot::default();
     enrolled.hosts.insert(preview.clone().try_into()?, HOST_KEY.to_owned());
     claim.set(Segment::Machine(preview.clone()).into(), Some(enrolled)).await?;
     claim.release().await?;
-    assert_eq!(trial.is_login_shared(&preview, preview.clone()).await?, is_shared);
+    checkout.environment = preview;
+    assert_eq!(checkout.is_login_shared("machine:pr-7").await?, is_shared);
     Ok(())
 }

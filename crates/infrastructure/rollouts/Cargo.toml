@@ -23,11 +23,11 @@ provisioning = ["dep:zirbana-provisioning"]
 schema = ["dep:schemars", "zirbana-monitoring/schema"]
 
 [dependencies]
-derive_more = { workspace = true, features = ["display", "from", "into"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+derive_more = { workspace = true, features = ["into"] }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-schemars = { workspace = true, features = ["derive", "std"], optional = true }
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 zirbana-monitoring.workspace = true
@@ -36,8 +36,6 @@ zirbana-provisioning = { workspace = true, optional = true }
 [dev-dependencies]
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
 
 [lints]
 workspace = true

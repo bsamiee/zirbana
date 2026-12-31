@@ -67,6 +67,7 @@ pub enum Style {
     Delimited,
     Exploded,
     Verbatim,
+    Json,
 }
 
 pub struct Json<T>(pub T);
@@ -128,11 +129,11 @@ impl Request<'_> {
         let pair = |name: &str, text: &str| format!("{}={text}", escaped(name.as_bytes()));
         match style {
             Style::Exploded => {
-                self.query.extend(members(value)?.iter().map(|(key, text)| {
+                self.query.extend(members(style, value)?.iter().map(|(key, text)| {
                     pair(key.as_deref().unwrap_or(name), &escaped(text.as_bytes()))
                 }));
             }
-            Style::Delimited | Style::Verbatim => {
+            Style::Delimited | Style::Verbatim | Style::Json => {
                 let text = joined(style, value, |part| escaped(part.as_bytes()))?;
                 self.query.extend(text.map(|text| pair(name, &text)));
             }
@@ -160,7 +161,7 @@ impl Request<'_> {
     ) -> result::Result<Self, Cause> {
         let text = joined(style, value, |part| match style {
             Style::Verbatim => part.to_owned(),
-            Style::Delimited | Style::Exploded => escaped(part.as_bytes()),
+            Style::Delimited | Style::Exploded | Style::Json => escaped(part.as_bytes()),
         })?;
         self.cookies.extend(text.map(|text| format!("{name}={text}")));
         Ok(self)
@@ -328,8 +329,10 @@ impl<F> Reply<F> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn members(value: &impl Serialize) -> serde_json::Result<Vec<Member>> {
+fn members(style: Style, value: &impl Serialize) -> serde_json::Result<Vec<Member>> {
     Ok(match serde_json::to_value(value)? {
+        Value::Null => Vec::new(),
+        value if style == Style::Json => vec![(None, value.to_string())],
         Value::Array(items) => {
             items.into_iter().filter_map(text).map(|text| (None, text)).collect()
         }
@@ -347,7 +350,7 @@ fn joined(
     write: impl Fn(&str) -> String,
 ) -> serde_json::Result<Option<String>> {
     let separator = if style == Style::Exploded { "=" } else { "," };
-    let members = members(value)?;
+    let members = members(style, value)?;
     let members = members.iter().map(|(key, text)| {
         let parts = key.iter().chain([text]).map(|part| write(part));
         parts.collect::<Vec<_>>().join(separator)

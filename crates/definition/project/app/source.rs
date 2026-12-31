@@ -15,7 +15,7 @@ use crate::names::{Folder, text};
 use crate::reference::{Id, Kind};
 use crate::registry::parse_image_reference;
 use crate::resource::connection::Client;
-use crate::schema::{Annotation, builder, record};
+use crate::schema::{Annotation, builder, group, record};
 use crate::values::ProgramEnvironment;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,7 +62,6 @@ impl From<Tagged> for Source {
 }
 
 impl Source {
-    #[must_use]
     pub const fn default_port(&self) -> Option<NonZero<u16>> {
         match self {
             Self::Files(_) => NonZero::new(8787),
@@ -79,7 +78,6 @@ impl Source {
 
     pub(crate) const fn is_javascript(&self) -> bool { matches!(self, Self::Files(_) | Self::Base(Base::Node(_))) }
 
-    #[must_use]
     pub const fn base(&self) -> Option<&Base> {
         match self {
             Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base),
@@ -87,7 +85,6 @@ impl Source {
         }
     }
 
-    #[must_use]
     pub fn folder(&self) -> Option<Folder> {
         match self {
             Self::Files(Files { folder, from: None }) => Some(folder.clone()),
@@ -143,7 +140,6 @@ pub enum Base {
 }
 
 impl Base {
-    #[must_use]
     pub fn default_entry(&self) -> Option<NEVec<String>> {
         match self {
             Self::Node(_) => Some(nev!["npm".to_owned(), "start".to_owned()]),
@@ -153,14 +149,12 @@ impl Base {
         }
     }
 
-    #[must_use]
     pub const fn package(&self) -> &Package {
         match self {
             Self::Node(NodePackage { package, .. }) | Self::Python(package) | Self::Dotnet(package) | Self::Rust(Crate { package, .. }) => package,
         }
     }
 
-    #[must_use]
     pub fn folder(&self) -> Folder {
         let Package { path, .. } = self.package();
         match self {
@@ -200,7 +194,7 @@ macro_rules! package {
     };
     ($($(#[$schema:meta])* $field:ident: $type:ty $(= $default:expr)? $(=> $decode:literal)?),+ $(,)?) => {
         #[record]
-        #[schemars(description = "Build settings for a project of the repository.")]
+        #[schemars(description = "Build settings for a project of the repository.", transform = group("package"))]
         pub struct Package {
             $($(#[$schema])* $(#[serde(deserialize_with = $decode)])? pub $field: $type $(= $default)?,)+
         }

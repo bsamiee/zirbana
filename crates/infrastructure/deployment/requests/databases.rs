@@ -1,47 +1,22 @@
-use schemars::JsonSchema;
-use serde::Deserialize;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Id, Kind};
 
-use super::{Answered, Operation, Reply, Single, declared, operations};
+use super::{At, Partial, Unary, operations, request};
 use crate::DeploymentError;
-use crate::continuity::failover;
-use crate::definition::target::{self, Target};
-use crate::host::{Host, Run};
-use crate::operator::Operator;
-use crate::services::postgres::indexes;
+use crate::releases::reviews::Rendered;
 use crate::state::work::continuity::Database;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct ShowServers {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(help = "The PostgreSQL instance, such as main")]
     pub instance: Name,
 }
 
-impl Operation for ShowServers {
-    type Answer<'answer> = Single<ClusterStatus>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, instance } = self;
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let operator = Operator::connecting(run, document, Some(target::environment(document, &environment)?), host);
-            reply.send(&run.bounded(async || ClusterStatus::read(&operator, &instance).await).await?)
-        })
-        .await
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct PromoteStandby {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(help = "The PostgreSQL instance, such as main")]
     pub instance: Name,
     #[arg(long, help = "The machine that is to write, such as machine:web2. Only for a writer that still answers. Otherwise the standby with the most of its log takes over")]
@@ -53,50 +28,28 @@ pub struct PromoteStandby {
     pub apply: bool,
 }
 
-impl Operation for PromoteStandby {
-    type Answer<'answer> = Single<Switchover>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, instance, to, max_lag, apply } = self;
-        let max_lag = max_lag.map(|size| size.0.get());
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let operator = Operator::connecting(run, document, Some(target::environment(document, &environment)?), host).access(run).await?;
-            let failure = if apply { Box::pin(failover::promote(run, &operator, &instance, to.clone(), max_lag)).await.err() } else { None };
-            let read = run.bounded(async || Switchover::read(&operator, &instance, (to.as_ref(), max_lag, apply)).await).await?;
-            reply.send_partial(read, |_| failure)
-        })
-        .await
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(target)]
 pub struct Reindex {
-    #[arg(default_value = LOCAL, help = "The environment")]
-    #[serde(default)]
-    pub environment: Target,
-    #[command(flatten)]
+    #[arg(long, value_name = "INSTANCE/NAME", help = "Rebuild those of one database, such as main/shop_db")]
     pub database: Option<Database>,
 }
 
-impl Operation for Reindex {
-    type Answer<'answer> = Single<Rebuilt>;
+impl Unary for Reindex {
+    type Answer = Partial<Rendered<Rebuilt>>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, database } = self;
-        declared(lifetime, host, environment.name(), async |run, document| {
-            let rebuilt = Box::pin(indexes::rebuild(run, document, &environment, host, database.as_ref())).await?;
-            reply.send_partial(rebuilt, |rebuilt| rebuilt.failures)
-        })
-        .await
+    async fn answer(self, context: At<'_, Self>) -> Result<Self::Answer, DeploymentError> {
+        let rebuilt = Box::pin(context.rebuild_indexes(self.database.as_ref())).await?;
+        Partial::failing(rebuilt, |rebuilt| rebuilt.failures)
     }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
-    database status: Read ShowServers, "Show which server of a PostgreSQL instance writes, how far each standby is, and what past failovers lost";
-    database promote: Change PromoteStandby, "Show which standby can take over, or fence the writer and promote that standby";
+    database status: Read ShowServers(instance) = operator.database_servers(&instance) => ClusterStatus,
+        "Show which server of a PostgreSQL instance writes, how far each standby is, and what past failovers lost";
+    database promote: Change PromoteStandby(instance, to, max_lag, apply) = operator.switch_over(&instance, to.as_ref(), max_lag.map(|size| size.0.get()), apply) => Partial<Switchover>,
+        "Show which standby can take over, or fence the writer and promote that standby";
     reindex: Change Reindex, "Rebuild the PostgreSQL indexes built before an update of their extension, beside reads and writes";
 }
 

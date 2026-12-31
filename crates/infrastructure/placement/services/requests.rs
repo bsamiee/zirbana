@@ -1,35 +1,19 @@
-use core::iter;
+use core::{convert::identity, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use zirbana::names::{Key, Name};
 use zirbana::program::{Program, ProgramKind};
-use zirbana::reference::{Address, Adoption, Origin, Segment};
+use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::queue::{Queue, Receive, Received, Role};
 use zirbana::resource::stream::Stream;
-use zirbana::values::{Supplier, View};
+use zirbana::values::View;
 use zirbana::{app::App, app::source::Source, errors::grouped, hosting::ResourceKind, hosting::ServiceKind};
 use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Limits, resource::postgres::Postgres};
 
 use super::{BucketPolicy, Delivery, DirectSender, MessageBinding, NativeNames, Share, ShareKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum Client<'app> {
-    Task(&'app Name),
-    Copies(usize),
-}
-
-impl Client<'_> {
-    fn count(clients: &[Self]) -> usize {
-        let (tasks, copies): (Vec<&Name>, Vec<usize>) = clients.iter().partition_map(|client| match *client {
-            Client::Task(app) => Either::Left(app),
-            Client::Copies(count) => Either::Right(count),
-        });
-        tasks.into_iter().unique().count() + copies.into_iter().sum::<usize>()
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResourceRequest<'app> {
@@ -127,37 +111,36 @@ impl RequestedShare {
         let origin = requests.iter().map(|request| &request.origin).find(|origin| **origin != Origin::Create).cloned().unwrap_or_default();
         let kind = first.resource.share_kind(&origin, messages)?;
         let native_name = match &origin {
-            Origin::Adopt(Adoption { id, .. }) => id.clone(),
+            Origin::Adopt { id, .. } => id.clone(),
             Origin::Existing(id) => native.reader(&owner, category.server(), id),
             Origin::Create => native.resource(&owner, category.server()),
         };
-        let share = Share { owner, kind, native_name, origin, replicas: requests.iter().map(|request| request.replicas).sum() };
+        let share = Share { owner, native_name, origin, kind, replicas: first.replicas };
         Some(Self { category, address: first.resource.address(), apps: requests.iter().map(|request| Address::from(&request.resource.app.id)).collect(), share })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name) -> usize) -> impl Iterator<Item = ((&'document Name, &'document Key), [Client<'document>; 1])> {
-    let logins = program.fields().filter_map(|field| {
-        let Supplier::Connection { app, key, request } = field.supplier else { return None };
-        Some((app.id.name(), request.queue_role().and_then(|_| app.publishing_database(key)).unwrap_or(key)))
-    });
+fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name) -> usize) -> impl Iterator<Item = (Address, [Either<&'document Name, usize>; 1])> {
     let (client, requested) = match program.kind {
         ProgramKind::Process(App { source: Source::Files(_), .. }, ..) | ProgramKind::Command(_) | ProgramKind::Build(_) => (None, None),
-        ProgramKind::Process(app, _, process) if process.run.is_task() && !process.run.is_deferred() => (Some(Client::Task(app.id.name())), Some(app)),
-        ProgramKind::Process(app, name, _) => (Some(Client::Copies(copies(app.id.name(), name))), Some(app)),
-        ProgramKind::Container(_) | ProgramKind::Daemon(_) => (Some(Client::Copies(1)), None),
+        ProgramKind::Process(app, _, process) if process.run.is_task() && !process.run.is_deferred() => (Some(Either::Left(app.id.name())), Some(app)),
+        ProgramKind::Process(app, name, _) => (Some(Either::Right(copies(app.id.name(), name))), Some(app)),
+        ProgramKind::Container(_) | ProgramKind::Daemon(_) => (Some(Either::Right(1)), None),
     };
-    let requested = requested.into_iter().flat_map(|app| app.resources.keys().map(|key| (app.id.name(), key)));
-    client.into_iter().cartesian_product(requested.chain(logins).unique().collect_vec()).map(|(client, login)| (login, [client]))
+    let read = program.connections().filter_map(|(app, key)| Some(ResourceRequest { app, key, request: app.resources.get(key)? }));
+    let logins = requested.into_iter().flat_map(ResourceRequest::all).chain(read).map(ResourceRequest::principal).unique().collect_vec();
+    client.into_iter().cartesian_product(logins).map(|(client, login)| (login, [client]))
 }
 
 pub(super) fn requested(view: View<'_>, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> Vec<RequestedShare> {
     let programs = view.programs();
     let clients = grouped::<_, _, Vec<_>>(programs.iter().flat_map(|program| clients(program, &copies)));
     let requests = view.apps().flat_map(ResourceRequest::all).filter_map(|resource| {
-        let replicas = clients.get(&(resource.app.id.name(), resource.key)).map_or(0, |clients| Client::count(clients));
+        let clients = clients.get(&resource.principal()).into_iter().flatten().copied();
+        let (tasks, copies): (Vec<_>, Vec<usize>) = clients.partition_map(identity);
+        let replicas = tasks.into_iter().unique().count() + copies.into_iter().sum::<usize>();
         Some(ResolvedRequest { resource, origin: view.origin(resource.app, resource.key)?, replicas })
     });
     let requests = requests.collect_vec();

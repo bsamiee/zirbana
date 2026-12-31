@@ -16,7 +16,6 @@ use redis::aio::MultiplexedConnection;
 use rstest::rstest;
 use rustix::process::Signal;
 use secrecy::SecretString;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection, PgConnection};
@@ -30,23 +29,26 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, RecordedAddress, Segment};
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_deployment::Absence;
 use zirbana_deployment::host::ownership::project;
+use zirbana_deployment::requests::grants::{GrantList, Revocation, RevocationReport};
 use zirbana_deployment::rotation::Rotated;
-use zirbana_deployment::{Absence, MissingImport};
 use zirbana_docker::Project;
 use zirbana_faults::{Fault, Pause};
 use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::{ADMINISTRATOR, POOLER_PORT, PORT};
 use zirbana_postgres_tests::sqlstate;
+use zirbana_state::exchange::Permit;
 use zirbana_valkey::key_prefix;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, app, eventually, internet, unrouted};
-use crate::support::machines::{Machine, creates_a_component, newest_copy};
+use crate::support::containers::Containers;
+use crate::support::deployment::{Deployment, app, eventually, internet, unrouted};
+use crate::support::machines::{Machine, creates_a_component};
 use crate::support::services::recorded_port;
 use crate::support::stores::{call, login};
-use crate::support::{Report, interrupt_worker, succeeded, unique, variant};
+use crate::support::{Report, WITHIN, interrupt_worker, succeeded, unique, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -134,7 +136,7 @@ impl<'case, const MACHINES: usize> Consumer<'case, MACHINES> {
         let plan: Value = read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
         let pins = named.iter().map(|named| {
             let missing = plan.get("imports").and_then(|imports| imports.get(named.to_string())?.get("missing")).ok_or_else(|| format!("the plan asks for no revision of {named}: {plan}"))?;
-            match serde_path_to_error::deserialize::<_, MissingImport>(missing)?.reason {
+            match serde_path_to_error::deserialize::<_, Absence>(missing)? {
                 Absence::Unpinned { pin } => Ok(pin),
                 other => Err(format!("{named} is not granted: {other:?}").into()),
             }
@@ -159,7 +161,7 @@ impl<'case, const MACHINES: usize> Consumer<'case, MACHINES> {
 
     // --- [OBSERVATIONS]
 
-    async fn program(&self) -> Result<Option<String>, Box<dyn Error>> { newest_copy(&self.machine.docker, &self.project, "app:shop/process:serve").await }
+    async fn program(&self) -> Result<Option<String>, Box<dyn Error>> { Containers::of(&self.machine.docker, &self.project).newest("app:shop/process:serve").await }
 
     pub(super) async fn within(&self, command: &[&str]) -> Result<String, Box<dyn Error>> {
         let program = self.program().await?.ok_or_else(|| format!("the app of {} does not run", self.environment()))?;
@@ -219,7 +221,7 @@ struct Stores {
 impl Stores {
     async fn session(&self) -> Result<MultiplexedConnection, ErrorKind> { login(self.keys, &self.user, &self.password).await.map_err(|refused| refused.kind()) }
 
-    fn bucket(&self) -> ObjectStorage { ObjectStorage::compatible(&Endpoint::compatible(&self.files, REGION), AccessKey { id: &self.id, secret: &self.secret, session_token: None }) }
+    fn bucket(&self) -> ObjectStorage { Endpoint::new(&self.files, REGION).open(AccessKey { id: &self.id, secret: &self.secret, session_token: None }) }
 
     async fn put(&self, bucket: &str) -> Result<(), String> {
         let written = self.bucket().s3().put_object().bucket(bucket).key(&self.id).body(ByteStream::from_static(b"ochre")).send().await;
@@ -230,24 +232,6 @@ impl Stores {
         let listed = self.bucket().s3().list_objects_v2().bucket(bucket).send().await;
         listed.map(|listed| listed.contents().len()).map_err(|refused| refused.code().map_or_else(|| DisplayErrorContext(&refused).to_string(), str::to_owned))
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct Revoked {
-    outcome: String,
-    programs: BTreeMap<Address, Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Listed {
-    lent: Vec<Lent>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Lent {
-    consumer: String,
-    permit: String,
-    logins: Vec<String>,
 }
 
 async fn asked(session: &MultiplexedConnection, words: &[&str]) -> Result<Option<String>, Option<String>> { call(session, words).await.map_err(|refused| refused.code().map(str::to_owned)) }
@@ -584,16 +568,16 @@ async fn controllers_bring_a_login_to_a_waiting_app_replace_it_and_end_it_while_
 
     let open = session(&studio, next.as_str()).await??;
     let consumer = story.environment();
-    let revoked: Revoked = studio.answer(&["grant", "revoke", "production", DATABASE, &consumer, "--apply"]).await?;
-    assert_eq!((revoked.outcome.as_str(), revoked.programs.into_keys().collect::<Vec<_>>()), ("ended", vec!["app:shop".parse::<Address>()?]), "who lost its access");
+    let revoked: RevocationReport = studio.answer(&["grant", "revoke", "production", DATABASE, &consumer, "--apply"]).await?;
+    assert_eq!((revoked.outcome, revoked.programs.into_keys().collect::<Vec<_>>()), (Revocation::Ended, vec!["app:shop".parse::<Address>()?]), "who lost its access");
     let sessions = format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{}'", next.username());
     assert_eq!(web.query(ADMINISTRATOR, &sessions).await?.trim(), "0", "sessions that were open at the revocation");
     drop(open);
     refused(&next).await?;
     studio.converge().await?;
-    let Listed { lent } = studio.answer(&["grant", "list", "production"]).await?;
-    let [ended] = lent.iter().filter(|lent| lent.consumer == consumer).collect::<Vec<_>>()[..] else { return Err(format!("one lease of {consumer}: {lent:?}").into()) };
-    assert_eq!((ended.permit.as_str(), ended.logins.as_slice()), ("revoked", [].as_slice()), "after an `apply` of a definition that still offers it");
+    let GrantList { lent, .. } = studio.answer(&["grant", "list", "production"]).await?;
+    let [ended] = lent.iter().filter(|lent| lent.consumer.to_string() == consumer).collect::<Vec<_>>()[..] else { return Err(format!("one lease of {consumer}: {lent:?}").into()) };
+    assert_eq!((ended.permit, ended.logins.as_slice()), (Permit::Revoked, [].as_slice()), "after an `apply` of a definition that still offers it");
     goes_on("a revocation").await?;
 
     let held = steady.url().await?;

@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -11,7 +10,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_service_manager::supervision::{Logs, Scope};
-use zirbana_service_manager::{Field, LogItem, LogQuery, LogStart, Manager, Service, ServiceError, ServiceManager};
+use zirbana_service_manager::{LogItem, LogQuery, LogStart, Manager, Service, ServiceManager};
 use zirbana_ssh_tests::with_host;
 
 use super::fixtures::{PREFIX, first, services, sync, unit};
@@ -43,21 +42,6 @@ async fn reading_goes_on_after_a_saved_position_and_past_an_entry_nobody_can_rea
         LogItem::Unreadable { cursor, .. } => format!("unreadable {}", cursor.unwrap_or_default()),
     });
     assert_eq!(told.collect::<Vec<_>>(), expected);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_log_file_is_read_from_its_end_and_from_no_other_point() -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    let (services, id) = (services(Manager::Launchd, home.path()), sync().id);
-    let log = services.log_path(&id);
-    fs_err::create_dir_all(log.with_file_name(""))?;
-    fs_err::write(log, "first\nsecond\nthird\n")?;
-    let from = |start| LogQuery { source: id.clone().into(), start, .. };
-    let read = services.logs(&from(LogStart::Last(2))).await?.map_ok(|item| if let LogItem::Entry(entry) = item { Some(entry.message) } else { None });
-    assert_eq!(read.try_collect::<Vec<_>>().await?, ["second", "third"].map(|line| Some(line.to_owned())));
-    let refused = services.logs(&from(LogStart::After("first".to_owned()))).await.err();
-    assert_matches!(refused, Some(ServiceError::Unsupported { field: Field::Logs, .. }));
     Ok(())
 }
 

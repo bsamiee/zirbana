@@ -3,15 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::base64::Base64;
 use serde_with::{As, DisplayFromStr};
 use zirbana_machine::Privilege;
 use zirbana_machine::files::{Content, Owner, Source};
 
-use crate::schedule::{Schedule, Timing, duration};
-use crate::supervision::{Attempts, Check, Field, Limits, Logs, Manager, OnChange, Reload, Restart, Scope, ServiceReload, Signal, Start, Stop};
+use crate::schedule::Schedule;
+use crate::status::ServiceStatus;
+use crate::supervision::{Attempts, Check, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Signal, Start, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,7 +24,6 @@ pub struct ServiceId {
 }
 
 impl ServiceId {
-    #[must_use]
     pub const fn new(name: String, scope: Scope) -> Self { Self { name, scope } }
 }
 
@@ -53,30 +52,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub(crate) fn unsupported(&self, manager: Manager) -> impl Iterator<Item = (Field, String)> {
-        let Self { id: ServiceId { scope, .. }, environment_file, user, limits: Limits { memory, cpus, files }, logs, after, trigger, stop, .. } = self;
-        let triggered = match trigger {
-            Trigger::Continuous { attempts, readiness, watchdog, reload, .. } => vec![
-                (Field::Attempts, if let Attempts::Count(count) = attempts { Some(count.to_string()) } else { None }),
-                (Field::Notify, matches!(readiness, Some(Readiness::Notify { .. })).then(|| "notify".to_owned())),
-                (Field::Watchdog, watchdog.map(duration)),
-                (Field::NotifyReload, (*reload == ServiceReload::Notify).then(|| "notify".to_owned())),
-            ],
-            Trigger::Schedule { schedule: Schedule { timing: Timing::Calendar { zone, .. }, .. }, .. } => vec![(Field::TimeZone, zone.as_ref().map(|zone| format!("{zone:?}")))],
-            Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(_), .. }, .. } => Vec::new(),
-        };
-        let settings = [
-            (Field::User, user.clone()),
-            (Field::EnvironmentFile, environment_file.as_ref().map(|path| path.display().to_string())),
-            (Field::Memory, memory.map(|bytes| bytes.to_string())),
-            (Field::Cpus, cpus.map(|count| count.to_string())),
-            (Field::OpenFiles, files.map(|limit| limit.to_string())),
-            (Field::Logs, logs.map(|logs| logs.max_size.to_string())),
-            (Field::After, after.first().map(|_| after.iter().join(", "))),
-            (Field::StopSignal, stop.signal.filter(|signal| *signal != Signal::Term).map(|signal| format!("SIG{signal}"))),
-        ];
-        settings.into_iter().chain(triggered).filter(move |(field, _)| !manager.honors(*scope, *field)).filter_map(|(field, value)| Some((field, value?)))
-    }
+    pub(crate) fn is_loaded(&self, status: &ServiceStatus) -> bool { status.is_active() || status.finished && self.start == Activation::Automatic && self.trigger.schedule().is_none() }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -118,7 +94,6 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    #[must_use]
     pub const fn schedule(&self) -> Option<&Schedule> {
         match self {
             Self::Continuous { .. } => None,
@@ -146,7 +121,7 @@ impl From<Start> for Activation {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Readiness {
     Notify { within: Duration },
-    Check { check: Check, within: Duration, runner: Vec<String> },
+    Check { check: Check, within: Duration, runner: Vec<String> = Vec::new() },
 }
 
 impl Readiness {
@@ -174,7 +149,6 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    #[must_use]
     pub fn of(path: &Path) -> Option<Self> { path.extension().and_then(OsStr::to_str).and_then(|extension| extension.parse().ok()) }
 }
 

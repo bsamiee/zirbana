@@ -37,13 +37,19 @@ impl Versions {
         Ok(Capture { machine: self.directory.machine.clone(), path: self.directory.files(folder), snapshot: None })
     }
 
-    #[must_use]
     pub const fn restoration(&self, id: Uuid) -> Restoration<'_, Self> { Restoration { id, volume: self } }
 
     pub async fn folder(&self, id: VersionId) -> Result<Uuid, VolumeError> {
         let folder = self.read(|folders| folders.versions.get(&id).map(|stored| stored.folder)).await?;
-        folder.ok_or_else(|| VolumeError::UnknownVersion { host: self.directory.machine.host().into_owned(), name: self.directory.name.clone(), id })
+        folder.ok_or_else(|| self.unknown(id))
     }
+
+    pub async fn renew(&self, id: VersionId) -> Result<Uuid, VolumeError> {
+        let folder = self.change(async |folders: &mut VersionFolders| Ok(folders.renew(&id))).await?;
+        folder.ok_or_else(|| self.unknown(id))
+    }
+
+    fn unknown(&self, id: VersionId) -> VolumeError { VolumeError::UnknownVersion { host: self.directory.machine.host().into_owned(), name: self.directory.name.clone(), id } }
 
     pub async fn permit(&self, permissions: &Permissions) -> Result<(), VolumeError> {
         let permitting = async |folders: &mut VersionFolders| {
@@ -97,12 +103,16 @@ impl Versions {
 
     // --- [RETENTION]
 
-    pub async fn retain(&self, needed: &BTreeSet<VersionId>, keep: SignedDuration, now: Timestamp) -> Result<Retention, VolumeError> {
+    pub async fn retain(&self, is_needed: impl Fn(&VersionId, &StoredVersion) -> bool, keep: SignedDuration, now: Timestamp) -> Result<Retention, VolumeError> {
+        let versions = self.list().await?;
+        if versions.iter().all(|(id, stored)| stored.retain(is_needed(id, stored), keep, now).as_ref() == Some(stored)) {
+            return Ok(Retention { versions, expired: BTreeSet::new() });
+        }
         let retaining = async |folders: &mut VersionFolders| {
             let uses = self.directory.uses(&self.directory.path()).await?;
             let mounted = uses.into_iter().filter_map(|mount| mount.path.iter().next()?.to_str()?.parse().ok()).collect::<BTreeSet<Uuid>>();
             let (versions, expired) = mem::take(&mut folders.versions).into_iter().partition_map(|(id, stored)| {
-                let retained = stored.retain(needed.contains(&id) || mounted.contains(&stored.folder), keep, now);
+                let retained = stored.retain(is_needed(&id, &stored) || mounted.contains(&stored.folder), keep, now);
                 retained.map_or(Either::Right(id), |stored| Either::Left((id, stored)))
             });
             folders.versions = versions;
@@ -128,8 +138,8 @@ pub struct Publication<'source> {
 
 impl Publication<'_> {
     pub async fn publish(self, now: Timestamp) -> Result<VersionId, VolumeError> {
-        let Self { summary: Summary { id, .. }, is_published, volume, source, manifest, .. } = self;
-        if is_published {
+        let Self { summary: Summary { id, .. }, volume, source, manifest, .. } = self;
+        if volume.change(async |folders: &mut VersionFolders| Ok(folders.renew(&id))).await?.is_some() {
             return Ok(id);
         }
         let receive = async |folder: Uuid| {

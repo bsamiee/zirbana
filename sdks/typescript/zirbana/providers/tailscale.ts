@@ -2,7 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type TailnetOptions = {
     readonly credential?: string;
@@ -11,7 +12,7 @@ export type TailnetOptions = {
 };
 
 /** Tailscale network, reached with the account that owns it. */
-export interface Tailnet extends Declared<"tailscale.tailnet"> {}
+export interface Tailnet extends values.Declared<"tailscale.tailnet"> {}
 
 /** Tailscale network, reached with the account that owns it. */
 function tailnet(tailnet: string, options?: TailnetOptions): Tailnet;

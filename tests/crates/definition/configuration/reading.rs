@@ -12,7 +12,7 @@ use zirbana::{app::App, app::source::Source};
 use zirbana_configuration::{Language, Library};
 use zirbana_resources::{DatabaseUrl, Fault, Reason, Resource, Scalar, Secret, record};
 
-use crate::{Failure, PYTHON_PACKAGES, ROOT, SHARED_CSHARP, build_dotnet, document, extension, run_command, write_apps, write_csproj};
+use crate::{Failure, PYTHON_PACKAGES, ROOT, SHARED_CSHARP, build_dotnet, document, run_command, write_apps, write_csproj};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -144,7 +144,7 @@ fn built(folder: &Path, (language, library): (Language, Library), apps: &[App], 
             fs_err::create_dir(folder.join("node_modules"))?;
             fs_err::os::unix::fs::symlink(Path::new(ROOT).join("sdks/typescript/zirbana"), folder.join("node_modules/zirbana"))?;
             let mut node = Command::new("node");
-            node.arg(Path::new(READERS).join("reader.ts")).arg(extension(language));
+            node.arg(Path::new(READERS).join("reader.ts"));
             node
         }
         Language::Python => {

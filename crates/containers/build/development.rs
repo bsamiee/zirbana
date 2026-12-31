@@ -16,7 +16,7 @@ use zirbana_filesystem::locks::Lock;
 use zirbana_registry::platforms;
 
 use self::archives::{pack, reader};
-use self::synchronization::Synchronization;
+use self::synchronization::{Synchronization, places};
 use crate::buildkit::Build;
 use crate::capture::Capture;
 use crate::definition::{BuildDefinition, Variables, generated_files};
@@ -86,10 +86,8 @@ impl Development {
         Self { digest, platform, image, installation, contents, reading }
     }
 
-    #[must_use]
     pub const fn digest(&self) -> &Digest { &self.digest }
 
-    #[must_use]
     pub const fn image(&self) -> &Capture { &self.image }
 
     pub fn archives(&self) -> impl Iterator<Item = &Digest> { iter::once(&self.digest).chain(self.installation.as_ref().map(|installation| &installation.digest)) }
@@ -133,6 +131,7 @@ impl WorkingTree {
         reaction: Reaction,
         earlier: Option<&Development>,
         run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+        paths: impl AsyncFn(&Capture) -> Result<BTreeSet<String>, E>,
     ) -> Result<Development, E>
     where
         E: From<EcosystemError> + From<SourceError>,
@@ -147,7 +146,7 @@ impl WorkingTree {
                 let server = BuildDefinition::generated(file_server(None), true, Variables::default(), self.compose(Vec::new()).await?);
                 Ok(Development::new(platform, Capture::new(image, server), None, Contents::Packed { files, places: BTreeMap::from([(folder, PUBLIC.to_owned())]) }, None))
             }
-            Content::Dockerfile(dockerfile) => self.develop_dockerfile((image, platform), dockerfile, &run).await,
+            Content::Dockerfile(dockerfile) => self.develop_dockerfile((image, platform), dockerfile, &run, paths).await,
         }
     }
 
@@ -196,14 +195,23 @@ impl WorkingTree {
         Ok(Development::new(platform, environment, installation, contents, Some(reading)))
     }
 
-    async fn develop_dockerfile<E>(&self, (image, platform): (&Image, Platform), dockerfile: &Dockerfile, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Development, E>
-    where E: From<EcosystemError> + From<SourceError> {
+    async fn develop_dockerfile<E>(
+        &self,
+        (image, platform): (&Image, Platform),
+        dockerfile: &Dockerfile,
+        run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
+        paths: impl AsyncFn(&Capture) -> Result<BTreeSet<String>, E>,
+    ) -> Result<Development, E>
+    where
+        E: From<EcosystemError> + From<SourceError>,
+    {
         let DevelopmentStage { target, sync } = dockerfile.develop.clone().unwrap_or_default();
         let staged = Content::Dockerfile(Dockerfile { target: target.or_else(|| dockerfile.target.clone()), ..dockerfile.clone() });
         let capture = Capture::new(image, self.define(&staged, &image.generated, run).await?);
         let (capture, contents) = match capture.definition().declared() {
             Some(declared) if !sync.is_empty() => {
-                let (built, contents) = Synchronization::new(capture.definition(), declared, &sync)?.divide(capture.context()).await?;
+                let places = places(&declared.context, &sync)?;
+                let (built, contents) = Synchronization::new(places, paths(&capture).await?)?.divide(capture.context()).await?;
                 (capture.with_context(built), contents)
             }
             Some(_) | None => (capture, Contents::Packed { files: self.compose(Vec::new()).await?, places: BTreeMap::new() }),

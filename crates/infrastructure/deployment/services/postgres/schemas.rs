@@ -11,25 +11,26 @@ use zirbana::{names::Name, reference::Address, resource::postgres::Structure};
 use zirbana_placement::catalog::postgres_image;
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::databases::{DatabaseRefusal, Refusal};
+use zirbana_postgres::databases::{Refusal, Subject};
 use zirbana_postgres::docker::{Container, Evaluation};
 use zirbana_postgres::hazards::Hazard;
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::partitions::Partitioning;
 use zirbana_postgres::schema::execution::{Limits, Review};
 use zirbana_postgres::schema::{Declaration, Desired};
+use zirbana_provisioning::desired::ObservedState;
 use zirbana_registry::PinnedImage;
 
 use crate::DeploymentError;
-use crate::changes::observation::{ObservedState, ResourceObservation};
+use crate::changes::observation::ResourceObservation;
 use crate::containers::pinned;
 use crate::continuity::lost_machine::Awaited;
 use crate::services::postgres::invalid;
 use crate::state::Snapshot;
 use crate::state::release::{Contents, Schema};
 use crate::state::retention::OpenJobs;
-use crate::state::work::databases::{Database, Endpoint};
-use crate::state::work::{Resource, Work, observed};
+use crate::state::work::databases::Endpoint;
+use crate::state::work::{Work, observed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,7 +56,7 @@ impl<'held> DeclaredSchema<'held> {
         let (approved, partitions) = (structure.approved(), structure.partitioned());
         let captured = CapturedSchema { files: files?, source: structure.into_owned(), approved, partitions, image: image?, reviewed: None };
         let misplaced = captured.declared().ordered().filter_map(Result::err);
-        let misplaced = misplaced.map(|path| PostgresError::Database(DatabaseRefusal { database: database.to_owned(), reason: Refusal::SchemaFile { path: path.clone() } }).into());
+        let misplaced = misplaced.map(|path| PostgresError::Refusal { subject: Subject::Database(database.to_owned()), reason: Refusal::SchemaFile { path: path.clone() } }.into());
         DeploymentError::all(misplaced)?;
         Ok(captured)
     }
@@ -94,22 +95,19 @@ pub(crate) enum SchemaInput {
 impl SchemaInput {
     pub(crate) fn desired<'run>(&'run self, container: Option<Container<'run>>, needed_versions: &'run BTreeSet<String>, former_versions: &'run BTreeSet<String>) -> Option<Desired<'run>> {
         match self {
-            Self::Captured(captured) => container.map(|Container { docker, project, .. }| {
-                let evaluation = Evaluation { docker, namespace: &project.namespace, image: &captured.image };
+            Self::Captured(captured) => container.map(|Container { docker, .. }| {
+                let evaluation = Evaluation { docker, image: &captured.image };
                 Desired::Declared { declaration: Declaration { needed_versions, former_versions, ..captured.declared() }, evaluation }
             }),
             Self::Applied { is_awaited, .. } => Some(if *is_awaited { Desired::Restored } else { Desired::Unchanged }),
         }
     }
 
+    pub(in crate::services) const fn captured(&self) -> Option<&CapturedSchema> { if let Self::Captured(captured) = self { Some(captured) } else { None } }
+
     pub(in crate::services) const fn returning(&self) -> Option<&String> { if let Self::Applied { needed, .. } = self { Some(needed) } else { None } }
 
-    pub(super) fn files(&self) -> Option<Vec<PathBuf>> {
-        match self {
-            Self::Captured(captured) => Some(captured.files.keys().cloned().collect()),
-            Self::Applied { .. } => None,
-        }
-    }
+    pub(super) fn files(&self) -> Option<Vec<PathBuf>> { self.captured().map(|captured| captured.files.keys().cloned().collect()) }
 
     pub(super) fn absent(&self) -> ResourceObservation { ResourceObservation { observed: self.files().map(|files| observed::Schema::First(files).into()), ..ObservedState::Absent.into() } }
 
@@ -187,20 +185,18 @@ impl SchemaInputs {
     }
 
     pub(crate) fn review(&mut self, mut reviewed: impl FnMut(&Address) -> Result<Option<Review>, DeploymentError>) -> Result<(), DeploymentError> {
-        self.databases
-            .iter_mut()
-            .filter_map(|(owner, (_, input))| match input {
-                SchemaInput::Captured(captured) => Some((owner, captured)),
-                SchemaInput::Applied { .. } => None,
-            })
-            .try_for_each(|(owner, captured)| reviewed(owner).map(|reviewed| captured.reviewed = reviewed.map(Arc::new)))
+        self.databases.iter_mut().try_for_each(|(owner, (_, input))| {
+            if let SchemaInput::Captured(captured) = input {
+                captured.reviewed = reviewed(owner)?.map(Arc::new);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn without_files(&self) -> Self {
-        let databases = self.databases.iter().filter_map(|(owner, (instance, input))| match input {
-            SchemaInput::Captured(captured) =>
-                Some((owner.clone(), (instance.clone(), SchemaInput::Captured(Box::new(CapturedSchema { files: Arc::default(), reviewed: None, ..CapturedSchema::clone(captured) }))))),
-            SchemaInput::Applied { .. } => None,
+        let databases = self.databases.iter().filter_map(|(owner, (instance, input))| {
+            let captured = CapturedSchema { files: Arc::default(), reviewed: None, ..input.captured()?.clone() };
+            Some((owner.clone(), (instance.clone(), SchemaInput::Captured(Box::new(captured)))))
         });
         Self { databases: databases.collect(), unread: self.unread.clone() }
     }
@@ -210,18 +206,14 @@ impl SchemaInputs {
     }
 
     pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
-        let captured = self.databases.values().filter_map(|(_, input)| match input {
-            SchemaInput::Captured(captured) => Some((captured.source.folder.to_path_buf(), Arc::clone(&captured.files))),
-            SchemaInput::Applied { .. } => None,
-        });
-        captured.collect()
+        self.databases.values().filter_map(|(_, input)| input.captured()).map(|captured| (captured.source.folder.to_path_buf(), Arc::clone(&captured.files))).collect()
     }
 
     pub(crate) fn at_endpoint(&self, owner: &Address) -> Option<&SchemaInput> { self.databases.get(owner).filter(|(instance, _)| instance.is_none()).map(|(_, input)| input) }
 
     pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<&SchemaInput> {
         let (held, input) = self.databases.get(owner)?;
-        (held.as_ref() == Some(instance) && !matches!(input, SchemaInput::Captured(captured) if captured.source != *structure)).then_some(input)
+        (held.as_ref() == Some(instance) && input.captured().is_none_or(|captured| captured.source == *structure)).then_some(input)
     }
 }
 
@@ -229,14 +221,14 @@ impl SchemaInputs {
 
 pub(crate) fn applied<'state>(state: &'state Snapshot, database: &Address) -> Option<&'state str> {
     match state.work(database)? {
-        Work::Database(Database { schema, .. }) => schema.as_deref(),
+        Work::Share(share) => share.schema.as_deref(),
         Work::Endpoint(Endpoint { declared, .. }) => declared.as_ref()?.schema.as_deref(),
         _ => None,
     }
 }
 
 pub(in crate::services) fn former(state: &Snapshot, database: &Address) -> BTreeSet<String> {
-    state.released().filter_map(|(_, request)| Contents::work(&request.work)?.schema(database)).map(str::to_owned).collect()
+    state.released().filter_map(|(_, request)| request.work_of::<Contents>()?.schema(database)).map(str::to_owned).collect()
 }
 
 pub(in crate::services) fn needed(state: &Snapshot, database: &Address) -> BTreeSet<String> {

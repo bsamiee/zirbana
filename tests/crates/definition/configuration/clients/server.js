@@ -27,6 +27,8 @@ const readOrder = ({ headers, method, url }, response, id) => {
     (answers[id] ?? (() => answer(response, 200, 'application/json', `{"id":${id},"state":"open","note":${note}}`)))();
 };
 
+const echo = ({ headers }, response, _, body) => answer(response, 200, 'text/plain', `${headers['content-type']} ${body}`);
+
 const events = [
     ': comment\r\nevent: changed\r\ndata: {"id":9007199254740993,\r\ndata: "state":"open","note":"é"}\r\nid: 7\r',
     '\n\r\nevent: added\ndata: unknown\n\nevent: closed\ndata: bye\n\nevent: closed\ndata: incomplete\n',
@@ -44,6 +46,8 @@ const routes = [
         const parts = body.matchAll(/name="(\w+)"(?:; filename="([^"]+)")?(?:\r\ncontent-type: ([^\r]+))?\r\n(?:content-length: \d+\r\n)?\r\n([^\r]*)/gi);
         answer(response, 200, 'text/plain', [id, ...parts.map(([, name, file, type, text]) => [name, file, type, text].filter((part) => part !== undefined).join(':'))].join('\n'));
     }],
+    ['PUT', /^\/orders\/\d+\/note$/, echo],
+    ['PATCH', /^\/orders\/\d+\/note$/, echo],
     ['GET', /^\/events$/, async (request, response) => {
         response.writeHead(Number(request.headers['x-status'] ?? 200), { 'content-type': request.headers['x-type'] ?? 'text/event-stream; charset=utf-8' });
         for (const part of events) {

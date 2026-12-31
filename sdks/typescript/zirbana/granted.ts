@@ -2,19 +2,20 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, type Declared, type Output } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Bucket extends Declared<"granted.bucket"> {
-    readonly accessKeyId: Output<"text">;
-    readonly authority: Output<"text">;
-    readonly bucket: Output<"text">;
-    readonly endpoint: Output<"text">;
-    readonly forcePathStyle: Output<"flag">;
-    readonly region: Output<"text">;
-    readonly requestChecksumCalculation: Output<"text">;
-    readonly secretAccessKey: Output<"secret">;
-    readonly tls: Output<"flag">;
+export interface Bucket extends values.Declared<"granted.bucket"> {
+    readonly accessKeyId: values.Output<"text">;
+    readonly authority: values.Output<"text">;
+    readonly bucket: values.Output<"text">;
+    readonly endpoint: values.Output<"text">;
+    readonly forcePathStyle: values.Output<"flag">;
+    readonly region: values.Output<"text">;
+    readonly requestChecksumCalculation: values.Output<"text">;
+    readonly secretAccessKey: values.Output<"secret">;
+    readonly tls: values.Output<"flag">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -24,15 +25,15 @@ function bucket(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Cache extends Declared<"granted.cache"> {
-    readonly authority: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly prefix: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Cache extends values.Declared<"granted.cache"> {
+    readonly authority: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly prefix: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -42,8 +43,8 @@ function cache(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Container extends Declared<"granted.container"> {
-    readonly publicUrl: Output<"text">;
+export interface Container extends values.Declared<"granted.container"> {
+    readonly publicUrl: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -53,17 +54,17 @@ function container(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Database extends Declared<"granted.database"> {
-    readonly authority: Output<"text">;
-    readonly database: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly poolUrl: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly readUrl: Output<"secret">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Database extends values.Declared<"granted.database"> {
+    readonly authority: values.Output<"text">;
+    readonly database: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly poolUrl: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly readUrl: values.Output<"secret">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -73,15 +74,15 @@ function database(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Kv extends Declared<"granted.kv"> {
-    readonly authority: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly prefix: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Kv extends values.Declared<"granted.kv"> {
+    readonly authority: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly prefix: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -91,8 +92,8 @@ function kv(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Machine extends Declared<"granted.machine"> {
-    readonly host: Output<"text">;
+export interface Machine extends values.Declared<"granted.machine"> {
+    readonly host: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
@@ -102,8 +103,8 @@ function machine(...stated: unknown[]): unknown {
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */
-export interface Process extends Declared<"granted.process"> {
-    readonly publicUrl: Output<"text">;
+export interface Process extends values.Declared<"granted.process"> {
+    readonly publicUrl: values.Output<"text">;
 }
 
 /** Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one. */

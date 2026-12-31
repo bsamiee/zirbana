@@ -9,20 +9,12 @@ crate::declaration::handle! {
     pub fn tunnel() -> Tunnel {
         kind { tag: "cloudflare.tunnel" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// Enable Cloudflare caching where the origin's response permits it.
             cache: bool;
             /// Credential prefix for the account managing this tunnel.
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }
@@ -53,22 +45,14 @@ crate::declaration::handle! {
     pub fn zone(
         /// Domain of the zone. The document writes it as `zone:<domain>`.
         domain = "id": String => address("zone"),
-    ) -> Zone {
+    ) -> Zone at stated {
         kind { tag: "cloudflare.zone" }
         options {
+            ..origin;
+            ..resource_options;
             /// The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.
             account: String;
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }

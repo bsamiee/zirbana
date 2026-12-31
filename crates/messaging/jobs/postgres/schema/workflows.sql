@@ -1,7 +1,3 @@
-create or replace function jobs.signal_lock(queue text, name text) returns bigint language sql stable as $$
-    select hashtextextended(jsonb_build_array('jobs.signal', signal_lock.queue, signal_lock.name)::text, 0)
-$$;
-
 create or replace function jobs.record_step(id uuid, delivery uuid, step_id uuid, kind jobs.operation_kind, name text, parent uuid,
                                             result jsonb, delay interval, receipt text)
     returns table (recorded jsonb, was_pending boolean, known_receipt text) language plpgsql set lock_timeout = '1s' as $$
@@ -34,7 +30,7 @@ begin
         raise exception 'job % cannot resume step % with this workflow', record_step.id, record_step.name using errcode = 'JB004';
     end if;
     due := coalesce(met.deadline, clock + record_step.delay);
-    undecided := record_step.kind = 'wait' and not pg_try_advisory_xact_lock_shared(jobs.signal_lock(got.queue, record_step.name));
+    undecided := record_step.kind = 'wait' and not pg_try_advisory_xact_lock_shared(jobs.lock_id('signal', got.queue, record_step.name));
     recorded := coalesce(met.result, case record_step.kind
         when 'sleep' then case when due <= clock then 'true'::jsonb end
         when 'wait' then coalesce((select jsonb_build_object('signal', s.payload) from jobs.signal s where s.queue = got.queue and s.name = record_step.name and s.sent_at <= due),
@@ -82,7 +78,7 @@ create or replace function jobs.unread_steps(id uuid, delivery uuid, parent uuid
 $$;
 
 create or replace function jobs.deliver_signal(queue text, name text, payload jsonb, transit interval default '0') returns int language sql as $$
-    select pg_advisory_xact_lock(jobs.signal_lock(deliver_signal.queue, deliver_signal.name));
+    select pg_advisory_xact_lock(jobs.lock_id('signal', deliver_signal.queue, deliver_signal.name));
     with delivered as (
         insert into jobs.signal (queue, name, payload, sent_at, expires_at)
             select q.name, deliver_signal.name, deliver_signal.payload, sent.at, sent.at + q.retention

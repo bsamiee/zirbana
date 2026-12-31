@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use heck::ToShoutySnakeCase;
@@ -9,17 +9,16 @@ use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::common::v1;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Histogram, HistogramDataPoint, Metric, metric::Data};
-use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_semantic_conventions::attribute::{ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_NAME, RPC_SYSTEM_NAME};
+use opentelemetry_semantic_conventions::attribute::{ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_NAME, RPC_RESPONSE_STATUS_CODE, RPC_SYSTEM_NAME};
 use opentelemetry_semantic_conventions::metric::{HTTP_CLIENT_REQUEST_DURATION, HTTP_SERVER_REQUEST_DURATION};
 use tokio::task::spawn_blocking;
 use tonic::Code;
-use zirbana_telemetry::metrics::{Instrument, Point, Series, metrics, number, points};
-use zirbana_telemetry::prometheus::{Exposition, FamilyError, Scrape};
+use zirbana_telemetry::metrics::{Instrument, Observation, Point, metrics, number, points};
+use zirbana_telemetry::prometheus::{Exposition, FamilyError, Scrape, Target};
 use zirbana_telemetry::signals::{text, unix_nanos};
 
-use super::routes::{attribution, routed};
+use super::configuration::owner;
 use super::{Host, Proxy, RouteError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,7 +50,7 @@ impl Outcome {
     fn attributes(self, is_error: fn(Self) -> bool) -> impl Iterator<Item = KeyValue> {
         let (system, status) = match self {
             Self::Http(status) => (None, Some(KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status.as_u16())))),
-            Self::Grpc(code) => (Some(KeyValue::new(RPC_SYSTEM_NAME, "grpc")), code.map(|code| KeyValue::new("rpc.status_code", format!("{code:?}").to_shouty_snake_case()))),
+            Self::Grpc(code) => (Some(KeyValue::new(RPC_SYSTEM_NAME, "grpc")), code.map(|code| KeyValue::new(RPC_RESPONSE_STATUS_CODE, format!("{code:?}").to_shouty_snake_case()))),
         };
         let error = status.as_ref().filter(|_| is_error(self)).map(|status| KeyValue::new(ERROR_TYPE, status.value.to_string()));
         chain!(system, status, error)
@@ -77,7 +76,6 @@ pub enum TrafficError {
 }
 
 impl TrafficError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Start => ErrorKind::Other,
@@ -87,9 +85,8 @@ impl TrafficError {
 }
 
 impl Traffic {
-    #[must_use]
     pub fn read(exposition: &[u8], at: Timestamp) -> Self {
-        let Scrape { batch, errors } = Exposition::guessed(exposition).parse(exposition, at, &Resource::default());
+        let Scrape { batch, errors } = Exposition::guessed(exposition).parse(exposition, at, &Target::default());
         let named = |name| batch.metrics().map(|(_, metric)| metric).filter(move |metric| metric.name == name);
         let started = named("process_start_time_seconds").flat_map(points).flat_map(Point::readings).find_map(|reading| {
             let since = SignedDuration::try_from_secs_f64(reading.value?).ok()?;
@@ -106,7 +103,7 @@ impl Traffic {
             histograms.flatten()
         };
         let own = |point: &HistogramDataPoint, label| Some(text(&point.attributes, label)?.strip_suffix("@file")?.to_owned());
-        let routes = durations("traefik_router_request_duration_seconds").filter_map(|point| Some((routed(&own(point, "router")?).to_owned(), attributed(point, Outcome::is_server_error, None))));
+        let routes = durations("traefik_router_request_duration_seconds").filter_map(|point| Some((owner(&own(point, "router")?).to_owned(), attributed(point, Outcome::is_server_error, None))));
         let services = durations("traefik_service_request_duration_seconds").filter_map(|point| {
             let service = own(point, "service")?;
             let requests = attributed(point, Outcome::is_error, Some(&service));
@@ -117,27 +114,22 @@ impl Traffic {
         Self { failures, connections: connections.into_grouping_map().sum().into_iter().collect(), at, started, routes, services }
     }
 
-    #[must_use]
-    pub fn revisions(&self, route: &str) -> BTreeSet<&str> {
-        self.services.keys().filter_map(|service| attribution(service)).filter(|(owner, _)| *owner == route).map(|(_, revision)| revision).collect()
-    }
+    pub fn revisions(&self, route: &str) -> BTreeSet<&str> { self.services.keys().filter(|service| owner(service) == route).filter_map(|service| revision(service)).collect() }
 
-    #[must_use]
     pub fn route(&self, route: &str) -> Vec<Metric> {
         let requests = match self.routes.get(route) {
             Some(requests) => requests.as_slice(),
             None if self.failures.is_empty() => &[],
             None => return Vec::new(),
         };
-        let count = |name, requests: u64| Series { time: self.at, start: self.started, name, unit: "{request}", instrument: Instrument::Counter }.point(number(requests), []);
+        let count = |name, requests: u64| (name, "{request}", Instrument::Counter, Some(number(requests)));
         let failed = requests.iter().filter(|point| text(&point.attributes, ERROR_TYPE).is_some());
-        let counts = metrics([count("route.requests", requests.iter().map(|point| point.count).sum()), count("route.errors", failed.map(|point| point.count).sum())]);
-        counts.into_iter().chain(self.durations(HTTP_SERVER_REQUEST_DURATION, None, requests)).collect()
+        let counts = [count("route.requests", requests.iter().map(|point| point.count).sum()), count("route.errors", failed.map(|point| point.count).sum())];
+        metrics(Observation { time: self.at, start: self.started }.points([], counts)).into_iter().chain(self.durations(HTTP_SERVER_REQUEST_DURATION, None, requests)).collect()
     }
 
-    #[must_use]
-    pub fn revision(&self, route: &str, revision: &str, since: Option<Timestamp>) -> Option<Metric> {
-        let own = self.services.iter().filter(|(service, _)| attribution(service) == Some((route, revision)));
+    pub fn revision(&self, route: &str, label: &str, since: Option<Timestamp>) -> Option<Metric> {
+        let own = self.services.iter().filter(|(service, _)| owner(service) == route && revision(service) == Some(label));
         self.durations(HTTP_CLIENT_REQUEST_DURATION, since, own.flat_map(|(_, requests)| requests))
     }
 
@@ -153,6 +145,8 @@ impl Traffic {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn revision(service: &str) -> Option<&str> { service.splitn(3, '/').nth(2) }
 
 fn attributed(point: &HistogramDataPoint, is_error: fn(Outcome) -> bool, service: Option<&str>) -> HistogramDataPoint {
     let label = |name| text(&point.attributes, name);
@@ -170,6 +164,6 @@ impl<H: Host> Proxy<H> {
     pub async fn traffic(&self) -> Result<Traffic, RouteError> {
         let exposition = self.host.get(&format!("http://{}/metrics", self.administration.address())).await?;
         let at = Timestamp::now();
-        Ok(spawn_blocking(move || Traffic::read(&exposition, at)).await?)
+        Ok(spawn_blocking(move || Traffic::read(&exposition, at)).await.map_err(io::Error::from)?)
     }
 }

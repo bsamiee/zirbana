@@ -11,13 +11,10 @@ public sealed record GoogleLaunch : IFields
 {
     /// <summary>The source image resource path for the boot disk.</summary>
     public required string Image { get; init; }
-
     /// <summary>Assign a public IPv4 address.</summary>
     public bool? ExternalIp { get; init; }
-
     /// <summary>An existing network resource path. Omit when a subnetwork identifies its network.</summary>
     public string? Network { get; init; }
-
     /// <summary>An existing subnetwork resource path. Leave it out when a declared subnet lists this machine.</summary>
     public string? Subnetwork { get; init; }
 
@@ -132,7 +129,7 @@ public static class Google
         new(new Call("Google.Storage", new(sourceFilePath, sourceLineNumber)) { Tag = "google.storage", Fields = [("bucket", bucket), ("credential", credential)] });
 
     /// <summary>Cloud DNS public managed zone in its Google Cloud project. State its name or ID as <c>existing</c> or <c>adopt</c> when the project holds several zones of the domain.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>

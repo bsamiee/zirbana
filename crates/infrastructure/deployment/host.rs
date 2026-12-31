@@ -15,7 +15,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::SignalKind;
 use tokio::task;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -30,7 +30,7 @@ use zirbana_service_manager::supervision::Signal;
 use zirbana_ssh::Pool;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Blob, Holder};
-use zirbana_terminal::signals::wait_for_signal;
+use zirbana_terminal::signals::Signals;
 
 use self::engine::Engine;
 use self::progress::Progress;
@@ -96,7 +96,6 @@ pub struct Host {
 }
 
 impl Host {
-    #[must_use]
     pub fn new(root: PathBuf, home: PathBuf, engine: Engine) -> Self { Self { root, home, path: env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now(), .. } }
 
     pub(crate) fn workspace(&self) -> &Path { self.workspace.as_deref().unwrap_or(&self.root) }
@@ -146,7 +145,6 @@ pub struct Run {
 }
 
 impl Run {
-    #[must_use]
     pub fn new(command: &'static str, started: Timestamp) -> Self {
         let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
         Self {
@@ -166,10 +164,10 @@ impl Run {
         }
     }
 
-    #[must_use]
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
 
-    #[must_use]
+    pub const fn cancellation(&self) -> &CancellationToken { &self.cancellation }
+
     pub fn with_directory(self, directory: Option<PathBuf>) -> Self { Self { directory, ..self } }
 
     pub(crate) fn directory(&self) -> Option<&Path> { self.directory.as_deref() }
@@ -178,10 +176,8 @@ impl Run {
 
     pub(crate) const fn attempt(&self) -> Option<&Attempt> { self.attempt.as_ref() }
 
-    #[must_use]
     pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Arc::new(progress), ..self } }
 
-    #[must_use]
     pub(crate) fn watched(&self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
         let earlier = self.progress.clone();
         self.clone().with_progress(move |event| {
@@ -190,23 +186,21 @@ impl Run {
         })
     }
 
-    #[must_use]
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let received = wait_for_signal(STOPPING)?.map(|kind| match kind {
+        let received = Signals::listen(STOPPING)?.map(|kind| match kind {
             kind if kind == SignalKind::interrupt() => Signal::Int,
             _ => Signal::Term,
         });
         Ok(Self { signals: received.boxed().shared(), ..self })
     }
 
-    #[must_use]
     pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
 
     pub(crate) fn deadline(&self) -> Option<Instant> { self.began.checked_add(self.timeout?.into()) }
 
-    pub(crate) const fn time_limit(&self) -> Option<Duration> { self.timeout }
+    pub const fn time_limit(&self) -> Option<Duration> { self.timeout }
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
@@ -215,6 +209,14 @@ impl Run {
             cancel = self.interrupted() => Err(self.ended(cancel).into()),
             done = boxed(move || work()) => done,
         }
+    }
+
+    pub(crate) async fn pause(&self, time: core::time::Duration) -> Result<(), DeploymentError> {
+        let sleeping = async || {
+            sleep(time).await;
+            Ok(())
+        };
+        self.bounded(sleeping).await
     }
 
     pub(crate) async fn with_connections<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
@@ -236,16 +238,12 @@ impl Run {
         done
     }
 
-    #[must_use]
     pub(crate) fn over(&self, connections: &Pool<Server>) -> Self { Self { connections: connections.clone(), ..self.clone() } }
 
-    #[must_use]
     pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), ..self.clone() } }
 
-    #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
 
-    #[must_use]
     pub(crate) fn without_waiting(self) -> Self { Self { waits: false, ..self } }
 
     pub(crate) const fn waits(&self) -> bool { self.waits }
@@ -272,13 +270,14 @@ impl Run {
         }
     }
 
+    pub(crate) fn is_interrupted(&self) -> bool { self.interrupted().now_or_never().is_some() }
+
     pub fn progressed(&self, event: Progress) { (self.progress)(event.in_directory(self.directory())); }
 
-    #[must_use]
     pub const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
 
     pub(crate) async fn signalled(&self) {
-        match self.signals.peek().map(|_| wait_for_signal(STOPPING)) {
+        match self.signals.peek().map(|_| Signals::listen(STOPPING)) {
             None => drop(self.signals.clone().await),
             Some(Ok(again)) => drop(again.await),
             Some(Err(_)) => pending().await,
@@ -288,10 +287,27 @@ impl Run {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
 
 pub(crate) fn boxed<F: Future>(making: impl FnOnce() -> F) -> Pin<Box<F>> { Box::pin(making()) }
+
+pub(crate) async fn each<Subject, Answer>(subjects: impl IntoIterator<Item = Subject>, bound: NonZero<usize>, read: impl AsyncFn(Subject) -> Answer) -> Vec<Answer> {
+    stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
+}
+
+pub(crate) async fn first_success<Subject, Answer>(
+    subjects: impl IntoIterator<Item = Subject>,
+    attempt: impl AsyncFn(Subject) -> Result<Answer, DeploymentError>,
+) -> Result<Option<Answer>, DeploymentError> {
+    let mut failures = Vec::new();
+    for subject in subjects {
+        match attempt(subject).await {
+            Ok(answer) => return Ok(Some(answer)),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    DeploymentError::all(failures).map(|()| None)
+}
 
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {

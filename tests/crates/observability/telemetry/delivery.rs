@@ -1,6 +1,8 @@
 use core::{error::Error, iter, net::SocketAddr, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::{env, process::Command};
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use axum::Router;
@@ -29,10 +31,10 @@ use tonic_types::{ErrorDetails, StatusExt};
 use uuid::Uuid;
 use zirbana_faults::{Fault, sweep, wire::served};
 use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, Disposition};
-use zirbana_telemetry::storage::{BatchFilter, ExportFailure, StoreError, Subscription};
+use zirbana_telemetry::storage::{BatchFilter, StoreError, Subscription};
 use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Payload, Protocol, Signal, TelemetryStore, receive::Limits};
 
-use crate::fixtures::{ACCEPTED, Failure, PROTOBUF, at, destinations, everything, exporter, gauge, line, logs, server, temporary_store};
+use crate::fixtures::{ACCEPTED, Failure, PROTOBUF, at, destinations, everything, exporter, gauge, line, logs, replica, server, temporary_store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -169,7 +171,6 @@ async fn an_answer_to_a_sender_whose_batch_another_took_over_changes_nothing() -
     let subscription = Subscription::History { endpoint: "http://history.internal:4318".to_owned(), position: 0 };
     store.subscribe(&BTreeMap::from([("history".to_owned(), subscription)]), at(9)).await?;
     store.record(&note("first"), at(9), None, &["history"]).await?;
-    let replica = |url: &str| OtlpExporter::new(&Destinations { identify_batches: true, ..destinations(url, Protocol::HttpProtobuf)? }, []).map_err(Failure::from);
     let turns = Arc::new(Barrier::new(2));
     let answer = async |State(turns): State<Arc<Barrier>>| {
         turns.wait().await;
@@ -187,7 +188,7 @@ async fn an_answer_to_a_sender_whose_batch_another_took_over_changes_nothing() -
     };
     let (displaced, taken) = join(store.deliver(&late, "history", at(9)), taking_over).await;
     let displaced = displaced?;
-    core::assert_matches!(&*displaced.failures, [ExportFailure { error: DeliveryError::Store(StoreError::Displaced { .. }), .. }]);
+    core::assert_matches!(displaced.failures.get(&Signal::Logs), Some(DeliveryError::Store(StoreError::Displaced { .. })));
     assert_eq!((taken?.accepted, displaced.pending), (1, 0), "the store that took over has the batch, and nothing is owed to the one that answered late");
     Ok(())
 }
@@ -312,6 +313,16 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
 }
 
 #[rstest]
+#[case::none(&[], &[("ENDPOINT", "http://near:4318"), ("PROTOCOL", "http/protobuf")])]
+#[case::of_two_signals(&["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"], &[("METRICS_ENDPOINT", "http://near:4318/v1/metrics"), ("METRICS_PROTOCOL", "http/protobuf")])]
+#[case::of_every_signal(&["OTEL_EXPORTER_OTLP_ENDPOINT"], &[])]
+fn a_receiver_gets_the_signals_for_which_a_program_names_no_endpoint(#[case] named: &[&str], #[case] expected: &[(&str, &str)]) -> Result<(), Failure> {
+    let variables = Destinations::beside("http://near:4318".parse()?, named.iter().copied()).variables().collect::<Vec<_>>();
+    assert_eq!(variables, expected.iter().map(|(name, value)| (format!("OTEL_EXPORTER_OTLP_{name}"), (*value).to_owned())).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[rstest]
 #[case::reserved("Basic a,b=c;d%20\"\\ e\tf")]
 #[case::beyond_ascii("café")]
 #[tokio::test]
@@ -337,7 +348,7 @@ async fn a_refusal_is_told_without_the_credentials_of_the_request() -> Result<()
     let headers = HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer of-headers")), (HeaderName::from_static("x-key"), HeaderValue::from_static("of-another"))]);
     let refused = OtlpExporter::new(&Destinations { headers, ..destinations(&address, Protocol::HttpProtobuf)? }, [])?.send(&Payload::from(&note("first"))).await;
     let expected = format!("{}: no such account", ["[redacted]"; 7].join(" / "));
-    core::assert_matches!(refused, Err(DeliveryError::Status { message: Some(message), .. }) if message == expected);
+    core::assert_matches!(refused, Err(DeliveryError::Answered { message: Some(message), .. }) if message == expected);
     Ok(())
 }
 
@@ -375,5 +386,16 @@ async fn an_export_trusts_the_stated_authority_alone() -> Result<(), Failure> {
     assert!(causes.iter().any(|cause| cause.contains(&rustls::Error::from(rustls::CertificateError::UnknownIssuer).to_string())), "{causes:?}");
     let trusted = ("OTEL_EXPORTER_OTLP_CERTIFICATE".into(), authority.into_os_string());
     core::assert_matches!(OtlpExporter::new(&destinations, [trusted])?.send(&Payload::from(&note("first"))).await?, Acceptance { rejected: 0, message: None, .. });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::in_plain_text("a_batch_is_passed_on_as_it_is_stored", "1 passed")]
+#[case::over_tls_nobody_there_can_judge("an_export_trusts_the_stated_authority_alone", "No CA certificates were loaded")]
+fn a_host_without_authorities_exports(#[case] case: &str, #[case] expected: &str) -> Result<(), Failure> {
+    let own = Command::new(env::current_exe()?).args(["--exact", &format!("delivery::{case}")]).env("SSL_CERT_FILE", "/dev/null").env_remove("SSL_CERT_DIR").output()?;
+    let printed = [own.stdout, own.stderr].map(|stream| String::from_utf8_lossy(&stream).into_owned()).concat();
+    assert!(printed.contains(expected), "{printed}");
     Ok(())
 }

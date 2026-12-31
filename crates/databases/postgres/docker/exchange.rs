@@ -29,6 +29,7 @@ impl Instance<'_> {
         );
         let (system, oids, names) = lookup.bind(databases).fetch_one(&mut *connection).await?;
         let renaming = async |session: &mut PgConnection| {
+            self.cluster(&mut *session, Some(system.cast_unsigned())).await?;
             let ending = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
                 WHERE (datid, datname::text) IN (SELECT * FROM unnest($1::oid[], $2::text[])) AND backend_type IS DISTINCT FROM 'autovacuum worker'";
             let vacating = async {
@@ -46,7 +47,7 @@ impl Instance<'_> {
                 stopped = vacating => renamed.await.map_err(|refused| PostgresError::independent(nev![refused.into(), stopped])),
             }
         };
-        self.with_cluster(self.administrator.database, Some(system.cast_unsigned()), renaming).await
+        self.with_cluster(self.administrator.database, renaming).await
     }
 }
 

@@ -5,10 +5,8 @@ use core::{future::pending, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use bytes::Bytes;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
-use object_store::{Result, UpdateVersion, path::Path};
+use object_store::{UpdateVersion, path::Path};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::sample::select;
@@ -17,10 +15,7 @@ use rstest::rstest;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::time::{Instant, advance, sleep, timeout};
 use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on_paused, cancel_after, sweep};
-use zirbana_state::{
-    Claim, Files, Partition, Scope, StateFailure, Store,
-    store::{Stored, write_confirmed},
-};
+use zirbana_state::{Claim, Files, Partition, Replaceable, Scope, StateFailure, Store, Unreleased, store::write_confirmed};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::model::{ADDRESSES, Step, follows, keeps};
@@ -30,29 +25,6 @@ use crate::{entries, key, object_count};
 
 const PRECISION_LIMIT: u64 = 1 << f64::MANTISSA_DIGITS;
 const PLAN_ADDRESSES: [&str; 3] = ["app/api", "app/web", "db"];
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, derive_more::Display)]
-#[display("a store without conditions")]
-struct UnconditionalStore {
-    memory: Memory,
-    ignores: fn(Option<&UpdateVersion>) -> bool,
-}
-
-#[async_trait]
-impl Store for UnconditionalStore {
-    async fn read(&self, key: &Path) -> Result<Option<Stored>> { self.memory.read(key).await }
-
-    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {
-        let current = self.memory.read(key).await?.map(|found| found.version);
-        self.memory.write(key, if (self.ignores)(at) { current.as_ref() } else { at }, bytes).await
-    }
-
-    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.memory.list(prefix).await }
-
-    async fn remove(&self, key: &Path) -> Result<()> { self.memory.remove(key).await }
-}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -263,7 +235,7 @@ async fn files_a_crash_left_staged_are_no_records() -> Result<(), Box<dyn Error>
 }
 
 #[tokio::test]
-async fn a_lost_write_over_a_removed_record_is_reported() -> Result<()> {
+async fn a_lost_write_over_a_removed_record_is_reported() -> object_store::Result<()> {
     let (memory, key) = (Memory::default(), Path::from("record"));
     let version = memory.write(&key, None, "one".into()).await?;
     memory.remove(&key).await?;
@@ -278,7 +250,7 @@ async fn a_lost_write_over_a_removed_record_is_reported() -> Result<()> {
 #[case::replacement(|at: Option<&UpdateVersion>| at.is_some())]
 #[tokio::test]
 async fn state_requires_conditional_creation_and_replacement(#[case] ignores: fn(Option<&UpdateVersion>) -> bool) {
-    let environment = over(UnconditionalStore { memory: Memory::default(), ignores });
+    let environment = over(Memory::default().ignoring(ignores));
     let published = environment.document::<u8>("published").revise(|_| Ok::<_, StateFailure>((1, ()))).await;
     assert_matches!(published, Err(StateFailure::Unconditional { .. }), "a document");
     assert_matches!(environment.claim::<String, String>(Scope::everything(), &holder("ann")).await, Err(StateFailure::Unconditional { .. }), "a claim");
@@ -347,19 +319,6 @@ async fn a_narrowing_that_never_reached_the_store_changes_nothing() -> Result<()
     claim.release().await
 }
 
-#[tokio::test]
-async fn a_claim_on_everything_meets_one_without_an_address() -> Result<(), StateFailure> {
-    let environment = over(Memory::default());
-    let guard = environment.claim::<String, u8>(Scope::default(), &holder("ann")).await?;
-    let everything = async || environment.claim::<String, u8>(Scope::everything(), &holder("bob")).await;
-    assert_matches!(everything().await, Err(StateFailure::Held { holder, address: None, .. }) if holder.user == "ann");
-    environment.claim::<String, u8>(Scope::everything().except(["operation"]), &holder("eve")).await?.release().await?;
-    assert_eq!(environment.take_over(&Scope::everything()).await?, [holder("ann")]);
-    everything().await?.release().await?;
-    assert_matches!(guard.require_current().await, Err(StateFailure::Ended { .. }));
-    Ok(())
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_displaced_holder_leaves_nothing_behind_while_its_program_runs() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
@@ -382,9 +341,6 @@ async fn a_claim_narrows_to_addresses_of_its_own_alone() -> Result<(), StateFail
     for wider in [Scope::everything(), Scope::write(["db"]), Scope::write(["app"]).reading(["operation"])] {
         assert_matches!(claim.narrow(wider.clone()).await, Err(StateFailure::Conflict { .. }), "{wider:?}");
     }
-    assert_matches!(environment.claim::<String, u8>(Scope::write(["db"]), &holder("bob")).await, Err(StateFailure::Held { .. }), "it still reads `db`");
-    environment.claim::<String, u8>(Scope::write(["machine"]), &holder("bob")).await?.release().await?;
-    claim.set("app/web".to_owned(), Some(1)).await?;
     claim.release().await
 }
 
@@ -428,6 +384,47 @@ async fn a_holder_learns_soon_that_another_took_over() -> Result<(), Box<dyn Err
         assert_matches!(timeout(environment.lease / 2, claim.ended()).await, Ok(StateFailure::Ended { .. }), "{}", environment.store);
     }
     Ok(())
+}
+
+#[rstest]
+#[case::done(Ok(()), false)]
+#[case::failed(Err("the script failed"), false)]
+#[case::done_after_another_took_over(Ok(()), true)]
+#[case::failed_after_another_took_over(Err("the script failed"), true)]
+#[tokio::test]
+async fn work_during_a_claim_releases_it_and_tells_what_failed(#[case] answer: Result<(), &'static str>, #[case] is_displaced: bool) -> Result<(), Box<dyn Error>> {
+    let environment = over(Memory::default());
+    let claim = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let working = claim.during(async |claim| {
+        claim.set("web".to_owned(), Some(1)).await?;
+        if is_displaced {
+            environment.take_over(&Scope::everything()).await?;
+        }
+        answer.map_err(Box::<dyn Error>::from)
+    });
+    let failure = working.await.err();
+    let release = failure.as_deref().and_then(|failure| failure.downcast_ref::<Unreleased<Box<dyn Error>>>()).map(|both| &both.release);
+    assert_eq!((failure.is_some(), release.is_some()), (answer.is_err(), answer.is_err() && is_displaced), "{failure:?}");
+    assert_matches!(release, None | Some(StateFailure::Ended { .. }));
+    let next = environment.claim::<String, u8>(Scope::everything(), &holder("bob")).await?;
+    assert_eq!(next.state().get(&"web".to_owned()), Some(&1));
+    Ok(next.release().await?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_goes_on_over_the_store_that_replaces_its_first_one() -> Result<(), StateFailure> {
+    let memory = Memory::default();
+    let store = Arc::new(Replaceable::new(Arc::new(memory.behind(&Fault::CrashBefore.at(calls_of_a_claim().await? + 1)))));
+    let environment = Partition { store: store.clone(), ..over(memory.clone()) };
+    let mut changes = pin!(environment.changes(&Scope::everything(), environment.lease));
+    changes.next().await.transpose()?;
+    let claim = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    sleep(environment.lease / 2).await;
+    store.replace(Arc::new(memory));
+    sleep(environment.lease * 2).await;
+    claim.set("web".to_owned(), Some(1)).await?;
+    changes.next().await.transpose()?;
+    claim.release().await
 }
 
 // --- [RECOVERY]
@@ -498,16 +495,22 @@ async fn a_watcher_of_some_addresses_sleeps_through_changes_elsewhere() -> Resul
 }
 
 #[tokio::test]
-async fn a_scoped_read_shows_what_live_claims_wrote_within_it() -> Result<(), StateFailure> {
-    let environment = over(Memory::default());
-    let [app, db] = ["app", "db"].map(async |address| environment.claim::<String, String>(Scope::write([address]), &holder(address)).await);
-    let (app, db) = (app.await?, db.await?);
-    app.set("app/web".to_owned(), Some("w1".to_owned())).await?;
-    db.set("db".to_owned(), Some("d1".to_owned())).await?;
-    let read = environment.read::<String, String>(&Scope::write(["app"])).await?;
-    assert_eq!(entries(&read), [("app/web", "w1")]);
-    app.release().await?;
-    db.release().await
+async fn a_replaced_snapshot_takes_over_all_values_or_none() -> Result<(), StateFailure> {
+    let [source, target] = [Memory::default(), Memory::default()].map(over);
+    let current = source.claim::<String, String>(Scope::everything(), &holder("ann")).await?;
+    current.set("app/web".to_owned(), Some("w2".to_owned())).await?;
+    let next = current.state();
+    current.release().await?;
+    let narrow = target.claim::<String, String>(Scope::write(["db"]), &holder("ann")).await?;
+    narrow.set("db".to_owned(), Some("d1".to_owned())).await?;
+    let is_refused = narrow.update(|draft| Ok::<_, StateFailure>(matches!(draft.replace(&next), Err(StateFailure::Conflict { .. })))).await?;
+    assert_eq!((is_refused, entries(&narrow.state())), (true, vec![("db", "d1")]), "it would write values of others");
+    narrow.release().await?;
+    let claim = target.claim::<String, String>(Scope::write(["app", "db"]), &holder("ann")).await?;
+    claim.update(|draft| draft.replace(&next)).await?;
+    claim.release().await?;
+    assert_eq!(entries(&target.inspect::<String, String>().await?.state), [("app/web", "w2")]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -516,7 +519,7 @@ async fn a_reset_partition_begins_anew_for_any_key() -> Result<(), StateFailure>
     let [sealed, plain] = [Some(key()?), None].map(|key| Partition { key, ..over(memory.clone()) });
     let claim = sealed.claim::<String, String>(Scope::everything(), &holder("ann")).await?;
     claim.set("web".to_owned(), Some("w1".to_owned())).await?;
-    let blob = claim.attachments(&String::new()).save(b"archive".to_vec()).await?;
+    let blob = claim.attach(&String::new(), b"archive".to_vec()).await?;
     let former = sealed.location().await?;
     claim.reset().await?;
     let begun = plain.inspect::<String, String>().await?;

@@ -29,6 +29,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { ports: [80] })`.
 
+[Operations of an engine](#04-operations), a [protocol](#041-protocols) and the [messages](#05-messages) of an app come from the same types and spellers.
+
 ## [01]-[GENERATED_FILES]
 
 `render` takes the name and version of your package and returns the text of each file by its path. It writes nothing.
@@ -69,6 +71,8 @@ Handles keep their record to themselves. They show outputs, children and selecti
 |  [13]   | `Version`    | Text                        | Is written as the version given to `render`, and callers do not pass it                     |
 |  [14]   | `Recorded`   | Text                        | Makes a function per kind that takes the address of an object declared elsewhere            |
 
+Records flattened into more than one other record can mark their fields with `"x-group": "<name>"`. The Rust file then states them once.
+
 Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`. Handles take the name of their builder, as `Postgres` for `postgres()`.
 
 `Recorded` names the module of its functions and what each kind of object supplies, as in `granted.database('shop/production/app:api/database:db').host`. The kinds under `bound` can stand in a map of variants, where the tag of the variant is written around them. In TypeScript the module is a file `<module>.ts`, and `definition.ts` exports it.
@@ -93,9 +97,9 @@ One definition of the schema can carry `Outputs`. Its values are known once a pr
 `Builders::compile` reads draft 2020-12 with a `title` at its root and definitions under `$defs`. It returns its faults with their places in the schema.
 
 - Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
-- `null` is refused outside a `Tree`, and `schemars` writes it for every `Option`
-- Mark an `Option<String>` with `#[schemars(default, with = "String")]`
-- `allOf` and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
+- No builder writes `null` outside a `Tree`. A field that admits it takes its other values
+- Fields beside a map are refused. `#[serde(flatten)]` can make those
+- Lists whose items differ in type take a `JsonArray` in C# and `json!` in Rust
 - Choices can hold a value or a list of such values
 - Any other list or map beside other values is refused, such as text beside a list of numbers. So are lists of lists and maps of maps
 - Maps of any value become a type that is open to every field, as for the JSON Schema of a message
@@ -114,14 +118,16 @@ To share a report across result types, mark its Rust record with `#[schemars(ext
 use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
 use zirbana_deployment::Failure;
 use zirbana_deployment::host::progress::Progress;
-use zirbana_deployment::requests::releases::{Apply, ApplyReport};
-use zirbana_deployment::requests::{Declaration, OperationResult, PROGRESS_PREFIX};
+use zirbana_deployment::requests::releases::Apply;
+use zirbana_deployment::requests::{Declaration, Operation, OperationResult, PROGRESS_PREFIX};
 
 let mut operations = Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX);
 operations.template::<Failure<ResultParameter>>();
-operations.register::<Apply, ApplyReport<'static>>(Apply::ID);
+operations.register::<Apply, <Apply as Operation>::Output>(Apply::ID);
 let Sources { typescript, python, csharp } = operations.render()?;
 ```
+
+Types that share a name with another one, or have a word that a language keeps for itself, take the name of the type that first holds them in front. So the `Status` of a `Machine` becomes `MachineStatus`. Where that reads badly, state the whole name on the Rust type with `#[schemars(rename = "…")]`. Generic types always need one with their argument, such as `"{T}Survey"`.
 
 Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files.
 
@@ -129,8 +135,8 @@ Engines can be newer than the SDK that reads their report. Words that occur in a
 
 | [INDEX] | [LANGUAGE] | [WORD_OF_A_REPORT]                                          | [CASE_OF_A_REPORT]                                          |
 | :-----: | :--------- | :---------------------------------------------------------- | :---------------------------------------------------------- |
-|  [01]   | TypeScript | `LiteralUnion<Severity>`                                    | Known cases                                                 |
-|  [02]   | Python     | `Severity \| str`                                           | Known cases, in a `TypedDict` open to further keys          |
+|  [01]   | TypeScript | `Severity`, which also admits other text                    | Known cases                                                 |
+|  [02]   | Python     | `Severity`, which also admits `str`                         | Known cases, in a `TypedDict` open to further keys          |
 |  [03]   | C#         | `closed record`, a case per word and `Unrecognized(string)` | `JsonElement` in a `union`, `<Name>Unrecognized` with a tag |
 
 ### [04.1]-[PROTOCOLS]
@@ -149,3 +155,41 @@ let sources = messages.render("Messages of a worker.", &protocol())?;
 ```
 
 Text with `"format": "microseconds"` is a `TimeSpan` in C#, for which the program supplies `MicrosecondsConverter`.
+
+## [05]-[MESSAGES]
+
+`Types::lower` turns JSON Schemas into types: records, words, unions and aliases, with one annotation for each root. A `Contract` holds the schemas of one direction and says which additions of a later version its reader keeps. `Contract::new` refuses them in what a program sends and keeps those with a name in what it receives. Pass the contracts of both directions together, and a definition that is equal in both becomes one type.
+
+Each language has a module that writes these types: `typescript`, `python`, `csharp` and `rust`.
+
+```rust
+use std::collections::BTreeSet;
+use std::error::Error;
+
+use serde_json::json;
+use zirbana::resource::message::{Message, Reference};
+use zirbana_bindings::messages::{Contract, Direction};
+use zirbana_bindings::pascal;
+use zirbana_bindings::types::Types;
+use zirbana_bindings::typescript::Spelling;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let message = Message::try_from(json!({
+        "$defs": { "Line": { "type": "object", "properties": { "sku": { "type": "string" } }, "required": ["sku"] } },
+        "type": "object",
+        "properties": { "lines": { "type": "array", "items": { "$ref": "#/$defs/Line" } } }
+    }))?;
+    let name = |_: Direction, reference: &Reference| if reference.is_whole() { "Order".to_owned() } else { format!("Order{}", pascal(&reference.names().join("_"))) };
+    let (_, types) = Types::lower([Contract::new(Direction::Received, message.schemas())], &mut BTreeSet::new(), name);
+    println!("{}", Spelling { json: "unknown" }.declarations(&types));
+    Ok(())
+}
+```
+
+That prints the interfaces `Order` and `OrderLine`.
+
+- Schemas with a whole document make types of that document and what it uses. Without one, every definition becomes a type
+- Definitions with the keyword `x-result` become one generic type per name
+- Union cases take their name from the constant that tells them apart, or else from their title, their definition or the property they alone have
+- `Mark` says how a case is told apart: by a constant, by a property, by the kind of a property or by its own kind of JSON. C# and Rust read by it
+- `Types::holds_json` says whether the Rust types need `serde_json`

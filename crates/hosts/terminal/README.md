@@ -12,16 +12,16 @@ zirbana-terminal = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 
 ## [01]-[CHOOSE]
 
-| [INDEX] | [CALL]                               | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                |
-| :-----: | :----------------------------------- | :--------------------------------------- | :-------------------------------------------- |
-|  [01]   | `process::run`, `Streams::Inherited` | Streams of the caller or of the command  | `TERM` to all processes, `KILL` after `grace` |
-|  [02]   | `process::run`, `Streams::Copied`    | Pipes, copied to writers of the caller   | `TERM` to all processes, `KILL` after `grace` |
-|  [03]   | `process::Process`                   | Pipes, which the caller reads and writes | Killed at once with its process group         |
-|  [04]   | `console::Console`                   | User's terminal, for a remote program    | Decided by the transport                      |
+| [INDEX] | [CALL]                          | [PROGRAM_GETS]                                | [WHEN_STOPPED]                                |
+| :-----: | :------------------------------ | :-------------------------------------------- | :-------------------------------------------- |
+|  [01]   | `process::run` without console  | Streams of the caller or of the command       | `TERM` to all processes, `KILL` after `grace` |
+|  [02]   | `process::run` with a `Console` | Pipes, copied from and to the console         | `TERM` to all processes, `KILL` after `grace` |
+|  [03]   | `process::Process`              | Pipes, which the caller reads and writes      | `KILL` to its process group at once           |
+|  [04]   | `Console::interact`             | Channel of a transport, joined to the console | Decided by the transport                      |
 
-`run` takes a Tokio `Command`, and `Streams` says who has its input and output. Give pipes to `Streams::Copied` or `Process`, as `Streams::Inherited` reads none. A stop future that is ready beforehand ends `run` before it looks for the program.
+`run` takes a Tokio `Command`. Without a console, the program has your own streams, or those the command states. `Console` holds an input and both outputs of your choice. Local programs, SSH sessions, containers and pods take the same one. A stop future that is ready beforehand ends `run` before it looks for the program.
 
-With `Streams::Copied`, `run` gives the program a process group of its own, writes your input and copies both outputs. If either writer fails, `run` kills the program and returns the error. After a stop, it copies output until the program has ended or `grace` is over.
+With a console, `run` gives the program a process group of its own, writes your input and copies both outputs. Without an input, the program reads `/dev/null`. If either writer fails, `run` kills the program and returns the error. After a stop, it copies output until the program has ended or `grace` is over.
 
 ### [01.1]-[PROCESSES_BELOW_A_PROGRAM]
 
@@ -32,20 +32,20 @@ Stop a program, and `run` ends every process below it, whatever the program did 
 |  [01]   | Stop future finishes                        | `TERM`, `KILL` after `grace`. `run` returns once they are gone |
 |  [02]   | Future of `run` is dropped, also in `grace` | `KILL` at once. Nobody waits for them                          |
 |  [03]   | Your own process is killed                  | `TERM`, `KILL` after `grace`                                   |
-|  [04]   | Writer of `Streams::Copied` fails           | `KILL` at once. `run` returns the error once they are gone     |
+|  [04]   | Output of the console fails                 | `KILL` at once. `run` returns the error once they are gone     |
 |  [05]   | Program ends by itself                      | They keep running, as after a command in a shell               |
 
 Row 05 lets a command start a daemon on purpose, such as a build server or a database. For a program whose workers must go with it, keep it in the foreground and stop it.
 
-- On Linux, `run` starts the program below a [supervisor](process/supervisor.rs), a second process of your own program
-- On macOS, a [watchdog](process/watchdog.sh) in `sh` finds the processes with `lsof`, `awk` and `ps`
+`run` and `Process` start the program below a [supervisor](process/supervisor.rs), a second process of your own program. It lives as long as the program and ends it when you stop, drop it or are killed yourself.
+
+- `Process` ends its process group alone, at once in each of these events. What leaves the group with `setsid` keeps running
 - Processes of another user get their signals through `sudo -n`. If that needs a password, they keep running
 - Programs that a service manager or container engine starts on request, as with `systemd-run`, are not below yours. End them there
-- Programs of a `Process` have neither, so they outlive a caller that is killed
 
-On Linux, the kernel makes the supervisor the parent of each process that loses its own, so daemons stay in reach. It exits with the status of the program, and the program dies with it. This needs `/proc` and the system call `close_range` of Linux 5.9. Where a container refuses that call, `run` returns an error.
+On Linux, the kernel makes the supervisor the parent of each process that loses its own, so daemons stay in reach. The program dies with the supervisor. This needs `/proc` and the system call `close_range` of Linux 5.9. Where a container refuses that call, no program starts and you get an error.
 
-On macOS, the watchdog finds the program, what is below it, and what still has a file that all of them inherit. Processes that close this file and lose their parent keep running.
+On macOS, the supervisor finds the program, what is below it, and what still has a socket that all of them inherit. Processes that close this socket and lose their parent keep running.
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
@@ -56,12 +56,12 @@ use core::time::Duration;
 
 use tokio::process::Command;
 use tokio::time::sleep;
-use zirbana_terminal::process::{ExitStatus, Streams, run};
+use zirbana_terminal::process::{ExitStatus, run};
 
 async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     let mut command = Command::new("cargo");
     command.args(["test", "--workspace"]);
-    match run(command, Streams::Inherited, Duration::from_secs(10), sleep(Duration::from_mins(10))).await? {
+    match run(command, None, Duration::from_secs(10), sleep(Duration::from_mins(10))).await? {
         Ok(status) => Ok(status),
         Err(()) => Err("the tests took longer than ten minutes".into()),
     }
@@ -70,10 +70,10 @@ async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
 
 `run` returns the program's exit status or the value of the stop future if it finishes first. `ExitStatus` distinguishes a program that exits with code 130 from one that dies from `SIGINT`. Both convert to shell status 130.
 
-With inherited streams, the program shares your process group. The controlling terminal sends Ctrl+C and Ctrl+\\ to the foreground group. While you and the program share that foreground group, `run` skips forwarding `INT` and `QUIT` to avoid duplicate delivery. Send either signal directly to the program or the group if you need to interrupt it there. With no controlling terminal, `run` forwards both signals to the program.
+Without a console, the program shares your process group. The controlling terminal sends Ctrl+C and Ctrl+\\ to the foreground group. While you and the program share that foreground group, `run` skips forwarding `INT` and `QUIT` to avoid duplicate delivery. Send either signal directly to the program or the group if you need to interrupt it there. With no controlling terminal, `run` forwards both signals to the program.
 
 - `run` forwards `TERM` to the program. It preserves an inherited choice to ignore `HUP` and avoids repeating a terminal hangup
-- Registered signals no longer end your own process after `run`. Wait for one with `signals::wait_for_signal`, or for each with `signals::Signals`
+- Registered signals no longer end your own process after `run`. Await `signals::Signals` for the next one, as often as you need
 
 ## [03]-[RUN_WITH_PIPES]
 
@@ -84,20 +84,22 @@ use tokio::process::Command;
 use zirbana_terminal::process::Process;
 
 async fn revision() -> io::Result<Vec<u8>> {
-    let process = Process::spawn(Command::new("git").args(["rev-parse", "HEAD"]))?;
-    process.success(tokio::io::empty()).await
+    let mut command = Command::new("git");
+    command.args(["rev-parse", "HEAD"]);
+    Process::spawn(command)?.success(tokio::io::empty()).await
 }
 ```
 
-`success` requires exit status 0, and its error holds a `CommandError` with what the program wrote to standard error. `CommandError::kind` knows the statuses 126 and 127, by which a shell reports a program it may not run or cannot find. `output` returns any status. To talk to a program while it runs, read and write the `Process` as a stream. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
+`success` requires exit status 0, and its error holds a `CommandError` with what the program wrote to standard error. `CommandError::kind` knows the statuses 126 and 127, by which a shell reports a program it may not run or cannot find. `output` returns any status. The error type is yours, if it takes an `io::Error` and a `CommandError`. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
+
+To talk to a program while it runs, read and write the `Process` as a stream. It ends in an error unless the program exits with status 0. Read its field `stdout` for the output alone, and ask `output` for the status afterwards.
 
 - Ctrl+C does not reach these programs, as each has a process group of its own. Drop the `Process` to stop one
-- Programs of another user, such as those under `sudo`, are killed through `sudo -n`. If that needs a password, they keep running
 - Standard error keeps its first and last 512 KiB. Standard output is held whole in memory
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
-`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own.
+`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own. `Console::relay` writes its frames to both outputs and stops once a reader has left. On a terminal, it reads on to the end.
 
 While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. The terminal stays raw until its last guard ends.
 
@@ -113,6 +115,7 @@ Feature `status-lines` keeps a changing set of lines at the bottom of the termin
 
 ```toml
 [dependencies]
+bytesize = "2"
 jiff = "1"
 zirbana-terminal = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["status-lines"] }
 ```
@@ -121,15 +124,16 @@ zirbana-terminal = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 
+use bytesize::ByteSize;
 use jiff::Timestamp;
-use zirbana_terminal::status_lines::{Amount, Status, StatusLines, Unit};
+use zirbana_terminal::status_lines::{Status, StatusLines};
 
 fn download() -> Result<(), Box<dyn std::error::Error>> {
     let lines = StatusLines::open(io::stderr().as_fd())?;
     let mut log = lines.writer(io::stderr().as_fd(), "mirror | ")?;
     let since = Timestamp::now();
     for done in [0, 4 << 20, 8 << 20] {
-        let amount = Some(Amount { done, total: Some(8 << 20), unit: Unit::Bytes });
+        let amount = Some(format!("{}/8 MiB", ByteSize(done)));
         lines.show([Status { subject: "archive", step: "downloads", amount, since }]);
         writeln!(log, "received {done} bytes")?;
     }
@@ -137,13 +141,13 @@ fn download() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`show` replaces the whole set, so derive it from your own state after each change. Subjects and steps are any types with `Display`. A line has the time since its step began and is cut to the width of the terminal. When the terminal has too few rows, the last line counts the ones left out. Changes appear within 100 ms, a new size of the terminal within a second.
+`show` replaces the whole set, so derive it from your own state after each change. Subjects, steps and amounts are any types with `Display`. A line has the time since its step began and is cut to the width of the terminal. When the terminal has too few rows, the last line counts the ones left out. Changes appear within 100 ms, a new size of the terminal within a second.
 
 `writer` returns a stream for one program or log. It takes standard or Tokio writes, holds an incomplete line until its end arrives and puts your prefix before each line. Clone it to give `program::log` a writer per event. A program's colors stay with its own lines, and `NO_COLOR` removes them. Cursor movement is dropped and a progress bar shows its last state.
 
 Only the thread of the status lines writes to the terminal, so no program waits when it stands still. Of the output that piles up, the first and last 512 KiB remain.
 
-Without a terminal, `show` prints nothing and writers pass each line on as the program printed it. No program waits for the reader of a pipe: lines stay in memory until they are read, and dropping `StatusLines` waits for that. Write what must reach a log file through a writer. `TERM=dumb` stands for a terminal without status lines and colors.
+Without a terminal, `show` prints nothing and writers pass each line on as the program printed it. No program waits for the reader of a pipe: lines stay in memory until they are read, and dropping `StatusLines` waits for that. Each terminal, pipe and file has a thread of its own, so one that stands still delays no other. Write what must reach a log file through a writer. `TERM=dumb` stands for a terminal without status lines and colors.
 
 - Hold the guard of `pause` while a child or a prompt has the terminal. Later output follows once you drop the guard
 - Guards of `pause` can outlive their status lines

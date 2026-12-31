@@ -29,41 +29,34 @@ pub enum Configuration {
     Desktop { socket: PathBuf },
 }
 
-impl Configuration {
-    const fn privilege(&self) -> Privilege {
-        match self {
-            Self::System => Privilege::Root,
-            Self::Rootless { .. } | Self::Desktop { .. } => Privilege::User,
-        }
-    }
+struct Service {
+    privilege: Privilege,
+    socket: String,
+    folder: &'static str,
+    reload: &'static str,
+}
 
-    fn socket(&self) -> String {
+impl Configuration {
+    fn service(&self) -> Service {
+        let address = |socket: &Path| format!("unix://{}", socket.display());
         match self {
-            Self::System => SOCKET.to_owned(),
-            Self::Rootless { socket } | Self::Desktop { socket } => format!("unix://{}", socket.display()),
+            Self::System => Service {
+                privilege: Privilege::Root,
+                socket: SOCKET.to_owned(),
+                folder: "/etc/docker",
+                reload: "
+                    test ! -d /run/systemd/system || exec systemctl reload docker.service
+                    exec rc-service docker reload",
+            },
+            Self::Rootless { socket } =>
+                Service { privilege: Privilege::User, socket: address(socket), folder: "${XDG_CONFIG_HOME:-$HOME/.config}/docker", reload: "exec systemctl --user reload docker.service" },
+            Self::Desktop { socket } => Service { privilege: Privilege::User, socket: address(socket), folder: "$HOME/.docker", reload: "exec docker desktop restart" },
         }
     }
 
     async fn folder(&self, machine: &Machine) -> Result<PathBuf, MachineError> {
-        match self {
-            Self::System => Ok(PathBuf::from("/etc/docker")),
-            Self::Rootless { .. } => {
-                let folder = machine.exec(shell(r#"printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}""#)).await?;
-                Ok(PathBuf::from(OsString::from_vec(folder)).join("docker"))
-            }
-            Self::Desktop { .. } => Ok(machine.home().await?.join(".docker")),
-        }
-    }
-
-    const fn reload(&self) -> &'static str {
-        match self {
-            Self::System =>
-                "
-                test ! -d /run/systemd/system || exec systemctl reload docker.service
-                exec rc-service docker reload",
-            Self::Rootless { .. } => "exec systemctl --user reload docker.service",
-            Self::Desktop { .. } => "exec docker desktop restart",
-        }
+        let folder = machine.exec(shell(&format!("printf '%s' \"{}\"", self.service().folder))).await?;
+        Ok(OsString::from_vec(folder).into())
     }
 }
 
@@ -78,10 +71,8 @@ pub struct Registries {
 impl Registries {
     pub fn hosts(&self) -> impl Iterator<Item = &String> { self.http.iter().chain(self.authorities.keys()) }
 
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.http.is_empty() && self.authorities.is_empty() }
 
-    #[must_use]
     pub const fn restarts(&self, configuration: &Configuration) -> bool {
         match configuration {
             Configuration::System | Configuration::Rootless { .. } => false,
@@ -94,8 +85,8 @@ impl Registries {
             return Ok(Self::default());
         }
         let folder = configuration.folder(machine).await?;
-        let command = ["docker", "--host", &configuration.socket(), "info", "--format", "{{json .RegistryConfig}}"];
-        let connections = machine.decode::<Connections>("registries of Docker", &machine.exec(command).await?)?;
+        let command = ["docker", "--host", &configuration.service().socket, "info", "--format", "{{json .RegistryConfig}}"];
+        let connections = machine.json::<Connections>("registries of Docker", command).await?;
         let encrypted = self.http.iter().filter(|host| connections.is_encrypted(host)).collect::<Vec<_>>();
         let paths = encrypted.iter().copied().chain(self.authorities.keys()).flat_map(|host| [certificate(&folder, host), hosts_file(&folder, host)]).collect::<Vec<_>>();
         let files = machine.contents::<Vec<u8>>(paths.iter().map(PathBuf::as_path)).await?;
@@ -109,7 +100,8 @@ impl Registries {
 
     pub async fn allow(&self, machine: &Machine, configuration: &Configuration) -> Result<(), MachineError> {
         const TAKEN_UP: ConstantBuilder = ConstantBuilder::new().with_delay(Duration::from_millis(500)).with_max_times(20);
-        let (folder, owner) = (configuration.folder(machine).await?, machine.with_privilege(configuration.privilege()));
+        let Service { privilege, reload, .. } = configuration.service();
+        let (folder, owner) = (configuration.folder(machine).await?, machine.with_privilege(privilege));
         let missing = self.missing(&owner, configuration).await?;
         let certificates = missing.authorities.iter().map(|(host, authority)| (certificate(&folder, host), Content::file(authority.as_bytes(), 0o644)));
         let settings = match &missing.http {
@@ -127,7 +119,7 @@ impl Registries {
             if !needs_reload {
                 return Ok(());
             }
-            owner.exec(shell(configuration.reload())).await?;
+            owner.exec(shell(reload)).await?;
             let confirm = async || match self.missing(&owner, configuration).await?.http {
                 refused if refused.is_empty() => Ok(()),
                 refused => Err(machine.failed(

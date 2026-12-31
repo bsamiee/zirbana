@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::network::{Program, Socket};
 use super::storage::Filesystem;
-use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Platform, Pressure, PressureResource, Swap, architecture};
+use super::{DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Platform, Pressure, PressureResource, Swap, architecture};
 use crate::commands::shell;
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -40,7 +40,7 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     let mut commands = PROBES.into_iter();
     let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?.map(|output| {
         let command = commands.next().unwrap_or_default();
-        machine.require_success(output, || command.to_owned()).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
+        machine.require_success(output, command).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
     });
     let (_, names) = names?;
     let Platform { operating_system, kernel, architecture } = Platform::parse(&names).ok_or_else(|| machine.malformed("names of the platform", None))?;
@@ -66,27 +66,25 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
         }),
         load: read(machine, loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
         pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)].map(pressure).into(),
-        activity: Activity {
-            uptime_seconds: read(machine, uptime, |text| Ok(Uptime::from_read(text.as_bytes())?.uptime)),
-            cpu_seconds: stat.and_then(|stats| Ok(modes(&stats.total))),
-            disks: read(machine, disks, |text| {
-                const SECTOR: u64 = 512;
-                let active = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
-                let activity = active.map(|disk| {
-                    let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
-                    let number = Some(format!("{}:{}", disk.major, disk.minor));
-                    (disk.name, DiskActivity { number, reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
-                });
-                Ok(activity.collect())
-            }),
-            interfaces: read(machine, interfaces, |text| {
-                let activity = InterfaceDeviceStatus::from_buf_read(text.as_bytes())?.0.into_values().map(|device| {
-                    (device.name, InterfaceActivity { received_bytes: device.recv_bytes, receive_errors: device.recv_errs, sent_bytes: device.sent_bytes, send_errors: device.sent_errs })
-                });
-                Ok(activity.collect())
-            }),
-            filesystems: filesystems.into(),
-        },
+        uptime_seconds: read(machine, uptime, |text| Ok(Uptime::from_read(text.as_bytes())?.uptime)),
+        cpu_seconds: stat.and_then(|stats| Ok(modes(&stats.total))),
+        disks: read(machine, disks, |text| {
+            const SECTOR: u64 = 512;
+            let active = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
+            let activity = active.map(|disk| {
+                let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
+                let number = Some(format!("{}:{}", disk.major, disk.minor));
+                (disk.name, DiskActivity { number, reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
+            });
+            Ok(activity.collect())
+        }),
+        interfaces: read(machine, interfaces, |text| {
+            let devices = InterfaceDeviceStatus::from_buf_read(text.as_bytes())?.0.into_values();
+            let activity = devices
+                .map(|device| (device.name, InterfaceActivity { received_bytes: device.recv_bytes, receive_errors: device.recv_errs, sent_bytes: device.sent_bytes, send_errors: device.sent_errs }));
+            Ok(activity.collect())
+        }),
+        filesystems: filesystems.into(),
     })
 }
 
@@ -121,7 +119,7 @@ cat /proc/net/tcp
 [ ! -e /proc/net/tcp6 ] || sed 1d /proc/net/tcp6
 echo
 find /proc/[0-9]*/exe /proc/[0-9]*/fd \( -name exe -o -lname 'socket:*' \) -printf '%p %l\n' 2>/dev/null || :";
-    let printed = String::from_utf8_lossy_owned(machine.exec(shell(TABLES)).await?);
+    let printed = machine.text(shell(TABLES)).await?;
     let (native, printed) = printed.split_once('\n').unwrap_or_default();
     let (table, links) = printed.split_once("\n\n").unwrap_or((printed, ""));
     let TcpNetEntries(entries) = TcpNetEntries::from_buf_read(table.as_bytes(), &system(&architecture(native))).map_err(|source| machine.malformed("TCP socket table", Some(source.into())))?;

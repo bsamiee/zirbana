@@ -1,35 +1,31 @@
-use core::{error::Error, future, mem, num::NonZero, time::Duration};
+use core::{future, num::NonZero, time::Duration};
 use std::io;
 use std::{error::Report, sync::Arc};
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::HeaderValue;
 use axum::response::Response;
 use axum::serve::Listener;
-use axum::{Router, body::Body, routing::post};
-use flate2::bufread::MultiGzDecoder;
+use axum::{Router, routing::post};
 use futures::{TryStreamExt, stream};
-use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
-use prost::bytes::Bytes;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
+use prometheus_client::encoding::prometheus_text;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::metrics::{counter::Counter, family::Family};
+use prometheus_client::registry::{Registry, Unit};
 use strum::VariantArray;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::{JoinError, spawn_blocking};
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout_at};
 use tokio::{net::TcpListener, spawn};
-use tonic::codec::CompressionEncoding;
-use tonic::{Code, Status, service::Routes, transport::Server};
-use tonic_types::{BadRequest, StatusExt};
+use tonic::{service::Routes, transport::Server};
 
-use self::meters::Meters;
 use self::repair::decode_batch;
-use self::replies::{Envelope, reply};
-use crate::protocol::encoding::{excerpt, read};
-use crate::protocol::messages::decode_grpc_message;
-use crate::{Acceptance, Batch, Payload, Protocol, Signal};
+use self::replies::reply;
+use crate::{Acceptance, Batch, Payload, Protocol, Provenance, Signal};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod meters;
 mod repair;
 mod replies;
 
@@ -47,111 +43,112 @@ pub trait Sink: Send + Sync + 'static {
     fn accept(&self, arrival: Arrival) -> impl Future<Output = Result<Acceptance, Refusal>> + Send;
 }
 
-// --- [REFUSALS]
-
-#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-#[non_exhaustive]
-pub enum Refusal {
-    #[error("Expected OTLP in protobuf or JSON, plain or packed with gzip")]
-    Format,
-    #[error("Expected at most {limit} bytes")]
-    Size { limit: u64 },
-    #[error("{0}")]
-    Content(String),
-    #[error("Request ended before its body")]
-    Interrupted,
-    #[error("Telemetry receiver is busy")]
-    Capacity,
-    #[error("Timed out receiving and storing OTLP telemetry")]
-    Time,
-    #[error("Could not store OTLP telemetry")]
-    Storage(#[source] Box<dyn Error + Send + Sync>),
-}
-
-impl From<JoinError> for Refusal {
-    fn from(stopped: JoinError) -> Self { Self::Storage(stopped.into()) }
-}
-
-impl Refusal {
-    fn malformed(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Content(excerpt(&source.into().to_string()).unwrap_or_default()) }
-
-    const fn codes(&self) -> (Code, StatusCode) {
-        match self {
-            Self::Format => (Code::Unimplemented, StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            Self::Size { .. } => (Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE),
-            Self::Content(_) => (Code::InvalidArgument, StatusCode::BAD_REQUEST),
-            Self::Interrupted | Self::Capacity | Self::Time | Self::Storage(_) => (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
-        }
-    }
-
-    fn status(&self) -> Status {
-        let details = self.problem().map(|problem| BadRequest::with_violation("", problem).into());
-        Status::with_error_details_vec(self.codes().0, self.to_string(), details)
-    }
-
-    fn problem(&self) -> Option<&str> { if let Self::Content(problem) = self { Some(problem) } else { None } }
-}
-
 // --- [RECEIVERS]
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
-    pub body_bytes: NonZero<u32> = const { NonZero::new(64 * 1024 * 1024).unwrap() },
+    pub body_bytes: NonZero<u64> = const { NonZero::new(64 * 1024 * 1024).unwrap() },
     pub requests: NonZero<u16> = const { NonZero::new(8).unwrap() },
     pub timeout: Duration = Duration::from_secs(10),
 }
 
 #[derive(Debug)]
 pub struct OtlpReceiver<S> {
-    sink: Arc<S>,
-    limits: Limits,
+    pub(crate) sink: Arc<S>,
+    pub(crate) limits: Limits,
     slots: Arc<Semaphore>,
-    meters: Meters,
+    meters: Arc<Meters>,
 }
 
 impl<S> Clone for OtlpReceiver<S> {
-    fn clone(&self) -> Self { Self { sink: Arc::clone(&self.sink), limits: self.limits, slots: Arc::clone(&self.slots), meters: self.meters.clone() } }
+    fn clone(&self) -> Self { Self { sink: Arc::clone(&self.sink), limits: self.limits, slots: Arc::clone(&self.slots), meters: Arc::clone(&self.meters) } }
+}
+
+#[derive(Debug)]
+struct Meters {
+    accepted: Family<[(&'static str, &'static str); 1], Counter>,
+    rejected: Family<[(&'static str, &'static str); 1], Counter>,
+    refused: Family<[(&'static str, &'static str); 2], Counter>,
+    waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+    duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+    registry: Registry,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
+        let ([accepted, rejected], refused) = ([(); 2].map(|()| Family::default()), Family::default());
+        let mut registry = Registry::with_prefix("otlp_receiver");
+        registry.register("accepted_records", "Metric points, log records or spans the sink accepted", accepted.clone());
+        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
+        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
+        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
+        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
+        Self { accepted, rejected, refused, waiting, duration, registry }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<S: Sink> OtlpReceiver<S> {
-    #[must_use]
-    pub fn new(sink: S, limits: Limits) -> Self { Self { sink: Arc::new(sink), limits, slots: Arc::new(Semaphore::new(NonZero::<usize>::from(limits.requests).get())), meters: Meters::default() } }
+    pub fn new(sink: S, limits: Limits) -> Self { Self { sink: Arc::new(sink), limits, slots: Arc::new(Semaphore::new(NonZero::<usize>::from(limits.requests).get())), meters: Arc::default() } }
 
     pub fn router(self) -> Router {
-        let routes = Signal::VARIANTS.iter().fold(Router::new(), |routes, &signal| {
-            let handler = move |State(receiver): State<Self>, request: Request| receiver.receive(signal, request);
-            routes.route(&format!("/v1/{signal}"), post(handler)).route(signal.grpc_path(), post(handler))
+        let routes = Signal::VARIANTS.iter().flat_map(|&signal| [Protocol::Grpc, Protocol::HttpProtobuf].map(|protocol| (signal, protocol))).fold(Router::new(), |routes, (signal, protocol)| {
+            let handler = move |State(receiver): State<Self>, request: Request| receiver.receive(signal, protocol, request);
+            routes.route(&protocol.path(signal), post(handler))
         });
         routes.with_state(self)
     }
 
     pub async fn finish(&self) { drop(self.slots.acquire_many(NonZero::<u32>::from(self.limits.requests).get()).await); }
 
-    #[must_use]
-    pub fn metrics(&self) -> String { self.meters.exposition() }
+    pub fn metrics(&self) -> String {
+        let mut text = String::new();
+        prometheus_text::encode(&mut text, &self.meters.registry).map_or_default(|()| text)
+    }
 
-    // --- [INGESTION]
-
-    async fn receive(self, signal: Signal, request: Request) -> Response {
+    async fn receive(self, signal: Signal, served: Protocol, request: Request) -> Response {
         let (started, (head, mut body)) = (Instant::now(), request.into_parts());
-        let deadline = started + self.limits.timeout.min(Duration::from_hours(24));
-        let envelope = Envelope::read(signal, &head);
-        let protocol = envelope.as_ref().map_or_else(|refused| *refused, |envelope| envelope.protocol);
+        let (deadline, limit) = (started + self.limits.timeout.min(Duration::from_hours(24)), self.limits.body_bytes.get());
+        let (label, headers) = (("signal", signal.into()), head.headers);
+        let stated = Protocol::from_headers(&headers).filter(|stated| (*stated == Protocol::Grpc) == (served == Protocol::Grpc));
+        let is_compressed = match headers.get(served.encoding()).map(HeaderValue::as_bytes) {
+            None | Some(b"identity") => Some(false),
+            Some(b"gzip") => Some(true),
+            Some(_) => None,
+        };
         let ingesting = async {
-            let envelope = envelope.map_err(|_| Refusal::Format)?;
+            let (protocol, is_compressed) = stated.zip(is_compressed).ok_or(Refusal::Format)?;
+            let provenance = Provenance::read(&headers).map_err(Refusal::malformed)?;
             let slot = timeout_at(deadline, Arc::clone(&self.slots).acquire_owned()).await.ok().and_then(Result::ok).ok_or(Refusal::Capacity)?;
-            self.meters.waited(signal, started.elapsed());
-            let message = timeout_at(deadline, envelope.message(&mut body, self.limits.body_bytes)).await.map_err(|_| Refusal::Time)??;
-            spawn(self.clone().store(envelope, message, deadline, slot)).await?
+            self.meters.waiting.get_or_create(&[label]).observe(started.elapsed().as_secs_f64());
+            let whole = usize::try_from(limit).unwrap_or(usize::MAX).saturating_add(Protocol::PREFIX_BYTES);
+            let message = timeout_at(deadline, Limited::new(&mut body, whole).collect()).await.map_err(|_| Refusal::Time)?;
+            let message = message.map_err(|error| if error.is::<LengthLimitError>() { Refusal::Size { limit } } else { Refusal::Interrupted })?.to_bytes();
+            let decoding = move || {
+                let plain = protocol.unpack(message, is_compressed, limit).map_err(Refusal::malformed)?.ok_or(Refusal::Size { limit })?;
+                let (batch, protobuf, decoded) = decode_batch(signal, protocol, plain).map_err(Refusal::malformed)?;
+                Ok::<_, Refusal>((Arrival { batch, payload: Payload { signal, protobuf, provenance } }, decoded))
+            };
+            let receiver = self.clone();
+            let storing = spawn(async move {
+                let (arrival, decoded) = spawn_blocking(decoding).await??;
+                let records = arrival.batch.record_count() as u64;
+                let Acceptance { store, rejected, message } = timeout_at(deadline, receiver.sink.accept(arrival)).await.map_err(|_| Refusal::Time)??;
+                let acceptance = Acceptance { store, rejected: decoded.rejected + rejected, message: decoded.message.or(message) };
+                receiver.meters.accepted.get_or_create(&[label]).inc_by(records.saturating_sub(rejected));
+                receiver.meters.rejected.get_or_create(&[label]).inc_by(acceptance.rejected);
+                drop(slot);
+                Ok::<_, Refusal>(acceptance)
+            });
+            storing.await?
         };
         let outcome = ingesting.await;
         match &outcome {
-            Ok(_) => self.meters.finished(signal, started.elapsed()),
+            Ok(_) => self.meters.duration.get_or_create(&[label]).observe(started.elapsed().as_secs_f64()),
             Err(refusal) => {
-                self.meters.refused(signal, refusal.into());
+                self.meters.refused.get_or_create(&[label, ("reason", refusal.into())]).inc();
                 if let Refusal::Storage(source) = refusal {
                     tracing::error!(error = %Report::new(&**source), "Could not store OTLP telemetry");
                 }
@@ -159,44 +156,7 @@ impl<S: Sink> OtlpReceiver<S> {
                 drop(timeout_at(deadline, unread).await);
             }
         }
-        reply(signal, protocol, outcome)
-    }
-
-    async fn store(self, envelope: Envelope, message: Bytes, deadline: Instant, slot: OwnedSemaphorePermit) -> Result<Acceptance, Refusal> {
-        let (limit, signal) = (self.limits.body_bytes, envelope.signal);
-        let (arrival, decoded) = spawn_blocking(move || envelope.decode(message, limit)).await??;
-        let records = arrival.batch.record_count() as u64;
-        let Acceptance { store, rejected, message } = timeout_at(deadline, self.sink.accept(arrival)).await.map_err(|_| Refusal::Time)??;
-        let acceptance = Acceptance { store, rejected: decoded.rejected + rejected, message: decoded.message.or(message) };
-        self.meters.accepted(signal, records.saturating_sub(rejected), acceptance.rejected);
-        drop(slot);
-        Ok(acceptance)
-    }
-}
-
-impl Envelope {
-    async fn message(&self, body: &mut Body, limit: NonZero<u32>) -> Result<Bytes, Refusal> {
-        let size = Refusal::Size { limit: limit.get().into() };
-        match self.protocol {
-            Protocol::Grpc => {
-                let coding = self.is_compressed.then_some(CompressionEncoding::Gzip);
-                let message = decode_grpc_message(mem::take(body), coding, limit.get() as usize).await;
-                message.map_err(|refused| refused.map_or(size, |status| Refusal::malformed(status.message())))
-            }
-            Protocol::HttpProtobuf | Protocol::HttpJson => {
-                let message = Limited::new(body, limit.get() as usize).collect().await.map(Collected::to_bytes);
-                message.map_err(|error| if error.is::<LengthLimitError>() { size } else { Refusal::Interrupted })
-            }
-        }
-    }
-
-    fn decode(self, message: Bytes, limit: NonZero<u32>) -> Result<(Arrival, Acceptance), Refusal> {
-        let limit = NonZero::<u64>::from(limit).get();
-        let is_packed = self.is_compressed && self.protocol != Protocol::Grpc;
-        let plain = if is_packed { read(io::Read::take(MultiGzDecoder::new(&*message), limit + 1)).map_err(Refusal::malformed)?.into() } else { message };
-        (plain.len() as u64 <= limit).ok_or(Refusal::Size { limit })?;
-        let (batch, protobuf, decoded) = decode_batch(self.signal, self.protocol, plain).map_err(Refusal::malformed)?;
-        Ok((Arrival { batch, payload: Payload { signal: self.signal, protobuf, provenance: self.provenance } }, decoded))
+        reply(signal, stated.unwrap_or_default(), outcome)
     }
 }
 
@@ -211,3 +171,7 @@ pub async fn serve(listener: TcpListener, router: Router, limits: Limits, shutdo
     let server = server.initial_connection_window_size(i32::MAX.cast_unsigned()).http2_keepalive_interval(Some(limits.timeout));
     server.serve_with_incoming_shutdown(Routes::from(router), connections, shutdown).await.map_err(io::Error::other)
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::replies::Refusal;

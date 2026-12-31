@@ -23,7 +23,7 @@ use zirbana_ssh::{Client, ClientConfig};
 async fn kernel(home: &Path) -> Result<String, Box<dyn Error>> {
     let key = private_key(&SecretString::from(std::fs::read_to_string(home.join(".ssh/id_ed25519"))?), None)?;
     let known = HostKeys::read([home.join(".ssh/known_hosts")], "box.example".into(), const { NonZero::new(22).unwrap() }).await?;
-    let config = ClientConfig { host: "box.example".into(), user: "deploy".into(), auth: key.into(), trust: known.into(), .. };
+    let config = ClientConfig { host: "box.example".into(), user: "deploy".into(), auth: key.into(), trust: known, .. };
     let client = Client::open(config).await?;
     let printed = client.exec(["uname", "-r"], tokio::io::empty()).await?;
     client.disconnect().await;
@@ -35,20 +35,23 @@ async fn kernel(home: &Path) -> Result<String, Box<dyn Error>> {
 
 ## [02]-[HOST_KEYS]
 
-`ClientConfig::trust` decides over the key a host presents:
+`ClientConfig::trust` holds the `HostKeys` that decide over the key a host presents:
 
-| [INDEX] | [TRUST]    | [ACCEPTS]                                                                                  |
-| :-----: | :--------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | `Keys`     | Keys you list, and valid certificates for this host name that an authority you list issued |
-|  [02]   | `FirstUse` | Any key, and from then on the one the host presented                                       |
+| [INDEX] | [FIELD]       | [MEANS]                                                                                 |
+| :-----: | :------------ | :-------------------------------------------------------------------------------------- |
+|  [01]   | `keys`        | Accept these keys                                                                       |
+|  [02]   | `authorities` | Accept valid certificates for this host name that one of these keys issued              |
+|  [03]   | `revoked`     | Refuse these keys and the certificates they issued, whatever the other fields say       |
+|  [04]   | `accept_new`  | Accept any key while there is neither a key nor an authority, and from then on it alone |
+|  [05]   | `unreadable`  | Line of `known_hosts` that can speak of this host and says nothing we can read          |
 
-Both refuse the keys under `revoked` and the certificates those keys issued.
+`HostKeys::from(key)` accepts that key alone. `HostKeys::read` returns what files of OpenSSH hold for a host and port. Missing files count as empty, and nothing writes to them. An unreadable revocation is an error. Another unreadable line forbids `accept_new`, as it can hold the key of the host, and is the source of the `SshError::HostKey` that follows. Correct or remove it.
 
-- `HostKeys::read` returns what files of OpenSSH hold for a host and port. Missing files count as empty, and nothing writes to them
-- `HostKeys::or_first_use` accepts any key of a host for which they hold neither key nor authority
-- `HostKeys::read_revoked` returns the revoked keys alone, for a host whose key you know from elsewhere
+```rust
+let trust = HostKeys { accept_new: true, ..HostKeys::read(files, host, port).await? };
+```
 
-With `FirstUse`, nothing protects the first connection. Later connections of its `Client` or `Pool` require the key it presented. The package stores no key, so save `host_key` and list it under `Keys` on the next run. On a port other than 22, a key in `known_hosts` counts only when it is recorded as `[host]:port`. Authorities and revocations count without the port too.
+With `accept_new`, nothing protects the first connection. Later connections of its `Client` or `Pool` require the key it presented. The package stores no key, so save `host_key` and list it under `keys` on the next run. On a port other than 22, a key in `known_hosts` counts only when it is recorded as `[host]:port`. Authorities and revocations count without the port too.
 
 After `SshError::HostKey`, compare the presented fingerprint with the host over another way before you list the new key.
 
@@ -70,12 +73,12 @@ fn succeed(content: Vec<u8>, key: &PublicKey, successor: &PublicKey) -> Vec<u8> 
 
 ## [04]-[CONNECTION]
 
-`Auth` signs in with a key, with an OpenSSH certificate and its key, or with an identity of an SSH agent. `Auth::certificate` reads the certificate from its OpenSSH text. `Auth::agent` takes the one identity an agent holds, or the one of a stated public key, and prefers a certificate of that key. Passwords, one-time codes and the file `~/.ssh/config` are not supported.
+`Auth` signs in with a key, with an OpenSSH certificate and its key, or with an identity of an SSH agent. `authentication::generate_key` makes a new key. `Auth::certificate` reads the certificate from its OpenSSH text. `Auth::agent` takes the one identity an agent holds, or the one of a stated public key, and prefers a certificate of that key. Passwords, one-time codes and the file `~/.ssh/config` are not supported.
 
-`auth` borrows the `Auth` value that opened the connection. Use `client.auth().public_key()` to get the login key, including the key behind a certificate, even if the agent's identities have since changed.
+`Client` is one connection and knows the way back to its host. `config` returns what opened it, and trusts the key the host presented. `config().auth.public_key()` is the login key, also behind a certificate or after the identities of the agent changed.
 
-- `Connection` runs commands and forwards over any stream you pass to `Connection::open`
-- `Client` is a `Connection` that knows its host, so it can open further ones
+- `Client::connect_stream` signs in over a stream you opened, such as the output of another program, and ignores `jump`
+- `current` and `reconnect` of such a client dial `host`, through `jump` where you state one
 - `Client::open` tries the next address of a host name after 250 ms, or at once when one fails, and uses the first that connects
 - `ClientConfig::prefer` takes algorithms of one `AlgorithmKind` by name, in order of preference. No names keep the defaults
 - `Preferred::POST_QUANTUM` in `ClientConfig::preferred` allows post-quantum key exchanges alone
@@ -84,16 +87,21 @@ fn succeed(content: Vec<u8>, key: &PublicKey, successor: &PublicKey) -> Vec<u8> 
 - After a command ends, its slot is free once the host answers a probe, as OpenSSH has released the session by then
 - Without an answer, the slot is free again after `timeout` and five more seconds
 
-| [INDEX] | [METHOD]       | [OPENS]                                                                                        |
-| :-----: | :------------- | :--------------------------------------------------------------------------------------------- |
-|  [01]   | `jump`         | Connection to another host through this one                                                    |
-|  [02]   | `current`      | Nothing while this connection is open, and otherwise one successor for all who ask             |
-|  [03]   | `reconnect`    | Successor of this connection, for a lost one or a login that has to notice a new group         |
-|  [04]   | `duplicate`    | Second connection beside this one                                                              |
-|  [05]   | `authenticate` | Second connection with another login identity                                                  |
-|  [06]   | `hold`         | Command that stays, such as `journalctl --follow`, on a second connection when no slot is free |
+| [INDEX] | [METHOD]    | [OPENS]                                                                                        |
+| :-----: | :---------- | :--------------------------------------------------------------------------------------------- |
+|  [01]   | `current`   | Nothing while this connection is open, and otherwise one successor for all who ask             |
+|  [02]   | `reconnect` | Successor of this connection, for a lost one or a login that has to notice a new group         |
+|  [03]   | `hold`      | Command that stays, such as `journalctl --follow`, on a second connection when no slot is free |
 
-They leave the connection they are called on open. All but `jump` require the host key it presented. `current` and `reconnect` go to the address at which this host was opened last, through the present connection of its jump host.
+They leave the connection they are called on open, and require the host key it presented. `current` and `reconnect` go to the address at which this host was opened last, through the present connection of its jump host.
+
+To try another login beside this one, change its configuration:
+
+```rust
+let other = Client::open(ClientConfig { auth, ..client.config().clone() }).await?;
+```
+
+State a `Client` as `ClientConfig::jump` to reach a host through another one. `Client::open` goes through its present connection, and opens it again when it is lost.
 
 `wait_for_login` repeats an attempt until the host accepts it, for a server that boots or has yet to take a new key. The caller names the errors that pass with time. The limit also cuts an attempt under way, and the last refusal is returned.
 
@@ -106,17 +114,17 @@ Connections stay open until their last `Client`, process, forward and stream is 
 
 ### [04.1]-[MANY_HOSTS]
 
-Programs that manage many hosts open them through a `Pool`, under a key of their own. Whoever opens a key while a `Client` of it exists shares its connection.
+Programs that manage many hosts open them through a `Pool`, under a key of their own. Whoever opens a key while a connection of it is open shares that one.
 
 ```rust
 use std::sync::Arc;
 
-use zirbana_ssh::{Client, ClientConfig, Destination, Pool, SshError};
+use zirbana_ssh::{Client, ClientConfig, Pool, SshError};
 
 async fn behind(pool: &Pool<&'static str>, bastion: ClientConfig, web: ClientConfig) -> Result<Client, Arc<SshError>> {
     let destination = async {
-        let jump = pool.open("bastion", async { Ok::<_, Arc<SshError>>(Destination { config: bastion, .. }) }).await?;
-        Ok(Destination { config: web, jump: Some(jump) })
+        let jump = pool.open("bastion", async { Ok::<_, Arc<SshError>>(bastion) }).await?;
+        Ok(ClientConfig { jump: Some(jump), ..web })
     };
     pool.open("web", destination).await
 }
@@ -129,7 +137,7 @@ async fn behind(pool: &Pool<&'static str>, bastion: ClientConfig, web: ClientCon
 - Silent ones stay with those who use them, and a new one takes their place in the pool
 - Calls that wait for the same opening share its failure. The next call tries again
 - When the call that opens a host is dropped, one that waits beside it opens the host in its place
-- With `FirstUse`, the first key a host presents is required under its key in the pool, also at another address. Give a replaced host another key
+- With `accept_new`, the first key a host presents is required under its key in the pool, also at another address. Give a replaced host another key
 - `Pool::disconnect` ends all connections of the pool, those behind a jump host first
 - Work that goes on after its caller has left, such as the end of an upload, holds a `Client::background_task` until it is done
 - `Pool::disconnect` waits for all background tasks without a limit, also when the work moved on to a new connection
@@ -157,10 +165,12 @@ After `SshError::NoExitStatus` with the reason `NoExitStatus::Missing`, the comm
 ## [07]-[FORWARDS]
 
 - `direct` opens one stream to a TCP address or a Unix socket that the host reaches. After you drop it, what you wrote is still delivered
-- `forward_local` listens here and connects there
 - `listen` listens on the host at a TCP address or Unix socket
 - `Listener::accept` returns each connection as a stream, and `Listener::forward` connects them to an address or socket that this computer reaches
+- When one end of a forwarded connection closes, the other end reads what was sent and then the end of the stream. Its next write fails
 
-Dropping a `Forward` or `Listener` starts closing its listener, and a `Forward` closes its connections. Await `close` to wait for relays and receive any error from canceling a remote listener. Losing the SSH connection completes `Forward::ended`. Open new forwards after `reconnect`.
+Dropping a `Forward` or `Listener` starts closing its listener, and a `Forward` closes its connections. Await `close` for the answer of the host, which may refuse to give up the address. Losing the SSH connection completes `Forward::ended`. Open new forwards after `reconnect`.
+
+For a port here that leads to the host, use `Machine::forward` of [`zirbana-machine`](../machine/README.md#03-commands). It opens a `direct` stream for each caller, over the present connection of the host.
 
 On OpenSSH, only the login user and `root` can connect to a forwarded socket, unless `StreamLocalBindMask` admits others. Released versions leave its file behind and refuse a path that exists. `close` does not delete the file, as another program can have taken the path. Delete it before you forward there again, or set `StreamLocalBindUnlink yes` on the server.

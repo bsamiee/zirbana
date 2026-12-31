@@ -37,7 +37,6 @@ pub enum ArchiveReader {
 }
 
 impl ArchiveReader {
-    #[must_use]
     pub const fn major(self) -> u16 {
         let Self::PgRestoreDirectoryZstdStatistics { major } = self;
         major
@@ -60,7 +59,6 @@ pub struct ArchivedDatabase {
 }
 
 impl ArchivedDatabase {
-    #[must_use]
     pub fn comment(&self) -> Option<&str> { self.replica.comment.as_deref() }
 
     pub(super) fn excluded(&self, major: i32, available: &BTreeSet<String>) -> Result<BTreeSet<ExcludedExtension>, PostgresError> {

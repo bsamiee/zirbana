@@ -8,7 +8,6 @@ use std::process::Output;
 use rstest::rstest;
 use rustix::process::Signal;
 use secrecy::ExposeSecret;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -16,20 +15,19 @@ use tokio::time::timeout;
 use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_deployment::changes::comparison::{Difference, Field, Reading};
-use zirbana_deployment::inspection::RepairReport;
+use zirbana_deployment::inspection::{ClaimRemoval, Recovery};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_deployment::plan::drift;
 use zirbana_docker_tests::Outage;
 use zirbana_faults::{Fault, Pause};
 use zirbana_placement::catalog::Generated;
-use zirbana_state::Holder;
 use zirbana_valkey::ADMINISTRATOR;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, eventually, unrouted};
+use crate::support::deployment::{Deployment, answering, app, eventually, unrouted};
 use crate::support::machines::{creates_a_network, writes_the_routes};
 use crate::support::services::secret;
-use crate::support::{BUSYBOX, interrupt_worker};
+use crate::support::{BUSYBOX, WITHIN, interrupt_worker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,11 +39,6 @@ const APPLY: [&str; 2] = ["apply", "production"];
 enum Ending {
     Killed,
     WithoutDocker,
-}
-
-#[derive(Deserialize)]
-struct Unlocked {
-    removed: Vec<Holder>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -173,9 +166,9 @@ async fn a_release_cut_off_is_named_by_a_repair_that_creates_nothing_and_finishe
     let during = web.served("example.org").await?;
     drop(faults);
 
-    let (is_unlocked, Unlocked { removed }) = answered(shop.engine(&["state", "unlock", "--json", "production"])).await?;
+    let (is_unlocked, ClaimRemoval { removed, .. }) = answered(shop.engine(&["state", "unlock", "--json", "production"])).await?;
     assert_eq!((is_unlocked, removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>()), (true, claims), "the claims that were left");
-    let ((is_settled, repaired), changes) = web.changes(answered::<RepairReport>(shop.engine(&["state", "repair", "--json", "production"]))).await?;
+    let ((is_settled, repaired), changes) = web.changes(answered::<Recovery>(shop.engine(&["state", "repair", "--json", "production"]))).await?;
     let unsettled = repaired.resources.iter().filter_map(|(address, settlement)| settlement.is_open().then_some(address)).collect::<Vec<_>>();
     assert_eq!((is_settled, repaired.pending.is_some(), unsettled), (false, true, vec![&unfinished]), "the release, and nothing else, is left to the next apply: {repaired:?}");
     assert!(!changes.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changes:?}");

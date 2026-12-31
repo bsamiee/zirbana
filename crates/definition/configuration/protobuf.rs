@@ -79,7 +79,6 @@ impl Protos {
         own.flat_map(|file| file.service.iter().map(|service| Service { file: file.name().to_owned(), package: file.package().to_owned(), name: service.name().to_owned() }))
     }
 
-    #[must_use]
     pub fn digest(&self) -> &str { &self.digest }
 
     // --- [GENERATION]
@@ -87,11 +86,10 @@ impl Protos {
     pub fn calls(&self, reader: &Reader) -> Result<Vec<Call>, ProtoError> {
         let plugin = |plugin: Plugin, parameter: &str| self.request(parameter).map(|request| Call::Plugin { plugin, request });
         match reader.language {
-            Language::TypeScript => {
-                let extension = if reader.features.contains(SOURCE_IMPORTS) { "ts" } else { "js" };
-                Ok(vec![plugin(Plugin::Es, &format!("target=ts,import_extension={extension},erasable_syntax=true"))?])
+            Language::TypeScript | Language::JavaScript => {
+                let (extension, is_unchecked) = (if reader.features.contains(SOURCE_IMPORTS) { "ts" } else { "js" }, reader.language == Language::JavaScript);
+                Ok(vec![plugin(Plugin::Es, &format!("target=ts,import_extension={extension},erasable_syntax=true,ts_nocheck={is_unchecked}"))?])
             }
-            Language::JavaScript => Ok(vec![plugin(Plugin::Es, "target=js+dts,import_extension=js")?]),
             Language::Python => Ok(vec![plugin(Plugin::Python, "")?, plugin(Plugin::ConnectPython, "")?]),
             Language::CSharp => {
                 const OPTIONS: [&str; 5] = [

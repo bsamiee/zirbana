@@ -14,21 +14,24 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_deployment::FailureClass;
-use zirbana_deployment::controller::{self, MachineStatus};
+use zirbana_deployment::controller::{self, ControllerReport};
 use zirbana_deployment::host::progress::{Phase, Progress};
 use zirbana_deployment::releases::runs::{RunReport, RunState};
 use zirbana_deployment::requests::workloads::{Skip, Status};
+use zirbana_deployment::state::work::Secrets;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
 use zirbana_docker_tests::Outage;
 use zirbana_faults::Fault;
+use zirbana_provisioning::record::Record;
 use zirbana_state::Scope;
 use zirbana_state_tests::holder;
 
+use super::lost_machines::copies;
 use super::tasks::{UNTIL_FINISHED, finish, history, history_until, is_pending, outcome};
 use crate::support::checkout::with;
-use crate::support::deployment::{APPLY, Deployment, WITHIN, app, eventually, internet, run_to_end, unrouted};
+use crate::support::deployment::{APPLY, Deployment, app, eventually, unrouted};
 use crate::support::machines::Machine;
-use crate::support::succeeded;
+use crate::support::{Invocation, WITHIN, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,8 +64,8 @@ async fn settled<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Result<R
 }
 
 async fn reported<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &Machine, since: Timestamp) -> Result<(controller::Status, Timestamp), Box<dyn Error>> {
-    let last_seen = |status: &controller::Status| match status.machines.get(machine.name()) {
-        Some(MachineStatus::Reported { last_seen, .. }) => Some(*last_seen).filter(|at| *at > since),
+    let last_seen = |status: &controller::Status| match status.machines.get(machine.name())?.report {
+        ControllerReport::Reported { last_seen, .. } => Some(last_seen).filter(|at| *at > since),
         _ => None,
     };
     let status = shop.controllers_until(|status| last_seen(status).is_some()).await?;
@@ -82,11 +85,9 @@ async fn register(store: &ClaimStore, releases: &[&str], at: Timestamp) -> Resul
     let changed = claim
         .update(|state| {
             releases.iter().try_for_each(|release| {
-                let record = state.records.get_mut(release).ok_or("no release of the app")?;
-                let mut stored = serde_json::to_value(&*record)?;
-                let registrations = stored.pointer_mut("/current/outcome/result/Ok/secrets/release/registrations").and_then(Value::as_object_mut).ok_or("no registered commands")?;
-                registrations.values_mut().for_each(|process| process["registered"] = json!(at));
-                *record = read(&serde_json::to_vec(&stored)?)?;
+                let released = state.records.get_mut(release).and_then(Record::outputs_mut).ok_or("no release of the app")?;
+                let Secrets::Release(registrations) = &mut released.secrets else { return Err("no registered commands".into()) };
+                registrations.values_mut().for_each(|registration| registration.registered = at);
                 Ok::<_, Box<dyn Error>>(())
             })
         })
@@ -229,12 +230,45 @@ async fn a_repair_beside_a_machine_that_hangs_restores_the_rest_and_leaves_the_r
     let _other_wire = edge.intercept(&lasting, creates_container)?;
     web.exec(&["systemctl", "stop", &shop.controller_unit()])?;
     edge.docker.remove(work).await?;
-    let expired = run_to_end(shop.engine(&[APPLY, &["--timeout", "30s"]].concat()).envs(internet()), WITHIN).await?;
+    let expired = shop.engine(&[APPLY, &["--timeout", "30s"]].concat()).within(WITHIN).await?;
     let unfinished = Releases { pending: released.applied.clone(), ..released };
     assert_eq!((lasting.is_reached(), expired.status.success(), settled(&shop).await?), (true, false, unfinished.clone()), "the release is applied again and not finished: {expired:?}");
     let _hang = edge.interrupt(Outage::Freeze).await?;
     web.docker.remove(&web.copy(SERVE).await?).await?;
     assert_eq!((next_repair().await?, beside().await?), (unfinished, others), "a repair beside an unfinished release");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_copy_starts_elsewhere_while_the_docker_of_one_machine_hangs() -> Result<(), Box<dyn Error>> {
+    const POST: &str = "app:shop/process:post";
+    let shop = Deployment::on("silent", ["edge", "web"]).await?.with_shared_state().await?;
+    let [edge, web] = &shop.machines;
+    let resources = json!({ "db": { "postgres": {} }, "letters": { "receive": { "queue": { "name": "letters", "keep": "3d" } } } });
+    let apps = json!([app("shop", &resources, &json!({ "post": unrouted("post") })), app("beside", &json!({}), &json!({ "serve": unrouted("beside") }))]);
+    let range = json!({ "workload": POST, "replicas": { "autoscale": { "min": 0, "max": 1, "targets": [{ "queueAge": "1s" }], "stabilization": "3s" } } });
+    let place = [on("machine:web", &["instance:shop"]), on("machine:edge", &["app:beside/process:serve"]), vec![range]].concat();
+    let instances = json!([{ "id": "instance:shop", "service": "postgres", "serves": ["app:shop"] }]);
+    shop.define(&apps, &json!({ "networks": shop.networks(), "instances": instances, "place": place }))?;
+    shop.converge().await?;
+    shop.install_controller(web).await?;
+    let rests = async || {
+        let running = copies(&[edge, web], POST).await?;
+        Ok((running == [0, 0]).ok_or_else(|| format!("{running:?} copies of the worker run without a job"))?)
+    };
+    eventually(rests).await?;
+
+    let signal_docker = |signal: &str| edge.exec(&["systemctl", "kill", "--kill-whom=main", signal, "docker.service"]);
+    signal_docker("--signal=STOP")?;
+    web.query("shop_db", "SELECT jobs.send('letters', '1')").await?;
+    let wakes = async || {
+        let running = copies(&[web], POST).await?;
+        Ok((running == [1]).ok_or_else(|| format!("{running:?} copies of the worker run on the machine whose Docker answers, in place of 1"))?)
+    };
+    let (woken, status) = (eventually(wakes).await, shop.controllers().await?);
+    signal_docker("--signal=CONT")?;
+    woken.map_err(|error| format!("{error}\n{status:?}\n{}", shop.controller_journals()))?;
+    assert_eq!(copies(&[edge, web], POST).await?, [0, 1], "the machine whose Docker was silent got a copy too: {status:?}");
     Ok(())
 }
 
@@ -257,7 +291,7 @@ async fn missed_runs_happen_once_and_in_order_across_a_power_loss_while_another_
     let place = [on("machine:web", &[EXPORT, POLL]), on("machine:edge", &[SETTLE])].concat();
     shop.define(&apps, &json!({ "machines": shop.machines.each_ref().map(impatient), "volumes": [{ "id": "volume:runs" }], "place": place }))?;
     shop.converge().await?;
-    register(&shop.store(), &["app:web/release", "app:distant/release"], first - SignedDuration::from_mins(1)).await?;
+    register(&shop.store, &["app:web/release", "app:distant/release"], first - SignedDuration::from_mins(1)).await?;
 
     let hang = edge.interrupt(Outage::Freeze).await?;
     shop.install_controller(web).await?;

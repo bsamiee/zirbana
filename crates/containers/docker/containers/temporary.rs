@@ -13,9 +13,9 @@ use zirbana_registry::{PinnedImage, platforms};
 use zirbana_terminal::process::CommandOutput;
 
 use super::{attachment::Attached, exec::Limits, specification::ContainerSpec};
-use crate::client::{Docker, hosts::SYSTEM_SOCKET};
+use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET};
 use crate::errors::DockerError;
-use crate::ownership::{Namespace, Project};
+use crate::ownership::Project;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,24 +41,21 @@ pub struct Container {
 }
 
 impl Container {
-    pub async fn start(docker: &Docker, namespace: &Namespace, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
-        let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), cmd: None, tty: Some(false), labels: Some(Project::helper(namespace.clone()).labels()), ..body };
+    pub async fn start(client: &ProjectClient, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
+        let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), cmd: None, tty: Some(false), labels: Some(Project::helper(client.project.namespace.clone()).labels()), ..body };
         let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };
-        let Attached { id, input, .. } = docker.start_attached(options, body, Vec::new()).boxed().await?;
-        Ok(Self { docker: docker.clone(), id, _input: SyncView::new(input) })
+        let Attached { id, input, .. } = client.start_attached(options, body, Vec::new()).boxed().await?;
+        Ok(Self { docker: client.docker.clone(), id, _input: SyncView::new(input) })
     }
 
-    pub(crate) async fn with_curl(docker: &Docker, namespace: &Namespace, host: HostConfig) -> Result<Self, DockerError> {
-        let image = docker.acquire(&IMAGES.curl, None).boxed().await?.id.to_string();
+    pub async fn with_curl(client: &ProjectClient, host: HostConfig) -> Result<Self, DockerError> {
+        let image = client.acquire(&IMAGES.curl, None).boxed().await?.id.to_string();
         let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
-        Self::start(docker, namespace, body, None).await
+        Self::start(client, body, None).await
     }
 
-    pub async fn in_network(docker: &Docker, namespace: &Namespace, network: String) -> Result<Self, DockerError> {
-        Self::with_curl(docker, namespace, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await
-    }
+    pub async fn in_network(client: &ProjectClient, network: String) -> Result<Self, DockerError> { Self::with_curl(client, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await }
 
-    #[must_use]
     pub fn id(&self) -> &str { &self.id }
 
     pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<CommandOutput, DockerError> {
@@ -77,7 +74,7 @@ impl Container {
 
 // --- [ISOLATION]
 
-impl Docker {
+impl ProjectClient {
     pub async fn isolated<T, E: From<DockerError>>(&self, spec: &ContainerSpec, work: impl AsyncFnOnce(&super::Container) -> Result<T, E>) -> Result<T, E> {
         let (docker, stated, runtime) = (self.clone(), spec.clone(), Handle::current());
         let creating = async move {

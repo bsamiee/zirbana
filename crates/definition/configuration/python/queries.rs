@@ -6,11 +6,12 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_json::json;
 use zirbana::names::python_identifier;
+use zirbana_bindings::pascal;
+use zirbana_bindings::python::blocks;
 use zirbana_postgres::statements::BuiltIn;
 
-use super::{blocks, class, docstring, module};
+use super::{class, docstring, module};
 use crate::access::Access;
-use crate::names::pascal;
 use crate::queries::{Column, Database, Driver, Function, Items, Parameter, QueryError, Scalar, Value, resolve};
 
 // --- [TYPES] ---------------------------------------------------------------------------

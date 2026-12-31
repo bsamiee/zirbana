@@ -16,12 +16,12 @@ name = "faults"
 path = "main.rs"
 
 [dependencies]
-aws-smithy-runtime-api = { workspace = true, features = ["client"] }
+aws-smithy-runtime-api.workspace = true
 axum.workspace = true
-derive_more = { workspace = true, features = ["display", "error"] }
-futures = { workspace = true, features = ["alloc"] }
+derive_more = { workspace = true, features = ["error"] }
+futures.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
-hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
+hyper-util = { workspace = true, features = ["server-auto", "service"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["codec", "net", "rt"] }

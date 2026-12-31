@@ -20,6 +20,7 @@ use crate::servers::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod desired;
 mod execution;
 mod graph;
 mod history;

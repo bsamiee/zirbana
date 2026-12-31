@@ -33,7 +33,6 @@ impl FromIterator<Self> for Traffic {
 }
 
 impl Traffic {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.routes.is_empty() && self.services.is_empty() }
 
     fn versions(&self) -> BTreeSet<&str> {

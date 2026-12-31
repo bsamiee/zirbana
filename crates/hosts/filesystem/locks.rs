@@ -27,12 +27,10 @@ pub struct LockFile {
 }
 
 impl LockFile {
-    #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into(), open: |path, _| fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(prepare_parent(path)?) }
     }
 
-    #[must_use]
     pub fn existing(path: impl Into<PathBuf>) -> Self {
         let open = |path: &Path, access: Access| match access {
             Access::Shared => fs_err::File::open(path),
@@ -103,10 +101,8 @@ pub struct Lock {
 }
 
 impl Lock {
-    #[must_use]
     pub const fn file(&self) -> &fs_err::File { &self.file }
 
-    #[must_use]
     pub fn path(&self) -> &Path { self.file.path() }
 }
 

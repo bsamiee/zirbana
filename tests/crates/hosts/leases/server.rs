@@ -11,9 +11,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, join, split};
 use tokio::time::{Instant, sleep, timeout};
-use tokio_util::sync::CancellationToken;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Broker, Unreleased, answer};
+use zirbana_leases::server::{Broker, Lent, Offer, Resource, Unreleased, answer};
 use zirbana_leases::{Client, Lease, LeaseError, Refusal};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -41,40 +40,50 @@ struct Hotel {
     vacated: RefCell<Vec<(Room, u32)>>,
 }
 
-impl Broker for Hotel {
-    type Request = Room;
-    type Resource = (Room, u32);
-    type Values = Room;
+struct Booking<'hotel> {
+    hotel: &'hotel Hotel,
+    room: Room,
+    guests: u32,
+}
+
+impl Resource for Booking<'_> {
     type Action = u32;
-    type Status = usize;
     type Error = io::Error;
 
-    async fn acquire(&self, room: Room, departed: CancellationToken) -> io::Result<((Room, u32), Room)> {
-        match room {
-            Room::Broken | Room::Free | Room::Stuck => (),
-            Room::Late => sleep(SECOND * 60).await,
-            Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
-            Room::Waited => {
-                departed.cancelled().await;
-                return Err(ErrorKind::ConnectionAborted.into());
-            }
-        }
-        Ok(((room, 0), room))
-    }
+    fn perform(&mut self, guests: u32) -> impl Future<Output = io::Result<()>> { ready((guests > 0).ok_or_else(|| ErrorKind::InvalidInput.into()).map(|()| self.guests += guests)) }
 
-    fn perform(&self, (_, booked): &mut (Room, u32), guests: u32) -> impl Future<Output = io::Result<()>> {
-        ready((guests > 0).ok_or_else(|| ErrorKind::InvalidInput.into()).map(|()| *booked += guests))
-    }
-
-    fn release(&self, resource: (Room, u32)) -> impl Future<Output = Result<(), Unreleased<(Room, u32), io::Error>>> {
-        ready(match resource.0 {
-            Room::Stuck => Err(Unreleased { left: Some(resource), error: ErrorKind::ResourceBusy.into() }),
+    fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, io::Error>>> {
+        ready(match self.room {
+            Room::Stuck => Err(Unreleased { left: Some(self), error: ErrorKind::ResourceBusy.into() }),
             Room::Broken => Err(Unreleased { left: None, error: ErrorKind::ResourceBusy.into() }),
             Room::Free | Room::Full | Room::Late | Room::Waited => {
-                self.vacated.borrow_mut().push(resource);
+                self.hotel.vacated.borrow_mut().push((self.room, self.guests));
                 Ok(())
             }
         })
+    }
+}
+
+impl Broker for Hotel {
+    type Request = Room;
+    type Status = usize;
+    type Error = io::Error;
+
+    async fn lend(&self, room: Room, offer: Offer<io::Error>) -> Lent<io::Error> {
+        let departed = offer.departed();
+        let booking = async {
+            match room {
+                Room::Broken | Room::Free | Room::Stuck => (),
+                Room::Late => sleep(SECOND * 60).await,
+                Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
+                Room::Waited => {
+                    departed.cancelled().await;
+                    return Err(ErrorKind::ConnectionAborted.into());
+                }
+            }
+            Ok::<_, io::Error>((Booking { hotel: self, room, guests: 0 }, room))
+        };
+        offer.lend(booking).await
     }
 
     fn status(&self) -> usize { self.vacated.borrow().len() }
@@ -94,7 +103,7 @@ impl Broker for Hotel {
 #[case::text_behind_a_message(r#"{"jsonrpc": "2.0", "id": 2, "method": "status"} again"#, json!(null), -32700, json!(null))]
 #[case::message_without_a_method(r#"{"id": 9}"#, json!(null), -32600, json!(null))]
 #[case::unknown_method(r#"{"jsonrpc": "2.0", "id": 8, "method": "book"}"#, json!(8), -32601, json!(null))]
-#[case::parameter_of_another_type(r#"{"jsonrpc": "2.0", "id": 3, "method": "perform", "params": {"handle": 1, "action": "two"}}"#, json!(3), -32602, json!("action"))]
+#[case::parameter_of_another_type(r#"{"jsonrpc": "2.0", "id": 3, "method": "release", "params": {"handle": "one"}}"#, json!(3), -32602, json!("handle"))]
 #[case::lease_nobody_has(r#"{"jsonrpc": "2.0", "id": "again", "method": "release", "params": {"handle": 0}}"#, json!("again"), -32602, json!("handle"))]
 #[case::refusal_with_what_the_broker_says(r#"{"jsonrpc": "2.0", "id": 1, "method": "acquire", "params": "full"}"#, json!(1), -32000, json!({ "until": 9 }))]
 #[tokio::test]
@@ -120,21 +129,24 @@ async fn calls_for_one_lease_run_in_order_and_the_end_of_input_releases_the_rest
         let handle = acquired.pointer("/result/handle").ok_or("no handle")?;
         let together = [
             call(2, "perform", json!({ "handle": handle, "action": 2 })),
-            call(3, "release", json!({ "handle": handle })),
-            call(4, "perform", json!({ "handle": handle, "action": 3 })),
-            call(5, "acquire", json!("late")),
-            call(6, "acquire", json!("waited")),
+            call(3, "perform", json!({ "handle": handle, "action": "two" })),
+            call(4, "release", json!({ "handle": handle })),
+            call(5, "perform", json!({ "handle": handle, "action": 3 })),
+            call(6, "acquire", json!("late")),
+            call(7, "acquire", json!("waited")),
         ];
         writer.write_all(together.concat().as_bytes()).await?;
         writer.shutdown().await?;
         let mut answers = Vec::new();
         while let Some(line) = lines.next_line().await? {
             let answer = line.parse::<Value>()?;
-            answers.push((answer.pointer("/id").and_then(Value::as_u64), answer.pointer("/error/code").and_then(Value::as_i64)));
+            let refused = answer.pointer("/error").map(|error| (error["code"].as_i64(), error["data"].as_str().map(str::to_owned)));
+            answers.push((answer.pointer("/id").and_then(Value::as_u64), refused));
         }
-        let (first, others): (Vec<_>, Vec<_>) = answers.into_iter().partition(|(id, _)| *id < Some(5));
-        assert_eq!(first, [(Some(2), None), (Some(3), None), (Some(4), Some(-32602))], "calls for one lease, sent before the first was answered");
-        assert_eq!(others, [(Some(6), Some(-32603)), (Some(5), None)], "leases asked for before the input ended");
+        let (first, others): (Vec<_>, Vec<_>) = answers.into_iter().partition(|(id, _)| *id < Some(6));
+        let invalid = |field: &str| Some((Some(-32602), Some(field.to_owned())));
+        assert_eq!(first, [(Some(2), None), (Some(3), invalid("action")), (Some(4), None), (Some(5), invalid("handle"))], "calls for one lease, sent before the first was answered");
+        assert_eq!(others, [(Some(7), Some((Some(-32603), None))), (Some(6), None)], "leases asked for before the input ended");
         Ok::<_, Box<dyn Error>>(())
     };
     let ((served, unreleased), called) = tokio::join!(answer(far, &hotel, pending::<()>()), calling);
@@ -163,20 +175,6 @@ async fn a_failed_release_keeps_the_lease_as_long_as_something_is_left(#[case] r
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_connection_with_one_lease_ends_with_it() -> Result<(), Box<dyn Error>> {
-    let (hotel, (near, far)) = (Hotel::default(), duplex(4096));
-    let calling = async {
-        let (mut held, room) = Client::new(near).lease::<Room>(&Room::Free).await?;
-        held.perform(&2).await?;
-        held.release().await.map(|()| room)
-    };
-    let ((served, unreleased), called) = tokio::join!(answer(far, &hotel, pending::<()>()), calling);
-    served?;
-    assert_eq!((called?, unreleased.len(), hotel.vacated.take()), (Room::Free, 0, vec![(Room::Free, 2)]));
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_lease_nobody_waited_for_goes_back_once_it_is_there() -> Result<(), Box<dyn Error>> {
     let (hotel, (near, far)) = (Hotel::default(), duplex(4096));
     let calling = async {
@@ -199,15 +197,19 @@ async fn a_server_stays_for_its_connections_and_releases_their_leases_when_shut_
     let (hotel, folder, begun) = (Hotel::default(), TempDir::new()?, Instant::now());
     let endpoint = Endpoint { socket: folder.path().join("leases.sock") };
     let listener = endpoint.claim()?.bind(io::sink())?;
-    let mut client = endpoint.connect().await?.ok_or("nobody listens")?;
+    let (mut client, other) = (endpoint.connect().await?.ok_or("nobody listens")?, endpoint.connect().await?.ok_or("nobody listens")?);
     let calling = async {
-        client.acquire::<Room>(&Room::Free).await?;
+        let (returned, _) = other.lease::<Room>(&Room::Free).await?;
+        returned.release().await?;
+        assert_eq!(client.status::<usize>().await?, 1, "leases that ended before their holder went on");
+        let (mut lease, room) = client.lease::<Room>(&Room::Free).await?;
+        lease.perform(&2).await?;
         sleep(SECOND * 60).await;
-        Ok::<_, LeaseError>(())
+        Ok::<_, LeaseError>((lease, room))
     };
     let (_served, called) = tokio::join!(listener.serve(&hotel, SECOND, sleep(SECOND * 60)), calling);
-    called?;
-    assert_eq!((hotel.vacated.take(), begun.elapsed()), (vec![(Room::Free, 0)], SECOND * 60));
-    assert_matches!(client.closed().await, LeaseError::Closed);
+    let (mut lease, room) = called?;
+    assert_eq!((room, hotel.vacated.take(), begun.elapsed()), (Room::Free, vec![(Room::Free, 0), (Room::Free, 2)], SECOND * 60));
+    assert_matches!(lease.closed().await, LeaseError::Closed);
     Ok(())
 }

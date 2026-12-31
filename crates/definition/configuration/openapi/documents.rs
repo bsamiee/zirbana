@@ -54,7 +54,6 @@ impl Documents {
         }
     }
 
-    #[must_use]
     pub fn digest(&self) -> String {
         const UNUSED: [&str; 3] = ["externalDocs", "info", "tags"];
         let digest = self.files.iter().filter_map(|(file, document)| Some((file, document.as_ref()?))).fold(Sha256::new(), |digest, (file, document)| {

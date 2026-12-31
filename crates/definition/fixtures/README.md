@@ -107,11 +107,11 @@ shop.process(processes::WORKER)?.crash().await?;
 - What `process` and `resource` return borrows the fixture, so nothing acts on a lease that has ended
 - Constants of another app give the error `Absent`, also when both apps have a `db`
 - `public_url` has a host name of its own for each fixture, so their cookies stay apart
-- `Engine::environment` sets variables for the app, which otherwise has those of the test process
+- `Engine::environment` sets variables for the app, which otherwise has those of the test process at the start of the fixture
 
 ## [05]-[TEST_RUNNERS]
 
-One `zirbana` process serves all fixtures of a test process. With `cargo nextest`, where each case is a process, every case starts one. The servers behind it are shared in both.
+Each fixture starts a `zirbana` process that holds its lease and ends with it. The servers behind it are shared, whichever test process asks.
 
 For [`rstest`](https://docs.rs/rstest), return the fixture from an async function:
 
@@ -145,7 +145,7 @@ let db = engine.fixture(resources::DB).await?;
 |  [04]   | `Ended`      | `zirbana` ended, also for calls after that                                    | Read standard error, and lease again    |
 |  [05]   | `Absent`     | Resource or process of another `app`, or one this app no longer has           | Lease that app, or `zirbana generate`   |
 |  [06]   | `Unset`      | Connection without a field that its type reads, or with another kind of value | `zirbana generate`, or correct the type |
-|  [07]   | `Unreadable` | Line that no `zirbana` of this version writes                                 | Bring `zirbana` and this crate together |
+|  [07]   | `Unreadable` | Line that no `zirbana` of this version writes, also for calls after that      | Bring `zirbana` and this crate together |
 |  [08]   | `Request`    | Text given to `with_request` that is no JSON                                  | Correct it                              |
 
 Each `class` asks something else of you:
@@ -154,4 +154,4 @@ Each `class` asks something else of you:
 - `Forbidden`: a right or a login is missing
 - `Defect`: the engine failed by itself. Report it
 
-One fixture takes a key once, and resources whose definitions agree in `local`. Lease others in a fixture of their own. After `Ended`, the next fixture starts another `zirbana`.
+One fixture takes a key once, and resources whose definitions agree in `local`. Lease others in a fixture of their own.

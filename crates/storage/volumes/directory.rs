@@ -199,7 +199,7 @@ impl Directory {
     }
 
     pub(crate) async fn remove(&self) -> Result<(), VolumeError> {
-        const FORGET: &str = r#"rm -rf --one-file-system -- "${1:?}" 2>/dev/null || :"#;
+        const FORGET: &str = r#"{ rm -f -- "${1:?}/lock" && rm -rf --one-file-system -- "$1"; } 2>/dev/null || :"#;
         let removing = async |record: &mut Record| {
             self.require_no_transfer(record).await?;
             record.folders = None;
@@ -237,11 +237,12 @@ impl Directory {
     }
 
     pub(crate) async fn unpack(&self, folder: Uuid, archive: impl AsyncRead) -> Result<String, VolumeError> {
-        const EXTRACT: &str = r#"exec tar --extract --file=- --directory="$1" --numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' --warning=no-timestamp"#;
+        const EXTRACT: &str =
+            r#"chmod g-s -- "$1" && exec tar --extract --file=- --directory="$1" --numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' --warning=no-timestamp"#;
         let command = shell(EXTRACT).args([self.files(folder)]);
         let output = self.machine.open(&command).await?.output(archive).await?;
         let remarks = String::from_utf8_lossy(output.stderr.trim_ascii_end()).into_owned();
-        Ok(self.machine.require_success(output, || line(&command)).map(|_| remarks)?)
+        Ok(self.machine.require_success(output, line(&command)).map(|_| remarks)?)
     }
 }
 
@@ -257,7 +258,7 @@ pub struct Capture {
 impl Capture {
     pub async fn read(&self) -> Result<impl AsyncRead + Send + Unpin + use<>, VolumeError> {
         const ARCHIVE: &str = r#"exec tar --create --file=- --directory="$1" --numeric-owner --acls --xattrs --sparse ."#;
-        let mut archive = self.machine.hold(shell(ARCHIVE).args([&self.path])).await?.fail_on_exit_status();
+        let mut archive = self.machine.hold(shell(ARCHIVE).args([&self.path])).await?;
         drop(archive.shutdown().await);
         Ok(archive)
     }

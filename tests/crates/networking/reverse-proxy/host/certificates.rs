@@ -1,4 +1,4 @@
-use core::{assert_matches, error::Error, net::SocketAddr, time::Duration};
+use core::{assert_matches, error::Error, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::Date;
@@ -6,10 +6,11 @@ use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, date_time_ymd};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{sleep, timeout};
+use zirbana_certificates::ExternalAccountKey;
 use zirbana_docker_tests::{docker, image, unique_name};
 use zirbana_faults::Fault;
-use zirbana_reverse_proxy::traefik::startup::{Authority, EntryPoint, ExternalAccount, Profile, Resolver, Startup, Tls};
-use zirbana_reverse_proxy::traefik::{Certificate, CertificateName, Domain, Endpoint, Host, HttpBackend, HttpRoute, Proxy, Revision, RouteError, Routes, SubjectName};
+use zirbana_reverse_proxy::traefik::startup::{Authority, EntryPoint, Profile, Resolver, Startup, Tls};
+use zirbana_reverse_proxy::traefik::{Backend, Certificate, CertificateName, Domain, Endpoint, Host, Http, Proxy, Revision, Route, RouteError, Routes, SubjectName};
 
 use super::fixtures::{DIRECTORY, WITHIN, connect, create_network, interrupted, start_backends, start_container, start_proxy};
 
@@ -73,9 +74,9 @@ async fn clients_reach_one_address_plain_or_with_the_default_certificate() -> Re
     let (engine, network) = (connect()?, create_network()?);
     let (_, [backend, ..]) = start_backends(&network)?;
     let proxy = start_proxy(&engine, &network, &[], Startup { directory: DIRECTORY, entry_points: &[FRONT], .. }.arguments()).await?;
-    let backends = vec![HttpBackend { endpoint: backend.into(), .. }];
-    let route = HttpRoute { entry_point: FRONT, revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. };
-    proxy.install([("front", &Routes::new([route.into()])?)], WITHIN).await?;
+    let backends = [Backend { endpoint: backend.into(), .. }].into();
+    let route = Route { entry_point: FRONT.into(), http: Some(Http { .. }), revisions: BTreeMap::from([("v1".to_owned(), Revision { backends, .. })]) };
+    proxy.install([("front", &Routes::new([route])?)], WITHIN).await?;
 
     let [named, own, next] = [issue(HOST)?, issue(&proxy.host.address)?, issue(&proxy.host.address)?];
     let answer = |scheme: &str, trusted: &Certificate| {
@@ -97,11 +98,11 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
     let options = ["--network-alias", "pebble", "--volume", "/test/certs", "--env", "PEBBLE_VA_NOSLEEP=1", "--env", "PEBBLE_WFE_NONCEREJECT=0"];
     let settings = ["-strict", "-config", "/test/config/pebble-config-external-account-bindings.json", "-dnsserver", &format!("{names}:8053")];
     let (authority, _) = start_container(&network, &[&options[..], &[image("pebble")?.as_str()], &settings].concat())?;
-    let key = SecretString::from("zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W");
+    let account = ExternalAccountKey { id: "kid-1".to_owned(), key: SecretString::from("zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W") };
     let resolver = Resolver {
         email: "team@example.test",
         http: WEB,
-        authority: Some(Authority { directory: "https://pebble:14000/dir", external_account: Some(ExternalAccount { id: "kid-1", key: &key }) }),
+        authority: Some(Authority { directory: "https://pebble:14000/dir", external_account: Some(&account) }),
         profile: Some(Profile { name: "default", lifetime: Duration::from_hours(90 * 24) }),
     };
     let tunnel = EntryPoint { name: "tunnel", port: 5002, .. };
@@ -115,9 +116,9 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
     assert_eq!(started, BTreeSet::from(["tls", "traefik", "tunnel", "web"].map(str::to_owned)), "the entry point of the resolver starts with the others");
 
     let [host, next] = [HOST.parse::<Domain>()?, NEXT.parse::<Domain>()?];
-    let backends = vec![HttpBackend { endpoint: "192.0.2.12:8080".parse::<SocketAddr>()?.into(), .. }];
-    let route = HttpRoute { entry_point: SECURE, host: Some(HOST), revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. };
-    proxy.install([("shop", &Routes::new([route.into()])?)], WITHIN).await?;
+    let backends = [Backend { endpoint: "192.0.2.12:8080".parse()?, .. }].into();
+    let route = Route { entry_point: SECURE.into(), http: Some(Http { host: Some(HOST.to_owned()), .. }), revisions: BTreeMap::from([("v1".to_owned(), Revision { backends, .. })]) };
+    proxy.install([("shop", &Routes::new([route])?)], WITHIN).await?;
     assert_matches!(proxy.account().await?, None, "nobody has ordered yet");
     let wildcard = proxy.certify(&"*.example.test".parse()?, Duration::from_hours(1)).await;
     assert_matches!(wildcard, Err(RouteError::Uncertified { .. }), "refused at once, as nobody can prove a wildcard over HTTP");
@@ -168,9 +169,10 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
     container.move_certificates(&[], &[(shop, &ending)], WITHIN).await?;
     assert_eq!(served(&elsewhere, &[HOST]).await?, BTreeMap::from([(HOST.to_owned(), ending.fingerprint())]), "it serves on from the resolver, which cannot prove the name yet");
     assert_eq!(elsewhere.certificates().await?.ordered().collect::<Vec<_>>(), [HOST.parse::<SubjectName>()?]);
-    let backends = vec![HttpBackend { endpoint: Endpoint::Name { host: elsewhere.host.container.id.clone(), port: WEB.port.try_into()? }, .. }];
-    let proving = HttpRoute { entry_point: tunnel, host: Some(HOST), path: Some("/.well-known/acme-challenge"), revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. };
-    proxy.install([("proving", &Routes::new([proving.into()])?)], WITHIN).await?;
+    let endpoint = Endpoint::Name { host: elsewhere.host.container.id.clone(), port: WEB.port.try_into()? };
+    let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint, .. }].into(), .. })]);
+    let http = Http { host: Some(HOST.to_owned()), path: Some("/.well-known/acme-challenge".to_owned()), .. };
+    proxy.install([("proving", &Routes::new([Route { entry_point: tunnel.into(), http: Some(http), revisions }])?)], WITHIN).await?;
     engine.restart(&elsewhere.host.container.id).await?;
     let renewing = async {
         loop {
@@ -187,7 +189,7 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
     docker(&["stop", &proxy.host.container.id], "")?;
     proxy.discard_ordered(&BTreeSet::from([HOST.parse::<SubjectName>()?])).await?;
     let replacing = Startup { certificates: &[(shop, &own)], ..startup };
-    for (path, contents) in replacing.files()? {
+    for (path, contents) in replacing.files() {
         let write = format!("umask 077 && cat > {path}");
         let command = ["--entrypoint", "sh", &image("traefik")?, "-c", &write];
         docker(&[&["run", "--rm", "--interactive"][..], &mount, &command].concat(), core::str::from_utf8(contents.expose_secret())?)?;

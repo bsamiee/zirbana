@@ -9,13 +9,11 @@ use zirbana::names::Hostname;
 use zirbana::reference::Address;
 use zirbana::resource::postgres::Structure;
 use zirbana_jobs::postgres::moves::{LiveLease, Preview};
-use zirbana_managed_databases::servers::{SOURCES, Source};
-use zirbana_postgres::docker::EndpointPlan;
+use zirbana_managed_databases::servers::Source;
 use zirbana_postgres::hazards::HazardKind;
-use zirbana_postgres::installation::QualifiedName;
-use zirbana_postgres::schema::catalog::{self, Compatibility, Work};
-use zirbana_postgres::schema::changes::{Blocks, Effect, Extent};
-use zirbana_postgres::schema::execution::{Approved, Review, Space, Steps};
+use zirbana_postgres::schema::catalog::{Compatibility, Work};
+use zirbana_postgres::schema::changes::{Blocks, Effect};
+use zirbana_postgres::schema::execution::Proposal;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use super::{Infrastructure, Rewrite, continuity};
@@ -45,7 +43,7 @@ impl Observed {
 
     pub(crate) fn native_fields(&self) -> Value {
         match self {
-            Self::HostedServer { sources } => json!({ (SOURCES): sources }),
+            Self::HostedServer { sources } => json!({ "sources": sources }),
             Self::Unread { .. } | Self::Database(_) | Self::Entrance { .. } | Self::Program(_) | Self::Queue(_) | Self::Route { .. } | Self::Serving { .. } | Self::Undeclared(_) =>
                 Value::Object(Map::new()),
         }
@@ -99,58 +97,7 @@ pub enum Schema {
     Follows(Address),
     First(Vec<PathBuf>),
     Settled,
-    Changes { first: Option<Vec<PathBuf>>, readers: Option<Vec<String>>, change: Box<SchemaChange> },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SchemaChange {
-    pub preparation: Vec<String>,
-    pub steps: Steps,
-    pub effects: Vec<Extent>,
-    pub space: Space,
-    pub partitions: Vec<QualifiedName>,
-    pub limitations: Vec<String>,
-    pub fired_triggers: BTreeSet<catalog::Id>,
-    pub adopted: BTreeSet<catalog::Id>,
-}
-
-impl From<&Approved> for SchemaChange {
-    fn from(proposal: &Approved) -> Self {
-        Self {
-            preparation: proposal.installation.clone(),
-            steps: proposal.steps.clone(),
-            effects: proposal.extents().cloned().collect(),
-            space: proposal.space(),
-            partitions: proposal.partitions.keys().cloned().collect(),
-            limitations: proposal.limitations.iter().map(ToString::to_string).collect(),
-            fired_triggers: proposal.fired_triggers.clone(),
-            adopted: proposal.adopted().clone(),
-        }
-    }
-}
-
-impl From<&EndpointPlan> for SchemaChange {
-    fn from(plan: &EndpointPlan) -> Self {
-        let change = plan.schema.as_ref().map_or_default(Self::from);
-        let preparation = EndpointPlan { schema: None, ..plan.clone() }.statements().chain(change.preparation).collect();
-        Self { preparation, ..change }
-    }
-}
-
-impl SchemaChange {
-    pub(crate) fn review(&self, is_new: bool) -> Review { Review::Changes { is_new, steps: Box::new(self.steps.clone()), effects: self.effects.iter().map(|extent| extent.effect.clone()).collect() } }
-
-    fn interruption(&self) -> Interruption {
-        let waiting = |effect: &Effect| match (effect.blocks, effect.work) {
-            (Blocks::Nothing, _) => Interruption::None,
-            (Blocks::Writes, _) | (Blocks::ReadsAndWrites, Work::Definition) => Interruption::Queries,
-            (Blocks::ReadsAndWrites, Work::Scan | Work::Build | Work::Rewrite | Work::Backfill) => Interruption::Service,
-        };
-        self.effects.iter().map(|extent| waiting(&extent.effect)).max().unwrap_or(Interruption::None)
-    }
-
-    fn rewrites(&self) -> bool { self.effects.iter().any(|extent| extent.effect.work == Work::Rewrite) }
+    Changes { first: Option<Vec<PathBuf>>, readers: Option<Vec<String>>, preparation: Vec<String>, limitations: Vec<String>, change: Option<Box<Proposal>> },
 }
 
 impl Schema {
@@ -160,8 +107,15 @@ impl Schema {
             Self::Follows(_) => (Interruption::None, permitted_loss(structure)),
             Self::Unresolved { .. } => (Interruption::Unknown, permitted_loss(structure)),
             Self::Changes { change, .. } => {
-                let losses = change.steps.changes.hazards.iter().filter_map(|hazard| loss(hazard.kind)).chain(change.rewrites().then_some(DataEffect::Rewritten));
-                (change.interruption(), losses.max_by_key(|effect| *effect == DataEffect::Deleted).unwrap_or(DataEffect::Retained))
+                let waiting = |Effect { blocks, work, .. }: &Effect| match (blocks, work) {
+                    (Blocks::Nothing, _) => Interruption::None,
+                    (Blocks::Writes, _) | (Blocks::ReadsAndWrites, Work::Definition) => Interruption::Queries,
+                    (Blocks::ReadsAndWrites, Work::Scan | Work::Build | Work::Rewrite | Work::Backfill) => Interruption::Service,
+                };
+                let effects = change.iter().flat_map(|change| change.effects());
+                let rewritten = effects.clone().any(|effect| effect.work == Work::Rewrite).then_some(DataEffect::Rewritten);
+                let losses = change.iter().flat_map(|change| &change.hazards).filter_map(|hazard| loss(hazard.kind)).chain(rewritten);
+                (effects.map(waiting).max().unwrap_or(Interruption::None), losses.max_by_key(|effect| *effect == DataEffect::Deleted).unwrap_or(DataEffect::Retained))
             }
         }
     }
@@ -176,19 +130,18 @@ impl Schema {
         }
     }
 
-    fn change(&self) -> Option<&SchemaChange> { if let Self::Changes { change, .. } = self { Some(change) } else { None } }
-
     fn remains_of(&self, reviewed: &Self) -> bool {
         let is_first = reviewed.first().is_some_and(|files| self.first() == Some(files));
-        let is_continued = |current: &SchemaChange, reviewed: &SchemaChange| {
-            current.steps.changes.target == reviewed.steps.changes.target && current.preparation.iter().all(|statement| reviewed.preparation.contains(statement))
+        let is_continued = match (self, reviewed) {
+            (Self::Changes { preparation, change, .. }, Self::Changes { preparation: known, change: former, .. }) =>
+                change.as_ref().map(|change| &change.target) == former.as_ref().map(|change| &change.target) && preparation.iter().all(|statement| known.contains(statement)),
+            _ => false,
         };
-        let is_same_target = self.change().zip(reviewed.change()).is_some_and(|(current, reviewed)| is_continued(current, reviewed));
-        *self == Self::Settled || self == reviewed || is_first || is_same_target
+        *self == Self::Settled || self == reviewed || is_first || is_continued
     }
 }
 
-zirbana::Rewrite! { Infrastructure: catalog::Id, Compatibility, Extent, LiveLease, QualifiedName, Space, Steps }
+zirbana::Rewrite! { Infrastructure: Compatibility, LiveLease, Proposal }
 
 // --- [QUEUES]
 

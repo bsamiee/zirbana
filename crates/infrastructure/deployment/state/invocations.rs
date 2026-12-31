@@ -72,9 +72,8 @@ pub enum Status {
 pub enum Skip {
     Missed,
     Overlap,
-    Removed,
-    #[display("data recovery")]
-    Recovery,
+    #[serde(untagged)]
+    Withdrawn(Withdrawal),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -82,6 +81,13 @@ pub enum Skip {
 pub enum Stop {
     #[display("time limit")]
     Timeout,
+    #[serde(untagged)]
+    Withdrawn(Withdrawal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Withdrawal {
     #[display("removal")]
     Removed,
     #[display("data recovery")]
@@ -89,7 +95,6 @@ pub enum Stop {
 }
 
 impl Status {
-    #[must_use]
     pub const fn is_pending(&self) -> bool { matches!(self, Self::Queued | Self::Starting { .. } | Self::Running { .. } | Self::Stopping { .. }) }
 
     pub(crate) const fn has_run(&self) -> bool { matches!(self, Self::Exited { .. } | Self::Unknown { .. }) }
@@ -215,7 +220,7 @@ pub(crate) struct Ledger(Partition);
 impl Ledger {
     pub(crate) fn of(environment: &Partition) -> Self { Self(environment.child(HostDuty::Workloads.into_str())) }
 
-    pub(crate) async fn is_initialized(&self) -> Result<bool, StateFailure> { self.0.is_initialized().await }
+    pub(crate) async fn is_initialized(&self) -> Result<bool, StateFailure> { Ok(self.0.location().await?.is_some()) }
 
     pub(crate) async fn read(&self, scope: &Scope, moves: &[Renames]) -> Result<Snapshot<Key, Entry>, StateFailure> {
         let stored = self.0.read(scope).await?;
@@ -240,14 +245,13 @@ impl Ledger {
 
     pub(super) async fn rename(&self, renames: &Renames, holder: &Holder, prepare: impl AsyncFnOnce() -> Result<(), StateFailure>) -> Result<(), StateFailure> {
         let claim = self.claim(Scope::everything(), holder).await?;
-        let moved = async {
+        let moving = claim.during(async |claim| {
             let (next, _) = renames.apply(|renaming| renamed(claim.found(), renames, renaming)).map_err(conflict)?;
             let next = next?;
             prepare().await?;
             claim.update(|draft| draft.replace(&next)).await
-        }
-        .await;
-        moved.and(claim.release().await)
+        });
+        moving.await
     }
 
     // --- [PARTITIONS]

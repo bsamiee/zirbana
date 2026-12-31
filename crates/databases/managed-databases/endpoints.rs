@@ -1,9 +1,7 @@
 use core::net::IpAddr;
 
 use itertools::Itertools;
-use zirbana_accounts::{Holder, Observation, Provider, ProviderError, Records, Supplier};
-
-use crate::servers::{Access, Connection, Principal, Route, Server};
+use zirbana_accounts::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,7 +14,6 @@ pub struct ServerName {
 }
 
 impl ServerName {
-    #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         let named = |provider: Provider, region: Option<&str>, id: Option<&str>| Self { provider, account: None, region: region.map(str::to_owned), id: id.map(str::to_owned) };
@@ -33,23 +30,5 @@ impl ServerName {
                 is_connection_name.then(|| Self { account: Some(project.to_owned()), ..named(Provider::Google, Some(region), Some(id)) })
             }
         }
-    }
-}
-
-#[derive(Debug)]
-pub struct Located {
-    pub server: Observation<Server>,
-    pub holder: Holder,
-    pub connection: Connection,
-}
-
-impl Located {
-    pub async fn find(servers: &dyn Access, name: &str, records: &Records, principal: Option<Principal<'_>>) -> Result<Option<Self>, ProviderError> {
-        let Some(server) = servers.find_host(name).await? else { return Ok(None) };
-        let account = servers.account().await?;
-        let holder = (servers as &dyn Supplier<Server>).holder(&server, records, account.as_deref());
-        let route = [Route::Host(name), Route::Public, Route::Private].into_iter().find(|route| server.observed.endpoint(*route).is_some()).unwrap_or(Route::Public);
-        let connection = servers.connection(&server, route, principal).await?;
-        Ok(Some(Self { server, holder, connection }))
     }
 }

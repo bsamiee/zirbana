@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::{Schema, transform::Transform};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::resource::connection::Encoding;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const EXTENSION: &str = "x-builder";
+
+pub const GROUP: &str = "x-group";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -104,8 +106,14 @@ pub(crate) use words;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub(crate) fn builder(positional: &[&'static str]) -> Annotation<'static> { Annotation::Builder(positional.to_vec()) }
+
+pub(crate) fn group(name: &'static str) -> impl Transform {
+    move |schema: &mut Schema| {
+        let properties = schema.get_mut("properties").and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut);
+        properties.for_each(|property| drop(property.insert(GROUP.to_owned(), name.into())));
+    }
+}
 
 pub(crate) fn omit_null(schema: &mut Schema) {
     let required = schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();

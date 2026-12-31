@@ -91,7 +91,7 @@ impl<'definition> Instance<Service<'definition>> {
 
     fn major(&self) -> Option<NonZero<u16>> { self.hosting.declaration.and_then(|declaration| declaration.major) }
 
-    fn engine(&self, selected: &[SelfHostedService], at: &Site) -> Result<ServiceEngine, Refusal> {
+    fn engine(&self, selected: &BTreeSet<SelfHostedService>, at: &Site) -> Result<ServiceEngine, Refusal> {
         let selected = selected.iter().copied().map(ServiceEngine::from).find(|engine| engine.serves(self.category));
         let engine = selected.or_else(|| interface(self.category).engine).ok_or_else(|| at.clone().refuse(format!("no server supplies {}", self.category)))?;
         let unavailable = self.major().filter(|major| *major != engine.major());
@@ -117,17 +117,17 @@ pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec
     (instances, refused.into_iter().chain(unhosted).collect())
 }
 
-pub(crate) fn instances(document: &Document, environment: &Environment, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> (Vec<Instance<Hosting<Candidates>>>, Vec<Refusal>) {
-    let (view, root) = (View { document, environment: Some(environment) }, Site::from(&environment.id));
+pub(crate) fn instances(view: View<'_>, environment: &Environment, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> (Vec<Instance<Hosting<Candidates>>>, Vec<Refusal>) {
+    let root = Site::from(&environment.id);
     let (selected, refused) = Instance::requested(requested(view, native, copies), &environment.instances, native);
-    let replaced = environment.self_hosted.iter().enumerate().filter_map(|(index, &service)| {
+    let replaced = environment.self_hosted.iter().filter_map(|&service| {
         let served = selected.iter().filter(|instance| ServiceEngine::from(service).serves(instance.category));
-        let offerings = served.map(|Instance { hosting, .. }| document.service_host(environment, hosting.category, hosting.declaration).provider()).collect::<Option<Vec<_>>>()?;
-        Some(root.key("selfHosted").index(index).refuse(format!("{} serves in its place", offerings.first()?)))
+        let offerings = served.map(|Instance { hosting, .. }| view.service_host(hosting.category, hosting.declaration).provider()).collect::<Option<Vec<_>>>()?;
+        Some(root.key("selfHosted").refuse(format!("{} serves in place of `{service}`", offerings.first()?)))
     });
     let refused = refused.into_iter().chain(replaced).collect_vec();
     let hosted = selected.into_iter().map(|instance| {
-        let hosting = match document.service_host(environment, instance.hosting.category, instance.hosting.declaration) {
+        let hosting = match view.service_host(instance.hosting.category, instance.hosting.declaration) {
             ServiceHost::Provider(offering) => Hosting::Provider { offering: offering.clone(), major: instance.major() },
             ServiceHost::Machines(rule) => {
                 let at = instance.site(&root.subject);

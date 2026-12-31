@@ -1,9 +1,6 @@
-use core::{fmt, num::NonZero};
+#![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a source that takes no option")]
 
-use schemars::JsonSchema;
-use serde::de::{Error, MapAccess, Visitor};
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use core::num::NonZero;
 
 use crate::names::{Endpoint, Folder, HttpsEndpoint, VariableName};
 use crate::provider::ProviderName;
@@ -37,10 +34,11 @@ pub struct Resolved<'source> {
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "SecretSource", description = "Existing source of named secret values. The definition holds locations and credential variable names.")]
+#[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to a bare word, which no option can join")]
 pub enum Source {
     #[serde(rename = "environmentSecrets")]
     #[schemars(description = "Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity.", transform = builder(&[]))]
-    Environment(ProcessEnvironment),
+    Environment {},
     #[serde(rename = "sealedFile")]
     #[schemars(description = "An age file relative to the project folder, holding a JSON object of string values.", transform = builder(&["file", "identity"]))]
     Sealed { file: Folder, identity: Identity },
@@ -99,28 +97,6 @@ pub enum Source {
         #[schemars(description = "Variable holding the OpenBao token. Omit to read `BAO_TOKEN`.")]
         token: Option<VariableName>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, JsonSchema)]
-#[schemars(inline, extend("type" = "object", "additionalProperties" = false))]
-pub struct ProcessEnvironment;
-
-crate::Rewrite! { ProcessEnvironment }
-
-impl Serialize for ProcessEnvironment {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_struct(stringify!(ProcessEnvironment), 0)?.end() }
-}
-
-impl<'de> Deserialize<'de> for ProcessEnvironment {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { deserializer.deserialize_map(Self) }
-}
-
-impl<'de> Visitor<'de> for ProcessEnvironment {
-    type Value = Self;
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str("an empty object") }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut options: A) -> Result<Self, A::Error> { options.next_key::<String>()?.map_or(Ok(self), |key| Err(Error::unknown_field(&key, &[]))) }
 }
 
 #[record(PartialOrd, Ord)]

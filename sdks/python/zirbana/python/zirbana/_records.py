@@ -5,9 +5,10 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 lazy import zirbana
-lazy from collections.abc import Mapping
 lazy from zirbana._lists import ListOf
-lazy from typing import Literal, NotRequired, TypedDict
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
     "ArchiveDeletion",
@@ -592,7 +593,7 @@ class Process(TypedDict, closed=True):
     """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
     env: NotRequired[Mapping[str, zirbana.Expression]]
     """Environment values for this process. These replace app environment values under the same variable names."""
-    files: NotRequired[Mapping[str, zirbana.Expression | zirbana.ProgramFile]]
+    files: NotRequired[Mapping[str, zirbana.ProgramFile | zirbana.Expression]]
     """Files for this process, by absolute path in its container. These replace app files at the same path."""
     gpus: NotRequired[int]
     """Number of GPUs required per replica. Omit to request none."""
@@ -856,14 +857,14 @@ class Structure(TypedDict, closed=True):
 
 
 StructureAllow = TypedDict("StructureAllow", {
-    "alter-column-type": "NotRequired[ListOf[str]]",
-    "drop-column": "NotRequired[ListOf[str]]",
-    "drop-schema": "NotRequired[ListOf[str]]",
-    "drop-sequence": "NotRequired[ListOf[str]]",
-    "drop-table": "NotRequired[ListOf[str]]",
-    "drop-type": "NotRequired[ListOf[str]]",
-    "expose-rows": "NotRequired[ListOf[str]]",
-    "restart-sequence": "NotRequired[ListOf[str]]",
+    "alter-column-type": NotRequired["ListOf[str]"],
+    "drop-column": NotRequired["ListOf[str]"],
+    "drop-schema": NotRequired["ListOf[str]"],
+    "drop-sequence": NotRequired["ListOf[str]"],
+    "drop-table": NotRequired["ListOf[str]"],
+    "drop-type": NotRequired["ListOf[str]"],
+    "expose-rows": NotRequired["ListOf[str]"],
+    "restart-sequence": NotRequired["ListOf[str]"],
 }, closed=True)
 """Changes that lose data or show rows to more readers, by kind and with the objects as a plan names them. Others are refused."""
 

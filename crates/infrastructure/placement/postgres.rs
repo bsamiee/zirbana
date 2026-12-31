@@ -22,10 +22,8 @@ pub fn installation<'request>(requests: impl IntoIterator<Item = (&'request str,
 
 // --- [ROLES]
 
-#[must_use]
 pub fn role_names(database: &str) -> RoleNames { RoleNames { additional: vec![engine_role(database, EngineRole::Mover)], ..RoleNames::derived(database) } }
 
-#[must_use]
 pub fn engine_role(login: &str, role: EngineRole) -> String {
     match role {
         EngineRole::Editor => RoleNames::derived(login).editor,

@@ -59,6 +59,11 @@ impl Leaf<'_> {
     }
 }
 
+fn filed(name: &str, fingerprint: &str) -> Value {
+    let marker = json!({ "certificate": { "name": name, "fingerprint": fingerprint, "chain": "chain" } });
+    json!({ "loadBalancer": { "servers": [{ "address": marker.to_string() }] } })
+}
+
 fn holding<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, configuration: &Value) -> Result<Proxy<Listing>, Box<dyn Error>> {
     let rows = leaves.into_iter().map(|(name, leaf)| {
         let [from, until] = [leaf.from, leaf.until].map(|year| format!("{year}-01-01T00:00:00Z"));
@@ -153,8 +158,7 @@ async fn each_host_is_answered_from_its_own_leaf_and_one_without_a_leaf_is_left_
 #[case::a_wildcard(&["*.example.com"])]
 #[tokio::test]
 async fn nothing_is_ordered_for_a_name_while_a_file_holds_an_ended_certificate_for_it(#[case] sans: &[&str]) -> Result<(), Box<dyn Error>> {
-    let file = json!({ "loadBalancer": { "servers": [{ "url": "former" }, { "url": "chain" }] } });
-    let configuration = json!({ "routers": { "acme-http@internal": {} }, "services": { "former.certificate@file": file } });
+    let configuration = json!({ "routers": { "acme-http@internal": {} }, "udpServices": { "former.certificate@file": filed("former", "former") } });
     let proxy = holding([("former", Leaf { sans, from: 2019, until: 2020, .. })], &configuration)?;
     let (refused, held) = (proxy.certify(&"api.example.com".parse()?, Duration::from_secs(1)).await, BTreeSet::from(["api.example.com".parse()?]));
     assert_matches!(refused, Err(RouteError::Overlapping { names }) if names == held, "{sans:?}");
@@ -169,10 +173,10 @@ async fn files_that_are_missing_former_unloaded_or_left_are_what_has_to_change()
     };
     let [current, renewed, unloaded, missing] = [issue("a.test")?, issue("b.test")?, issue("c.test")?, issue("d.test")?];
     let fingerprints = [("current", current.fingerprint()), ("renewed", "former".to_owned()), ("unloaded", unloaded.fingerprint()), ("left", "left".to_owned()), ("foreign", "foreign".to_owned())];
-    let files = fingerprints.iter().map(|(file, fingerprint)| (format!("{file}.certificate@file"), json!({ "loadBalancer": { "servers": [{ "url": fingerprint }, { "url": "chain" }] } })));
+    let files = fingerprints.iter().map(|(file, fingerprint)| (format!("{file}.certificate@file"), filed(file, fingerprint)));
     let loaded = [(current.fingerprint(), "a.test"), ("former".to_owned(), "b.test"), ("left".to_owned(), "e.test"), ("foreign".to_owned(), "f.test")];
     let leaves = loaded.iter().map(|(fingerprint, host)| (fingerprint.as_str(), Leaf { sans: slice::from_ref(host), .. }));
-    let certificates = holding(leaves, &json!({ "services": files.collect::<Value>() }))?.certificates().await?;
+    let certificates = holding(leaves, &json!({ "udpServices": files.collect::<Value>() }))?.certificates().await?;
     let desired = [("current", &current), ("renewed", &renewed), ("unloaded", &unloaded), ("missing", &missing)].map(|(file, certificate)| (CertificateName::Named(file), certificate));
     let changes = certificates.changes(desired, |name| name == CertificateName::Named("left"));
     let expected = [("left", None), ("missing", Some(&missing)), ("renewed", Some(&renewed)), ("unloaded", Some(&unloaded))];

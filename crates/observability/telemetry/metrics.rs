@@ -10,11 +10,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::{tonic::common, transform::common::tonic::Attributes};
 use serde::{Deserialize, Serialize};
 
-use crate::signals::unix_nanos;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod histogram;
+use crate::{Histogram, signals::unix_nanos};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,40 +38,61 @@ impl Instrument {
         SUMS.into_iter().find(|(_, period, rises)| (*period, *rises) == (temporality, is_monotonic)).map_or(Self::Gauge, |(instrument, ..)| instrument)
     }
 
-    fn data(self, data_points: Vec<NumberDataPoint>) -> Data {
-        match SUMS.into_iter().find(|(instrument, ..)| *instrument == self) {
-            Some((_, temporality, is_monotonic)) => Data::Sum(Sum { data_points, aggregation_temporality: temporality.into(), is_monotonic }),
+    fn temporality(self) -> Option<(AggregationTemporality, bool)> { SUMS.into_iter().find(|(instrument, ..)| *instrument == self).map(|(_, temporality, is_monotonic)| (temporality, is_monotonic)) }
+
+    pub(crate) fn data(self, data_points: Vec<NumberDataPoint>) -> Data {
+        match self.temporality() {
+            Some((temporality, is_monotonic)) => Data::Sum(Sum { data_points, aggregation_temporality: temporality.into(), is_monotonic }),
             None => Data::Gauge(Gauge { data_points }),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Series {
-    pub time: Timestamp,
-    pub start: Option<Timestamp>,
     pub name: &'static str,
     pub unit: &'static str,
     pub instrument: Instrument,
 }
 
-impl Series {
-    #[must_use]
-    pub fn point(self, value: Value, attributes: impl IntoIterator<Item = KeyValue>) -> (Self, NumberDataPoint) {
-        let point = NumberDataPoint {
-            attributes: Attributes::from(attributes).0,
-            time_unix_nano: unix_nanos(self.time),
-            start_time_unix_nano: self.start.filter(|start| *start <= self.time).map_or_default(unix_nanos),
-            value: Some(value),
-            ..NumberDataPoint::default()
-        };
-        (self, point)
+#[derive(Debug, Clone, Copy)]
+pub struct Observation {
+    pub time: Timestamp,
+    pub start: Option<Timestamp>,
+}
+
+impl Observation {
+    pub fn points(
+        self,
+        attributes: impl IntoIterator<Item = KeyValue>,
+        readings: impl IntoIterator<Item = (&'static str, &'static str, Instrument, Option<Value>)>,
+    ) -> impl Iterator<Item = (Series, NumberDataPoint)> {
+        let attributes = Attributes::from(attributes).0;
+        readings.into_iter().filter_map(move |(name, unit, instrument, value)| {
+            let is_counted = instrument.temporality().is_some_and(|sum| sum != (AggregationTemporality::Cumulative, false));
+            let start = self.start.filter(|start| is_counted && *start <= self.time);
+            let point = NumberDataPoint {
+                value: Some(value?),
+                attributes: attributes.clone(),
+                time_unix_nano: unix_nanos(self.time),
+                start_time_unix_nano: start.map_or_default(unix_nanos),
+                ..NumberDataPoint::default()
+            };
+            Some((Series { name, unit, instrument }, point))
+        })
     }
 
-    pub fn states<'state>(self, key: &'static str, known: &[&'state str], current: impl IntoIterator<Item = &'state str>) -> impl Iterator<Item = (Self, NumberDataPoint)> {
+    pub fn states<'state>(
+        self,
+        name: &'static str,
+        unit: &'static str,
+        key: &'static str,
+        known: &[&'state str],
+        current: impl IntoIterator<Item = &'state str>,
+    ) -> impl Iterator<Item = (Series, NumberDataPoint)> {
         let mut counts = known.iter().map(|state| (*state, 0)).collect::<BTreeMap<_, u64>>();
         current.into_iter().for_each(|state| *counts.entry(state).or_default() += 1);
-        counts.into_iter().map(move |(state, count)| self.point(number(count), [KeyValue::new(key, state.to_owned())]))
+        counts.into_iter().flat_map(move |(state, count)| self.points([KeyValue::new(key, state.to_owned())], [(name, unit, Instrument::UpDownCounter, Some(number(count)))]))
     }
 }
 
@@ -158,7 +175,6 @@ impl<'metric> Point<'metric> {
         })
     }
 
-    #[must_use]
     pub fn distribution(self) -> Option<Reading<'metric, Histogram>> {
         let histogram = match self.measurement {
             Measurement::Explicit(point) => Histogram::explicit(point),
@@ -190,21 +206,18 @@ macro_rules! metric_data_points {
 pub(crate) use metric_data_points;
 
 #[expect(clippy::cast_precision_loss, reason = "OTLP numeric points hold a signed integer or a double")]
-#[must_use]
 pub fn number(value: u64) -> Value { i64::try_from(value).map_or(Value::AsDouble(value as f64), Value::AsInt) }
 
-#[must_use]
 pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> Vec<Metric> {
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
-    points.into_iter().for_each(|(Series { name, unit, instrument, .. }, point)| grouped.entry((name, unit, instrument)).or_default().push(point));
-    grouped.into_iter().map(|((name, unit, instrument), data_points)| Metric { name: name.to_owned(), unit: unit.to_owned(), data: Some(instrument.data(data_points)), ..Metric::default() }).collect()
+    points.into_iter().for_each(|(series, point)| grouped.entry(series).or_default().push(point));
+    grouped
+        .into_iter()
+        .map(|(Series { name, unit, instrument }, data_points)| Metric { name: name.to_owned(), unit: unit.to_owned(), data: Some(instrument.data(data_points)), ..Metric::default() })
+        .collect()
 }
 
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }
 
 #[cfg(feature = "storage")]
 pub fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use self::histogram::{Estimate, Histogram, Spacing};

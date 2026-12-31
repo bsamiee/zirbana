@@ -7,6 +7,8 @@
 [`zirbana-dns`](../../crates/networking/dns/Cargo.toml) groups the Route 53 client and its account support under `aws`. The same feature enables the implementation, its public path and the test targets that need it. Consumers can use the shared zone types and traits without enabling a provider.
 
 - Keep language feature attributes in the targets that use them
+- State in a member only what it adds to the [workspace table](../../Cargo.toml), by the rules for [features](../architecture/Rust.md#06-features)
+- List each test package that has a suite as a member. Cargo adds the others on its own while a member depends on them
 - Give packaged path dependencies registry versions. Include embedded assets and name the toolchain a consumer needs
 
 [`.cargo/config.toml`](../../.cargo/config.toml) unifies dependency features across the workspace even with `-p <package>`. Another member can supply a feature a package forgot to declare. Set `CARGO_RESOLVER_FEATURE_UNIFICATION=selected` on a command that selects only that package to isolate its feature requests.
@@ -23,7 +25,7 @@
 
 [`ZoneClient`](../../crates/networking/dns/zones.rs) can hold an `Arc<dyn ZoneProvider>` chosen at runtime. The provider's `#[async_trait]` methods return boxed `Send` futures that can borrow the client and request. To spawn one with `tokio::spawn`, move owned inputs into the task and await the call there. The task and its output must both be `Send + 'static`.
 
-[`Operation::answer`](../../crates/infrastructure/deployment/requests.rs) is a plain `async fn` without a promise of `Send`. A caller awaits it locally while its `Reply` borrows the writer. The associated type `Answer<'answer>` says how an operation answers and lets it [lend its reports](../rust/Rust.md#041-lent_items). `Reply` is consumed by sending and gives the `Answered` that `answer` returns, so an operation without a reply does not compile. [Futures](../rust/Rust.md#051-bounds) has the bounds for callbacks and for `Send`.
+[`Operation::perform`](../../crates/infrastructure/deployment/requests.rs) is a plain `async fn` without a promise of `Send`. A caller awaits it locally while its `Reply` borrows the writer. The associated type `Report<'answer>` lets an operation [lend its reports](../rust/Rust.md#041-lent_items). Most answer once and implement `Unary`, whose `answer` returns the report, so one without a reply does not compile. [Futures](../rust/Rust.md#051-bounds) has the bounds for callbacks and for `Send`.
 
 - Keep static dispatch when the caller knows the implementation. Box a future for type erasure, recursion or a measured size problem
 - Keep only type-dependent work generic. Share the concrete work across instantiations

@@ -28,7 +28,7 @@ cfg_select! {
         pub use errors::{ErrorCode, JobsError, Pause, StepError};
         pub use job::{
             CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, IntoOutcome, JobStatus, Jobs, Lease, NewJob, NewRecord, Occurrence,
-            OccurrenceError, Outcome, PendingEffect, Records, Replay, StreamOrigin,
+            OccurrenceError, Outcome, PendingEffect, PositionError, Records, Replay, StreamOrigin,
         };
         pub use memory::MemoryQueue;
         pub use message::{MessageSchema, MessageSchemaError, Mismatch};

@@ -8,7 +8,7 @@ use crate::errors::PostgresError;
 use crate::extensions::{self, ExtensionChange};
 use crate::schema::Declaration;
 use crate::schema::catalog::{Compatibility, Work};
-use crate::schema::changes::Step;
+use crate::schema::changes::{Mode, Step};
 use crate::schema::execution::{Approved, Progress, change};
 use crate::server::{Hosting, Server};
 
@@ -37,12 +37,11 @@ pub struct EndpointPlan {
 }
 
 impl EndpointPlan {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.extensions.is_empty() && self.settings.is_none() && self.schema.is_none() }
 
     pub fn statements(&self) -> impl Iterator<Item = String> { self.preparation().into_iter().chain(self.schema.iter().flat_map(|approved| approved.statements())) }
 
-    fn preparation(&self) -> Vec<String> { self.extensions.iter().map(ExtensionChange::statement).chain(self.settings.clone()).collect() }
+    pub fn preparation(&self) -> Vec<String> { self.extensions.iter().map(ExtensionChange::statement).chain(self.settings.clone()).collect() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -81,7 +80,7 @@ impl<'run> Endpoint<'run> {
         let preparation = Some(plan.preparation()).filter(|statements| !statements.is_empty());
         match (&plan.schema, preparation) {
             (Some(approved), preparation) => {
-                let preparation = preparation.map(|statements| Step::Transaction { statements, work: Work::Definition });
+                let preparation = preparation.map(|statements| Step { mode: Mode::Transaction(Work::Definition), statements, .. });
                 server.settle_schema(approved, preparation.as_ref(), password, report).await
             }
             (None, Some(statements)) => server.with_session(database, async |connection| change(connection, database, &statements.join(";\n")).await).await,

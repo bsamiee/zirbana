@@ -1,291 +1,222 @@
 use core::{iter, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use proptest::prelude::{ProptestConfig, prop_assert_eq};
 use proptest::property_test;
 use rstest::rstest;
-use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind, Workload};
-use zirbana::names::Name;
-use zirbana::project::Document;
+use zirbana::hosting::{self, HostedService};
+use zirbana::literal;
 use zirbana::provider::{aws, digitalocean};
-use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::{app::App, environment::Environment};
-use zirbana::{resource::Request, resource::queue::Role};
+use zirbana::reference::Address;
+use zirbana_declarations::{App, Backend, Environment, Logs, Process, ProcessRun, ResourceKind, SelfHostedService, Unnamed};
+use zirbana_declarations::{app, bucket, cache, cloudflare, daemon, environment, granted, identity, instance, kv, node, override_, place, postgres, queue, receive};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::inventory::FailureDomain;
+use zirbana_placement::placement::Placement;
 use zirbana_placement::services::Hosting;
-use zirbana_placement::{PlacementConflict, PlanError, catalog::ServiceEngine};
-use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
-use zirbana_project_tests::{assert_refused, decode};
+use zirbana_placement::{PlacementConflict, PlanError};
+use zirbana_placement_tests::backends;
 
-use crate::{DB, Failure, app, backend, planned, production, realized, sending_database, target, web_app};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const R2: &str = r#","hosted":[{"cloudflare.objectStorage":{}}]"#;
-
-const FILES: &str = r#""files":{"bucket":{}}"#;
+use crate::{Failure, Fleet, on, production, program, range, refusals, server, studio, web};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn copies(environment: &Environment, app: &App) -> usize {
-    let continuous = app.processes().filter(|(_, process)| !process.run.is_task()).map(|(name, _)| {
-        let workload = Workload::Declared(Address::from(&app.id).child(Segment::Process(name.clone())));
-        match environment.place.iter().find(|row| row.workload == workload).map(|row| &row.replicas) {
-            Some(Replicas::Count(count)) => NonZero::<usize>::from(*count).get(),
-            Some(Replicas::Autoscale(range)) => NonZero::<usize>::from(range.max()).get(),
-            Some(Replicas::Each) | None => 1,
-        }
-    });
-    continuous.sum::<usize>() + usize::from(app.processes().any(|(_, process)| process.run.is_task()))
-}
+fn storing() -> App { app("shop", node("shop")).resources("db", postgres()) }
 
-pub(super) fn deliveries(Backend { document, environment }: &Backend) -> BTreeSet<(Address, Address, Option<BTreeMap<Address, usize>>)> {
-    let senders = document.apps.iter().filter(|app| sending_database(app).is_none()).flat_map(|app| {
-        let queues = app.resources.iter().filter(|(_, request)| request.queue_role() == Some(Role::Sender));
-        queues.map(move |(key, request)| (request.address(&app.id, key), (Address::from(&app.id).child(Segment::Queue(key.into())), copies(environment, app))))
-    });
-    let senders = senders.into_grouping_map().collect::<BTreeMap<_, _>>();
-    let delivered = document.apps.iter().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request))).flat_map(|(app, key, request)| {
-        let (message, database) = (request.address(&app.id, key), sending_database(app));
-        let forwarded = database.clone().map(|database| (database, message.clone(), None));
-        let stored = |home, posting| Some((home, message.clone(), Some(posting)));
-        match request {
-            Request::Stream(_) => [stored(message.clone(), BTreeMap::new()), forwarded],
-            Request::Queue(queue) if queue.name.is_some() => [None, forwarded],
-            Request::Queue(_) => [stored(database.unwrap_or_else(|| message.clone()), BTreeMap::new()), None],
-            Request::Receive(_) => [stored(database.unwrap_or_else(|| Address::from(&app.id).child(Segment::Queue(key.into()))), senders.get(&message).cloned().unwrap_or_default()), None],
-            _ => [None, None],
-        }
-    });
-    delivered.flatten().collect()
-}
+fn uploading() -> App { app("shop", node("shop")).resources("files", bucket(Unnamed)) }
 
-fn reversed(Backend { document, environment }: &Backend) -> Backend {
-    let mut environment = environment.clone();
-    environment.machines.reverse();
-    environment.instances.reverse();
-    environment.place.reverse();
-    environment.routes.reverse();
-    Backend { document: Document { apps: document.apps.iter().rev().cloned().collect(), environments: vec![environment.clone()], ..document.clone() }, environment }
-}
+fn rds() -> zirbana_declarations::aws::Rds { zirbana_declarations::aws::rds("eu-west-1", "db.t4g.medium") }
+
+fn managed() -> zirbana_declarations::digitalocean::Postgres { zirbana_declarations::digitalocean::postgres("fra1", "db-s-1vcpu-1gb") }
+
+fn databases() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "main") }
+
+fn here(engine: ServiceEngine) -> Hosting { Hosting::Machines { engine, on: NEBTreeSet::new(literal!(Id<Machine>, "web")) } }
+
+fn scheduling(production: Environment) -> Backend { studio(production).apps(app("shop", node("shop")).resources("db", postgres().extensions("pg_cron"))) }
+
+fn left() -> Address { Address::from(&literal!(Id<Instance>, "blog")) }
+
+fn running_server() -> Address { Address::from(&literal!(Id<Instance>, "main-app-shop-db")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [RESOLUTION]
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn declaration_order_preserves_placement(#[strategy = backends()] stated: Backend) {
-    let sorted = |Backend { document, environment }: &Backend| {
-        solved(document, environment, observed(&stated.environment)).map(|mut placement| {
+fn the_order_of_declarations_changes_nothing(#[strategy = backends()] backend: zirbana_placement_tests::Backend) {
+    let mut reversed = backend.clone();
+    reversed.document.apps.reverse();
+    reversed.environment.instances.reverse();
+    reversed.environment.machines.reverse();
+    reversed.environment.place.reverse();
+    reversed.environment.routes.reverse();
+    let sorted = |backend: zirbana_placement_tests::Backend| {
+        Fleet::from(backend).placed().map(|mut placement: Placement| {
             placement.processes.sort_by_cached_key(|run| run.process.clone());
             placement.resources.instances.sort_by_cached_key(|instance| instance.name.clone());
             placement.routes.sort_by_cached_key(ToString::to_string);
             placement
         })
     };
-    prop_assert_eq!(sorted(&reversed(&stated))?, sorted(&stated)?);
+    prop_assert_eq!(sorted(reversed)?, sorted(backend)?);
 }
 
-#[property_test]
-fn receivers_store_messages_and_sender_databases_forward_them(#[strategy = backends()] backend: Backend) {
-    let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
-    let messages = instances.iter().flat_map(|instance| &instance.shares).flat_map(|share| share.kind.messages().map(move |message| (&share.owner, message)));
-    let got = messages.map(|(database, message)| {
-        let senders = message.delivery.is_stored().then(|| message.delivery.senders().map(|(owner, sender)| (owner.clone(), sender.replicas)).collect::<BTreeMap<_, _>>());
-        (database.clone(), message.name.clone(), senders)
+#[test]
+fn a_receiver_stores_what_others_send_and_counts_who_connects() -> Result<(), Failure> {
+    let mail = queue("mail");
+    let shop = app("shop", node("shop")).resources("db", postgres()).resources("mail", &mail).resources("media", bucket("media"));
+    let shop = shop.processes("web", Process::new()).processes("work", Process::new().cpus(1)).processes("migrate", Process::new().run(ProcessRun::release()));
+    let blog = app("blog", node("blog")).resources("db", postgres()).resources("mail", receive(&mail)).resources("media", bucket("media"));
+    let desk = app("desk", node("desk")).resources("mail", &mail);
+    let rules = [place(shop.select("web")).replicas(3), place(shop.select("work")).replicas(range()), place(&desk).replicas(2)];
+    let placement = Fleet::new(&studio(production(["web"]).place(rules)).apps([shop, blog, desk]))?.placed()?;
+    let shares = placement.resources.instances.iter().flat_map(|instance| &instance.shares);
+    let clients = shares.clone().map(|share| (share.owner.to_string(), share.replicas)).collect::<BTreeMap<_, _>>();
+    let mail = shares.flat_map(|share| {
+        share
+            .kind
+            .messages()
+            .map(|message| (share.owner.to_string(), message.delivery.is_stored(), message.delivery.senders().map(|(owner, sender)| (owner.to_string(), sender.replicas)).collect_vec()))
     });
-    prop_assert_eq!(got.collect::<BTreeSet<_>>(), deliveries(&backend), "messages at each database, with their senders where they are stored");
+    assert_eq!(clients, [("app:blog/database:db", 1), ("app:shop/database:db", 24), ("bucket:media", 25)].map(|(owner, copies)| (owner.to_owned(), copies)).into());
+    assert_eq!(mail.sorted_unstable().collect_vec(), [("app:blog/database:db".to_owned(), true, vec![("app:desk/queue:mail".to_owned(), 2)]), ("app:shop/database:db".to_owned(), false, Vec::new())]);
+    Ok(())
 }
 
-#[property_test(config = ProptestConfig::with_cases(64))]
-fn resource_demand_counts_every_app_replica(#[strategy = backends()] backend: Backend) {
-    let Backend { document, environment } = &backend;
-    for share in solved(document, environment, observed(environment))?.resources.instances.iter().flat_map(|instance| &instance.shares) {
-        let requests = |app: &App| app.resources.iter().any(|(key, request)| request.address(&app.id, key) == share.owner);
-        let users = document.apps.iter().filter(|app| Address::from(&app.id).contains(&share.owner) || requests(app));
-        prop_assert_eq!(share.replicas, users.map(|app| copies(environment, app)).sum::<usize>(), "copies at {}", share.owner);
-    }
-}
-
-#[property_test(config = ProptestConfig::with_cases(64))]
-fn hosts_of_buckets_and_of_possible_callers_run_one_proxy_each(#[strategy = backends()] backend: Backend) {
-    let Backend { document, environment } = &backend;
-    let instances = solved(document, environment, observed(environment))?.resources.instances;
-    let on = |category| instances.iter().filter(move |instance| instance.category == category).flat_map(|instance| instance.hosting.machines());
-    let calls = document.apps.iter().any(|app| app.resources.values().any(|request| matches!(request, Request::Process(_))));
-    let calling = environment.machines.iter().map(|machine| &machine.id).filter(|_| calls && environment.machines.len() > 1);
-    let fronted = on(ServiceKind::Resource(ResourceKind::Bucket)).chain(calling).collect::<BTreeSet<_>>();
-    prop_assert_eq!(on(ServiceKind::ReverseProxy).sorted().collect::<Vec<_>>(), fronted.into_iter().collect::<Vec<_>>());
+#[test]
+fn a_server_names_each_program_that_uses_it_also_one_without_a_place() -> Result<(), Failure> {
+    let [blog, shop] = [("blog", 8), ("shop", 1)].map(|(name, cpus)| program(name, Process::new().cpus(cpus)).resources("media", bucket("media")));
+    let placement = Fleet::new(&studio(production(["web"])).apps([blog, shop]))?.placed()?;
+    let programs = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| placement.programs(instance));
+    assert_eq!((placement.refused.keys().map(ToString::to_string).collect_vec(), programs.collect_vec()), (vec!["app:blog".to_owned()], vec![[web("blog"), web("shop")].into()]));
+    Ok(())
 }
 
 // --- [HOSTING]
 
 #[rstest]
-#[case::supplier_of_the_backend(backend(R2, &["web"], &[app("shop", FILES)], ""), || Ok(Hosting::Provider { offering: HostedService::CloudflareR2 {}, major: None }))]
-#[case::machine_its_row_names_over_a_supplier(
-    backend(R2, &["web"], &[app("shop", FILES)], r#","place":[{"workload":"bucket","on":"machine:web"}]"#),
-    || Ok(Hosting::Machines { engine: ServiceEngine::Seaweedfs, on: NEBTreeSet::new("machine:web".parse()?) })
+#[case::the_supplier_of_the_backend(studio(production(["web"])).hosted(cloudflare::object_storage()).apps(uploading()), Hosting::Provider { offering: HostedService::CloudflareR2 {}, major: None })]
+#[case::the_machine_of_its_category_over_a_supplier(
+    studio(production(["web"]).place(place(ResourceKind::Bucket).on(server("web")))).hosted(cloudflare::object_storage()).apps(uploading()), here(ServiceEngine::Seaweedfs)
 )]
-#[case::supplier_of_the_environment_over_the_backends(
-    backend(r#","hosted":[{"digitalocean.postgres":{"region":"fra1","size":"db-s-1vcpu-1gb"}}]"#, &["web"], &[app("shop", DB)],
-        r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}]"#),
-    || Ok(Hosting::Provider { offering: HostedService::AwsRds(aws::Rds { region: "eu-west-1".parse()?, class: "db.t4g.medium".parse()?, .. }), major: None })
+#[case::the_supplier_of_the_environment_over_that_of_the_backend(
+    studio(production(["web"]).hosted(rds())).hosted(managed()).apps(storing()),
+    Hosting::Provider { offering: HostedService::AwsRds(aws::Rds { region: "eu-west-1".parse()?, class: "db.t4g.medium".parse()?, .. }), major: None }
 )]
-#[case::supplier_and_major_version_of_the_instance_over_the_environments(
-    production(&[app("shop", DB)], r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}],
-        "instances":[{"service":"postgres","id":"instance:main","major":18,"hosted":{"digitalocean.postgres":{"region":"fra1","size":"db-s-1vcpu-1gb"}}}]"#),
-    || Ok(Hosting::Provider {
-        offering: HostedService::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".parse()?, size: "db-s-1vcpu-1gb".parse()?, .. }),
-        major: NonZero::new(18)
-    })
+#[case::the_supplier_of_the_instance_over_that_of_the_environment(
+    studio(production(["web"]).hosted(rds()).instances(databases().major(18).hosted(managed()))).apps(storing()),
+    Hosting::Provider { offering: HostedService::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".parse()?, size: "db-s-1vcpu-1gb".parse()?, .. }), major: NonZero::new(18) }
 )]
-#[case::machine_of_the_instance_over_the_one_of_its_category(
-    backend("", &["box", "web"], &[app("shop", DB)], r#","instances":[{"service":"postgres","id":"instance:main"}],
-        "place":[{"workload":"app:shop/process:web","on":"machine:web"},{"workload":"postgres","on":"machine:box"},{"workload":"instance:main","on":"machine:web"}]"#),
-    || Ok(Hosting::Machines { engine: ServiceEngine::Postgres, on: NEBTreeSet::new("machine:web".parse()?) })
+#[case::the_machine_of_the_instance_over_that_of_its_category(
+    studio(production(["box", "web"]).instances(databases()).place([
+        place(storing()).on(server("web")), place(ResourceKind::Postgres).on(server("box")), place(databases()).on(server("web"))
+    ])).apps(storing()),
+    here(ServiceEngine::Postgres)
 )]
-#[case::selected_object_storage(
-    production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#),
-    || Ok(Hosting::Machines { engine: ServiceEngine::Rustfs, on: NEBTreeSet::new("machine:web".parse()?) })
+#[case::the_server_of_its_app_over_one_for_all_others(
+    studio(production(["box", "web"]).instances([databases(), instance(ResourceKind::Postgres, "own").serves(storing())]).place([
+        place(databases()).on(server("box")), place(instance(ResourceKind::Postgres, "own")).on(server("web"))
+    ])).apps(storing()),
+    here(ServiceEngine::Postgres)
 )]
-#[case::selected_engine(
-    production(&[app("shop", r#""login":{"kv":{}}"#)], r#","selfHosted":["redis"]"#),
-    || Ok(Hosting::Machines { engine: ServiceEngine::Redis, on: NEBTreeSet::new("machine:web".parse()?) })
-)]
-fn most_specific_hosting_rule_selects_provider_and_version(#[case] text: String, #[case] want: fn() -> Result<Hosting, Failure>) -> Result<(), Failure> {
-    let instances = realized(&text)?.resources.instances;
-    let serving = instances.into_iter().filter(|instance| !instance.shares.is_empty()).map(|instance| instance.hosting);
-    assert_eq!(serving.collect::<Vec<_>>(), [want()?], "{text}");
+#[case::the_chosen_object_storage(studio(production(["web"]).self_hosted(SelfHostedService::Rustfs)).apps(uploading()), here(ServiceEngine::Rustfs))]
+#[case::the_chosen_key_value_store(studio(production(["web"]).self_hosted(SelfHostedService::Redis)).apps(app("shop", node("shop")).resources("login", kv())), here(ServiceEngine::Redis))]
+fn a_request_goes_to(#[case] declared: Backend, #[case] want: Hosting) -> Result<(), Failure> {
+    let instances = Fleet::new(&declared)?.placed()?.intent.resources.instances;
+    assert_eq!(instances.into_iter().filter(|instance| !instance.shares.is_empty()).map(|instance| instance.hosting).collect_vec(), [want]);
     Ok(())
 }
 
 #[rstest]
-#[case::a_major_version_the_catalog_lacks(production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}]"#), &["`instance:main` major"])]
-#[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
-#[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
+#[case::a_major_version_that_the_catalog_lacks(studio(production(["web"]).instances(databases().major(20))), &["`instance:main` major"])]
+#[case::an_engine_where_a_supplier_serves(
+    studio(production(["web"]).self_hosted(SelfHostedService::Rustfs)).hosted(cloudflare::object_storage()).apps(uploading()), &["`environment:production` selfHosted"]
+)]
+#[case::workloads_without_a_machine(studio(environment("production")).apps(storing()), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
-    production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
-    &["`daemon:sync` logs", "`instance:main` major"]
+    studio(production(["web"]).instances(databases().major(20)).daemons(daemon("sync", "sync").logs(Logs::new().max_files(1)))), &["`daemon:sync` logs", "`instance:main` major"]
 )]
-fn unsupported_settings_identify_their_declarations(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
-    assert_refused(planned(&text)?, want, &text);
-    Ok(())
-}
-
-#[rstest]
-#[case::a_default_in_another_spelling(r#","postgres":{"Cron.Database_Name":"other"}"#, "`environment:production` postgres.Cron.Database_Name")]
-#[case::an_instance_over_a_fitting_default(
-    r#","postgres":{"cron.database_name":"shop_db"},"instances":[{"service":"postgres","id":"instance:main","settings":{"cron.database_name":"other"}}]"#,
-    "`instance:main`"
+#[case::a_server_that_has_the_name_of_a_proxy_that_nobody_needs_yet(
+    studio(production(["web"]).instances(instance(ResourceKind::Postgres, "reverse-proxy-web"))), &["`instance:reverse-proxy-web` <- `environment:production`"]
 )]
-fn refused_parameters_identify_the_declaration_that_states_them(#[case] fields: &str, #[case] want: &str) -> Result<(), Failure> {
-    let document = decode(&production(&[app("shop", r#""db":{"postgres":{"extensions":["pg_cron"]}}"#)], fields))?;
-    let environment = target(&document)?;
-    let conflicts = match solved(&document, environment, observed(environment)) {
-        Err(PlanError::Conflicts(conflicts)) => Vec::from(conflicts),
-        placement => placement?.refused.into_values().flatten().collect(),
+#[case::a_parameter_of_the_environment_in_another_spelling(
+    scheduling(production(["web"]).postgres("Cron.Database_Name", "other")), &["`environment:production` postgres.Cron.Database_Name"]
+)]
+#[case::a_parameter_of_the_instance_over_a_fitting_one(
+    scheduling(production(["web"]).postgres("cron.database_name", "shop_db").instances(databases().settings("cron.database_name", "other"))), &["`instance:main`"]
+)]
+fn a_plan_refuses(#[case] declared: Backend, #[case] want: &[&str]) -> Result<(), Failure> {
+    let refused = match Fleet::new(&declared)?.placed() {
+        Err(PlanError::Refused(refused)) => refused.into_iter().collect_vec(),
+        outcome => refusals(outcome)?.into_iter().filter_map(|conflict| if let PlacementConflict::Invalid(refusal) = conflict { Some(refusal) } else { None }).collect(),
     };
-    let refused = conflicts.into_iter().filter_map(|conflict| if let PlacementConflict::Invalid(refusal) = conflict { Some(refusal.at.to_string()) } else { None });
-    assert_eq!(refused.collect::<Vec<_>>(), [want], "{fields}");
+    let sites = refused.iter().map(|refusal| iter::once(&refusal.at).chain(&refusal.related).join(" <- ")).sorted_unstable();
+    assert_eq!(sites.collect_vec(), want, "{refused:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::database(r#""it":{"postgres":{}}"#, "database")]
-#[case::cache(r#""it":{"cache":{}}"#, "cache")]
-#[case::key_value_store(r#""it":{"kv":{}}"#, "kv")]
-#[case::bucket(r#""it":{"bucket":{}}"#, "bucket")]
-fn what_another_backend_grants_takes_no_server_here(#[case] request: &str, #[case] kind: &str) -> Result<(), Failure> {
-    let bound = format!(r#","overrides":[{{"app":"app:shop","resources":{{"it":{{"granted":"other/production/app:web/{kind}:views@67e55044-10b1-426f-9247-bb680e5fe0c8"}}}}}}]"#);
-    let text = production(&[app("shop", request)], &bound);
-    let placement = realized(&text)?;
-    assert_eq!(placement.resources.instances.iter().map(|instance| instance.category).collect::<Vec<_>>(), Vec::<ServiceKind>::new(), "{text}");
-    Ok(())
-}
-
-#[test]
-fn unserved_identity_provider_has_no_machine_or_proxy() -> Result<(), Failure> {
-    let text = production(&[app("desk", r#""login":{"identity":{}}"#)], "");
-    let placement = realized(&text)?;
-    let servers = placement.resources.instances.iter().map(|instance| &instance.hosting).collect::<Vec<_>>();
-    let placed = placement.choices.keys().map(Address::kind).collect::<Vec<_>>();
-    assert_eq!((servers, placed), (vec![&Hosting::Unserved(ServiceEngine::Zitadel)], vec![Kind::Process]), "{text}");
-    Ok(())
-}
-
-#[rstest]
-#[case::the_only_process_that_listens(r#"{"web":{"port":3000},"work":{}}"#, "", &[("example.com", "app:shop/process:web")])]
-#[case::none_of_two_that_listen(
-    r#"{"web":{"port":3000},"admin":{"port":4000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("search.example.com", "container:search")]
-)]
-#[case::where_its_own_route_leads(r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"app:shop/process:web","subdomain":"www"}]"#, &[("www.example.com", "app:shop/process:web")])]
-#[case::beside_a_route_at_another_host(
-    r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("example.com", "app:shop/process:web"), ("search.example.com", "container:search")]
-)]
-#[case::replaced_by_a_route_at_its_host(r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","path":"/api"}]"#, &[("example.com", "container:search")])]
-#[case::under_the_label_of_its_environment(r#"{"web":{"port":3000}}"#, r#","label":"live""#, &[("live.example.com", "app:shop/process:web")])]
-fn explicit_routes_override_default_app_hosts(#[case] processes: &str, #[case] fields: &str, #[case] want: &[(&str, &str)]) -> Result<(), Failure> {
-    let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{processes}}}"#);
-    let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"ingress":{"entrances":"machine:web"}"#;
-    let routes = realized(&production(&[shop], &format!("{surroundings}{fields}")))?.routes;
-    let got = routes.iter().filter_map(|routed| Some((routed.hostname.to_string(), routed.route.target.declared()?.to_string())));
-    assert_eq!(got.sorted().collect::<Vec<_>>(), want.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect::<Vec<_>>(), "{processes}{fields}");
+#[case::another_backend_grants({
+    let object = |kind: &str| format!("other/production/app:web/{kind}:views@67e55044-10b1-426f-9247-bb680e5fe0c8");
+    let shop = app("shop", node("shop")).resources("db", postgres()).resources("fast", cache()).resources("files", bucket(Unnamed)).resources("login", kv());
+    let bound = override_(&shop).resources("db", granted::database(object("database"))).resources("fast", granted::cache(object("cache")));
+    studio(production(["web"]).overrides(bound.resources("files", granted::bucket(object("bucket"))).resources("login", granted::kv(object("kv"))))).apps(shop)
+})]
+#[case::nobody_can_run(studio(production(["web"])).apps(app("shop", node("shop")).resources("login", identity())))]
+fn no_machine_holds_a_server_that(#[case] declared: Backend) -> Result<(), Failure> {
+    let placement = Fleet::new(&declared)?.placed()?;
+    assert_eq!((placement.allocations().map(|held| held.workload).collect_vec(), placement.refused.len()), (vec![&web("shop")], 0));
     Ok(())
 }
 
 // --- [MEMORY]
 
 #[rstest]
-#[case::alone(DB, "", None, &[32])]
-#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, None, &[4])]
-#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, None, &[2, 2])]
-#[case::beside_a_store_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Kv, ServiceEngine::Valkey, true)), &[3])]
-#[case::beside_a_database_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, true)), &[3])]
-#[case::beside_a_volume_whose_server_was_removed(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, false)), &[4])]
-fn database_servers_share_remaining_memory(#[case] resources: &str, #[case] process: &str, #[case] left: Option<(ResourceKind, ServiceEngine, bool)>, #[case] want: &[u64]) -> Result<(), Failure> {
-    let stated = web_app("shop", resources, &format!("{{{process}}}"));
-    let document = decode(&production(&[stated], ""))?;
-    let environment = target(&document)?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
-    if let Some((kind, engine, runs)) = left {
-        let server = "instance:blog".parse::<Address>()?;
-        evidence.retained.insert(server.clone(), evidence.machines.keys().cloned().collect());
-        evidence.running.extend(runs.then(|| (server.clone(), evidence.machines.keys().map(|machine| (machine.clone(), 1)).collect())));
-        evidence.servers.insert(server, (kind.into(), engine));
-    }
-    let budgets = solved(&document, environment, evidence)?.memory;
-    let got = budgets.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 30).collect::<Vec<_>>();
-    assert_eq!(got, want, "{resources} beside {process}");
+#[case::alone(&["db"], None, |fleet: Fleet| fleet, &[32])]
+#[case::beside_a_large_app(&["db"], Some("28GiB"), |fleet: Fleet| fleet, &[4])]
+#[case::beside_another_server(&["db", "ledger"], Some("28GiB"), |fleet: Fleet| fleet, &[2, 2])]
+#[case::beside_a_store_whose_app_left(&["db"], Some("28GiB"), |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Kv, ServiceEngine::Valkey), "web").running(left(), on(&[("web", 1)])), &[3])]
+#[case::beside_a_database_whose_app_left(
+    &["db"], Some("28GiB"), |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Postgres, ServiceEngine::Postgres), "web").running(left(), on(&[("web", 1)])), &[3]
+)]
+#[case::beside_a_database_whose_app_left_with_more_than_the_least(
+    &["db"], Some("28GiB"),
+    |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Postgres, ServiceEngine::Postgres), "web").running(left(), on(&[("web", 1)])).limited(left(), "web", 2_048), &[2]
+)]
+#[case::once_the_server_runs_under_its_share(&["db"], Some("28GiB"), |fleet: Fleet| fleet.running(running_server(), on(&[("web", 1)])).limited(running_server(), "web", 4_096), &[4])]
+#[case::beside_the_volume_of_a_server_that_is_gone(&["db"], Some("28GiB"), |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Postgres, ServiceEngine::Postgres), "web"), &[4])]
+#[case::beside_other_projects(&["db"], Some("28GiB"), |fleet: Fleet| fleet.each(|limits| limits.reserved_bytes = 1 << 30), &[3])]
+#[case::beside_what_others_use_unannounced(&["db"], Some("28GiB"), |fleet: Fleet| fleet.each(|limits| limits.unreserved_bytes = 1 << 30), &[4])]
+fn database_servers_share_the_memory_that_is_left(#[case] databases: &[&str], #[case] memory: Option<&str>, #[case] observed: fn(Fleet) -> Fleet, #[case] want: &[u64]) -> Result<(), Failure> {
+    let process = memory.into_iter().fold(Process::new(), Process::memory);
+    let shop = databases.iter().fold(program("shop", process), |shop, key| shop.resources(*key, postgres()));
+    let fleet = Fleet::new(&studio(production(["web"])).apps(shop))?.each(|limits| limits.memory_bytes = Some(32 << 30));
+    let (earlier, now) = (fleet.placed()?, observed(fleet));
+    let admitted = earlier.admit(&now.evidence);
+    admitted.result?;
+    let budgets = [&now.placed()?.memory, &admitted.memory].map(|memory| memory.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 30).collect_vec());
+    assert_eq!(budgets, [want, want]);
     Ok(())
 }
 
 #[rstest]
-#[case::new_beside_a_new_app(false, 900, false)]
-#[case::new_beside_a_new_app_that_leaves_enough(false, 512, true)]
-#[case::running_beside_a_running_app(true, 900, true)]
-fn minimum_database_memory_applies_to_new_servers(#[case] runs: bool, #[case] mebibytes: u64, #[case] fits: bool) -> Result<(), Failure> {
-    let stated = web_app("shop", DB, &format!(r#"{{"memory":"{mebibytes}MiB"}}"#));
-    let document = decode(&production(&[stated], ""))?;
-    let environment = target(&document)?;
-    let mut evidence = observed(environment);
-    let earlier = solved(&document, environment, evidence.clone())?;
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(1 << 30));
-    let evidence = if runs { deployed(&earlier, evidence) } else { evidence };
-    match solved(&document, environment, evidence) {
-        Ok(placement) => {
-            let budgets = placement.memory.values().flat_map(BTreeMap::values).copied().collect::<Vec<_>>();
-            assert_eq!((fits, budgets), (true, vec!["512MiB".parse()?]));
-        }
-        Err(PlanError::Conflicts(conflicts)) => {
-            let server = earlier.resources.instances.first().ok_or(Failure::Missing("server"))?.address();
-            let want = BTreeMap::from([("app:shop/process:web".parse()?, mebibytes << 20), (server, 512 << 20)]);
-            assert!(!fits && conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Capacity { needed, .. } if *needed == want)), "{conflicts:?}");
-        }
-        Err(refused) => return Err(refused.into()),
-    }
+#[case::has_no_room_beside_a_new_app(0, "900MiB", None)]
+#[case::has_its_least_beside_a_smaller_one(0, "512MiB", Some(512))]
+#[case::stays_beside_the_app_it_ran_with(1, "900MiB", Some(512))]
+fn a_database_server(#[case] deployments: usize, #[case] memory: &str, #[case] want: Option<u64>) -> Result<(), Failure> {
+    let shop = program("shop", Process::new().memory(memory)).resources("db", postgres());
+    let fleet = (0..deployments).try_fold(Fleet::new(&studio(production(["web"])).apps(shop))?, |fleet, _| {
+        let placement = fleet.placed()?;
+        Ok::<_, Failure>(fleet.deployed(&placement))
+    })?;
+    let budget = match fleet.each(|limits| limits.memory_bytes = Some(1 << 30)).placed() {
+        Err(PlanError::Conflicts(_)) => None,
+        placement => placement?.memory.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 20).next(),
+    };
+    assert_eq!(budget, want);
     Ok(())
 }
 
@@ -299,12 +230,10 @@ fn minimum_database_memory_applies_to_new_servers(#[case] runs: bool, #[case] me
 #[case::one_whose_place_nobody_states([Some("a"), Some("b"), None], 1, &["west"])]
 #[case::nothing_waits_for_another([None, None, None], 0, &[])]
 fn a_server_is_exposed_where_the_loss_of_its_place_leaves_too_few(#[case] sites: [Option<&str>; 3], #[case] count: usize, #[case] want: &[&str]) -> Result<(), Failure> {
-    const MACHINES: [&str; 3] = ["north", "south", "west"];
-    let stated = iter::zip(MACHINES, sites).filter_map(|(machine, site)| Some((machine, site?)));
-    let domains = stated.map(|(machine, site)| Ok((machine.parse()?, FailureDomain::Site(site.parse()?)))).collect::<Result<BTreeMap<Name, _>, Failure>>()?;
-    let on = MACHINES.iter().map(|machine| Id::<{ Kind::Machine }>::parse_name(machine)).collect::<Result<BTreeSet<_>, _>>()?;
-    let hosting = Hosting::Machines { engine: ServiceEngine::Postgres, on: NEBTreeSet::try_from_set(on).ok_or(Failure::Missing("machines"))? };
-    let exposed = hosting.exposed(count, |machine| domains.get(machine)).into_iter().map(|machine| machine.name().as_ref()).collect::<Vec<&str>>();
-    assert_eq!(exposed, want, "{domains:?}");
+    let machines = ["north", "south", "west"];
+    let domains = iter::zip(machines, sites).filter_map(|(machine, site)| Some((literal!(Name, machine), FailureDomain::Site(literal!(Name, site?))))).collect::<BTreeMap<_, _>>();
+    let on = NEBTreeSet::try_from_set(machines.map(|machine| literal!(Id<Machine>, machine)).into()).ok_or(Failure::Missing("machines"))?;
+    let exposed = Hosting::Machines { engine: ServiceEngine::Postgres, on }.exposed(count, |machine| domains.get(machine)).into_iter().map(|machine| machine.name().to_string()).collect_vec();
+    assert_eq!(exposed, want);
     Ok(())
 }

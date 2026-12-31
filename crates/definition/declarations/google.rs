@@ -61,16 +61,11 @@ crate::declaration::handle! {
     ) -> Filestore {
         kind { tag: "google.filestore" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
+            ..origin;
             /// Credential variable prefix for Google Cloud.
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Provisioned IOPS, for a tier and size that take them. Omit to let the size decide.
             iops: i64;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// An existing network resource path to mount the instance from. Leave it out when a declared network holds the machines that mount it.
             network: String;
             /// Name of an allocated address range for private services access. Omit to peer the instance with the network directly.
@@ -150,20 +145,12 @@ crate::declaration::handle! {
         /// Domain of the zone. The document writes it as `zone:<domain>`.
         domain = "id": String => address("zone"),
         project: String,
-    ) -> Dns {
+    ) -> Dns at stated {
         kind { tag: "google.dns" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }

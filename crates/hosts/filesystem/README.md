@@ -61,7 +61,7 @@ After a failed rename, hidden `.<random>.<number>` entries keep the files and fo
 - `Occupied::Exchange` puts what was at the path where the new folder was, for you to delete
 - Filesystems that cannot exchange folders return an error and change nothing
 
-`Owner::give` sets the owner of a file or folder that exists. `entries` lists a folder with the metadata of each entry, and leaves out what is deleted meanwhile. A missing folder has none.
+`Owner::give` sets the owner of a file or folder that exists. `Ownership::read` says whose one is, by name and number, and `Ownership::is` compares that with an `Owner`. `entries` lists a folder with the metadata of each entry, and leaves out what is deleted meanwhile. A missing folder has none.
 
 ## [03]-[LOCKS]
 
@@ -112,6 +112,6 @@ async fn enter(attempt: &std::path::Path) -> std::io::Result<Option<Lock>> { exi
 
 `Cache::new` takes the folder of the entries and a folder that needs them, such as a checkout. `get_or_insert` returns the entry of a key or runs the function that produces it.
 
-Each folder keeps the entry it read last for each purpose. `retain` releases that folder’s references for purposes you omit. `Cache::prune` deletes entries that no existing folder keeps.
+Each folder keeps the entry it read last for each purpose. `retain` releases that folder’s references for purposes you omit, so keep each kind of entry in a folder of its own. `Cache::prune` deletes entries that no existing folder keeps.
 
 `Cache` needs a filesystem with hard links. Entries have mode 644, so keep no secrets in them. One process computes an entry while others wait for it, also on other machines that share the folder over NFS 4. When it fails or is killed, one of those that wait goes on. Machines on NFS can compute an entry twice only while `prune` runs, and the later result stays.

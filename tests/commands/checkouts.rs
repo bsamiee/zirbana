@@ -1,11 +1,12 @@
+use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use axum::http::{StatusCode, Uri};
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router, extract};
 use rstest::rstest;
@@ -13,7 +14,6 @@ use serde_json::json;
 use sysexits::ExitCode;
 use tokio::process::Command;
 use tokio::time::timeout;
-use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, LOCAL, ProcessReference};
@@ -26,9 +26,13 @@ use zirbana_deployment::state::checkouts::{Checkout, CheckoutDocker};
 use zirbana_deployment::state::work::Work;
 use zirbana_deployment::state::work::workloads::{Attempt, Purpose, TaskRun};
 use zirbana_docker::Label;
+use zirbana_docker_tests::{Engine, serve};
+use zirbana_leases::LeaseError;
+use zirbana_leases::server::wait_ready;
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Request;
 
-use super::{CommandOutput, Project, WITHIN, given_time, serve};
+use super::{CommandOutput, Project, WITHIN, given_time};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -44,27 +48,6 @@ fn unused_engine(project: &Project) -> io::Result<PathBuf> {
 
 const FORMER: &str = "former";
 const CURRENT: &str = "current";
-
-struct Engine<'text> {
-    status: StatusCode = StatusCode::OK,
-    id: &'text str,
-    volumes: Vec<String> = Vec::new(),
-    warning: &'text str = "",
-}
-
-impl Engine<'_> {
-    fn serve(&self, socket: &Path) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
-        let volumes = self.volumes.iter().map(|name| json!({ "Name": name, "Driver": "local", "Mountpoint": "/", "Labels": {}, "Scope": "local", "Options": {} })).collect::<Vec<_>>();
-        let (status, info, listed) = (self.status, json!({ "ID": self.id }).to_string(), json!({ "Volumes": volumes, "Warnings": [self.warning] }).to_string());
-        let router = Router::new().fallback(async move |asked: Uri| match asked.path().rsplit('/').next() {
-            Some("info") => (status, info),
-            Some("volumes") => (StatusCode::OK, listed),
-            Some("networks" | "json") => (StatusCode::OK, "[]".to_owned()),
-            _ => (StatusCode::NOT_FOUND, json!({ "message": "absent" }).to_string()),
-        });
-        serve(socket, router)
-    }
-}
 
 async fn bound(project: &Project) -> Result<(PathBuf, CheckoutDocker), Box<dyn Error>> {
     let folder = fs_err::canonicalize(&project.folder)?;
@@ -186,23 +169,25 @@ async fn the_command_a_refusal_prints_frees_a_deleted_checkout_for_prune() -> Re
 // --- [SESSIONS]
 
 #[tokio::test]
-async fn a_session_process_takes_no_socket_from_another_and_removes_no_file_it_finds_there() -> Result<(), Box<dyn Error>> {
+async fn a_session_process_serves_no_other_docker_takes_no_socket_from_another_and_removes_no_file_it_finds_there() -> Result<(), Box<dyn Error>> {
     let project = Project::new(&[])?;
     let _docker = Engine { id: CURRENT, .. }.serve(&project.docker())?;
     let engine = zirbana_deployment::host::engine::Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?;
     let endpoint = SessionProcess::new(project.home.path(), &engine, &project.docker(), CURRENT.to_owned())?.endpoint();
-    let served = async || {
-        let mut command = Command::from(project.engine(&["internal", "leases", "--daemon", CURRENT, "--reaper", "false", "--docker-socket"]));
+    let served = async |daemon: &str| {
+        let mut command = Command::from(project.engine(&["internal", "leases", "--daemon", daemon, "--reaper", "false", "--docker-socket"]));
         let output = timeout(WITHIN, command.arg(project.docker()).kill_on_drop(true).output()).await??;
         Ok::<_, io::Error>(CommandOutput::from(output))
     };
     fs_err::create_dir_all(endpoint.socket.with_file_name(""))?;
+    let elsewhere = served(FORMER).await?;
+    assert_matches!(wait_ready(elsewhere.stdout.as_bytes()).await, Err(LeaseError::Refused(refused)) if refused.message().contains(FORMER), "at a socket that reaches another Docker: {elsewhere:?}");
     let other = endpoint.claim()?;
-    let second = served().await?;
+    let second = served(CURRENT).await?;
     assert_eq!(second.status, Ok(ExitCode::TempFail), "beside a process that has the socket: {second:?}");
     drop(other);
     fs_err::write(&endpoint.socket, "notes")?;
-    let refused = served().await?;
+    let refused = served(CURRENT).await?;
     assert_eq!((&refused.status, fs_err::read_to_string(&endpoint.socket)?.as_str()), (&Ok(ExitCode::Unavailable), "notes"), "{refused:?}");
     Ok(())
 }
@@ -219,7 +204,7 @@ async fn the_logs_of_a_task_that_ended_are_those_of_its_recorded_run() -> Result
     let run = TaskRun { purpose: Purpose::Seed("app:site/database:db".parse()?), target: None, id: latest.to_string(), at: at.parse()?, timeout: None, exit: None };
     let address = Address::from(&task);
     let running = project.update_state(LOCAL, |state| {
-        state.records.entry(address.clone()).or_default().intend(&address, Action::Run, Work::None, Some(Attempt::Started(run).into()), None)?;
+        state.records.entry(address.clone()).or_default().intend(&address, Request { receipt: Some(Attempt::Started(run).into()), ..Request::new(Action::Run, Work::None) })?;
         Ok(())
     });
     running.await?;

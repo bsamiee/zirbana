@@ -81,6 +81,7 @@ Ports that the engine publishes at private addresses have rules on every machine
 - Machines of [another backend](#041-other_backends) reach the port of a server they hold a grant for, and no other
 - On a mesh, traffic has to arrive on the interface of the mesh
 - Rules of a process with copies open before a copy starts, and close with its last copy or connection
+- After a [rename](definition.md#021-aliases) of the process, the same holds
 - Rules of such a process change while a deployment of the environment runs
 
 When the new policy would refuse the next SSH connection from the address a run comes from, `plan` names the machine and that address. Add it to `operators`, or apply from an allowed one. Until then `apply` leaves the firewall as it is, with everything that needs this machine prepared. It is enough when the policy of another project on the host admits the address.
@@ -100,6 +101,13 @@ NetBird's client lets all traffic of its interface into this table, and puts tha
 ## [03]-[PROVIDER_NETWORKS]
 
 Declare nonoverlapping CIDR blocks and subnets. Blocks of peered networks must be disjoint. DigitalOcean subnet ranges must be disjoint across networks using the same credential. Reserve ranges outside your office and VPN networks. AWS and Azure can add blocks. Existing blocks stay for the network's lifetime.
+
+New networks meet the limits of their supplier on ranges:
+- AWS takes private blocks from one of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and none of `198.19.0.0/16` beside them
+- AWS takes one block of `10.0.0.0/16` at most, and none of `172.31.0.0/16` with another one of `172.16.0.0/12`
+- AWS excludes `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` and `224.0.0.0/4`
+- AWS has the [whole table](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-cidr-blocks.html) in its guide
+- Azure needs an IPv4 block, and takes an IPv6 one beside it. New subnets there have an IPv4 `cidr`
 
 Declare each machine in one provider subnet within its account and location, or supply an existing interface or subnet in launch settings. A [pool](machines.md#06-placement) in `machines` stands for all its members. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
 
@@ -148,7 +156,7 @@ Processes and the programs that call them can run on different machines. In an e
 - After the last call, the port stays until the calls of that machine change again, so the former version of a caller reaches the process to its end
 - Containers dial the proxy by name, and programs on the host dial `127.0.0.1`
 - Calls spread over the copies on all machines, with the checks and shares that [entrances](routes.md#04-new_versions) use
-- Proxies change in one step with the entrances, so the address stays the same through a release, a move or another number of copies
+- Proxies change in one step with the entrances, so the address stays the same through a release, a move, a rename or another number of copies
 - Proxies take HTTP/1.1, HTTP/2, gRPC and WebSocket, and pass headers on as the caller sent them
 - `Host` names the proxy, so a process must not judge a call by it
 - `drift` names a route that somebody changed in such a proxy, with the machine and the process it leads to. The next `apply` puts it back
@@ -170,7 +178,7 @@ For a VPC, the calculation uses declared subnets, peerings and static routes. Pl
 
 In a mesh, a machine has the addresses of its recorded [membership](#043-members_of_a_mesh). Until it has joined, plans count on the mesh without naming an address there.
 
-Before supplying a remote service address to a container, deployment tries its ports from the source machine's application network. It selects the first way that reaches all required ports. A way without encryption never stands in for an encrypted one, so a mesh that does not answer fails the step, which names the address. The nodes of a cluster of K3s dial one address in common, and take the one at which the way of every node is encrypted. The proxy uses Docker DNS on its own machine and private port bindings on others.
+Before supplying a remote service address to a container, deployment tries its ports from the source machine's application network. For services of the host, such as the `outbox-relay`, it tries them over SSH, and an `sshd` with `AllowTcpForwarding no` fails that step. It selects the first way that reaches all required ports. A way without encryption never stands in for an encrypted one, so a mesh that does not answer fails the step, which names the address. The nodes of a cluster of K3s dial one address in common, and take the one at which the way of every node is encrypted. The proxy uses Docker DNS on its own machine and private port bindings on others.
 
 PostgreSQL, PgBouncer, Valkey, Redis and buckets answer with TLS at private addresses once a program reaches them only outside their machine and every mesh. The [certificate](processes.md#012-files) comes from an authority of the environment. On loopback, in Docker networks and on a mesh they answer without it. Valkey and Redis have a port for each form, and the others take both at one port. Programs dial TLS once the server has loaded its certificate. Until then, the firewall lets them in at the ports of both forms.
 

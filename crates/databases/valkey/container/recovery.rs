@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use uuid::Uuid;
 use zirbana_docker::containers::{self, exec::Limits, temporary};
-use zirbana_docker::{Docker, DockerError, Namespace};
+use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::{Container, DATA, NO_EVICTION, ServerConfig, Storage, UNLIMITED, USERS};
@@ -28,31 +28,21 @@ pub struct Dataset {
 }
 
 impl Dataset {
-    pub async fn rehearse(&self, docker: &Docker, namespace: &Namespace, image: &str, copy: File) -> Result<u64, ValkeyError> {
-        Ok(self.sample(docker, namespace, image, HostConfig::default(), copy).await?.keys())
+    pub async fn rehearse(&self, docker: &ProjectClient, image: &str, copy: File) -> Result<u64, ValkeyError> { Ok(self.sample(docker, image, HostConfig::default(), copy).await?.keys()) }
+
+    async fn sample(&self, docker: &ProjectClient, image: &str, limits: HostConfig, copy: File) -> Result<ServerSample, ValkeyError> {
+        self.loaded(docker, (image, &SecretString::from(image)), limits, copy, async |server| server.statistics().await).await
     }
 
-    async fn sample(&self, docker: &Docker, namespace: &Namespace, image: &str, limits: HostConfig, copy: File) -> Result<ServerSample, ValkeyError> {
-        self.loaded(docker, namespace, (image, &SecretString::from(image)), limits, copy, async |server| server.statistics().await).await
-    }
-
-    pub async fn with_server<T, E: From<DockerError> + From<ValkeyError>>(
-        &self,
-        docker: &Docker,
-        namespace: &Namespace,
-        image: &str,
-        copy: File,
-        work: impl AsyncFnOnce(Server) -> Result<T, E>,
-    ) -> Result<T, E> {
+    pub async fn with_server<T, E: From<DockerError> + From<ValkeyError>>(&self, docker: &ProjectClient, image: &str, copy: File, work: impl AsyncFnOnce(Server) -> Result<T, E>) -> Result<T, E> {
         let password = SecretString::from(image);
         let connecting = async |stream| work(Server::over(stream, Login { user: ADMINISTRATOR, password: &password }, None).await?).await;
-        self.loaded(docker, namespace, (image, &password), HostConfig::default(), copy, async |server| Ok(docker.with_stream(namespace, server.name, PORT, connecting).await)).await?
+        self.loaded(docker, (image, &password), HostConfig::default(), copy, async |server| Ok(docker.with_stream(server.name, PORT, connecting).await)).await?
     }
 
     async fn loaded<T>(
         &self,
-        docker: &Docker,
-        namespace: &Namespace,
+        docker: &ProjectClient,
         (image, password): (&str, &SecretString),
         limits: HostConfig,
         copy: File,
@@ -64,11 +54,11 @@ impl Dataset {
         let host = HostConfig { network_mode: Some("none".to_owned()), ..limits };
         let body = ContainerCreateBody { image: Some(image.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
         let load = async |scratch: &temporary::Container| {
-            let server = Container { docker, namespace, name: scratch.id(), engine };
+            let server = Container { docker, name: scratch.id(), engine };
             docker.upload(server.name, &config.uploads()).await?;
             docker.upload_file(server.name, &format!("{DATA}/{}", config.snapshot()), copy).await?;
             let serving = async {
-                scratch.run(command.into(), UNLIMITED).await?.success(|| format!("{engine}-server")).map_err(DockerError::exited(server.name))?;
+                scratch.run(command.into(), UNLIMITED).await?.success(format_args!("{engine}-server")).map_err(DockerError::exited(server.name))?;
                 Err(DockerError::missing(format!("the {engine} server that loads the copy")))
             };
             let working = async {
@@ -77,7 +67,7 @@ impl Dataset {
             };
             select(pin!(serving), pin!(working)).await.factor_first().0
         };
-        Ok(temporary::Container::start(docker, namespace, body, None).await?.scoped(load).await?)
+        Ok(temporary::Container::start(docker, body, None).await?.scoped(load).await?)
     }
 }
 
@@ -146,7 +136,6 @@ pub struct Restoration {
 impl Restoration {
     fn folder(self) -> String { format!("{DATA}/restore-{}", self.id) }
 
-    #[must_use]
     pub fn former(self) -> String { format!("{}/former", self.folder()) }
 
     fn loading(self) -> String { format!("{DATA}/loading-{}", self.id) }
@@ -178,7 +167,7 @@ impl Restoration {
                 Stage::Exchanged | Stage::Installed | Stage::Gone => _ = server.docker.launch(server.name).await?,
             }
             match server.wait_ready().await {
-                Err(ended) if matches!(ended, DockerError::Exited { .. } | DockerError::Missing { .. }) || matches!(ended.status(), Some(404 | 409)) => {
+                Err(ended) if has_ended(&ended) => {
                     let log = server.docker.tail_logs(server.name, 8, Limits { .. }).await?;
                     Err(ValkeyError::Unloaded { id: self.id, log, source: Box::new(ended) })
                 }
@@ -207,9 +196,10 @@ impl Restoration {
                 }
                 Stage::Installed | Stage::Gone => return Err(self.refused(stage)),
             };
-            match Restorations::read(data).await?.stage(self) {
-                Stage::Absent | Stage::Staged => self.change(data, r#"rm -rf -- "$1.next"; [ ! -d "$1" ] || mv -- "$1" "$1.next"; rm -rf -- "$1.next""#).await,
-                current => ready.map_err(ValkeyError::from).and_then(|()| Err(self.refused(current))),
+            match (Restorations::read(data).await?.stage(self), ready) {
+                (Stage::Absent | Stage::Staged, Err(unanswered)) if !has_ended(&unanswered) => Err(unanswered.into()),
+                (Stage::Absent | Stage::Staged, Ok(()) | Err(_)) => self.change(data, r#"rm -rf -- "$1.next"; [ ! -d "$1" ] || mv -- "$1" "$1.next"; rm -rf -- "$1.next""#).await,
+                (current, ready) => ready.map_err(ValkeyError::from).and_then(|()| Err(self.refused(current))),
             }
         };
         self.advance(server, undoing).await
@@ -243,7 +233,7 @@ impl Restoration {
 
     async fn change(self, data: &temporary::Container, script: &str) -> Result<(), ValkeyError> {
         let command = ["sh", "-ec", script, "sh", &self.folder(), &self.loading()].map(str::to_owned).into();
-        Ok(data.run(command, UNLIMITED).await?.success(|| format!("restore {}", self.id)).map_err(DockerError::exited(data.id())).map(drop)?)
+        Ok(data.run(command, UNLIMITED).await?.success(format_args!("restore {}", self.id)).map_err(DockerError::exited(data.id())).map(drop)?)
     }
 }
 
@@ -252,7 +242,7 @@ struct Restorations(BTreeSet<String>);
 impl Restorations {
     async fn read(data: &temporary::Container) -> Result<Self, DockerError> {
         let script = format!(r"printf '%s\n' {DATA}/restore-* {DATA}/restore-*/* {DATA}/loading-*");
-        let listed = data.run(["sh", "-c", &script].map(str::to_owned).into(), UNLIMITED).await?.success(|| script).map_err(DockerError::exited(data.id()))?;
+        let listed = data.run(["sh", "-c", &script].map(str::to_owned).into(), UNLIMITED).await?.success(script).map_err(DockerError::exited(data.id()))?;
         Ok(Self(String::from_utf8_lossy(&listed).lines().map(str::to_owned).collect()))
     }
 
@@ -284,7 +274,7 @@ impl Container<'_> {
         let option = |name: &str| command.array_windows().find_map(|[option, value]| (option.strip_prefix("--")? == name).then_some(value.as_str()));
         let HostConfig { memory, memory_swap, .. } = inspection.host_config.unwrap_or_default();
         let limits = HostConfig { memory, memory_swap, ..HostConfig::default() };
-        let loaded = dataset.sample(self.docker, self.namespace, image.as_ref(), limits, copy).await;
+        let loaded = dataset.sample(self.docker, image.as_ref(), limits, copy).await;
         let sample = loaded.map_err(|failure| match (failure, memory) {
             (ValkeyError::Docker(ended), Some(limit @ 1..)) if matches!(*ended, DockerError::Exited { source: CommandError { status: KILLED, .. }, .. }) =>
                 ValkeyError::Memory { container: self.name.to_owned(), limit: limit.cast_unsigned(), source: ended },
@@ -313,6 +303,10 @@ impl Container<'_> {
         let image = self.docker.image_of(self.name).await?.id.to_string();
         let host = HostConfig { network_mode: Some("none".to_owned()), volumes_from: Some(vec![self.name.to_owned()]), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), working_dir: Some(DATA.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
-        temporary::Container::start(self.docker, self.namespace, body, None).await
+        temporary::Container::start(self.docker, body, None).await
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn has_ended(failure: &DockerError) -> bool { matches!(failure, DockerError::Exited { .. } | DockerError::Missing { .. }) || matches!(failure.status(), Some(404 | 409)) }

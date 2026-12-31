@@ -22,7 +22,7 @@ fn requests() -> Result<Target, PolicyError> { RequestRate::try_from(50.0).map(T
 
 fn web(serving: usize) -> Result<Autoscaler, Box<dyn Error>> { Ok(Autoscaler::new(&Policy::new(2, MOST, nev![cpu()?, requests()?], None)?, None, serving, minute(0))) }
 
-fn worker() -> Result<Autoscaler, PolicyError> { Ok(Autoscaler::new(&Policy::new(0, MOST, nev![AGE], None)?, None, 0, minute(0))) }
+fn worker(serving: usize) -> Result<Autoscaler, PolicyError> { Ok(Autoscaler::new(&Policy::new(0, MOST, nev![AGE], None)?, None, serving, minute(0))) }
 
 fn minute(count: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_mins(count) }
 
@@ -32,8 +32,9 @@ fn used(cpu: impl IntoIterator<Item = f64>, serving: usize, per_second: f64) -> 
 
 fn queued(serving: usize, backlog: Backlog) -> Load { Load { serving, queues: Some(vec![backlog]), .. } }
 
-const fn paced(ready: u64, oldest: u64, attempt: Duration) -> Backlog {
-    Backlog { ready, oldest_ready: Some(Duration::from_secs(oldest)), worker: Some(Worker { slots: NonZero::<u16>::MIN, attempt }), .. }
+fn paced(ready: u64, oldest_seconds: u64, attempt_milliseconds: u64, slots: u16) -> Backlog {
+    let worker = NonZero::new(slots).map(|slots| Worker { slots, attempt: Duration::from_millis(attempt_milliseconds) });
+    Backlog { ready, oldest_ready: Some(Duration::from_secs(oldest_seconds)), worker, .. }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -86,17 +87,10 @@ fn what_nobody_read_never_stops_a_copy(#[case] load: Load, #[case] expected: usi
     Ok(())
 }
 
-#[test]
-fn a_reading_that_is_missing_now_and_then_keeps_no_copy() -> Result<(), Box<dyn Error>> {
-    let calm = |at: i64| if at % 4 == 0 { Load { cpu: None, ..used([], 14, 10.0) } } else { used([0.05; 14], 14, 10.0) };
-    let later = (1..20).fold(web(14)?, |scaler, at| scaler.advance(&calm(at), minute(at)));
-    assert_eq!(later.desired().copies, 2);
-    Ok(())
-}
-
 #[rstest]
 #[case::of_an_entrance(Load { requests: Some(Requests { per_second: 5.0, is_complete: false }), ..used([0.05; 10], 10, 0.0) })]
 #[case::of_most_copies(used([0.05; 3], 10, 10.0))]
+#[case::of_every_copy(Load { cpu: None, ..used([], 10, 10.0) })]
 fn readings_that_are_missing_once_begin_no_new_window(#[case] partial: Load) -> Result<(), Box<dyn Error>> {
     let calm = |scaler: Autoscaler, at: i64| scaler.advance(&used([0.05; 10], 10, 10.0), minute(at));
     let missed = (1..4).fold(web(10)?, calm).advance(&partial, minute(4));
@@ -142,57 +136,33 @@ fn copies_of_two_releases_side_by_side_are_no_load() -> Result<(), Box<dyn Error
 }
 
 #[rstest]
-#[case::nothing_waits(Backlog { .. }, 0)]
-#[case::one_job_waits(Backlog { ready: 1, .. }, 1)]
-#[case::a_delayed_job_comes_due(Backlog { next_ready: Some(Duration::from_secs(20)), .. }, 1)]
-#[case::a_delayed_job_lies_ahead(Backlog { next_ready: Some(Duration::from_hours(1)), .. }, 0)]
-#[case::a_backlog_of_known_pace(paced(600, 0, Duration::from_millis(500)), 10)]
-#[case::jobs_that_wait_since_long(paced(300, 3_600, Duration::from_millis(500)), 5)]
-#[case::more_jobs_arrive_meanwhile(Backlog { arrivals_per_second: 6.0, ..paced(600, 0, Duration::from_millis(500)) }, 13)]
-#[case::less_than_one_job_expected(Backlog { arrivals_per_second: 0.001, .. }, 0)]
-#[case::one_old_job_that_takes_long(paced(1, 3_600, Duration::from_secs(1_000)), 1)]
-#[case::more_jobs_arrive_than_wait(Backlog { arrivals_per_second: 5.0, ..paced(2, 0, Duration::from_secs(1)) }, 6)]
-fn a_sleeping_worker_wakes_for_the_jobs_that_wait(#[case] backlog: Backlog, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
-    assert_eq!(worker()?.advance(&queued(0, backlog), minute(1)).desired().copies, expected);
+#[case::nothing_waits(0, Backlog { .. }, 0)]
+#[case::one_job_waits(0, Backlog { ready: 1, .. }, 1)]
+#[case::a_delayed_job_comes_due(0, Backlog { next_ready: Some(Duration::from_secs(20)), .. }, 1)]
+#[case::a_delayed_job_lies_ahead(0, Backlog { next_ready: Some(Duration::from_hours(1)), .. }, 0)]
+#[case::a_backlog_of_known_pace(0, paced(600, 0, 500, 1), 10)]
+#[case::jobs_that_wait_since_long(0, paced(300, 3_600, 500, 1), 5)]
+#[case::more_jobs_arrive_meanwhile(0, Backlog { arrivals_per_second: 6.0, ..paced(600, 0, 500, 1) }, 13)]
+#[case::less_than_one_job_expected(0, Backlog { arrivals_per_second: 0.001, .. }, 0)]
+#[case::one_old_job_that_takes_long(0, paced(1, 3_600, 1_000_000, 1), 1)]
+#[case::more_jobs_arrive_than_wait(0, Backlog { arrivals_per_second: 5.0, ..paced(2, 0, 1_000, 1) }, 6)]
+#[case::a_backlog_grows_before_its_jobs_are_late(4, Backlog { leased: 4, arrivals_per_second: 1.0, ..paced(6, 7, 5_000, 1) }, 6)]
+#[case::each_job_has_a_slot(1, paced(10, 3_600, 60_000, 10), 1)]
+#[case::one_job_has_no_slot(1, paced(11, 3_600, 60_000, 10), 2)]
+#[case::the_pace_is_unknown(3, paced(1_000, 3_600, 0, 10), 6)]
+fn a_queue_gets_the_workers_its_jobs_need(#[case] serving: usize, #[case] backlog: Backlog, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
+    assert_eq!(worker(serving)?.advance(&queued(serving, backlog), minute(1)).desired().copies, expected);
     Ok(())
 }
 
 #[rstest]
-#[case::each_has_a_slot(10, Duration::from_mins(1), 1, 1)]
-#[case::one_has_none(11, Duration::from_mins(1), 1, 2)]
-#[case::their_time_is_unknown(1_000, Duration::ZERO, 3, 6)]
-fn a_worker_with_many_slots_counts_for_as_many_jobs(#[case] ready: u64, #[case] attempt: Duration, #[case] serving: usize, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
-    let worker = Some(Worker { slots: NonZero::new(10).ok_or("a worker has slots")?, attempt });
-    let policy = Policy::new(0, MOST, nev![AGE], None)?;
-    let backlog = Backlog { ready, oldest_ready: Some(Duration::from_hours(1)), worker, .. };
-    let scaler = Autoscaler::new(&policy, None, serving, minute(0)).advance(&queued(serving, backlog), minute(1));
-    assert_eq!(scaler.desired().copies, expected);
-    Ok(())
-}
-
-#[test]
-fn a_growing_backlog_gets_another_worker_before_its_jobs_are_late() -> Result<(), Box<dyn Error>> {
-    let behind = Backlog { leased: 4, arrivals_per_second: 1.0, ..paced(6, 7, Duration::from_secs(5)) };
-    assert_eq!(worker()?.advance(&queued(4, behind), minute(1)).desired().copies, 6);
-    Ok(())
-}
-
-#[test]
-fn a_worker_sleeps_once_its_jobs_are_done_and_the_window_has_passed() -> Result<(), Box<dyn Error>> {
-    let awake = worker()?.advance(&queued(0, Backlog { ready: 1, .. }), minute(1));
-    let working = (2..30).fold(awake, |scaler, at| scaler.advance(&queued(1, Backlog { leased: 1, .. }), minute(at)));
-    let idle = |scaler: Autoscaler, at: i64| scaler.advance(&queued(1, Backlog { .. }), minute(at));
-    let waiting = (30..34).fold(working, idle);
-    assert_eq!(waiting.desired().copies, 1);
-    assert_eq!(idle(waiting, 34).desired().copies, 0);
-    Ok(())
-}
-
-#[test]
-fn a_worker_that_found_no_machine_is_no_longer_wanted_once_nothing_waits() -> Result<(), Box<dyn Error>> {
-    let wanted = worker()?.advance(&queued(0, Backlog { ready: 1, .. }), minute(1));
-    let drained = (2..7).fold(wanted.clone(), |scaler, at| scaler.advance(&queued(0, Backlog { .. }), minute(at)));
-    assert_eq!((wanted.desired().copies, drained.desired().copies), (1, 0));
+#[case::that_has_done_its_jobs(1)]
+#[case::that_found_no_machine(0)]
+fn a_worker_is_no_longer_wanted_once_nothing_waited_for_a_whole_window(#[case] serving: usize) -> Result<(), Box<dyn Error>> {
+    let working = worker(0)?.advance(&queued(0, Backlog { ready: 1, .. }), minute(1)).advance(&queued(serving, Backlog { leased: 1, .. }), minute(2));
+    let idle = |scaler: Autoscaler, at: i64| scaler.advance(&queued(serving, Backlog { .. }), minute(at));
+    let waiting = (3..7).fold(working, idle);
+    assert_eq!((waiting.desired().copies, idle(waiting, 7).desired().copies), (1, 0));
     Ok(())
 }
 

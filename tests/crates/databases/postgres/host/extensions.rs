@@ -2,7 +2,7 @@ use core::error::Error;
 use std::collections::BTreeMap;
 
 use sqlx::AssertSqlSafe;
-use zirbana_postgres::installation::Installation;
+use zirbana_postgres::installation::{ADMINISTRATOR, Installation};
 use zirbana_postgres_tests::{OwnServer, image};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -14,9 +14,8 @@ async fn every_extension_the_spatial_image_offers_installs_in_one_database_and_a
     assert!(installation.is_spatial(), "PostGIS needs the spatial image");
     let settings = installation.parameters(&BTreeMap::from([("max_worker_processes".to_owned(), 24)]))?;
     let own = OwnServer::start(image("postgres_spatial")?, &settings).await?;
-    let [direct, _] = own.ports;
-    sqlx::raw_sql("CREATE DATABASE extensions TEMPLATE template0").execute(&mut own.login(direct, "postgres", "postgres").await?).await?;
-    let mut database = own.login(direct, "postgres", "extensions").await?;
+    own.execute(ADMINISTRATOR, &["CREATE DATABASE extensions TEMPLATE template0"]).await?;
+    let mut database = own.login(own.ports[0], ADMINISTRATOR, "extensions").await?;
     for name in sqlx::query_scalar::<_, String>("SELECT quote_ident(name) FROM pg_available_extensions ORDER BY name").fetch_all(&mut database).await? {
         let created = sqlx::raw_sql(AssertSqlSafe(format!("CREATE EXTENSION IF NOT EXISTS {name} CASCADE"))).execute(&mut database).await;
         created.map_err(|failure| format!("{name}: {failure}"))?;

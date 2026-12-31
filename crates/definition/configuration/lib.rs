@@ -9,7 +9,6 @@ mod discovery;
 mod errors;
 mod generated_files;
 mod messages;
-mod names;
 pub mod openapi;
 pub mod protobuf;
 mod python;

@@ -1,5 +1,5 @@
+use core::fmt;
 use core::net::{IpAddr, SocketAddr};
-use core::{fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures::{FutureExt, StreamExt, stream};
@@ -12,7 +12,7 @@ use itertools::{AllEqualValueError, Itertools};
 use serde::Serialize;
 
 use crate::errors::DnsError;
-use crate::records::{RecordKey, RecordSet, canonical, presentation::PresentationFormat};
+use crate::records::{RecordSet, canonical, presentation::PresentationFormat};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,12 +48,15 @@ impl NameServers {
         }
     }
 
-    pub(crate) async fn ask<T: Clone, Asking: Future<Output = T>>(&self, concurrent: usize, question: impl Fn(IpAddr) -> Asking) -> Answers<T> {
+    pub(crate) async fn ask<T, Asking: Future<Output = T>>(&self, resolver: &TokioResolver, question: impl Fn(IpAddr) -> Asking) -> HashMap<IpAddr, T> {
         let ips = self.0.values().flatten().flatten().copied().collect::<BTreeSet<_>>();
-        let answers = stream::iter(ips).map(|ip| question(ip).map(move |answer| (ip, answer))).buffer_unordered(concurrent).collect::<HashMap<_, _>>().await;
+        stream::iter(ips).map(|ip| question(ip).map(move |answer| (ip, answer))).buffer_unordered(resolver.options().max_active_requests).collect().await
+    }
+
+    pub(crate) fn answers(&self, answer: impl Fn(&IpAddr) -> Option<Answer>) -> Answers {
         let by_server = self.0.iter().map(|(server, addresses)| {
-            let answers_of = |addresses: &BTreeSet<IpAddr>| addresses.iter().filter_map(|ip| Some((*ip, answers.get(ip)?.clone()))).collect();
-            (server.clone(), addresses.as_ref().map(answers_of).map_err(Clone::clone))
+            let answers = addresses.as_ref().map(|ips| ips.iter().filter_map(|ip| Some((*ip, answer(ip)?))).collect());
+            (server.clone(), answers.map_err(Clone::clone))
         });
         Answers(by_server.collect())
     }
@@ -62,20 +65,10 @@ impl NameServers {
 // --- [ANSWERS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Answers<T = Answer>(pub BTreeMap<Name, Result<BTreeMap<IpAddr, T>, String>>);
-
-impl<T> Answers<T> {
-    pub(crate) fn filter_map<U>(&self, read: impl Fn(&T) -> Option<U>) -> Answers<U> {
-        let by_server = self.0.iter().map(|(server, answers)| {
-            let read_all = |answers: &BTreeMap<IpAddr, T>| answers.iter().filter_map(|(ip, answer)| Some((*ip, read(answer)?))).collect();
-            (server.clone(), answers.as_ref().map(read_all).map_err(Clone::clone))
-        });
-        Answers(by_server.collect())
-    }
-}
+pub struct Answers(pub BTreeMap<Name, Result<BTreeMap<IpAddr, Answer>, String>>);
 
 impl Answers {
-    pub fn agreed(&self) -> Result<&Answer, String> {
+    pub(crate) fn agreed(&self) -> Result<&Answer, String> {
         let by_server = self.0.iter().map(|(server, answers)| {
             let answers = answers.as_ref().map_err(|reason| format!("the address of {server} is unknown ({reason})"))?;
             let first = answers.values().filter(|answer| !matches!(answer, Answer::Silent(_))).chain(answers.values()).next();
@@ -123,20 +116,19 @@ pub enum Absence {
 }
 
 impl Answer {
-    pub(crate) async fn ask(limit: Duration, ip: IpAddr, apex: &Name, name: &Name, kind: RecordType) -> Self {
+    pub(crate) async fn ask(resolver: &TokioResolver, ip: IpAddr, apex: &Name, name: &Name, kind: RecordType) -> Self {
         let query = Query::query(name.clone(), kind);
-        let reply = exchange(limit, SocketAddr::new(ip, 53), query.clone(), false).await;
+        let reply = exchange(resolver, SocketAddr::new(ip, 53), query.clone(), false).await;
         reply.map_or_else(|error| Self::Silent(error.to_string()), |reply| Self::from_zone(apex, &query, &reply))
     }
 
     pub(crate) fn of(query: &Query, reply: &DnsResponse) -> Self {
-        let key = RecordKey { name: query.name.clone(), kind: query.query_type };
-        let is_answer = |record: &&Record| record.name == key.name && [key.kind, RecordType::CNAME].contains(&record.record_type());
+        let is_answer = |record: &&Record| record.name == query.name && [query.query_type, RecordType::CNAME].contains(&record.record_type());
         let records = reply.answers.iter().chain(&reply.authorities).filter(is_answer);
         match (reply.metadata.response_code, records.clone().map(|record| record.ttl).min()) {
             _ if reply.metadata.truncation => Self::Unusable("what is cut short, and TCP gives no other".to_owned()),
             (ResponseCode::NoError | ResponseCode::NXDomain, Some(ttl)) => {
-                let values = records.map(|record| canonical(&key, record.data.clone())).collect::<Result<_, _>>();
+                let values = records.map(|record| canonical(&record.name, record.data.clone())).collect::<Result<_, _>>();
                 values.map_or_else(|error| Self::Unusable(format!("what cannot be read ({error})")), |values| Self::Served { ttl, values })
             }
             (ResponseCode::NoError, None) => Self::Absent(Absence::Record),
@@ -157,8 +149,7 @@ impl Answer {
         }
     }
 
-    #[must_use]
-    pub fn serves(&self, records: &RecordSet) -> bool {
+    pub(crate) fn serves(&self, records: &RecordSet) -> bool {
         match self {
             Self::Served { values, .. } if records.is_proxied() => values.iter().all(|value| value.ip_addr().is_some()) && values.is_disjoint(records.values()),
             Self::Served { values, .. } => values == records.values(),
@@ -204,8 +195,8 @@ pub(crate) fn name_servers<'record>(records: impl IntoIterator<Item = &'record R
 
 // --- [EXCHANGES]
 
-pub(crate) async fn exchange(limit: Duration, address: SocketAddr, query: Query, is_recursive: bool) -> Result<DnsResponse, NetError> {
-    let runtime = TokioRuntimeProvider::default();
+pub(crate) async fn exchange(resolver: &TokioResolver, address: SocketAddr, query: Query, is_recursive: bool) -> Result<DnsResponse, NetError> {
+    let (limit, runtime) = (resolver.options().timeout, TokioRuntimeProvider::default());
     let mut options = DnsRequestOptions::default();
     options.recursion_desired = is_recursive;
     let request = DnsRequest::from_query(query, options);

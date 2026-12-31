@@ -1,24 +1,23 @@
-use core::iter;
 use std::path::PathBuf;
 
 use genco::lang::csharp;
 use genco::{quote, tokens::quoted};
 use heck::{AsShoutySnakeCase, AsUpperCamelCase};
 use itertools::Itertools;
-use serde_json::json;
 use strum::VariantArray;
 use zirbana::names::Name;
 use zirbana::resource::connection::{Capability, Encoding, Interface, Property};
+use zirbana_bindings::csharp::{Spelling, documentation};
+use zirbana_bindings::format_source;
+use zirbana_bindings::types::{Shape, Type, Types};
 
 use crate::access::{Access, Audience, Connection, Entry, Field, Fixtures, Form, LIBRARY, WHOLE};
 use crate::errors::unwritten;
-use crate::messages::Type;
-use crate::writer::{Content, Files, Layout, Writer, format_source};
+use crate::writer::{Content, Files, Layout, Writer};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod clients;
-mod messages;
 mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -29,6 +28,8 @@ pub(crate) const LAYOUT: Layout = Layout {
     beside: &[(Content::Connections, "Connections.g.cs"), (Content::Messages, "Messages.g.cs"), (Content::Queries, "Queries.g.cs"), (Content::Clients, "Clients.g.cs")],
     copies_fixtures: false,
 };
+
+const MESSAGES: &str = "MessagesJson";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,7 +51,7 @@ impl Writer for CSharp {
         let text = match content {
             Content::Reader => reader(access),
             Content::Connections => connections(access),
-            Content::Messages => messages::render(access),
+            Content::Messages => messages(access),
             Content::Queries => queries::render(access).map_err(unwritten)?,
             Content::Clients => return clients::render(access, &path),
         };
@@ -70,21 +71,6 @@ fn template(source: &str, access: &Access<'_>) -> String { source.replacen("name
 
 fn raw_text(text: &str) -> String { format!("\"\"\"\"\"\n{text}\n\"\"\"\"\"") }
 
-fn literal(text: &str) -> String { format!("\"{}\"", escaped(text)) }
-
-fn escaped(text: &str) -> String {
-    let quoted = json!(text).to_string();
-    let content = quoted.strip_prefix('"').and_then(|content| content.strip_suffix('"')).unwrap_or_default();
-    ['\u{85}', '\u{2028}', '\u{2029}'].into_iter().fold(content.to_owned(), |content, separator| content.replace(separator, &format!("\\u{:04x}", u32::from(separator))))
-}
-
-fn documentation(tag: &str, text: &str) -> String {
-    let text = text.split_whitespace().join(" ").replace('&', "&amp;").replace('<', "&lt;");
-    let parts = iter::zip(text.split('`'), [false, true].into_iter().cycle()).filter(|(part, _)| !part.is_empty());
-    let text = parts.map(|(part, is_code)| if is_code { format!("<c>{part}</c>") } else { part.to_owned() }).collect::<String>();
-    format!("/// <{tag}>{text}</{}>", tag.split(' ').next().unwrap_or(tag))
-}
-
 const fn form(encoding: Encoding) -> (&'static str, &'static str) {
     match encoding {
         Encoding::Text => ("Text", "string"),
@@ -92,6 +78,37 @@ const fn form(encoding: Encoding) -> (&'static str, &'static str) {
         Encoding::Port => ("Port", "int"),
         Encoding::Flag => ("Flag", "bool"),
         Encoding::Integer => ("Integer", "long"),
+    }
+}
+
+// --- [MESSAGES]
+
+fn messages(access: &Access<'_>) -> String {
+    let body = quote! {
+        namespace $(namespace(access));
+        $['\n']
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Text.Json;
+        using System.Text.Json.Serialization;
+        using System.Text.Json.Serialization.Metadata;
+        $['\n']
+        $(serialized(&access.messages.types, MESSAGES, &[]))
+    };
+    file(&access.heading("Messages"), &body)
+}
+
+fn serialized(types: &Types, context: &str, stated: &[&str]) -> csharp::Tokens {
+    let spelling = Spelling::new(types, context);
+    quote! {
+        $(spelling.extensions())
+        $['\n']
+        $(spelling.declarations(|_| Some("public")))
+        $['\n']
+        $(documentation("summary", "Contracts of these types, for apps that are trimmed or compiled ahead of time."))
+        [JsonSourceGenerationOptions(RespectNullableAnnotations = true)]
+        $(spelling.contexts(stated.iter().map(|&contract| contract.to_owned())))
+        public sealed partial class $context : JsonSerializerContext;
     }
 }
 
@@ -144,7 +161,8 @@ fn entry_type(access: &Access<'_>, form: &Form) -> String {
     match form {
         Form::Setting(encoding) => self::form(*encoding).1.to_owned(),
         Form::Connection(Connection { interface, message: None, .. }) => format!("{interface}Connection"),
-        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("{interface}Connection<{}>", messages::annotated(&access.messages.types, &Type::Named(message.name.clone()))),
+        Form::Connection(Connection { interface, message: Some(message), .. }) =>
+            format!("{interface}Connection<{}>", Spelling::new(&access.messages.types, MESSAGES).annotation(&Type(Shape::Named(message.name.clone())))),
     }
 }
 

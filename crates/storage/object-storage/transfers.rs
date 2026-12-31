@@ -1,6 +1,5 @@
 use core::{error, mem, pin::pin, time::Duration};
 use std::error::Report;
-use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, nonpoison::Mutex};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
@@ -15,18 +14,19 @@ use aws_sdk_s3::operation::{
     complete_multipart_upload::CompleteMultipartUploadError, create_multipart_upload::CreateMultipartUploadError, get_object::GetObjectError, head_object::HeadObjectError, put_object::PutObjectError,
     upload_part::UploadPartError,
 };
-use aws_sdk_s3::primitives::{ByteStream, DateTime, DateTimeFormat, SdkBody};
+use aws_sdk_s3::primitives::{ByteStream, ByteStreamError, DateTime, DateTimeFormat, Length, SdkBody};
 use aws_sdk_s3::{error::BoxError, error::SdkError, operation::head_object::HeadObjectOutput, types::ObjectLockRetentionMode};
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::{orchestrator::HttpRequest, result::ConnectorError};
+use aws_smithy_types_convert::date_time::DateTimeExt;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::future::{Either, FutureExt, join_all, select};
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
+use jiff::Timestamp;
 use md5::{Digest, Md5};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, SerializeAs, serde_as};
-use tokio::{sync::OnceCell, task::spawn_blocking, time::sleep};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::OnceCell, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::form_urlencoded;
@@ -46,45 +46,27 @@ const SILENCE: Duration = Duration::from_mins(5);
 
 // --- [PROPERTIES]
 
-struct Seconds;
-
-impl SerializeAs<DateTime> for Seconds {
-    fn serialize_as<S>(source: &DateTime, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.serialize_i64(source.secs())
-    }
-}
-
-impl<'wire> DeserializeAs<'wire, DateTime> for Seconds {
-    fn deserialize_as<D>(deserializer: D) -> Result<DateTime, D::Error>
-    where D: Deserializer<'wire> {
-        i64::deserialize(deserializer).map(DateTime::from_secs)
-    }
-}
-
 macro_rules! properties {
     ($($header:ident),+) => {
-        #[serde_as]
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct Properties {
             $(pub $header: Option<String>,)+
-            #[serde_as(as = "Option<Seconds>")]
-            pub expires: Option<DateTime>,
+            pub expires: Option<Timestamp>,
             pub metadata: BTreeMap<String, String>,
             pub tags: Option<BTreeMap<String, String>>,
         }
 
         impl Properties {
-            pub fn of(head: HeadObjectOutput) -> Result<Self, impl error::Error + Send + Sync + 'static> {
-                let expires = head.expires_string.as_deref().map(|expires| DateTime::from_str(expires, DateTimeFormat::HttpDate)).transpose();
-                expires.map(|expires| Self { $($header: head.$header,)+ expires, metadata: head.metadata.into_iter().flatten().collect(), tags: None })
+            pub fn of(head: HeadObjectOutput) -> Result<Self, BoxError> {
+                let expires = head.expires_string.as_deref().map(|expires| Ok::<_, BoxError>(DateTime::from_str(expires, DateTimeFormat::HttpDate)?.to_jiff()?)).transpose()?;
+                Ok(Self { $($header: head.$header,)+ expires, metadata: head.metadata.into_iter().flatten().collect(), tags: None })
             }
 
             fn set_on(self, request: UploadFluentBuilder) -> UploadFluentBuilder {
                 let tags = self.tags.filter(|tags| !tags.is_empty()).map(|tags| form_urlencoded::Serializer::new(String::new()).extend_pairs(tags).finish());
                 let metadata = self.metadata.into_iter().collect();
-                request$(.${concat(set_, $header)}(self.$header))+.set_expires(self.expires).set_metadata(Some(metadata)).set_tagging(tags)
+                request$(.${concat(set_, $header)}(self.$header))+.set_expires(self.expires.map(DateTime::from_jiff)).set_metadata(Some(metadata)).set_tagging(tags)
             }
         }
     };
@@ -134,7 +116,7 @@ pub struct Upload {
     pub properties: Properties,
     pub condition: Condition,
     pub checksum: Option<String>,
-    pub lock: Option<(ObjectLockRetentionMode, DateTime)>,
+    pub lock: Option<(ObjectLockRetentionMode, Timestamp)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,19 +131,7 @@ pub(crate) struct Contents<'file> {
     pub(crate) length: u64,
 }
 
-impl Contents<'_> {
-    async fn read(&self) -> io::Result<Vec<u8>> {
-        let (path, offset, length) = (self.path.to_owned(), self.offset, usize::try_from(self.length).map_err(io::Error::other)?);
-        let reading = move || {
-            let (mut file, mut contents) = (fs_err::File::open(path)?, vec![0; length]);
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut contents).map(|()| contents)
-        };
-        spawn_blocking(reading).await?
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OpenUpload {
     bucket: String,
     key: String,
@@ -243,10 +213,7 @@ impl ObjectStorage {
         self.require(key, properties.admitted(self.capabilities))?;
         self.require(key, lock.as_ref().map(|_| self.capabilities.require_retention()).transpose())?;
         self.require(key, (checksum.is_none() || self.capabilities.checksums).ok_or(Refusal::Unsupported("it compares no checksum of a whole object")))?;
-        let strategy = self.capabilities.checksums.then(|| match checksum {
-            Some(expected) => ChecksumStrategy::default().with_expected_value(expected),
-            None => ChecksumStrategy::default(),
-        });
+        let strategy = self.capabilities.checksums.then(|| checksum.into_iter().fold(ChecksumStrategy::default(), ChecksumStrategy::with_expected_value));
         let condition = match (condition, self.capabilities.conditional_writes.is_requested()) {
             (Condition::Any, _) => Condition::Any,
             (condition, true) => condition,
@@ -255,14 +222,17 @@ impl ObjectStorage {
         };
         let is_conditional = condition != Condition::Any;
         let body = if self.capabilities.checksums || contents.length >= MULTIPART_THRESHOLD.as_u64() {
-            InputStream::read_from().path(contents.path).offset(contents.offset).length(contents.length).build().map_err(self.failed("read the file to upload"))
+            InputStream::read_from().path(contents.path).offset(contents.offset).length(contents.length).build().map_err(self.failed())?
         } else {
-            contents.read().await.map(InputStream::from).map_err(ProviderError::NotSent)
-        }?;
+            let unread = |error: ByteStreamError| ProviderError::NotSent(error.into());
+            let section = ByteStream::read_from().path(contents.path).offset(contents.offset).length(Length::Exact(contents.length)).build().await.map_err(unread)?;
+            section.collect().await.map_err(unread)?.into_bytes().into()
+        };
         let (mode, until) = lock.unzip();
         let request = condition.set_on(properties.set_on(self.transfer_client().await?.upload().bucket(bucket).key(key).body(body)));
-        let request = request.set_object_lock_mode(mode.map(|mode| ObjectLockMode::from(mode.as_str()))).set_object_lock_retain_until_date(until).set_checksum_strategy(strategy);
-        match self.send((bucket, key), request).await {
+        let request =
+            request.set_object_lock_mode(mode.map(|mode| ObjectLockMode::from(mode.as_str()))).set_object_lock_retain_until_date(until.map(DateTime::from_jiff)).set_checksum_strategy(strategy);
+        match self.send(bucket, key, request).await {
             Ok(object) => Ok(Some(object)),
             Err(error) if is_conditional && is_missing_object(error.code()) => Ok(None),
             Err(error) => match self.upload_error(error) {
@@ -272,7 +242,7 @@ impl ObjectStorage {
         }
     }
 
-    async fn send(&self, (bucket, key): (&str, &str), request: UploadFluentBuilder) -> Result<UploadOutput, Error> {
+    async fn send(&self, bucket: &str, key: &str, request: UploadFluentBuilder) -> Result<UploadOutput, Error> {
         let cancellation = CancellationToken::new();
         let _caller = cancellation.clone().drop_guard();
         let upload = request.initiate()?;
@@ -294,18 +264,17 @@ impl ObjectStorage {
     }
 
     async fn end_upload(&self, upload: OpenUpload) -> Result<(), ProviderError> {
-        const END: &str = "end an unfinished upload";
-        let answer = self.s3.abort_multipart_upload().bucket(&upload.bucket).key(&upload.key).upload_id(&upload.id).send().await;
-        present(answer.map_err(self.write_error(END))).map(drop).map_err(|error| {
+        let answer = self.write(self.s3.abort_multipart_upload().bucket(&upload.bucket).key(&upload.key).upload_id(&upload.id).send()).await;
+        present(answer).map(drop).map_err(|error| {
             let status = error.status();
             let reason = format!("{}/{} keeps the parts of upload {} until `abort_uploads` deletes them: {}", upload.bucket, upload.key, upload.id, Report::new(error));
             self.transfers.open.lock().push(upload);
-            Answer { status, ..Answer::default() }.error(self.provider, END, reason)
+            Answer { status, ..Answer::default() }.error(self.provider, "end an unfinished upload", reason)
         })
     }
 
     fn upload_error(&self, error: Error) -> ProviderError {
-        let failed = self.failed("upload the object");
+        let failed = self.failed();
         match (error.kind(), error.operation_name()) {
             (_, Some("CompleteMultipartUpload")) if error.code() == Some("NoSuchUpload") => failed(error).unconfirmed(),
             (_, Some("PutObject" | "CompleteMultipartUpload")) => failed(error).mutation(),
@@ -317,7 +286,7 @@ impl ObjectStorage {
     // --- [DOWNLOADS]
 
     pub async fn download(&self, bucket: &str, key: &str, version: Option<&str>, file: File) -> Result<Option<DownloadOutput>, ProviderError> {
-        let failed = self.failed("download the object");
+        let failed = self.failed();
         let selected = self.object_version(key, version)?;
         let request = self.transfer_client().await?.download().bucket(bucket).key(key).set_version_id(selected).set_checksum_mode(self.checksum_mode());
         let transfer = request.write_to_file(file).map_err(&failed)?;
@@ -352,11 +321,13 @@ impl ObjectStorage {
             .await
     }
 
-    pub(crate) fn failed(&self, operation: &'static str) -> impl Fn(Error) -> ProviderError + use<> {
+    pub(crate) fn failed(&self) -> impl Fn(Error) -> ProviderError + use<> {
         let provider = self.provider;
-        move |error| match error.code().and_then(aws_sdk::status).or_else(|| answered(&error)) {
-            None => ProviderError::sdk(provider, operation)(error),
-            status => Answer { status, ..Answer::default() }.error(provider, operation, error),
+        move |error| {
+            let operation = format!("complete {}", error.operation_name().unwrap_or("the transfer"));
+            let status = error.code().and_then(aws_sdk::status).or_else(|| answered(&error));
+            let answer = if status.is_some() { Answer { status, ..Answer::default() } } else { Answer::of(&error) };
+            answer.error(provider, operation, error)
         }
     }
 }

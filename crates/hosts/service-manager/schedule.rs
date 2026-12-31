@@ -130,7 +130,6 @@ struct DayOfMonthRule {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Period {
-    #[must_use]
     pub fn offset(self, name: &str) -> Duration { Duration::from_mins(self.first_minute(name).into()) }
 
     fn first_minute(self, name: &str) -> u16 {

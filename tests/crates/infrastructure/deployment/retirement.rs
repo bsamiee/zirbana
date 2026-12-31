@@ -1,363 +1,126 @@
+use core::assert_matches;
+use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::nonpoison::{Mutex, MutexGuard};
-use std::{error::Report, io, sync::Arc};
 
-use axum::http::{Method, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use axum::{Router, body::Body};
-use futures::stream;
+use http::StatusCode;
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::nebts;
 use rstest::rstest;
-use serde_json::{Value, json};
-use tokio::net::UnixListener;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
-use uuid::{Uuid, uuid};
-use zirbana::backups::Backups;
-use zirbana::quantities::Size;
-use zirbana::reference::{Address, Adoption, Id, Origin, Segment};
-use zirbana::{Document, DocumentError, Project, decoding::read, environment::Environment, errors::Subject, literal, machine::Retirement};
-use zirbana_accounts::{Identity, ObjectReference};
-use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
+use russh::keys::ssh_key::LineEnding;
+use serde_json::json;
+use uuid::Uuid;
+use zirbana::errors::Subject;
+use zirbana::literal;
+use zirbana::reference::{Address, Segment};
+use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_accounts_tests::{Loss, Outcome};
 use zirbana_certificates::Domain;
-use zirbana_certificates::acme::OrderRequest;
-use zirbana_compute::machines::{DiskRetention, Machine};
-use zirbana_deployment::inspection::repair;
-use zirbana_deployment::plan::{Intended, Proposal};
+use zirbana_certificates::acme::Order;
+use zirbana_compute::machines::DiskRetention;
+use zirbana_declarations::{Disk, Environment, MachineConnection, StorageDisposition};
+use zirbana_declarations::{backend, backups, disk, disk_snapshot, environment, machine, retire_machine, s3_compatible, ssh};
+use zirbana_deployment::inspection::{self, Requests};
+use zirbana_deployment::plan::drift;
+use zirbana_deployment::retirement::Selection;
 use zirbana_deployment::retirement::report::{Effect, Reason, Settlement, Target};
-use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
-use zirbana_deployment::state::work::certificates::{CertificateRequest, Issuer, OrderProgress, OrderStage};
-use zirbana_deployment::state::work::machines::MachineOrder;
-use zirbana_deployment::state::work::{self, Supplied};
-use zirbana_deployment::{DeploymentError, SuggestedCall, host::Run};
-use zirbana_provisioning::{graph::Action, outputs::Outputs, record::Record};
+use zirbana_deployment::state::work::certificates::{CertificateRequest, Issuer, OrderProgress};
+use zirbana_deployment::state::work::machines::HostKey;
+use zirbana_deployment::{DeploymentError, SuggestedCall};
+use zirbana_faults::Fault;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::{self, Record, Request};
 
-use crate::environments::Checkout;
+use crate::aliases::HOST_KEY;
+use crate::connections::key;
+use crate::environments::{Checkout, OWNER, naming};
 use crate::plan::certified;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const OBJECTS: [&str; 4] = ["disk:data", "disk:ledger", "disk:restored", "snapshot:daily"];
-
-const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom?project=studio";
-
-const OPERATION: &str = "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da";
-
-const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
-
-const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-enum Answer {
-    Failed,
-    Forbidden,
-    NoRoute,
-    Replaced,
-}
-
-impl Answer {
-    fn response(self) -> Option<Response> {
-        match self {
-            Self::Failed => Some(json!({"metadata": {"id": OPERATION, "status_code": 400, "err": "No space left on device"}}).to_string().into_response()),
-            Self::Forbidden => Some(StatusCode::FORBIDDEN.into_response()),
-            Self::NoRoute => Some((StatusCode::NOT_FOUND, "{}").into_response()),
-            Self::Replaced => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Ledger {
-    owner: Option<Uuid>,
-    origin: &'static str,
-}
-
-#[derive(Debug, Default)]
-struct Incus {
-    answers: BTreeMap<String, Answer>,
-    loss: Option<(bool, Answer)>,
-    is_full: bool,
-    removed: Vec<String>,
-    stopped: Vec<String>,
-    cancels: Option<CancellationToken>,
-}
-
-impl Incus {
-    fn said(&mut self, method: &Method, uri: &Uri, body: &[u8]) -> Option<Response> {
-        let path = uri.path().trim_start_matches("/1.0/");
-        let answer = self.answers.get(path).copied();
-        let stated = String::from_utf8_lossy(body);
-        let is_growing = match path.split_once('/') {
-            Some(("instances", _)) => stated.contains("limits.cpu"),
-            _ => !stated.contains("20GiB"),
-        };
-        let is_expired = self.loss.is_some() && (path.starts_with("operations/") || answer.is_none() && self.removed.iter().any(|removed| removed == path));
-        match (method, answer) {
-            _ if uri.query().is_none_or(|query| query.split('&').all(|pair| pair != "project=studio")) => Answer::Forbidden.response(),
-            (&Method::GET, Some(answer)) => answer.response(),
-            (&Method::GET, None) if is_expired => Some((StatusCode::NOT_FOUND, json!({"type": "error", "error_code": 404, "error": "Not Found"}).to_string()).into_response()),
-            (&Method::PUT, _) if path.ends_with("/state") && stated.contains("stop") => {
-                self.stopped.push(path.to_owned());
-                None
-            }
-            (&Method::PUT, _) if self.is_full && is_growing =>
-                Some((StatusCode::BAD_REQUEST, json!({"type": "error", "error_code": 400, "error": "No space left on device"}).to_string()).into_response()),
-            (&Method::DELETE, _) => {
-                self.removed.push(path.to_owned());
-                self.cancels.take().into_iter().for_each(|run| run.cancel());
-                let (has_receipt, then) = self.loss?;
-                self.answers.insert(path.to_owned(), then);
-                let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
-                if has_receipt {
-                    Some((StatusCode::ACCEPTED, accepted).into_response())
-                } else {
-                    Some(Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response())
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn shown(&self, uri: &Uri, answer: Response<Bytes>) -> Response {
-        let is_replaced = matches!(self.answers.get(uri.path().trim_start_matches("/1.0/")), Some(Answer::Replaced));
-        answer
-            .map(|body| if is_replaced { String::from_utf8_lossy(&body).replace("2026-12-24", "2026-12-25").replace(&ORIGINAL.to_string(), &ELSEWHERE.to_string()).into() } else { body })
-            .map(Body::from)
-    }
-}
+use crate::provisioning::{Studio, studio, volume_path};
+use crate::server;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-struct Account {
-    checkout: Checkout,
-    incus: Arc<Mutex<Incus>>,
-    shelf: Arc<Shelf>,
-    _server: AbortOnDropHandle<io::Result<()>>,
-}
-
-impl Account {
-    async fn open(ledger: Ledger) -> Outcome<Self> {
-        let checkout = Checkout::of(Document::new(literal!(Name, "tools")))?;
-        let shelf = Arc::new(Shelf::incus(|objects| {
-            objects.stock("resources", "resources", &json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}}));
-            objects.stock("state", "projects/studio/state", &json!({"resources": {}}));
-            objects.stock("instances", "instances/build-03", &json!({"name": "build-03", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}}));
-            objects.stock("instances", "instances/build-05", &json!({"name": "build-05", "status_code": 102, "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ELSEWHERE}}));
-            let boot = json!({"type": "disk", "pool": "fast", "path": "/"});
-            let attached = json!({"type": "disk", "pool": "fast", "source": "ledger"});
-            objects.stock(
-                "instances",
-                "instances/build-04",
-                &json!({"name": "build-04", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}, "expanded_devices": {"root": boot, "data": attached}}),
-            );
-        }));
-        shelf.reset().await?;
-        let mark = ledger.owner.map_or(Value::Null, |owner| json!({"user.owning-request": owner}));
-        let volume = json!({"name": "ledger", "content_type": "block", "config": joined(&json!({"size": "20GiB"}), &mark)});
-        assert_eq!(shelf.answer(Request::post(VOLUMES).body(volume.to_string().into())?).await.status(), StatusCode::ACCEPTED, "the ledger exists before the project does");
-        let incus = Arc::<Mutex<Incus>>::default();
-        let (peer, supplier) = (Arc::clone(&incus), Arc::clone(&shelf));
-        let router = Router::new().fallback(async move |method: Method, uri: Uri, body: Bytes| {
-            let said = peer.lock().said(&method, &uri, &body);
-            let mut request = Request::new(body);
-            (*request.method_mut(), *request.uri_mut()) = (method, uri.clone());
-            match said {
-                Some(said) => said,
-                None => {
-                    let answer = supplier.answer(request).await;
-                    peer.lock().shown(&uri, answer)
-                }
-            }
-        });
-        let served = axum::serve(UnixListener::bind(checkout.host.home.join("incus.sock"))?, router).into_future();
-        Ok(Self { checkout, incus, shelf, _server: AbortOnDropHandle::new(tokio::spawn(served)) })
+impl Studio<'_> {
+    async fn release(&self, declared: &Environment) -> Outcome {
+        self.apply(declared).await?;
+        self.commit().await
     }
 
-    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
+    async fn commit(&self) -> Outcome { Ok(self.checkout.update(|state| state.commit_release(&BTreeSet::from([Segment::Release.into()])).map(drop)).await??) }
 
-    fn document(&self, stated: &[&str], protected: &str, ledger: Ledger) -> Result<Document, DocumentError> {
-        let placed = json!({"on": "machine:web", "detached": true});
-        let row = |address: &&str| {
-            let own = match *address {
-                "snapshot:daily" => json!({"source": "disk:data"}),
-                "disk:ledger" => joined(&placed, &json!({(ledger.origin): "fast/ledger"})),
-                "disk:restored" if stated.contains(&"snapshot:daily") => joined(&placed, &json!({"size": "20GiB", "snapshot": "snapshot:daily"})),
-                _ => joined(&placed, &json!({"size": "20GiB"})),
-            };
-            joined(&own, &json!({"id": address, "protect": *address == protected}))
+    async fn enroll(&self, declared: &Environment) -> Outcome {
+        self.recorded(declared).await?;
+        let machines = self.declaring(declared)?.document.environments.into_iter().flat_map(|named| named.machines);
+        Ok(self.checkout.update(|state| state.hosts.extend(machines.map(|machine| (machine.id, HOST_KEY.to_owned())))).await?)
+    }
+
+    async fn remove(&self, declared: &Environment, data: &[&str]) -> Outcome<BTreeSet<String>> {
+        let outcomes = match self.declaring(declared)?.remove(naming(data)?).await {
+            Err(DeploymentError::Destination { .. }) => Vec::new(),
+            applied => applied?.outcomes,
         };
-        let [snapshots, disks] = [true, false].map(|is_snapshot| stated.iter().filter(|address| address.starts_with("snapshot:") == is_snapshot).map(row).collect::<Value>());
-        let web = json!({
-            "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
-            "connection": {"identity": {"sshAgent": {"socket": self.checkout.host.home.join("agent.sock")}}},
-        });
-        let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
-        Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "environments": [production]}).to_string().as_bytes()).map(Project::into_document)
+        let ended = outcomes.into_iter().filter(|outcome| matches!(outcome.settlement, Settlement::Removed | Settlement::Absent | Settlement::Released));
+        Ok(ended.map(|outcome| outcome.target.to_string()).collect())
     }
 
-    fn capacity(&self, project: &str) -> Value { json!({"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": project}}) }
-
-    fn retirement(&self, machine: &str, project: &str, server: &str) -> Outcome<Retirement> {
-        Ok(read(json!({"machine": format!("machine:{machine}"), "capacity": self.capacity(project), "providerId": server, "storage": "delete"}).to_string().as_bytes())?)
-    }
-
-    async fn retiring(&self, machine: &str, project: &str, server: &str) -> Outcome<Retirement> {
-        let retired = self.retirement(machine, project, server)?;
-        let object = ObjectReference::new::<Machine>(Identity { id: server.to_owned(), immutable: ORIGINAL.to_string() }, Some(ELSEWHERE));
-        let made = Outputs::new(work::Outputs::Machine(Supplied { object, origin: Origin::Create, details: () }));
-        let order = MachineOrder { capacity: retired.capacity.clone(), origin: Origin::Create, login: None, boot: None };
-        let recording = self.checkout.update(|state| {
-            let address = Address::from(&retired.machine);
-            let record = state.records.entry(address.clone()).or_default();
-            record.intend(&address, Action::Create, order.into(), None, None)?;
-            record.complete(made);
-            state.hosts.insert(retired.machine.clone(), format!("host key of {}", retired.machine));
-            Ok::<_, DeploymentError>(())
-        });
-        recording.await??;
-        Ok(retired)
-    }
-
-    async fn attempt(&self, document: &Document) -> Outcome<Vec<DeploymentError>> {
-        let Checkout { environment, host, .. } = &self.checkout;
-        let run = Run::new("plan", Timestamp::now());
-        let intended = Intended::read(&run, document, environment, host).await?;
-        let proposal = Proposal::prepare(&run, &intended, &BTreeSet::new(), host).await?;
-        let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()))).await?.outcome.into_errors().collect();
-        let whole = BTreeSet::from(["release".parse::<Address>()?]);
-        self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??;
-        Ok(failures)
-    }
-
-    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome<String> {
-        let failures = self.attempt(document).await?;
-        let expected = refused.into_iter().chain(["machine:web"]).map(str::parse::<Address>).collect::<Result<BTreeSet<_>, _>>()?;
-        let failed = failures.iter().map(|failure| match failure {
-            DeploymentError::At { subject: Subject::Declared(address), .. } => Some(address),
-            DeploymentError::Change(error) => Some(&error.address),
-            _ => None,
-        });
-        assert_eq!(failed.collect::<Option<BTreeSet<_>>>(), Some(expected.iter().collect()), "{failures:#?}");
-        Ok(failures.iter().map(Report::new).join("\n"))
-    }
-
-    async fn left_at(&self, address: &str) -> Outcome<Address> {
-        let owner = address.parse::<Address>()?;
-        let failed = self.checkout.state().await?.record(&owner).and_then(|record| Some(record.abandoned.first()?.id));
-        Ok(owner.child(Segment::Order(failed.ok_or_else(|| format!("no failed order of {address} is recorded"))?)))
-    }
-
-    fn adopting(&self, server: &str) -> Outcome<Document> {
-        let mut capacity = self.capacity("studio");
-        capacity.pointer_mut("/incus.machine").and_then(Value::as_object_mut).ok_or("the capacity names no server")?.extend([("cpus".to_owned(), json!(4))]);
-        let connection = json!({"identity": {"sshAgent": {"socket": self.checkout.host.home.join("agent.sock")}}});
-        let worker = json!({"id": "machine:worker", "capacity": capacity, "adopt": server, "mark": ELSEWHERE, "connection": connection});
-        let worker = read::<zirbana::machine::Machine>(worker.to_string().as_bytes())?;
-        let mut document = self.document(&[], "", Ledger { owner: None, origin: "existing" })?;
-        document.environments.iter_mut().for_each(|environment| environment.machines.push(worker.clone()));
-        Ok(document)
-    }
-
-    async fn leave(&self, failed: &Address, owner: &Address, action: Action) -> Outcome<String> {
-        let leaving = self.checkout.update(|state| {
-            let mut request = state.records.remove(failed).and_then(|record| record.current).ok_or("no request for the replacement")?;
-            let left = owner.child(Segment::Order(request.id)).to_string();
-            let failure = "the replacement failed at its supplier".to_owned();
-            (request.action, request.outcome) = (action, Some(zirbana_provisioning::record::Outcome { at: request.at, result: Err(failure) }));
-            state.records.entry(owner.clone()).or_default().abandoned.push(request);
-            Ok::<_, &'static str>(left)
-        });
-        Ok(leaving.await??)
-    }
-
-    async fn release(&self, document: &Document, data: BTreeSet<Address>, target: &Address) -> Outcome<(Option<String>, Option<Settlement>)> {
-        let (Checkout { environment, host, .. }, run, target) = (&self.checkout, Run::new("destroy", Timestamp::now()), Target::Resource(target.clone()));
-        let planned = Box::pin(plan(&run, document, environment, host, Selection::Obsolete { data })).await?;
-        let told = planned.actions.iter().find(|(object, _)| *object == target).and_then(|(_, effect)| effect.to_string().split_whitespace().next().map(str::to_owned));
-        let applied = Box::pin(planned.apply(&run, document, host)).await?;
-        Ok((told, applied.outcomes.into_iter().find(|outcome| outcome.target == target).map(|outcome| outcome.settlement)))
-    }
-
-    async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Outcome<Option<BTreeSet<String>>> {
-        let data = data.iter().map(|address| address.parse()).collect::<Result<_, _>>()?;
-        let (Checkout { environment, host, .. }, [reviewed, applied], run) = (&self.checkout, answers, Run::new("destroy", Timestamp::now()));
-        self.peer().answers.clone_from(reviewed);
-        let planned = Box::pin(plan(&run, document, environment, host, Selection::Obsolete { data })).await;
-        self.peer().answers.clone_from(applied);
-        let settled = match planned {
-            Ok(planned) => Box::pin(planned.apply(&run, document, host)).await,
-            Err(error) => Err(error),
-        };
-        self.peer().answers.clear();
-        match settled {
-            Err(DeploymentError::Destination { .. }) => Ok(None),
-            settled => {
-                let left = settled?.outcomes.into_iter().filter(|outcome| matches!(outcome.settlement, Settlement::Removed | Settlement::Absent));
-                Ok(Some(left.map(|outcome| outcome.target.to_string()).collect()))
+    async fn remove_unanswered(&self, declared: &Environment, data: &[&str], meanwhile: impl FnOnce()) -> Outcome<BTreeSet<String>> {
+        let lost = Fault::LostReply.at(0);
+        let mut removing = pin!(self.internet.losing_writes(&lost, Loss::Closed, self.remove(declared, data)));
+        tokio::select! {
+            biased;
+            removed = removing.as_mut() => Err(format!("no deletion was sent: {removed:?}").into()),
+            () = lost.reached() => {
+                meanwhile();
+                removing.await
             }
         }
     }
+
+    async fn state(&self) -> Outcome<Snapshot> { Ok(self.checkout.state().await?) }
+
+    fn fail(&self, reason: Option<&str>) {
+        let operation = json!({ "status_code": reason.map_or(200, |_| 400), "err": reason.unwrap_or_default() });
+        self.incus.change(|objects| objects.publish("operations", &operation));
+    }
+
+    fn stands(&self, path: &str) -> bool { self.incus.change(|objects| objects.get(path).is_some()) }
+
+    fn volumes(&self) -> usize { self.incus.change(|objects| objects.rows("storage-pools/default/volumes/custom").count()) }
 }
 
-pub(super) fn joined(left: &Value, right: &Value) -> Value { [left, right].into_iter().filter_map(Value::as_object).flatten().map(|(field, held)| (field.clone(), held.clone())).collect() }
-
-fn native(state: &Snapshot, address: &str) -> Outcome<String> {
-    let id = &state.object(&address.parse()?).ok_or_else(|| format!("{address} is not recorded"))?.identity.id;
-    Ok(match id.split('/').collect::<Vec<_>>().as_slice() {
-        [pool, volume] => format!("storage-pools/{pool}/volumes/custom/{volume}"),
-        [pool, volume, snapshot] => format!("storage-pools/{pool}/volumes/custom/{volume}/snapshots/{snapshot}"),
+fn objects(state: &Snapshot) -> BTreeMap<String, String> {
+    let path = |id: &str| match id.split('/').collect_vec().as_slice() {
+        [_, volume] => volume_path(volume),
+        [_, volume, snapshot] => format!("{}/snapshots/{snapshot}", volume_path(volume)),
         _ => format!("instances/{id}"),
-    })
+    };
+    state.records.keys().filter_map(|address| Some((address.to_string(), path(&state.object(address)?.identity.id)))).collect()
 }
 
-fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
-    let production = Environment { id: Id::parse_name("production")?, retire_machines, .. };
-    Ok(Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) })
-}
+fn owned(addresses: &[&str]) -> BTreeSet<String> { addresses.iter().map(ToString::to_string).collect() }
 
-fn archiving(document: Document) -> Outcome<(Document, Settlement)> {
-    let store = json!({"s3Compatible": {"bucket": "archives", "endpoint": "http://127.0.0.1:1", "region": "main"}});
-    let backup = read::<Backups>(json!({"store": store}).to_string().as_bytes())?;
-    let archived = Reason::Archived { store: backup.store.to_string().into(), prefix: "tools/production/".into() };
-    let environments = document.environments.into_iter().map(|environment| Environment { backup: Some(backup.clone()), ..environment }).collect();
-    Ok((Document { environments, ..document }, Settlement::Kept(archived)))
+fn left(state: &Snapshot, address: &str) -> Outcome<String> {
+    let owner = address.parse::<Address>()?;
+    let order = state.record(&owner).and_then(|record| Some(record.abandoned.first()?.id)).ok_or("no failed order is recorded")?;
+    Ok(owner.child(Segment::Order(order)).to_string())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [ENVIRONMENTS]
 
 #[rstest]
 #[case::with_its_workloads(Selection::Workloads, true, true)]
 #[case::after_its_last_machine(Selection::Obsolete { data: BTreeSet::new() }, false, true)]
 #[case::while_a_machine_stands(Selection::Obsolete { data: BTreeSet::new() }, true, false)]
-#[tokio::test]
-async fn a_removal_names_the_archives_of_an_environment_that_leaves(#[case] selection: Selection, #[case] has_machine: bool, #[case] is_told: bool) -> Outcome {
-    let ledger = Ledger { owner: None, origin: "existing" };
-    let account = Account::open(ledger).await?;
-    let (document, archived) = archiving(if has_machine { account.document(&[], "", ledger)? } else { emptied(Vec::new())? })?;
-    let Checkout { environment, host, .. } = &account.checkout;
-    let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &document, environment, host, selection)).await?;
-    let store = Target::Resource(Address::from(Segment::Backup));
-    let told = planned.outcomes.into_iter().filter(|outcome| outcome.target == store).map(|outcome| outcome.settlement).collect::<Vec<_>>();
-    assert_eq!(told, is_told.then_some(archived).into_iter().collect::<Vec<_>>());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_backup_store_that_is_down_holds_up_no_removal() -> Outcome {
-    let account = Account::open(Ledger { owner: None, origin: "existing" }).await?;
-    let (document, archived) = archiving(emptied(Vec::new())?)?;
-    let (Checkout { environment, host, .. }, run) = (&account.checkout, Run::new("destroy", Timestamp::now()));
-    let planned = Box::pin(plan(&run, &document, environment, host, Selection::Workloads)).await?;
-    let applied = Box::pin(planned.apply(&run, &document, host)).await?;
-    let is_partial = applied.is_partial();
-    assert_eq!((is_partial, applied.outcomes.into_iter().map(|outcome| outcome.settlement).collect::<Vec<_>>()), (false, vec![archived]));
-    Ok(())
+fn a_removal_ends_and_names_the_archives_that_outlive_it_while_their_store_is_down(#[case] selection: Selection, #[case] has_machine: bool, #[case] is_told: bool) -> Outcome {
+    studio(async |studio| {
+        let archived = environment("production").backup(backups(s3_compatible("archives", "http://127.0.0.1:1", "main")));
+        let applied = studio.declaring(&archived.machines(has_machine.then(|| studio.server("web"))))?.remove(selection).await?;
+        let told = applied.outcomes.iter().filter(|outcome| matches!(&outcome.settlement, Settlement::Kept(Reason::Archived { prefix, .. }) if **prefix == *"tools/production/"));
+        assert_eq!((told.count(), applied.is_partial()), (usize::from(is_told), has_machine), "only a machine that does not answer holds it up: {applied}");
+        Ok(())
+    })
 }
 
 #[rstest]
@@ -366,338 +129,273 @@ async fn a_backup_store_that_is_down_holds_up_no_removal() -> Outcome {
 #[case::whose_first_order_is_unfinished(false, true)]
 #[tokio::test]
 async fn an_environment_that_leaves_takes_its_certificates_along(#[case] is_issued: bool, #[case] is_ordered: bool) -> Outcome {
-    let (account, document) = (Account::open(Ledger { owner: None, origin: "existing" }).await?, emptied(Vec::new())?);
-    let (certificate, mut record) = ("route:example.com/certificate".parse::<Address>()?, if is_issued { certified("example.com")? } else { Record::default() });
-    if is_ordered {
-        let work = CertificateRequest { issuer: Issuer::Public { directory: "https://ca.example/directory".to_owned(), profile: None } };
-        let order = OrderRequest { names: nebts!["example.com".parse::<Domain>()?], .. };
-        record.intend(&certificate, Action::Update, work.into(), Some(OrderProgress::from(OrderStage::Ordering(order.into())).into()), None)?;
-    }
-    let (trial, run) = (&account.checkout, Run::new("destroy", Timestamp::now()));
-    trial.update(|state| state.records.insert(certificate.clone(), record)).await?;
-    let planned = Box::pin(plan(&run, &document, &trial.environment, &trial.host, Selection::Workloads)).await?;
-    assert_eq!(planned.actions.iter().map(|(target, _)| target).collect::<Vec<_>>(), [&Target::Resource(certificate.clone())]);
-    let applied = Box::pin(planned.apply(&run, &document, &trial.host)).await?;
-    let is_recorded = trial.state().await?.record(&certificate).is_some_and(|record| record.current.is_some() || record.open().is_some());
-    assert_eq!((applied.is_partial(), is_recorded), (false, false));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_retired_server_takes_its_boot_disk_along_and_leaves_every_other() -> Outcome {
-    let account = Account::open(Ledger { owner: None, origin: "existing" }).await?;
-    let document = emptied(vec![account.retiring("worker", "studio", "build-04").await?])?;
-    let Checkout { environment, host, .. } = &account.checkout;
-    let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &document, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
-    let machine = Target::Resource("machine:worker".parse()?);
-    let allocation = planned.actions.iter().find_map(|(target, effect)| match effect {
-        Effect::Machine(impact) if *target == machine => impact.allocation.as_ref(),
-        _ => None,
-    });
-    let disks = &allocation.ok_or("the plan omitted the retired server")?.disks;
-    let ledger = disks.iter().find(|disk| disk.id.as_deref() == Some("fast/ledger")).ok_or("the attached disk is absent")?;
-    assert_eq!(ledger.retention, DiskRetention::Retain);
-    assert!(disks.iter().any(|disk| disk.boot && disk.retention == DiskRetention::Delete));
-    let plain = BTreeMap::new();
-    let removed = account.destroy(&document, &BTreeSet::new(), [&plain, &plain]).await?;
-    assert_eq!((removed, account.peer().removed.as_slice()), (Some(BTreeSet::from(["machine:worker".to_owned()])), ["instances/build-04".to_owned()].as_slice()));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_jump_host_stays_until_the_silent_machine_behind_it_is_forgotten() -> Outcome {
-    let ledger = Ledger { owner: None, origin: "existing" };
-    let account = Account::open(ledger).await?;
-    let document = emptied(vec![account.retiring("web", "studio", "build-04").await?])?;
-    let app = json!({"id": "machine:app", "capacity": {"ssh": {"host": "127.0.0.1", "port": 1}}, "connection": {"jump": "machine:web"}});
-    let app = read::<zirbana::machine::Machine>(app.to_string().as_bytes())?;
-    let mut declared = account.document(&[], "", ledger)?.environments.pop().ok_or("no environment")?;
-    declared.machines.push(app.clone());
-    let recording = account.checkout.update(|state| {
-        state.declared = Some(Box::new(declared));
-        state.hosts.insert(app.id, "host key of machine:app".to_owned());
+    let order = Some(Order { names: nebts!["example.com".parse::<Domain>()?], .. });
+    let request = CertificateRequest { issuer: Issuer::Public { directory: "https://ca.example/directory".to_owned(), profile: None } };
+    let (checkout, certificate) = (Checkout::declaring(&backend("tools").environments(environment("production")))?, "route:example.com/certificate".parse::<Address>()?);
+    let issued = is_issued.then(|| certified("example.com")).transpose()?;
+    let recording = checkout.update(|state| {
+        state.records.extend(issued.map(|record| (certificate.clone(), record)));
+        is_ordered.then(|| state.place(&certificate, Request::open(request, OrderProgress { order, .. })));
     });
     recording.await?;
-
-    let plain = BTreeMap::new();
-    let unnamed = account.destroy(&document, &BTreeSet::new(), [&plain, &plain]).await?;
-    let hosts = account.checkout.state().await?.hosts.len();
-    assert_eq!((unnamed, account.peer().removed.len(), hosts), (Some(BTreeSet::new()), 0, 2), "nothing else leads to the machine that did not answer");
-    let forgotten = account.destroy(&document, &BTreeSet::from(["machine:app".to_owned()]), [&plain, &plain]).await?;
-    assert_eq!((forgotten, account.peer().removed.as_slice()), (Some(BTreeSet::from(["machine:web".to_owned()])), ["instances/build-04".to_owned()].as_slice()));
+    let applied = checkout.remove(Selection::Workloads).await?;
+    let is_recorded = checkout.state().await?.record(&certificate).is_some_and(|record| !record.is_vacant());
+    assert_eq!((applied.is_partial(), is_recorded), (false, false), "{applied}");
     Ok(())
+}
+
+// --- [SERVERS]
+
+#[rstest]
+#[case::as_it_was_ordered("default")]
+#[case::whose_next_disks_went_to_another_storage_pool("fast")]
+fn a_retired_server_takes_its_boot_disk_along_and_leaves_every_other(#[case] pool: &str) -> Outcome {
+    studio(async |studio| {
+        studio.store("ledger", None);
+        studio.stand("worker", 102, Some("ledger"));
+        let worker = studio.server("worker");
+        studio.enroll(&environment("production").machines(&worker)).await?;
+        let retiring = environment("production").retire_machines(retire_machine(&worker, studio.capacity().pool(pool), "worker").storage(StorageDisposition::Delete));
+        let planned = studio.declaring(&retiring)?.removal(naming(&[])?).await?;
+        let disks = planned.removals.resources.values().find_map(|effect| if let Effect::Server(removal) = effect { Some(&removal.allocation.as_ref()?.disks) } else { None });
+        let retained = disks.ok_or("the plan omits the retired server")?.iter().map(|disk| (disk.id.as_deref(), disk.retention)).collect::<BTreeMap<_, _>>();
+        assert_eq!(retained, BTreeMap::from([(None, DiskRetention::Delete), (Some("default/ledger"), DiskRetention::Retain)]));
+        assert_eq!(studio.remove(&retiring, &[]).await?, owned(&["machine:worker"]));
+        assert_eq!([studio.stands("instances/worker"), studio.stands(&volume_path("ledger"))], [false, true]);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_jump_host_stays_until_the_silent_machine_behind_it_is_forgotten() -> Outcome {
+    studio(async |studio| {
+        studio.stand("web", 102, None);
+        let web = studio.server("web");
+        let app = machine("app", ssh("127.0.0.1").port(1)).connection(MachineConnection::new().jump(&web));
+        studio.enroll(&environment("production").machines(&web)).await?;
+        let declared = studio.declaring(&environment("production").machines([&web, &app]))?.document.environments.pop();
+        let recording = studio.checkout.update(|state| {
+            state.hosts.extend([(literal!(Id<Machine>, "app"), key(2).public_key().to_string())]);
+            state.declared = declared.map(Box::new);
+        });
+        recording.await?;
+        let retiring = environment("production").retire_machines(retire_machine(&web, studio.capacity(), "web").storage(StorageDisposition::Delete));
+        assert_eq!((studio.remove(&retiring, &[]).await?, studio.stands("instances/web")), (owned(&[]), true), "nothing else leads to the machine that did not answer");
+        studio.remove(&retiring, &["machine:app"]).await?;
+        assert_eq!((studio.stands("instances/web"), studio.state().await?.hosts), (false, BTreeMap::new()));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_living_machine_behind_a_server_that_is_gone_is_neither_lost_nor_given_up() -> Outcome {
+    let login = key(1).to_openssh(LineEnding::LF)?;
+    let reviewing = || {
+        studio(async |studio| {
+            let web = studio.server("web");
+            let api = machine("api", ssh("10.0.0.2")).connection(MachineConnection::new().jump(&web));
+            studio.enroll(&environment("production").machines(&web)).await?;
+            let checkout = studio.declaring(&environment("production").machines([&web, &api]))?;
+            let [web, api] = ["machine:web", "machine:api"].try_map(str::parse::<Address>)?;
+            let recording = checkout.update(|state| {
+                state.hosts.insert(literal!(Id<Machine>, "api"), HOST_KEY.to_owned());
+                state.place(&api, Request::completed(HostKey { key: Some(HOST_KEY.to_owned()) }, ()));
+            });
+            recording.await?;
+
+            let plan = checkout.inspect().await?;
+            let report = plan.drift.as_ref().ok_or("the plan compares nothing")?;
+            let is_lost = |machine: &Address| report.differences.iter().any(|difference| difference.address == *machine && difference.fields.iter().any(|field| field.name == "resource"));
+            let is_unread = |machine: &Address| report.unread.iter().any(|unread| unread.address.as_ref() == Some(machine));
+            assert_eq!([&web, &api].map(|machine| (is_lost(machine), is_unread(machine))), [(true, true), (false, true)], "lost and unread, of the gone server and of the machine behind it: {plan}");
+            let is_blamed = |failure: &&DeploymentError| {
+                matches!(failure, DeploymentError::At { subject: Subject::Declared(machine), source: deref!(DeploymentError::At { subject: Subject::Declared(jump), source }) }
+                    if *machine == api && *jump == web && source.find::<ProviderError>().and_then(ProviderError::refusal) == Some(Refusal::Absent))
+            };
+            assert_eq!(plan.inventory.failures.iter().filter(is_blamed).count(), 1, "the machine is unread for what happened to its jump host: {:?}", plan.inventory.failures);
+
+            let removal = checkout.removal(naming(&[])?).await?;
+            let settled = |machine: &Address| removal.outcomes.iter().filter(|outcome| outcome.target == Target::from(machine.clone())).map(|outcome| &outcome.settlement).collect_vec();
+            assert_matches!((settled(&web).as_slice(), settled(&api).as_slice()), ([Settlement::Kept(Reason::Vanished)], [Settlement::Unavailable(_)]), "{:?}", removal.outcomes);
+            Ok(())
+        })
+    };
+    temp_env::with_var("ZIRBANA_MACHINE_API_KEY", Some(login.as_str()), reviewing)
+}
+
+#[test]
+fn a_server_whose_adoption_failed_counts_as_missing_and_runs_on_once_it_is_retired() -> Outcome {
+    studio(async |studio| {
+        studio.stand("spare", 102, None);
+        let worker = server("worker", studio.capacity().cpus(4)).adopt("spare").mark(OWNER.to_string());
+        let (declared, address) = (environment("production").machines(&worker), "machine:worker".parse::<Address>()?);
+        studio.losing(&Fault::LostRequest.at(1), Loss::Denied, &declared).await?;
+        studio.edit("instances/spare", &json!({ "status_code": 102 }));
+
+        let checkout = studio.declaring(&declared)?;
+        let plan = checkout.inspect().await?;
+        let planned = plan.changes.as_ref().and_then(|changes| changes.find(&address)).map(|change| change.action);
+        assert_eq!((planned, plan.drift.as_ref().map(drift::Report::is_drifted)), (Some(Action::Adopt), Some(false)), "{plan}");
+        let repaired = checkout.operate("state repair", async |operator| operator.settle(Requests::All).await).await?;
+        assert_eq!(repaired.resources.get(&address).map(inspection::Settlement::is_open), Some(false), "{repaired}");
+
+        studio.commit().await?;
+        studio.edit("instances/spare", &json!({ "status_code": 103 }));
+        let retiring = environment("production").retire_machines(retire_machine(&worker, studio.capacity(), "spare").storage(StorageDisposition::Delete));
+        let released = studio.remove(&retiring, &[]).await?;
+        let status = studio.incus.change(|objects| objects.get("instances/spare").map(|server| server["status_code"].clone()));
+        assert_eq!((released, status), (owned(&["machine:worker"]), Some(json!(103))));
+        Ok(())
+    })
+}
+
+// --- [DATA]
+
+#[rstest]
+#[case::protected(None, |ledger: Disk| ledger.adopt("default/ledger"), true, &[(["disk:restored"].as_slice(), false), (["disk:ledger"].as_slice(), true)])]
+#[case::needed_by_what_stays(None, |ledger: Disk| ledger.adopt("default/ledger"), false, &[
+    (["disk:data"].as_slice(), false),
+    (["snapshot:daily"].as_slice(), false),
+    (["disk:restored"].as_slice(), true),
+    (["disk:data", "snapshot:daily"].as_slice(), true),
+])]
+#[case::read_alone(None, |ledger: Disk| ledger.existing("default/ledger"), false, &[(["disk:ledger"].as_slice(), false), (["disk:restored"].as_slice(), true)])]
+#[case::of_another_owner(Some(OWNER), |ledger: Disk| ledger.adopt("default/ledger"), false, &[(["disk:ledger"].as_slice(), false), (["disk:restored"].as_slice(), true)])]
+fn a_removal_deletes_what_was_named_and_nothing_else(#[case] owner: Option<Uuid>, #[case] origin: fn(Disk) -> Disk, #[case] is_protected: bool, #[case] steps: &[(&[&str], bool)]) -> Outcome {
+    studio(async |studio| {
+        studio.store("ledger", owner);
+        let web = studio.server("web");
+        let detached = |name: &str| disk(name, &web).detached(true);
+        let data = detached("data").size("20GiB");
+        let daily = disk_snapshot("daily", &data);
+        let restored = detached("restored").size("20GiB").snapshot(&daily).protect(is_protected);
+        studio.release(&environment("production").machines(&web).disks([data, restored, origin(detached("ledger"))]).snapshots(daily)).await?;
+        let ordered = objects(&studio.state().await?);
+        assert!(["disk:data", "disk:restored", "snapshot:daily"].iter().all(|address| ordered.contains_key(*address)), "{ordered:?}");
+        let mut kept = ordered.clone();
+        for (named, is_removed) in steps {
+            let gone = named.iter().copied().filter(|_| *is_removed).collect_vec();
+            let reported = studio.remove(&environment("production"), named).await?;
+            kept.retain(|address, _| !gone.contains(&address.as_str()));
+            let standing = ordered.iter().filter(|(_, path)| studio.stands(path)).map(|(address, path)| (address.clone(), path.clone())).collect::<BTreeMap<_, _>>();
+            assert_eq!((reported, objects(&studio.state().await?), standing), (owned(&gone), kept.clone(), kept.clone()), "after {named:?} was named");
+            assert_eq!(studio.stands(&volume_path("ledger")), !gone.contains(&"disk:ledger"), "after {named:?} was named");
+        }
+        Ok(())
+    })
 }
 
 #[rstest]
-#[case::protected(Ledger { owner: None, origin: "adopt" }, "disk:restored", &[("disk:restored", ""), ("disk:ledger", "disk:ledger")])]
-#[case::needed_by_what_stays(
-    Ledger { owner: None, origin: "adopt" },
-    "",
-    &[("disk:data", ""), ("snapshot:daily", ""), ("disk:restored", "disk:restored"), ("disk:data snapshot:daily", "disk:data snapshot:daily")]
-)]
-#[case::read_alone(Ledger { owner: None, origin: "existing" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
-#[case::of_another_owner(Ledger { owner: Some(ELSEWHERE), origin: "adopt" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
-#[tokio::test]
-async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledger, #[case] protected: &str, #[case] steps: &[(&str, &str)]) -> Outcome {
-    let (account, plain) = (Account::open(ledger).await?, BTreeMap::new());
-    let refused = ledger.owner.map(|_| "disk:ledger");
-    account.apply(&account.document(&OBJECTS, protected, ledger)?, refused).await?;
-    let (document, owned) = (emptied(Vec::new())?, account.checkout.state().await?);
-    let mut kept = OBJECTS.into_iter().filter(|address| Some(*address) != refused).map(|address| (address.to_owned(), address == protected)).collect::<BTreeMap<_, _>>();
-    let mut removed = Vec::new();
-    for (named, gone) in steps {
-        let [named, gone] = [named, gone].map(|addresses| addresses.split_whitespace().map(str::to_owned).collect::<BTreeSet<_>>());
-        let reported = account.destroy(&document, &named, [&plain, &plain]).await?.unwrap_or_default();
-        removed.extend(gone.iter().map(|address| native(&owned, address)).collect::<Outcome<Vec<_>>>()?);
-        kept.retain(|address, _| !gone.contains(address));
-        let held = account.checkout.state().await?.records.into_iter().filter_map(|(address, record)| Some((address.to_string(), record.current?.protected)));
-        let sent = account.peer().removed.iter().cloned().sorted().collect::<Vec<_>>();
-        assert_eq!((reported, sent, held.collect()), (gone, removed.iter().cloned().sorted().collect(), kept.clone()), "after {named:?} was named");
-    }
-    Ok(())
+#[case::by_what_the_error_suggests(|order: &str| vec![order.to_owned()], true)]
+#[case::by_both_of_its_names(|order: &str| vec!["disk:data".to_owned(), order.to_owned()], true)]
+#[case::by_its_address_once_it_left_the_definition(|_: &str| vec!["disk:data".to_owned()], false)]
+fn a_disk_that_a_failed_order_left_stays_until_it_is_named_and_then_makes_room_for_the_next(#[case] names: fn(&str) -> Vec<String>, #[case] is_declared: bool) -> Outcome {
+    studio(async |studio| {
+        let web = studio.server("web");
+        let declaring = |is_declared: bool| environment("production").machines(&web).disks(is_declared.then(|| disk("data", &web).size("20GiB").detached(true)));
+        let (declared, staying) = (declaring(true), declaring(is_declared));
+        studio.fail(Some("No space left on device"));
+        studio.release(&declared).await?;
+        studio.fail(None);
+        let order = left(&studio.state().await?, "disk:data")?;
+        let failures = studio.apply(&declared).await?.outcome.into_errors();
+        let suggested = failures
+            .filter_map(|failure| failure.at("environment:production".parse::<Address>().ok()?).advice())
+            .find_map(|call| if let SuggestedCall::Destroy(removal) = call { Some(removal.delete) } else { None });
+        assert_eq!((suggested, studio.volumes()), (Some(BTreeSet::from([order.parse()?])), 1), "another order would leave a second disk");
+        studio.commit().await?;
+
+        assert_eq!((studio.remove(&staying, &[]).await?, studio.volumes()), (owned(&[]), 1), "nobody named it");
+        let named = names(&order);
+        let named = named.iter().map(String::as_str).collect_vec();
+        assert_eq!((studio.remove(&staying, &named).await?, studio.volumes()), (owned(&[order.as_str()]), 0), "after {named:?} was named");
+        studio.release(&declared).await?;
+        assert_eq!((objects(&studio.state().await?).len(), studio.volumes()), (1, 1), "after the next apply");
+        Ok(())
+    })
 }
 
-#[tokio::test]
-async fn a_removal_deletes_the_disk_that_a_failed_order_left() -> Outcome {
-    let (ledger, plain, address) = (Ledger { owner: None, origin: "existing" }, BTreeMap::new(), "disk:restored");
-    let account = Account::open(ledger).await?;
-    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
-    account.apply(&account.document(&[address], "", ledger)?, Some(address)).await?;
-    let (named, order) = (BTreeSet::from([address.to_owned()]), account.left_at(address).await?);
-    let gone = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
-    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some();
-    assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(BTreeSet::from([order.to_string()])), 1, false));
-    let again = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
-    assert_eq!((again, account.peer().removed.len()), (Some(BTreeSet::from([order.to_string()])), 1), "the same removal finds nothing left to do");
-    Ok(())
+#[test]
+fn a_disk_whose_adoption_failed_stays_until_it_is_named_and_is_then_free_for_another() -> Outcome {
+    studio(async |studio| {
+        studio.store("ledger", None);
+        let web = studio.server("web");
+        let sized = |size: &str| environment("production").machines(&web).disks(disk("data", &web).adopt("default/ledger").size(size).detached(true));
+        studio.losing(&Fault::LostRequest.at(1), Loss::Denied, &sized("30GiB")).await?;
+        studio.commit().await?;
+        let order = left(&studio.state().await?, "disk:data")?;
+        assert_eq!(studio.remove(&environment("production"), &[]).await?, owned(&[]), "nobody named it");
+        let released = studio.remove(&environment("production"), &["disk:data", &order]).await?;
+        assert_eq!((released.contains(&order), studio.volumes(), studio.state().await?.record(&"disk:data".parse()?)), (true, 1, None), "the environment lets go of it");
+        studio.release(&sized("20GiB")).await?;
+        assert_eq!(objects(&studio.state().await?), BTreeMap::from([("disk:data".to_owned(), volume_path("ledger"))]), "another adoption takes it");
+        Ok(())
+    })
 }
+
+#[test]
+fn a_disk_that_a_failed_replacement_left_goes_without_the_one_in_use() -> Outcome {
+    studio(async |studio| {
+        let web = studio.server("web");
+        let [data, other] = ["data", "other"].map(|name| disk(name, &web).size("20GiB").detached(true));
+        studio.release(&environment("production").machines(&web).disks([&data, &other])).await?;
+        let ordered = objects(&studio.state().await?);
+        let leaving = studio.checkout.update(|state| {
+            let request = state.records.remove(&"disk:other".parse()?).and_then(|record| record.current).ok_or("the replacement has no request")?;
+            let outcome = Some(record::Outcome { at: request.at, result: Err("the replacement failed at its supplier".to_owned()) });
+            state.records.entry("disk:data".parse()?).or_default().abandoned.push(Request { outcome, ..request });
+            Outcome::<_>::Ok(())
+        });
+        leaving.await??;
+        let order = left(&studio.state().await?, "disk:data")?;
+        assert_eq!(studio.remove(&environment("production").machines(&web).disks(&data), &[&order]).await?, owned(&[order.as_str()]));
+        let standing = ordered.into_iter().filter(|(_, path)| studio.stands(path)).collect::<BTreeMap<_, _>>();
+        assert_eq!((objects(&studio.state().await?), standing.len()), (standing, 1), "the disk in use");
+        Ok(())
+    })
+}
+
+// --- [UNKNOWN_OUTCOMES]
 
 #[rstest]
-#[case::by_what_the_error_suggests(false)]
-#[case::by_both_of_its_names(true)]
-#[tokio::test]
-async fn a_first_order_that_failed_leaves_once_and_makes_room_for_the_next(#[case] by_address: bool, #[values(true, false)] is_declared: bool) -> Outcome {
-    let (ledger, plain, address) = (Ledger { owner: None, origin: "existing" }, BTreeMap::new(), "disk:restored");
-    let account = Account::open(ledger).await?;
-    let document = account.document(&[address], "", ledger)?;
-    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
-    account.apply(&document, Some(address)).await?;
-    account.peer().answers.clear();
+#[case::of_a_disk("disk:data")]
+#[case::of_a_server("machine:worker")]
+fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(#[case] address: &str) -> Outcome {
+    studio(async |studio| {
+        studio.stand("worker", 102, None);
+        let (web, worker) = (studio.server("web"), studio.server("worker"));
+        studio.release(&environment("production").machines(&web).disks(disk("data", &web).size("20GiB").detached(true))).await?;
+        studio.enroll(&environment("production").machines(&worker)).await?;
+        let retiring = environment("production").retire_machines((address == "machine:worker").then(|| retire_machine(&worker, studio.capacity(), "worker").storage(StorageDisposition::Delete)));
+        let data = Some(address).filter(|address| address.starts_with("disk:"));
+        let path = objects(&studio.state().await?).remove(address).ok_or("the object is not recorded")?;
+        studio.internet.written();
 
-    let production = "environment:production".parse::<Address>()?;
-    let suggested = account.attempt(&document).await?.into_iter().find_map(|failure| match failure.at(production.clone()).advice()? {
-        SuggestedCall::Destroy(removal) => Some(removal.delete),
-        _ => None,
-    });
-    let suggested = suggested.ok_or("no failure suggests a removal")?.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
-    let (left, reported) = (if is_declared { document.clone() } else { emptied(Vec::new())? }, suggested.clone());
-    let unnamed = account.destroy(&left, &BTreeSet::new(), [&plain, &plain]).await?;
-    assert_eq!((unnamed, account.peer().removed.len()), (Some(BTreeSet::new()), 0), "a failed order stays until somebody names it");
-    let named = suggested.into_iter().chain(by_address.then(|| address.to_owned())).collect();
-    let gone = account.destroy(&left, &named, [&plain, &plain]).await?;
-    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.current.is_some());
-    assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(reported), 1, false), "after {named:?} was named");
-    account.apply(&document, None).await?;
-    Ok(())
+        let first = studio.remove_unanswered(&retiring, data.as_slice(), || studio.incus.change(|objects| objects.hide(&path, StatusCode::FORBIDDEN))).await?;
+        let open = async || Outcome::<_>::Ok(studio.state().await?.record(&address.parse()?).and_then(|record| Some(record.open()?.id)));
+        let request = open().await?.ok_or("the deletion left no open request")?;
+        assert_eq!((first, studio.remove(&retiring, data.as_slice()).await?, open().await?), (owned(&[]), owned(&[]), Some(request)), "nobody knows whether {address} is gone");
+
+        studio.incus.change(|objects| objects.show(&path));
+        assert_eq!(studio.remove(&retiring, data.as_slice()).await?, owned(&[address]));
+        let state = studio.state().await?;
+        let settled = state.record(&address.parse()?).and_then(Record::removed).map(|removal| removal.id);
+        assert_eq!((settled, state.hosts.is_empty(), studio.internet.written()), (Some(request), address == "machine:worker", 1), "the first request ends, and no other was sent");
+        Ok(())
+    })
 }
 
-#[tokio::test]
-async fn a_disk_whose_adoption_failed_stays_until_it_is_named_and_is_then_free_for_another() -> Outcome {
-    let (ledger, plain, address) = (Ledger { owner: None, origin: "adopt" }, BTreeMap::new(), "disk:ledger");
-    let (account, size) = (Account::open(ledger).await?, "30GiB".parse::<Size>()?);
-    let mut growing = account.document(&[address], "", ledger)?;
-    growing.environments.iter_mut().flat_map(|environment| &mut environment.disks).for_each(|disk| disk.size = Some(size));
-    account.peer().is_full = true;
-    account.apply(&growing, Some(address)).await?;
-
-    let (dropped, Checkout { environment, host, .. }) = (emptied(Vec::new())?, &account.checkout);
-    let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &dropped, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
-    let (owner, order) = (address.parse::<Address>()?, account.left_at(address).await?);
-    let disk = Target::Resource(order.clone());
-    let told = planned.outcomes.iter().find(|outcome| outcome.target == disk).map(|outcome| &outcome.settlement);
-    assert!(matches!(told, Some(Settlement::Kept(_))), "{told:?}");
-    let unnamed = account.destroy(&dropped, &BTreeSet::new(), [&plain, &plain]).await?;
-    assert_eq!((unnamed, account.peer().removed.len()), (Some(BTreeSet::new()), 0));
-    let released = account.release(&dropped, BTreeSet::from([owner.clone(), order.clone()]), &order).await?;
-    assert_eq!((released, account.peer().removed.len()), ((Some("release".to_owned()), Some(Settlement::Released)), 0));
-    assert_eq!(account.checkout.state().await?.record(&owner), None, "the environment lets go of it");
-    account.apply(&account.document(&[address], "", ledger)?, None).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_server_whose_adoption_failed_runs_on_once_it_is_retired() -> Outcome {
-    let (account, address) = (Account::open(Ledger { owner: None, origin: "existing" }).await?, "machine:worker");
-    account.peer().is_full = true;
-    account.apply(&account.adopting("build-05")?, Some(address)).await?;
-    account.peer().stopped.clear();
-
-    let document = emptied(vec![account.retirement("worker", "studio", "build-05")?])?;
-    let released = account.release(&document, BTreeSet::new(), &address.parse()?).await?;
-    let stopped = account.peer().stopped.len();
-    assert_eq!((released, stopped, account.peer().removed.len()), ((Some("release".to_owned()), Some(Settlement::Released)), 0, 0));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_server_whose_adoption_failed_is_planned_and_reported_as_one_the_environment_lacks() -> Outcome {
-    let account = Account::open(Ledger { owner: None, origin: "existing" }).await?;
-    let (adopting, worker) = (account.adopting("build-05")?, "machine:worker".parse::<Address>()?);
-    account.peer().is_full = true;
-    account.apply(&adopting, Some("machine:worker")).await?;
-    let stopping = Request::put("/1.0/instances/build-05/state?project=studio").body(Bytes::from_static(br#"{"action":"stop"}"#))?;
-    assert_eq!(account.shelf.answer(stopping).await.status(), StatusCode::ACCEPTED, "somebody switches the server off, so nobody has to sign in for a plan");
-    let Checkout { environment, host, .. } = &account.checkout;
-    let run = Run::new("plan", Timestamp::now());
-    let intended = Intended::read(&run, &adopting, environment, host).await?;
-    let proposal = Proposal::prepare(&run, &intended, &BTreeSet::new(), host).await?;
-    let plan = proposal.report();
-    let planned = plan.changes.iter().flat_map(|changes| changes.iter()).find(|change| change.address == worker).map(|change| change.action);
-    let differing = plan.drift.iter().flat_map(|report| &report.differences).filter(|difference| difference.address == worker).flat_map(|difference| &difference.fields);
-    assert_eq!((planned, differing.filter(|field| field.is_drifted()).count()), (Some(Action::Adopt), 0), "{plan}");
-
-    let repaired = repair(&Run::new("state repair", Timestamp::now()), &adopting, host, environment, None).await?;
-    let settled = repaired.resources.iter().filter(|(address, _)| worker.contains(address)).map(|(address, settlement)| (address, settlement.is_open())).collect::<Vec<_>>();
-    assert_eq!(settled, [(&worker, false)], "{repaired}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_disk_left_by_a_failed_replacement_has_its_own_removal() -> Outcome {
-    let ledger = Ledger { owner: None, origin: "existing" };
-    let account = Account::open(ledger).await?;
-    let (disk, replacement) = ("disk:data", "disk:restored");
-    account.apply(&account.document(&[disk, replacement], "", ledger)?, None).await?;
-    let (owner, other) = (disk.parse::<Address>()?, replacement.parse::<Address>()?);
-    let state = account.checkout.state().await?;
-    let current = state.object(&owner).ok_or("no current disk")?;
-    let name = account.leave(&other, &owner, Action::Create).await?;
-
-    let mut growing = account.document(&[disk], "", ledger)?;
-    let size = "30GiB".parse::<Size>()?;
-    growing.environments.iter_mut().flat_map(|environment| &mut environment.disks).for_each(|disk| disk.size = Some(size));
-    let refusal = account.apply(&growing, Some(disk)).await?;
-    let (_, order) = name.rsplit_once(':').ok_or("the failed order has no ID")?;
-    assert!(refusal.contains(&format!("of request {order}")), "{refusal}");
-    let named = BTreeSet::from([name]);
-    let plain = BTreeMap::new();
-    let removed = account.destroy(&growing, &named, [&plain, &plain]).await?;
-    let after = account.checkout.state().await?;
-    assert_eq!((removed, after.object(&owner), account.peer().removed.clone()), (Some(named), Some(current), vec![native(&state, replacement)?]));
-    account.apply(&growing, None).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_disk_left_by_a_failed_adoption_is_never_deleted() -> Outcome {
-    let ledger = Ledger { owner: None, origin: "existing" };
-    let account = Account::open(ledger).await?;
-    account.apply(&account.document(&["disk:data", "disk:restored"], "", ledger)?, None).await?;
-    let named = account.leave(&"disk:restored".parse()?, &"disk:data".parse()?, Action::Adopt).await?;
-    let order = named.parse::<Address>()?;
-    let released = account.release(&account.document(&["disk:data"], "", ledger)?, BTreeSet::from([order.clone()]), &order).await?;
-    assert_eq!((released, account.peer().removed.len()), ((Some("release".to_owned()), Some(Settlement::Released)), 0));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> Outcome {
-    let (ledger, address) = (Ledger { owner: None, origin: "existing" }, "disk:restored");
-    let account = Account::open(ledger).await?;
-    account.apply(&account.document(&["disk:data", "snapshot:daily"], "", ledger)?, None).await?;
-    let restoring = account.document(&["disk:data", "snapshot:daily", address], "", ledger)?;
-    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
-    account.apply(&restoring, Some(address)).await?;
-    let left = account.left_at(address).await?;
-    let [.., Segment::Order(order)] = *left.segments() else { return Err("the failed order has no ID".into()) };
-    let volume = format!("fast/volume-{}", order.simple());
-
-    account.peer().answers.clear();
-    let told = account.apply(&restoring, Some(address)).await?;
-    assert!(told.contains(&volume) && told.contains("No space left on device"), "{told}");
-    let mut adopting = restoring;
-    for disk in adopting.environments.iter_mut().flat_map(|environment| &mut environment.disks).filter(|disk| disk.id.to_string() == address) {
-        (disk.origin, disk.snapshot) = (Origin::Adopt(Adoption { id: volume.clone(), .. }), None);
-    }
-    account.apply(&adopting, None).await?;
-    let adopted = account.checkout.state().await?;
-    let owner = address.parse()?;
-    let adoption = adopted.record(&owner).and_then(Record::basis).ok_or("the adoption is not recorded")?;
-    assert_eq!(adopted.object(&owner).and_then(|object| object.owner), Some(adoption));
-    assert_ne!(adoption, order);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_removal_cancelled_during_its_last_step_ends_as_done() -> Outcome {
-    let ledger = Ledger { owner: None, origin: "existing" };
-    let account = Account::open(ledger).await?;
-    account.apply(&account.document(&["disk:data", "disk:restored"], "", ledger)?, None).await?;
-    let (Checkout { environment, host, .. }, document, cancellation) = (&account.checkout, emptied(Vec::new())?, CancellationToken::new());
-    let run = Run::new("destroy", Timestamp::now()).with_cancellation(cancellation.clone());
-    let planned = Box::pin(plan(&run, &document, environment, host, Selection::Obsolete { data: BTreeSet::from(["disk:restored".parse()?]) })).await?;
-    account.peer().cancels = Some(cancellation);
-    let applied = Box::pin(planned.apply(&run, &document, host)).await?;
-    assert_eq!((applied.is_partial(), account.peer().removed.len()), (false, 1), "{:?}", applied.failures);
-    Ok(())
-}
-
-#[rstest]
-#[case::unreadable_disk("disk:restored", true, Answer::Forbidden)]
-#[case::snapshot_without_a_route("snapshot:daily", true, Answer::NoRoute)]
-#[case::unreadable_machine("machine:worker", false, Answer::Forbidden)]
-#[tokio::test]
-async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(#[case] address: &str, #[case] has_receipt: bool, #[case] unknown: Answer) -> Outcome {
-    let (ledger, is_machine) = (Ledger { owner: None, origin: "existing" }, address.starts_with("machine:"));
-    let account = Account::open(ledger).await?;
-    let retired = vec![account.retiring("worker", "studio", "build-03").await?, account.retiring("spare", "reserve", "build-03").await?];
-    let stated = ["disk:data", address].into_iter().filter(|address| address != &"machine:worker").collect::<Vec<_>>();
-    account.apply(&account.document(&stated, "", ledger)?, None).await?;
-    let owned = account.checkout.state().await?;
-    let (path, data) = (native(&owned, address)?, (!is_machine).then(|| address.to_owned()).into_iter().collect::<BTreeSet<_>>());
-    let document = emptied(if is_machine { retired } else { Vec::new() })?;
-    let (plain, hidden) = (BTreeMap::new(), BTreeMap::from([(path.clone(), unknown)]));
-    account.peer().loss = Some((has_receipt, unknown));
-    let first = account.destroy(&document, &data, [&plain, &plain]).await?;
-    assert_eq!((first, account.peer().removed.as_slice()), (Some(BTreeSet::new()), [path.clone()].as_slice()), "{address} was asked to go and nobody knows whether it did");
-    let pending = account.checkout.state().await?;
-    let request = pending.record(&address.parse()?).and_then(Record::open).ok_or("the deletion left no open request")?.id;
-
-    for reviewed in [&hidden, &plain] {
-        let repeated = account.destroy(&document, &data, [reviewed, &hidden]).await?;
-        assert_eq!(
-            (repeated.unwrap_or_default(), account.checkout.state().await?.fingerprint()?),
-            (BTreeSet::new(), pending.fingerprint()?),
-            "{address} stays open when reviewed with {reviewed:?} and removed with {unknown:?}"
-        );
-    }
-
-    let confirmed = account.destroy(&document, &data, [&plain, &plain]).await?;
-    let after = account.checkout.state().await?;
-    let removal = after.record(&address.parse()?).ok_or("the deletion left no record")?;
-    let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, latest.outputs().is_some()));
-    assert_eq!((confirmed, removal.current.is_none(), settled), (Some(BTreeSet::from([address.to_owned()])), true, Some((request, Action::Remove, true))), "the original request gains its removal");
-    let hosts = owned.hosts.into_iter().filter(|(machine, _)| *address != machine.to_string()).collect::<BTreeMap<_, _>>();
-    assert_eq!(after.hosts, hosts, "only a machine that left loses its host key");
-
-    drop(account.destroy(&document, &data, [&plain, &plain]).await?);
-    assert_eq!(account.peer().removed, [path], "one deletion reaches the selected project");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_removal_without_an_answer_is_done_once_another_disk_has_that_name() -> Outcome {
-    let (ledger, address, plain) = (Ledger { owner: None, origin: "existing" }, "disk:restored", BTreeMap::new());
-    let account = Account::open(ledger).await?;
-    account.apply(&account.document(&["disk:data", address], "", ledger)?, None).await?;
-    let path = native(&account.checkout.state().await?, address)?;
-    let (document, data) = (emptied(Vec::new())?, BTreeSet::from([address.to_owned()]));
-    account.peer().loss = Some((false, Answer::Replaced));
-    let removed = account.destroy(&document, &data, [&plain, &plain]).await?;
-    let is_recorded = account.checkout.state().await?.object(&address.parse()?).is_some();
-    assert_eq!((removed, is_recorded), (Some(data.clone()), false), "the disk of this environment is gone, whoever made the next one");
-    account.peer().loss = None;
-    drop(account.destroy(&document, &data, [&plain, &plain]).await?);
-    assert_eq!(account.peer().removed, [path], "nobody deletes the disk of somebody else");
-    Ok(())
+#[test]
+fn a_removal_without_an_answer_is_done_once_another_disk_has_that_name() -> Outcome {
+    studio(async |studio| {
+        let web = studio.server("web");
+        studio.release(&environment("production").machines(&web).disks(disk("data", &web).size("20GiB").detached(true))).await?;
+        let path = objects(&studio.state().await?).remove("disk:data").ok_or("the disk is not recorded")?;
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let gone = studio.remove_unanswered(&environment("production"), &["disk:data"], || studio.store(name, Some(OWNER))).await?;
+        assert_eq!((gone, objects(&studio.state().await?)), (owned(&["disk:data"]), BTreeMap::new()), "the disk of this environment is gone, whoever made the next one");
+        studio.remove(&environment("production"), &["disk:data"]).await?;
+        assert!(studio.stands(&path), "nobody deletes the disk of somebody else");
+        Ok(())
+    })
 }

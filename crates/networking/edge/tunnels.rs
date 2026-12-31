@@ -1,18 +1,19 @@
-use std::collections::BTreeMap;
+use core::iter;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryFutureExt, future::OptionFuture, lock::Mutex, stream};
+use futures::{lock::Mutex, stream::BoxStream};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{
-    Comparison, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, observed,
+    Comparison, Condition, Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission,
 };
+use zirbana_accounts::{cloudflare::Account, http::Client};
 
-use self::routes::{Configuration, PathRoute, Routes};
+use self::routes::{Configuration, Route, Routes};
 use crate::PROVIDER;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -21,34 +22,6 @@ pub(crate) mod connectors;
 pub(crate) mod routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [TUNNELS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tunnel {
-    pub hostname: String,
-    pub routes: Option<BTreeMap<String, String>>,
-    pub path_routes: Vec<PathRoute>,
-}
-
-impl Tunnel {
-    #[must_use]
-    pub fn hostname(id: &str) -> String { format!("{id}.cfargotunnel.com") }
-}
-
-impl Resource for Tunnel {
-    type Change<'input> = Routes;
-    type Request<'input> = ();
-
-    const KIND: &'static str = "tunnel";
-
-    fn compare(tunnel: &Observation<Self>, change: &Routes, _: Provider, (): ()) -> Comparison {
-        match &tunnel.observed.routes {
-            Some(current) => Comparison { differences: change.differences(current), ..Comparison::default() },
-            None => Comparison { refusal: Some(Refusal::State("its routes are configured where its connector runs")), ..Comparison::default() },
-        }
-    }
-}
 
 // --- [ACCOUNTS]
 
@@ -59,45 +32,9 @@ pub struct Tunnels {
 }
 
 impl Tunnels {
-    pub async fn open(account: Account) -> Result<Self, ProviderError> {
-        let id = account.id().await?;
-        Ok(Self { api: account.client.at(["accounts", &id, "cfd_tunnel"])?.into(), account: id })
-    }
+    pub async fn open(account: Account) -> Result<Self, ProviderError> { Ok(Self { api: account.at(["cfd_tunnel"]).await?, account: account.id().await? }) }
 
-    async fn active(&self, name: Option<&str>) -> Result<Vec<Native>, ProviderError> {
-        self.api.list(|| Ok(self.api.request(Method::GET, [])?.query(&[("is_deleted", Some("false")), ("name", name)]))).await
-    }
-
-    async fn configuration(&self, id: &str) -> Result<ConfigurationVersion, ProviderError> { self.api.read(self.api.request(Method::GET, [id, "configurations"])?).await }
-
-    async fn observe(&self, Native { id, name, config_src, .. }: Native) -> Result<Observation<Tunnel>, ProviderError> {
-        let (revision, routes, path_routes) = match config_src {
-            ConfigurationSource::Local => (None, None, Vec::new()),
-            ConfigurationSource::Cloudflare => {
-                let ConfigurationVersion { version, config } = self.configuration(&id).await?;
-                let config = config.unwrap_or_default();
-                (Some(version.to_string()), Some(config.routes()), config.path_routes())
-            }
-        };
-        let tunnel = Tunnel { hostname: Tunnel::hostname(&id), routes, path_routes };
-        let owner = Owner::named("tunnel", &name);
-        Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
-    }
-
-    async fn write_routes(&self, id: &str, routes: &Routes) -> Result<(), ProviderError> {
-        let Ok(writer) = self.api.cache.get(id, async || Ok::<_, !>(Arc::<Mutex<()>>::default())).await;
-        let _writing = writer.lock().await;
-        let ConfigurationVersion { version, config } = self.configuration(id).await?;
-        match config.unwrap_or_default() {
-            current if routes.differences(&current.routes()).is_empty() => Ok(()),
-            current => {
-                let request = self.api.request(Method::PUT, [id, "configurations"])?.json(&json!({ "config": current.with(routes) }));
-                let written = self.api.write::<ConfigurationVersion>(request).await?.version;
-                let replaced = "it has these routes now, and they replaced a change somebody else made at the same moment. Make that change again";
-                (written <= version.saturating_add(1)).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
-            }
-        }
-    }
+    async fn configuration(&self, id: &str) -> Result<ConfigurationVersion, ProviderError> { self.api.get([id, "configurations"], &[]).await }
 }
 
 #[async_trait]
@@ -108,45 +45,94 @@ impl Scope for Tunnels {
 }
 
 #[async_trait]
-impl Supplier<Tunnel> for Tunnels {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+impl Natives<NativeTunnel> for Tunnels {
+    type Endpoint = ();
 
-    fn list(&self) -> Discovery<'_, Tunnel> {
-        let rows = self.active(None).map_ok(|tunnels| stream::iter(tunnels.into_iter().map(Ok))).try_flatten_stream();
-        observed(self.limits(), rows.boxed(), |tunnel| self.observe(tunnel))
+    fn rows(&self, (): (), lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<NativeTunnel, ProviderError>> {
+        let name = lookup.and_then(|lookup| if let Lookup::Owner(owner) = lookup { Some(Owner::name(Tunnel::KIND, owner)) } else { None });
+        self.api.rows([], iter::chain([("is_deleted", "false")], name.as_deref().map(|name| ("name", name))))
     }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
-        let tunnel = match lookup {
-            Lookup::Id(id) => self.api.find::<Native>([id]).await?.filter(|tunnel| tunnel.deleted_at.is_none()),
-            Lookup::Owner(owner) => {
-                let name = Owner::name("tunnel", owner);
-                PROVIDER.unique(lookup, self.active(Some(&name)).await?.into_iter().filter(|tunnel| tunnel.name == name))?
-            }
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<NativeTunnel>, ProviderError> { Ok(self.api.find::<NativeTunnel>([id]).await?.filter(|tunnel| tunnel.deleted_at.is_none())) }
+
+    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
+        let id = found.identity.id.as_str();
+        Mutations::new().then([self.api.delete([id, "connections"])]).then([self.api.delete([id])]).await
+    }
+}
+
+// --- [TUNNELS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tunnel {
+    pub routes: Option<BTreeSet<Route>>,
+}
+
+impl Tunnel {
+    pub fn hostname(id: &str) -> String { format!("{id}.cfargotunnel.com") }
+
+    pub fn origin(&self, hostname: &str) -> Option<&str> { self.routes.iter().flatten().find(|route| route.path.is_none() && route.hostname == hostname).map(|route| route.origin.as_str()) }
+}
+
+impl Resource for Tunnel {
+    type Change<'input> = Routes;
+    type Request<'input> = ();
+
+    const KIND: &'static str = "tunnel";
+
+    fn compare(tunnel: &Observation<Self>, change: &Routes, (): ()) -> Comparison {
+        match &tunnel.observed.routes {
+            Some(routes) => Comparison { differences: change.differences(routes), ..Comparison::default() },
+            None => Comparison { refusal: Some(Refusal::State("its routes are configured where its connector runs")), ..Comparison::default() },
+        }
+    }
+}
+
+#[async_trait]
+impl Kind<Tunnels> for Tunnel {
+    type Native = NativeTunnel;
+
+    const ENDPOINT: () = ();
+    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+
+    async fn complete(tunnels: &Tunnels, tunnel: NativeTunnel) -> Result<NativeTunnel, ProviderError> {
+        let configuration = match tunnel.config_src {
+            ConfigurationSource::Local => None,
+            ConfigurationSource::Cloudflare => Some(tunnels.configuration(&tunnel.id).await?),
         };
-        OptionFuture::from(tunnel.map(|tunnel| self.observe(tunnel))).await.transpose()
+        Ok(NativeTunnel { configuration, ..tunnel })
     }
 
-    async fn create(&self, (): <Tunnel as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({ "name": Owner::name("tunnel", owner), "config_src": ConfigurationSource::Cloudflare });
-        let created = self.api.write::<Native>(self.api.request(Method::POST, [])?.json(&body)).await?;
-        Ok(Submission::new(created.id, None))
+    fn observe(_: &Tunnels, NativeTunnel { id, name, configuration, .. }: NativeTunnel, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let owner = Owner::named(Self::KIND, &name);
+        let revision = configuration.as_ref().map(|configuration| configuration.version.to_string());
+        let routes = configuration.map(|configuration| configuration.config.as_ref().map_or_default(Configuration::routes));
+        Ok(Observation { name: Some(name), revision, ..Observation::new(id.clone(), id, owner, Condition::Ready, Self { routes }) })
     }
 
-    async fn apply(&self, tunnel: &Observation<Tunnel>, routes: &<Tunnel as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.write_routes(&tunnel.identity.id, routes).await.map(|()| None)
+    async fn create(tunnels: &Tunnels, (): <Self as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "name": Owner::name(Self::KIND, owner), "config_src": ConfigurationSource::Cloudflare });
+        tunnels.api.write::<NativeTunnel>(Method::POST, [], &body).await.map(|tunnel| Submission::new(tunnel.id, ()))
     }
 
-    async fn delete(&self, tunnel: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(tunnels: &Tunnels, tunnel: &Observation<Self>, routes: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = tunnel.identity.id.as_str();
-        self.api.delete([id, "connections"]).await?;
-        self.api.delete([id]).await.map(|()| None).map_err(ProviderError::unconfirmed)
+        let Ok(writer) = tunnels.api.cache.get(id, async || Ok::<_, !>(Arc::<Mutex<()>>::default())).await;
+        let _writing = writer.lock().await;
+        let ConfigurationVersion { version, config } = tunnels.configuration(id).await?;
+        let current = config.unwrap_or_default();
+        if routes.differences(&current.routes()).is_empty() {
+            return Ok(Operation::default());
+        }
+        let written = tunnels.api.write::<ConfigurationVersion>(Method::PUT, [id, "configurations"], &json!({ "config": current.with(routes) })).await?.version;
+        let replaced = "it has these routes now, and they replaced a change somebody else made at the same moment. Make that change again";
+        (written <= version.saturating_add(1)).then(Operation::default).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
     }
 }
 
 // --- [RESPONSES]
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfigurationSource {
     Cloudflare,
@@ -155,16 +141,18 @@ enum ConfigurationSource {
     Local,
 }
 
-#[derive(Deserialize)]
-struct Native {
+#[derive(Debug, Clone, Deserialize)]
+pub struct NativeTunnel {
     id: String,
     name: String,
     #[serde(default)]
     config_src: ConfigurationSource,
     deleted_at: Option<String>,
+    #[serde(skip)]
+    configuration: Option<ConfigurationVersion>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ConfigurationVersion {
     version: i64,
     config: Option<Configuration>,

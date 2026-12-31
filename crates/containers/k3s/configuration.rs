@@ -1,5 +1,4 @@
 use core::iter;
-use core::marker::ConstParamTy;
 use core::net::{IpAddr, SocketAddr};
 use core::ops::RangeInclusive;
 use core::str::FromStr;
@@ -26,14 +25,14 @@ const PORT: u16 = 6443;
 
 pub(crate) const FOLDER: &str = "/etc/rancher/k3s";
 pub(crate) const ENTRY: &str = "/etc/rancher/k3s/config.yaml.d/membership.yaml";
-pub(crate) const OPTIONS: &str = "/etc/rancher/k3s/config.yaml.d/2-cluster.yaml";
 pub(crate) const REVISION: &str = "/etc/rancher/k3s/revision";
+pub(crate) const TOKEN: &str = "/etc/rancher/k3s/config.yaml.d/3-token.yaml";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ROLES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ConstParamTy, strum::Display, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::Display, VariantArray)]
 #[strum(serialize_all = "lowercase")]
 pub enum Role {
     Server,
@@ -41,7 +40,6 @@ pub enum Role {
 }
 
 impl Role {
-    #[must_use]
     pub fn unit(self) -> UnitName {
         let name = match self {
             Self::Server => "k3s",
@@ -85,13 +83,11 @@ impl FromStr for Token {
 }
 
 impl Token {
-    #[must_use]
     pub fn hash(&self) -> TokenHash { TokenHash(hex::encode(Sha256::digest(self.password.expose_secret())).chars().take(12).collect()) }
 
-    pub(crate) fn from_record(text: &str) -> Option<Self> {
-        let password = String::from_utf8(hex::decode(text).ok()?).ok()?;
-        Some(Self { authority: None, password: password.into() })
-    }
+    pub(crate) fn read(entry: &str) -> Option<Self> { Entry::deserialize(&mut serde_json::Deserializer::from_str(entry)).ok()?.token?.parse().ok() }
+
+    pub(crate) fn file(&self) -> (&'static str, Content) { (TOKEN, private(&json!({ "token": self.password.expose_secret() }))) }
 
     pub(crate) fn secured(&self, authority: Option<&str>) -> String {
         let password = self.password.expose_secret();
@@ -203,8 +199,8 @@ pub struct Cluster {
 }
 
 impl Cluster {
-    pub(crate) fn configuration<const ROLE: Role>(&self, node: &Node) -> Result<Configuration<ROLE>, ReservedOption> {
-        const FIXED: [&str; 9] = ["cluster-init", "data-dir", "etcd-snapshot-dir", "flannel-iface", "https-listen-port", "selinux", "server", "token-file", "write-kubeconfig"];
+    pub(crate) fn configuration(&self, node: &Node) -> Result<Configuration, ReservedOption> {
+        const FIXED: [&str; 10] = ["cluster-init", "data-dir", "etcd-snapshot-dir", "flannel-iface", "https-listen-port", "selinux", "server", "token", "token-file", "write-kubeconfig"];
         let options = [
             ("cluster-cidr", json!(self.pods)),
             ("flannel-backend", json!(self.traffic)),
@@ -212,7 +208,6 @@ impl Cluster {
             ("node-label+", json!(node.labels.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>())),
             ("node-name", json!(node.name)),
             ("service-cidr", json!(self.services)),
-            ("token", json!(self.token.password.expose_secret())),
         ];
         let options = options.into_iter().chain(self.snapshots.iter().flat_map(ObjectStorage::options)).collect::<BTreeMap<_, _>>();
         let is_reserved = |option: &&String| [option.as_str(), option.trim_end_matches('+')].iter().any(|name| options.contains_key(name) || FIXED.contains(name));
@@ -221,7 +216,7 @@ impl Cluster {
         let settings = [iter::once(components).chain(self.settings.clone()).collect::<BTreeMap<_, _>>(), node.settings.clone()];
         let registries = self.registries();
         let revision = hex::encode(Sha256::digest(json!([settings, options, registries]).to_string()));
-        Ok(Configuration { address: *node.addresses.first(), traffic: self.traffic, revision, token: self.token.clone(), settings, options, registries })
+        Ok(Configuration { traffic: self.traffic, revision, settings, options, registries })
     }
 
     fn registries(&self) -> Value {
@@ -235,7 +230,7 @@ impl Cluster {
 
     // --- [TRAFFIC]
 
-    pub fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<Admission> {
+    pub(crate) fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<Admission> {
         const KUBELET: RangeInclusive<u16> = 10_250..=10_250;
         const ETCD: RangeInclusive<u16> = 2379..=2380;
         let members = members.into_iter().flat_map(|(other, node)| node.addresses.iter().map(move |&address| (other, address))).collect::<Vec<_>>();
@@ -247,10 +242,9 @@ impl Cluster {
             let etcd = (role == Role::Server && other == Role::Server).then_some((address.into(), Protocol::Tcp, ETCD));
             etcd.into_iter().chain([(address.into(), Protocol::Udp, port..=port)])
         });
-        reached.chain(between).map(|(source, protocol, ports)| Admission { source, protocol, ports }).collect()
+        reached.chain(between).map(|(source, protocol, ports)| Admission { source, protocol, first_port: *ports.start(), last_port: *ports.end() }).collect()
     }
 
-    #[must_use]
     pub fn forwarded(&self) -> BTreeSet<Forwarding> {
         let pairs = self.pods.iter().cartesian_product(&self.services).filter(|(pods, services)| pods.addr().is_ipv4() == services.addr().is_ipv4());
         pairs.map(|(&source, &destination)| Forwarding { source, destination }).collect()
@@ -276,13 +270,23 @@ pub enum Phase {
     Voting,
 }
 
+#[derive(Deserialize)]
+struct Entry {
+    server: Option<String>,
+    token: Option<String>,
+}
+
 impl Phase {
+    pub(crate) fn entry(&self, token: &Token) -> (&'static str, Content) {
+        let content = match self {
+            Self::Founding => private(&json!({ "cluster-init": true })),
+            Self::Joining(Join { server, authority }) => private(&json!({ "server": format!("https://{}", SocketAddr::new(*server, PORT)), "token": token.secured(authority.as_deref()) })),
+            Self::Voting => Content::Absent,
+        };
+        (ENTRY, content)
+    }
+
     pub(crate) fn read(machine: &Machine, entry: &str) -> Result<Self, MachineError> {
-        #[derive(Deserialize)]
-        struct Entry {
-            server: Option<String>,
-            token: Option<String>,
-        }
         let malformed = || machine.malformed(ENTRY, None);
         match machine.decode::<Entry>(ENTRY, entry.as_bytes())? {
             Entry { server: Some(server), token } => {
@@ -296,17 +300,15 @@ impl Phase {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Configuration<const ROLE: Role> {
-    pub(crate) address: IpAddr,
+pub(crate) struct Configuration {
     pub(crate) traffic: Traffic,
     pub(crate) revision: String,
-    pub(crate) token: Token,
     settings: [BTreeMap<String, Value>; 2],
     options: BTreeMap<&'static str, Value>,
     registries: Value,
 }
 
-impl<const ROLE: Role> Configuration<ROLE> {
+impl Configuration {
     pub(crate) fn files(&self, is_known: impl Fn(&str) -> bool) -> [(&'static str, Content); 5] {
         let is_known = |option: &str| is_known(option.trim_end_matches('+'));
         let [cluster, node] = &self.settings;
@@ -315,27 +317,11 @@ impl<const ROLE: Role> Configuration<ROLE> {
         [
             ("/etc/rancher/k3s/config.yaml", private(&json!(cluster))),
             ("/etc/rancher/k3s/config.yaml.d/1-node.yaml", private(&json!(node))),
-            (OPTIONS, private(&json!(options))),
+            ("/etc/rancher/k3s/config.yaml.d/2-cluster.yaml", private(&json!(options))),
             ("/etc/rancher/k3s/registries.yaml", private(&self.registries)),
-            (REVISION, record(&self.revision, &self.token)),
+            (REVISION, Content::file(self.revision.clone(), 0o600)),
         ]
-    }
-
-    pub(crate) fn entry(&self, phase: &Phase) -> (&'static str, Content) {
-        let content = match phase {
-            Phase::Founding => private(&json!({ "cluster-init": true })),
-            Phase::Joining(Join { server, authority }) => private(&json!({ "server": format!("https://{}", SocketAddr::new(*server, PORT)), "token": self.token.secured(authority.as_deref()) })),
-            Phase::Voting => Content::Absent,
-        };
-        (ENTRY, content)
     }
 }
 
 fn private(content: &Value) -> Content { Content::file(format!("{content:#}\n"), 0o600) }
-
-fn record(revision: &str, token: &Token) -> Content { Content::file(format!("{revision} {}", hex::encode(token.password.expose_secret())), 0o600) }
-
-pub(crate) fn with_token(options: BTreeMap<String, Value>, revision: &str, token: &Token) -> [(&'static str, Content); 3] {
-    let options = options.into_iter().chain([("token".to_owned(), json!(token.password.expose_secret()))]).collect::<BTreeMap<_, _>>();
-    [(OPTIONS, private(&json!(options))), (REVISION, record(revision, token)), (ENTRY, Content::Absent)]
-}

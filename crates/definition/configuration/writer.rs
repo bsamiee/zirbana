@@ -1,7 +1,6 @@
 use core::iter;
 use std::path::PathBuf;
 
-use genco::{Tokens, lang::Lang};
 use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::resource::Request;
@@ -65,12 +64,4 @@ pub(crate) trait Writer {
     fn client_types(&self) -> Option<String> { None }
 
     fn write(&self, content: Content, file: PathBuf, access: &Access<'_>) -> Files;
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "Balanced tokens format into an in-memory string")]
-pub(crate) fn format_source<L>(tokens: &Tokens<L>) -> String
-where L: Lang<Config: Default> {
-    tokens.to_file_string().expect("generated source has balanced tokens")
 }

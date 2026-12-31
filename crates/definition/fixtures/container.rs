@@ -1,7 +1,7 @@
 use core::ops::Deref;
 
 use crate::FixtureError;
-use crate::engine::Handle;
+use crate::engine::Lease;
 use crate::protocol::{Action, Operation, Part};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -10,7 +10,7 @@ use crate::protocol::{Action, Operation, Part};
 pub struct Container<T> {
     pub(crate) connection: T,
     pub(crate) part: Part,
-    pub(crate) handle: Handle,
+    pub(crate) lease: Lease,
 }
 
 impl<T> Deref for Container<T> {
@@ -26,5 +26,5 @@ impl<T> Container<T> {
 
     pub async fn start(&self) -> Result<(), FixtureError> { self.perform(Operation::Start).await }
 
-    async fn perform(&self, operation: Operation) -> Result<(), FixtureError> { self.handle.perform(Action { part: self.part, operation }).await }
+    async fn perform(&self, operation: Operation) -> Result<(), FixtureError> { self.lease.perform(Action { part: self.part, operation }).await }
 }

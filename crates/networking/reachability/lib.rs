@@ -1,4 +1,4 @@
-#![feature(ip)]
+#![feature(ip, type_changing_struct_update)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

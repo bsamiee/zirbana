@@ -21,12 +21,10 @@ impl<R: Resources, E> Default for History<R, E> {
 }
 
 impl<R: Resources, E> History<R, E> {
-    #[must_use]
-    pub fn has_completed(&self, address: &R::Address) -> bool { self.0.get(address).is_some_and(|attempt| attempt.refusal.is_none()) }
+    pub fn completed(&self, address: &R::Address) -> Option<&R::Work> { self.0.get(address).filter(|attempt| attempt.refusal.is_none()).map(|attempt| &attempt.work) }
 
     pub fn retain(&mut self, keeps: impl Fn(&R::Address) -> bool) { self.0.retain(|address, _| keeps(address)); }
 
-    #[must_use]
     pub fn resume(&mut self, graph: Graph<R>, is_repeated: impl Fn(&R::Address) -> bool) -> (Graph<R>, BTreeMap<R::Address, Arc<E>>) {
         let is_attempted = |change: &Change<R>| self.0.get(&change.address).is_some_and(|attempt| attempt.work == change.work && (attempt.refusal.is_some() || !is_pending(change)));
         let mut followers = BTreeMap::<_, Vec<_>>::new();
@@ -41,9 +39,9 @@ impl<R: Resources, E> History<R, E> {
                 reached.extend(followers.get(address).into_iter().flatten());
             }
         }
-        self.0.retain(|address, _| !changed.contains(address));
+        self.0.retain(|address, _| !changed.contains(address) && !is_repeated(address));
         let mut refused = BTreeMap::new();
-        let resumed = graph.into_iter().map(|change| match self.0.get(&change.address).filter(|_| !is_repeated(&change.address)) {
+        let resumed = graph.into_iter().map(|change| match self.0.get(&change.address) {
             Some(Attempt { refusal: None, .. }) => Change { action: Action::Keep, ..change },
             Some(Attempt { refusal: Some(refusal), .. }) => {
                 refused.insert(change.address.clone(), Arc::clone(refusal));

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_with::SerializeAs;
 
 use crate::graph::{Wait, waiting};
-use crate::resources::Resources;
+use crate::resources::{Resource, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,14 +29,21 @@ impl<R: Resources> Default for Outputs<R> {
 }
 
 impl<R: Resources> Outputs<R> {
-    #[must_use]
     pub fn new(values: impl Into<R::Outputs>) -> Self { Self { values: values.into(), secrets: R::Secrets::default() } }
 
-    #[must_use]
     pub fn with_secrets(self, secrets: impl Into<R::Secrets>) -> Self { Self { secrets: secrets.into(), ..self } }
 
-    #[must_use]
     pub fn redacted(self) -> Self { Self::new(self.values) }
+
+    // --- [KINDS]
+
+    pub fn of<K: Resource<R>>(values: K::Outputs) -> Self { Self::new(K::into_outputs(values)) }
+
+    pub fn confidential<K: Resource<R>>(values: K::Outputs, secrets: K::Secrets) -> Self { Self { secrets: K::into_secrets(secrets), ..Self::of::<K>(values) } }
+
+    pub fn values_of<K: Resource<R>>(&self) -> Option<&K::Outputs> { K::outputs(&self.values) }
+
+    pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { K::secrets(&self.secrets) }
 }
 
 // --- [SECRETS]
@@ -75,7 +82,6 @@ pub enum Reading<Address, T> {
 }
 
 impl<Address, T> Reading<Address, T> {
-    #[must_use]
     pub fn value(self) -> Option<T> {
         match self {
             Self::Value(value) => Some(value),
@@ -83,7 +89,6 @@ impl<Address, T> Reading<Address, T> {
         }
     }
 
-    #[must_use]
     pub fn map<U>(self, project: impl FnOnce(T) -> U) -> Reading<Address, U> {
         match self {
             Self::Unknown => Reading::Unknown,
@@ -96,7 +101,6 @@ impl<Address, T> Reading<Address, T> {
 }
 
 impl<Address, T: PartialEq> Reading<Address, T> {
-    #[must_use]
     pub fn differs(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Value(value), Self::Value(other)) => value != other,

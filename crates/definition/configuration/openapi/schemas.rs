@@ -8,8 +8,8 @@ use petgraph::visit::{Dfs, Walker};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use zirbana::resource::message::{Reference, Subschema};
+use zirbana_bindings::unique_name;
 
-use crate::names::unique_name;
 use crate::openapi::documents::{Documents, Node};
 use crate::openapi::{Omission, Reason};
 

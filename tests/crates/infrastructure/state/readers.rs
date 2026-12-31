@@ -11,7 +11,7 @@ use zirbana_faults::{Fault, Schedule, block_on_paused, sweep};
 use zirbana_state::{Document, KeyFault, Partition, Readers, Scope, Sealed, StateFailure, StateKey, Store};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{entries, key, object_count};
+use crate::{encrypted, entries, key, object_count};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,8 +50,6 @@ async fn assert_closed(partition: &Partition, context: impl Display) {
     assert_matches!(published(partition).read().await, Err(StateFailure::Key { .. }), "{context}");
 }
 
-fn encrypted(memory: &Memory, key: &Arc<StateKey>) -> Partition { Partition { key: Some(Arc::clone(key)), ..over(memory.clone()) } }
-
 async fn plaintext_objects(memory: &Memory) -> Result<Vec<Path>, StateFailure> {
     let read = async |path: Path| {
         let stored = memory.read(&path).await?;
@@ -83,41 +81,28 @@ async fn one_value_in_open_state_has_readers_of_its_own() -> Result<(), StateFai
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_remaining_reader_can_retry_an_interrupted_revocation(#[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_change_of_readers_is_finished_by_the_next(
+    #[values(true, false)] was_sealed: bool,
+    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
+) -> Result<(), Box<dyn Error>> {
     let (ann, bob) = (key()?, key()?);
-    let readers = ann.readers() | bob.readers();
     sweep(fault, 1, async |point| {
         let memory = Memory::default();
-        let owner = encrypted(&memory, &ann);
-        owner.share(&readers, &holder("ann"), &[]).await?;
-        plant(&encrypted(&memory, &bob)).await?;
-        assert_readable(&owner, "written by another reader").await?;
+        let (owner, plain) = (encrypted(&memory, &ann), over(memory.clone()));
+        if was_sealed {
+            owner.share(&(ann.readers() | bob.readers()), &holder("ann"), &[]).await?;
+            plant(&encrypted(&memory, &bob)).await?;
+            assert_readable(&owner, "written by another reader").await?;
+        } else {
+            plant(&plain).await?;
+        }
         point.run(encrypted(&memory.behind(point), &ann).share(ann.readers(), &holder("ann"), &[])).await;
         sleep(owner.lease * 2).await;
         owner.share(ann.readers(), &holder("ann"), &[]).await?;
         assert_readable(&owner, point).await?;
         assert_closed(&encrypted(&memory, &bob), point).await;
+        assert_closed(&plain, point).await;
         assert_eq!((plaintext_objects(&memory).await?, object_count(&owner).await?), (Vec::new(), 5), "{point} two heads with checkpoints and a document");
-        Ok::<_, StateFailure>(())
-    })
-    .await?;
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn sharing_a_plain_tree_seals_all_of_it(#[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
-    let ann = key()?;
-    sweep(fault, 1, async |point| {
-        let memory = Memory::default();
-        let owner = encrypted(&memory, &ann);
-        plant(&over(memory.clone())).await?;
-        point.run(encrypted(&memory.behind(point), &ann).share(ann.readers(), &holder("ann"), &[])).await;
-        sleep(owner.lease * 2).await;
-        owner.share(ann.readers(), &holder("ann"), &[]).await?;
-        assert_readable(&owner, point).await?;
-        assert_closed(&over(memory.clone()), point).await;
-        assert_eq!(plaintext_objects(&memory).await?, [], "{point}");
         Ok::<_, StateFailure>(())
     })
     .await?;
@@ -162,26 +147,14 @@ fn a_file_of_keys_can_hold_comments_and_blank_lines() -> Result<(), StateFailure
 }
 
 #[tokio::test]
-async fn readers_above_a_partition_come_before_those_beside_it() -> Result<(), StateFailure> {
-    let (memory, ann, bob, eve) = (Memory::default(), key()?, key()?, key()?);
-    let shop = |key: &Arc<StateKey>| Partition { root: Path::from("shop"), ..encrypted(&memory, key) };
-    shop(&ann).child("staging").share(&(ann.readers() | bob.readers()), &holder("ann"), &[]).await?;
-    write(&shop(&ann)).await?;
-    assert_eq!(shop(&ann).child("production").readers().await?.as_ref(), Some(ann.readers()));
-    assert_matches!(shop(&eve).child("production").readers().await, Err(StateFailure::Key(KeyFault::Excluded)));
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_reader_added_to_the_list_alone_is_refused() -> Result<(), Box<dyn Error>> {
     let (memory, ann, eve) = (Memory::default(), key()?, key()?);
     let owner = encrypted(&memory, &ann);
     plant(&owner).await?;
-    for (name, readers) in [("head", "/value/vault/readers"), ("published", "/value/contents/sealed/vault/readers")] {
-        let path = owner.root.clone().join(name);
+    for path in [owner.root.clone(), owner.root.clone().join("documents").join("published")].map(|root| root.join("head")) {
         let stored = memory.read(&path).await?.ok_or("missing record")?;
         let mut record = str::from_utf8(&stored.bytes)?.parse::<serde_json::Value>()?;
-        *record.pointer_mut(readers).ok_or("missing readers")? = serde_json::to_value(ann.readers() | eve.readers())?;
+        *record.pointer_mut("/value/vault/readers").ok_or("missing readers")? = serde_json::to_value(ann.readers() | eve.readers())?;
         memory.write(&path, Some(&stored.version), serde_json::to_vec(&record)?.into()).await?;
     }
     assert_matches!(owner.claim::<String, String>(Scope::everything(), &holder("ann")).await, Err(StateFailure::Altered { .. }));
@@ -286,18 +259,19 @@ async fn transferred_state_inherits_readers_from_the_destination_store(#[values(
 }
 
 #[tokio::test]
-async fn new_environments_inherit_readers_only_from_accessible_environments() -> Result<(), StateFailure> {
+async fn new_environments_inherit_the_readers_above_them_before_those_beside_them() -> Result<(), StateFailure> {
     let (memory, ann, bob, eve) = (Memory::default(), key()?, key()?, key()?);
-    let named = |name: &str, key: &Arc<StateKey>| Partition { root: Path::from("shop").join(name), ..encrypted(&memory, key) };
-    let readers = ann.readers() | bob.readers();
-    assert_matches!(named("staging", &ann).share(bob.readers(), &holder("ann"), &[]).await, Err(StateFailure::Key { .. }), "a reader cannot lock itself out");
-    named("staging", &ann).share(&readers, &holder("ann"), &[]).await?;
+    let shop = |key: &Arc<StateKey>| Partition { root: Path::from("shop"), ..encrypted(&memory, key) };
+    let (staging, readers) = (shop(&ann).child("staging"), ann.readers() | bob.readers());
+    assert_matches!(staging.share(bob.readers(), &holder("ann"), &[]).await, Err(StateFailure::Key { .. }), "a reader cannot lock itself out");
+    staging.share(&readers, &holder("ann"), &[]).await?;
     for (name, opened, expected) in [("production", &bob, &readers), ("preview", &eve, eve.readers())] {
-        let claim = named(name, opened).claim::<String, String>(Scope::everything(), &holder("bob")).await?;
-        claim.release().await?;
-        assert_eq!(named(name, opened).readers().await?.as_ref(), Some(expected), "readers of {name}");
+        let environment = shop(opened).child(name);
+        environment.claim::<String, String>(Scope::everything(), &holder("bob")).await?.release().await?;
+        assert_eq!(environment.readers().await?.as_ref(), Some(expected), "readers of {name}");
     }
-    let stored = Partition { root: Path::from("shop"), ..over(memory.clone()) }.stored().await?;
-    assert_eq!(stored.iter().map(AsRef::as_ref).collect::<Vec<_>>(), ["shop/preview", "shop/production", "shop/staging"]);
+    write(&shop(&ann)).await?;
+    assert_eq!(shop(&ann).child("later").readers().await?.as_ref(), Some(ann.readers()), "of the partition above");
+    assert_matches!(shop(&eve).child("later").readers().await, Err(StateFailure::Key(KeyFault::Excluded)));
     Ok(())
 }

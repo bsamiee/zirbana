@@ -3,31 +3,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use uuid::Uuid;
 use zirbana::cluster::{Cluster, Distribution, Kubernetes};
-use zirbana::environment::Environment;
-use zirbana::errors::grouped;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Nat, Provider, Subnet, Vpc};
-use zirbana::project::Document;
-use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Origin};
 use zirbana_accounts::{Identity, ObjectReference, Observation};
 use zirbana_certificates::SubjectName;
-use zirbana_reachability::networks::{Attachment, Host, Interface, Network, NetworkIdentity, NextHop, Peer, is_private};
+use zirbana_reachability::networks::{Attachment, Host, Interface, Network, NetworkIdentity, Peer, is_private};
 use zirbana_virtual_networks::resources::{NatGateway, Resource};
 use zirbana_virtual_networks::topology::{Part, ResourceKey};
 
 use crate::machines::hosts::Facts;
 use crate::network::meshes::DeclaredMesh;
-use crate::plan::inventory::Inventory;
+use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::work::certificates::CertificateRequest;
-use crate::state::work::meshes::{JoinedMesh, MembershipRequest};
+use crate::state::work::meshes::JoinedMesh;
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Reported<'host> {
     pub facts: Option<&'host Facts>,
     pub server: Option<&'host Observation<zirbana_compute::machines::Machine>>,
@@ -55,70 +52,71 @@ impl Reported<'_> {
     }
 
     pub(crate) fn is_located(self) -> bool { self.addresses().is_some() }
+}
 
-    pub(crate) fn egress<'gateway>(self, environment: &Environment, machine: &Machine, gateway: impl Fn(&ResourceKey) -> Option<&'gateway Resource>) -> Option<BTreeSet<IpNet>> {
-        let public = self.public(machine);
-        let translated = gateways(environment, machine, public.as_ref()).map(|(key, nat)| match gateway(&key) {
-            Some(Resource::NatGateway(NatGateway { addresses, .. })) if !addresses.is_empty() => addresses.clone(),
-            _ => nat.addresses.iter().copied().collect(),
-        });
-        let translated = translated.reduce(|one, other| if one.is_empty() || other.is_empty() { BTreeSet::new() } else { &one | &other });
-        let (own, ipv6): (BTreeSet<_>, BTreeSet<_>) = public.into_iter().flatten().partition(IpAddr::is_ipv4);
-        let ipv4 = translated.map_or(own, |addresses| addresses.into_iter().map(IpAddr::from).collect());
-        let is_closed = self.is_located() && environment.subnets_for(&machine.id).map(|(network, subnet)| is_closed(network, subnet)).reduce(|one, other| one && other) == Some(true);
-        (is_closed || !ipv4.is_empty()).then(|| ipv4.into_iter().chain(ipv6).map(IpNet::from).collect())
+pub(crate) struct Reports<'run> {
+    pub machines: BTreeMap<&'run Name, Reported<'run>>,
+    pub starting: BTreeSet<&'run Name>,
+    pub networks: &'run BTreeMap<Name, crate::network::observation::Network>,
+    pub mesh: Option<&'run DeclaredMesh>,
+    pub refreshed: BTreeSet<&'run Name> = BTreeSet::new(),
+}
+
+impl<'run> Reports<'run> {
+    pub(crate) fn refreshed(mut self, facts: impl IntoIterator<Item = (&'run Name, &'run Facts)>) -> Self {
+        for (machine, facts) in facts {
+            self.machines.entry(machine).or_default().facts = Some(facts);
+            self.refreshed.insert(machine);
+        }
+        self
     }
 }
 
 struct Networking<'run> {
-    environment: &'run Environment,
+    operator: &'run Operator<'run>,
+    reports: Reports<'run>,
+    state: &'run Snapshot,
     own: EnvironmentAddress,
-    state: Option<&'run Snapshot>,
-    identities: BTreeMap<&'run Id<{ Kind::Network }>, NetworkIdentity>,
-    gateways: &'run BTreeMap<Name, crate::network::observation::Network>,
-    meshes: Meshes<'run>,
+    joining: BTreeSet<&'run Id<{ Kind::Machine }>>,
+    is_moved: bool,
 }
 
 impl<'run> Networking<'run> {
-    fn new(document: &'run Document, environment: &'run Environment, inventory: &'run Inventory, state: Option<&'run Snapshot>, is_current: impl Fn(&Name) -> bool) -> Self {
-        let own = EnvironmentAddress { backend: document.backend.clone(), environment: environment.id.clone() };
-        let identities = environment.networks.iter().filter_map(|network| {
-            let ObjectReference { identity: Identity { immutable, .. }, scope, .. } = state?.object(&(&network.id).into())?;
-            Some((&network.id, NetworkIdentity::cloud(scope.as_ref()?.provider.clone(), immutable)))
-        });
-        let identities = identities.collect();
-        Self { environment, own, state, identities, gateways: &inventory.connectivity, meshes: Meshes::new(inventory.mesh.as_ref(), state, is_current) }
+    fn new(operator: &'run Operator<'run>, reports: Reports<'run>, state: &'run Snapshot) -> Self {
+        let joining = reports.mesh.map_or_default(|mesh| mesh.joining.iter().filter(|machine| !mesh.is_served(machine, state) && !reports.refreshed.contains(machine.name())).collect::<BTreeSet<_>>());
+        let is_moved = reports.mesh.is_none_or(|mesh| mesh.members.iter().all(|machine| joining.contains(machine) || mesh.is_served(machine, state)));
+        Self { operator, reports, state, own: operator.own_address(), joining, is_moved }
     }
 
-    fn host(&self, machine: &Machine, reported: Reported<'_>, is_ordered: bool) -> Host<Address> {
-        let (id, addresses) = (&machine.id, reported.addresses().or_else(|| self.certified(&machine.id)));
-        let is_next_hop = self.environment.networks.iter().flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).any(|route| route.via == *id);
-        let forwards = is_next_hop && self.state.is_none_or(|state| state.availability(machine).retains_work());
-        let attached = self.environment.subnets_for(id).flat_map(|(network, subnet)| {
+    // --- [HOSTS]
+
+    fn machine(&self, machine: &Machine) -> Host<Address> {
+        let (id, name, Reports { machines, starting, networks, .. }) = (&machine.id, machine.id.name(), &self.reports);
+        let reported = machines.get(name).copied().unwrap_or_default();
+        let addresses = reported.addresses().or_else(|| self.certified(id));
+        let is_next_hop = self.operator.environment.networks.iter().flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).any(|route| route.via == *id);
+        let forwards = is_next_hop && self.state.availability(machine).retains_work();
+        let attached = self.operator.environment.subnets_for(id).flat_map(|(network, subnet)| {
             let read = addresses.iter().flatten().filter(|(address, _)| subnet.cidr.contains(address) && is_private(*address)).map(|(address, device)| (Some(*address), device.clone()));
-            let attached = read.chain((addresses.is_none() && is_ordered).then_some((None, None))).collect_vec();
+            let attached = read.chain((addresses.is_none() && starting.contains(name)).then_some((None, None))).collect_vec();
             let (network, routes) = (self.network(network), routes(network, subnet));
-            attached.into_iter().map(move |(address, device)| Interface {
-                device,
-                network: network.clone(),
-                attachment: Attachment { range: subnet.cidr, address },
-                masquerade: None,
-                routes: routes.clone(),
-                forwards,
+            attached.into_iter().map(move |(address, device)| {
+                let attachment = Attachment { range: subnet.cidr, address };
+                Interface { device, routes: routes.clone(), forwards, ..Interface::<Address>::new(network.clone(), attachment) }
             })
         });
         let interfaces = attached.chain(self.meshed(id)).collect_vec();
         let own = interfaces.iter().filter_map(|interface| interface.attachment.address);
         let addresses = addresses.iter().flatten().map(|(address, _)| *address).chain(own).collect();
-        let gateway = |key: &ResourceKey| Some(&self.gateways.get(key.network.as_str())?.observed.get(key)?.observed);
-        Host { id: id.into(), addresses, egress: reported.egress(self.environment, machine, gateway), interfaces }
+        let gateway = |key: &ResourceKey| Some(&networks.get(key.network.as_str())?.observed.get(key)?.observed);
+        Host { id: id.into(), addresses, egress: self.operator.egress(machine, reported, gateway), interfaces }
     }
 
     fn certified(&self, machine: &Id<{ Kind::Machine }>) -> Option<Vec<(IpAddr, Option<String>)>> {
-        let state = self.state.filter(|state| state.is_down(machine.name()))?;
-        let is_here = |address: &&Address| match address.segments() {
-            [Segment::Machine(on), Segment::Certificate] | [Segment::Instance(_), Segment::Machine(on), Segment::Certificate] => on == machine.name(),
-            [Segment::Instance(instance), Segment::Certificate] => state.writer(instance).is_ok_and(|server| server.machine == Some(machine)),
+        let state = Some(self.state).filter(|state| state.is_down(machine.name()))?;
+        let is_here = |address: &&Address| match StepKind::of(address) {
+            Some(StepKind::MachineCertificate(on) | StepKind::MemberCertificate(_, on)) => on == machine.name(),
+            Some(StepKind::ServerCertificate(instance)) => state.writer(instance).is_ok_and(|server| server.machine == Some(machine)),
             _ => false,
         };
         let issued = state.records.keys().filter(is_here).filter_map(|address| state.outputs::<CertificateRequest>(address));
@@ -127,116 +125,84 @@ impl<'run> Networking<'run> {
         (!addresses.is_empty()).then_some(addresses)
     }
 
-    fn meshed(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = Interface<Address>> {
-        let interface = |mesh: &Mesh, device: Option<&String>, prefixes: &BTreeSet<IpNet>, attachment: Attachment| {
-            let network = Network {
-                name: mesh.to_string(),
-                declared_by: self.own.to_string(),
-                identity: Some(NetworkIdentity::Mesh(mesh.identity(&self.own))),
-                prefixes: prefixes.clone(),
-                peers: BTreeMap::new(),
-            };
-            Interface { device: device.cloned(), network, attachment, masquerade: None, routes: BTreeMap::new(), forwards: false }
+    fn cluster(&self, id: &Id<{ Kind::Cluster }>, Kubernetes { egress, .. }: &Kubernetes) -> Host<Address> {
+        let within = self.operator.environment.networks.iter().cartesian_product(egress).filter(|(network, range)| network.prefixes().any(|prefix| prefix.contains(*range)));
+        let interfaces = within.map(|(network, range)| Interface::new(self.network(network), Attachment { range: *range, address: None }));
+        Host { id: id.into(), addresses: BTreeSet::new(), egress: (!egress.is_empty()).then(|| egress.iter().copied().collect()), interfaces: interfaces.collect() }
+    }
+
+    // --- [NETWORKS]
+
+    fn meshed(&self, machine: &Id<{ Kind::Machine }>) -> Vec<Interface<Address>> {
+        let interface = |mesh: &Mesh, prefixes: BTreeSet<IpNet>, attachment: Attachment| {
+            let identity = Some(NetworkIdentity::Mesh(mesh.identity(&self.own)));
+            Interface::new(Network { identity, prefixes, ..Network::new(mesh.to_string(), self.own.to_string()) }, attachment)
         };
-        let joined = self.meshes.joined(machine).flat_map(move |(request, JoinedMesh { membership, .. }, addresses)| {
-            let attached = addresses.into_iter().map(|address| {
+        let declared = self.reports.mesh;
+        let joined = self.state.joined_meshes().filter(|(member, ..)| *member == machine.name());
+        let joined = joined.sorted_by_key(|(_, mesh, ..)| declared.is_none_or(|declared| declared.id != *mesh)).flat_map(|(_, mesh, request, JoinedMesh { membership, .. })| {
+            let requested = declared.filter(|declared| declared.id == mesh).and_then(|declared| declared.request(machine));
+            let is_used = |address: &IpAddr| !self.is_moved || requested.as_ref().is_some_and(|requested| requested.addresses(membership).contains(address));
+            let attached = membership.addresses.iter().copied().filter(is_used).map(|address| {
                 let range = membership.ranges.iter().find(|range| range.contains(&address)).copied();
-                interface(&request.mesh(), Some(&membership.interface), &membership.ranges, Attachment { range: range.unwrap_or_else(|| address.into()), address: Some(address) })
+                let attachment = Attachment { range: range.unwrap_or_else(|| address.into()), address: Some(address) };
+                Interface { device: Some(membership.interface.clone()), ..interface(&request.mesh(), membership.ranges.clone(), attachment) }
             });
             attached.collect_vec()
         });
-        let joining = self.meshes.joining(machine).map(|(mesh, range)| interface(mesh, None, &BTreeSet::from([range]), Attachment { range, address: None }));
-        joined.chain(joining)
-    }
-
-    fn cluster(&self, id: &Id<{ Kind::Cluster }>, Kubernetes { egress, .. }: &Kubernetes) -> Host<Address> {
-        let within =
-            self.environment.networks.iter().flat_map(|network| egress.iter().filter(move |range| network.prefixes().any(|prefix| prefix.contains(*range))).map(move |range| (network, *range)));
-        let interfaces = within.map(|(network, range)| Interface {
-            device: None,
-            network: self.network(network),
-            attachment: Attachment { range, address: None },
-            masquerade: None,
-            routes: BTreeMap::new(),
-            forwards: false,
-        });
-        let interfaces = interfaces.collect();
-        Host { id: id.into(), addresses: BTreeSet::new(), egress: (!egress.is_empty()).then(|| egress.iter().copied().collect()), interfaces }
+        let joining = declared.filter(|_| self.joining.contains(machine)).map(|declared| interface(&declared.mesh, [declared.range()].into(), Attachment { range: declared.range(), address: None }));
+        joined.chain(joining).collect()
     }
 
     fn network(&self, network: &Vpc) -> Network {
-        let peers = self.environment.networks.iter().filter(|other| network.is_peered_with(other));
-        let peers = peers.map(|peer| (peer.id.name().to_string(), Peer { identity: self.identities.get(&peer.id).cloned(), prefixes: peer.prefixes().collect() }));
-        Network {
-            name: network.id.name().to_string(),
-            declared_by: self.own.to_string(),
-            identity: self.identities.get(&network.id).cloned(),
-            prefixes: network.prefixes().collect(),
-            peers: peers.collect(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct Meshes<'run> {
-    declared: Option<&'run DeclaredMesh>,
-    joined: BTreeMap<&'run Name, Vec<(Uuid, &'run MembershipRequest, &'run JoinedMesh)>>,
-    joining: BTreeSet<&'run Id<{ Kind::Machine }>>,
-    is_moved: bool,
-}
-
-impl<'run> Meshes<'run> {
-    fn new(declared: Option<&'run DeclaredMesh>, state: Option<&'run Snapshot>, is_current: impl Fn(&Name) -> bool) -> Self {
-        let Some(state) = state else { return Self::default() };
-        let joining = declared.map_or_default(|mesh| mesh.joining.iter().filter(|machine| !mesh.is_served(machine, state) && !is_current(machine.name())).collect::<BTreeSet<_>>());
-        let is_moved = declared.is_none_or(|mesh| mesh.requests.keys().all(|machine| joining.contains(machine) || mesh.is_served(machine, state)));
-        let joined = state.joined_meshes().sorted_by_key(|(_, mesh, ..)| declared.is_none_or(|declared| declared.id != *mesh));
-        let joined = joined.map(|(machine, mesh, request, joined)| (machine, [(mesh, request, joined)]));
-        Self { declared, joined: grouped(joined), joining, is_moved }
+        let peers = self.operator.environment.networks.iter().filter(|other| network.is_peered_with(other));
+        let peers = peers.map(|peer| (peer.id.name().to_string(), Peer { identity: self.identity(peer), prefixes: peer.prefixes().collect() }));
+        Network { identity: self.identity(network), prefixes: network.prefixes().collect(), peers: peers.collect(), ..Network::new(network.id.name().to_string(), self.own.to_string()) }
     }
 
-    fn joined(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'run MembershipRequest, &'run JoinedMesh, BTreeSet<IpAddr>)> {
-        let joined = self.joined.get(machine.name()).into_iter().flatten().copied();
-        joined.map(move |(mesh, request, joined)| {
-            let requested = self.declared.filter(|declared| declared.id == mesh).and_then(|declared| declared.requests.get(machine));
-            let addresses = match (self.is_moved, requested) {
-                (true, requested) => requested.map_or_default(|requested| requested.addresses(&joined.membership)),
-                (false, _) => joined.membership.addresses.iter().copied().collect(),
-            };
-            (request, joined, addresses)
-        })
+    fn identity(&self, network: &Vpc) -> Option<NetworkIdentity> {
+        let ObjectReference { identity: Identity { immutable, .. }, scope, .. } = self.state.object(&(&network.id).into())?;
+        Some(NetworkIdentity::cloud(scope.as_ref()?.provider.clone(), immutable))
     }
-
-    fn joining(&self, machine: &Id<{ Kind::Machine }>) -> Option<(&'run Mesh, IpNet)> { self.declared.filter(|_| self.joining.contains(machine)).map(|declared| (&declared.mesh, declared.range())) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn reported<'facts>(
-    (document, environment): (&Document, &Environment),
-    (inventory, state): (&'facts Inventory, Option<&Snapshot>),
-    current: impl Fn(&Name) -> Option<&'facts Facts>,
-) -> BTreeMap<ComputeTarget, Host<Address>> {
-    let networking = Networking::new(document, environment, inventory, state, |machine| current(machine).is_some());
-    let machines = environment.machines.iter().map(|machine| {
-        let (name, seen) = (machine.id.name(), inventory.machines.get(machine.id.name()));
-        let reported = Reported { facts: current(name).or_else(|| seen?.host.as_ref()), server: seen.and_then(|seen| seen.server.as_ref()) };
-        (machine.id.clone().into(), networking.host(machine, reported, seen.is_some_and(crate::plan::inventory::Machine::starts)))
-    });
-    let clusters = environment.clusters.iter().filter_map(|Cluster { id, distribution, .. }| match distribution {
-        Distribution::Kubernetes(kubernetes) => Some((id.clone().into(), networking.cluster(id, kubernetes))),
-        Distribution::K3s(_) => None,
-    });
-    machines.chain(clusters).collect()
-}
+impl Operator<'_> {
+    pub(crate) fn reported_hosts(&self, reports: Reports<'_>, state: Option<&Snapshot>) -> BTreeMap<ComputeTarget, Host<Address>> {
+        let unrecorded = Snapshot::default();
+        let networking = Networking::new(self, reports, state.unwrap_or(&unrecorded));
+        let machines = self.environment.machines.iter().map(|machine| (machine.id.clone().into(), networking.machine(machine)));
+        let clusters = self.environment.clusters.iter().filter_map(|Cluster { id, distribution, .. }| match distribution {
+            Distribution::Kubernetes(kubernetes) => Some((id.clone().into(), networking.cluster(id, kubernetes))),
+            Distribution::K3s(_) => None,
+        });
+        machines.chain(clusters).collect()
+    }
 
-pub(crate) fn gateways<'env>(environment: &'env Environment, machine: &Machine, public: Option<&BTreeSet<IpAddr>>) -> impl Iterator<Item = (ResourceKey, &'env Nat)> {
-    let has_address = public.into_iter().flatten().any(IpAddr::is_ipv4);
-    let subnets = environment.subnets_for(&machine.id).filter(move |(network, _)| match network.provider {
-        Some(Provider::Aws(_) | Provider::Azure(_)) => true,
-        Some(Provider::Digitalocean(_) | Provider::Google(_)) | None => !has_address,
-    });
-    subnets.filter_map(|(network, subnet)| Some((ResourceKey { network: network.id.name().to_string(), part: Part::NatGateway(subnet.cidr) }, subnet.nat.as_ref()?)))
+    // --- [EGRESS]
+
+    pub(crate) fn egress<'gateway>(&self, machine: &Machine, reported: Reported<'_>, gateway: impl Fn(&ResourceKey) -> Option<&'gateway Resource>) -> Option<BTreeSet<IpNet>> {
+        let public = reported.public(machine);
+        let translated = self.nat_gateways(machine, public.as_ref()).map(|(key, nat)| match gateway(&key) {
+            Some(Resource::NatGateway(NatGateway { addresses, .. })) if !addresses.is_empty() => addresses.clone(),
+            _ => nat.addresses.iter().copied().collect(),
+        });
+        let translated = translated.reduce(|one, other| if one.is_empty() || other.is_empty() { BTreeSet::new() } else { &one | &other });
+        let (own, ipv6): (BTreeSet<_>, BTreeSet<_>) = public.into_iter().flatten().partition(IpAddr::is_ipv4);
+        let ipv4 = translated.map_or(own, |addresses| addresses.into_iter().map(IpAddr::from).collect());
+        let is_closed = reported.is_located() && self.environment.subnets_for(&machine.id).map(|(network, subnet)| is_closed(network, subnet)).reduce(|one, other| one && other) == Some(true);
+        (is_closed || !ipv4.is_empty()).then(|| ipv4.into_iter().chain(ipv6).map(IpNet::from).collect())
+    }
+
+    pub(crate) fn nat_gateways(&self, machine: &Machine, public: Option<&BTreeSet<IpAddr>>) -> impl Iterator<Item = (ResourceKey, &Nat)> {
+        let has_address = public.into_iter().flatten().any(IpAddr::is_ipv4);
+        let subnets = self.environment.subnets_for(&machine.id).filter(move |(network, _)| match network.provider {
+            Some(Provider::Aws(_) | Provider::Azure(_)) => true,
+            Some(Provider::Digitalocean(_) | Provider::Google(_)) | None => !has_address,
+        });
+        subnets.filter_map(|(network, subnet)| Some((ResourceKey { network: network.id.name().to_string(), part: Part::NatGateway(subnet.cidr) }, subnet.nat.as_ref()?)))
+    }
 }
 
 fn is_closed(network: &Vpc, subnet: &Subnet) -> bool {
@@ -248,9 +214,9 @@ fn is_closed(network: &Vpc, subnet: &Subnet) -> bool {
     }
 }
 
-pub(super) fn routes(network: &Vpc, subnet: &Subnet) -> BTreeMap<IpNet, NextHop<Address>> {
+pub(super) fn routes(network: &Vpc, subnet: &Subnet) -> BTreeMap<IpNet, Address> {
     match network.provider {
         Some(Provider::Google(_)) => BTreeMap::new(),
-        Some(Provider::Aws(_) | Provider::Azure(_) | Provider::Digitalocean(_)) | None => subnet.routes.iter().map(|route| (route.to, NextHop::Host((&route.via).into()))).collect(),
+        Some(Provider::Aws(_) | Provider::Azure(_) | Provider::Digitalocean(_)) | None => subnet.routes.iter().map(|route| (route.to, (&route.via).into())).collect(),
     }
 }

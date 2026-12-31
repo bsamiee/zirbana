@@ -1,9 +1,9 @@
-use core::error::Error;
+use core::fmt::Debug;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::{env, io};
 
 use bollard::query_parameters::{ListImagesOptions, ListNetworksOptions};
 use serde::Deserialize;
@@ -13,20 +13,18 @@ use tokio::io::{Join, join};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{Instant, sleep, timeout};
 use zirbana::names::Name;
+use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::host::ownership::NAMESPACE;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, DockerError, Label};
+use zirbana_docker_tests::run_id;
 use zirbana_fixtures::Engine;
 use zirbana_leases::{Client, Lease, LeaseError};
 
-use super::ENGINE;
 use super::checkout::Checkout;
 use super::endpoint::docker_host;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const WITHIN: Duration = Duration::from_mins(1);
+use super::{ENGINE, WITHIN};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +36,7 @@ pub(crate) struct Connections {
 }
 
 impl Connections {
-    pub(crate) fn url(&self, resource: &str) -> Result<&str, Box<dyn Error>> {
+    pub(crate) fn url(&self, resource: &str) -> Outcome<&str> {
         let url = self.resources.get(resource).and_then(|properties| properties.get("URL"));
         url.map(String::as_str).ok_or_else(|| format!("no URL of `{resource}` in {self:?}").into())
     }
@@ -50,7 +48,7 @@ pub(crate) struct Holder {
 }
 
 impl Holder {
-    pub(crate) fn start(home: &Path, directory: &Path, endpoint: &str) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn start(home: &Path, directory: &Path, endpoint: &str) -> Outcome<Self> {
         let mut command = Command::new(ENGINE);
         command.args(["internal", "hold"]).current_dir(directory).env("HOME", home).env("DOCKER_HOST", endpoint);
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
@@ -60,7 +58,7 @@ impl Holder {
 
     pub(crate) async fn acquire(&mut self, request: &Value) -> Result<Lease<Connections>, LeaseError> { self.client.acquire(request).await }
 
-    pub(crate) async fn leave(mut self) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn leave(mut self) -> Outcome {
         drop(self.client);
         Ok(self.child.wait().await?.exit_ok()?)
     }
@@ -103,8 +101,8 @@ pub(crate) fn engine_at(home: &Path, directory: &Path) -> io::Result<Engine> {
     Ok(Engine { executable: ENGINE.into(), directory: directory.to_owned(), environment })
 }
 
-pub(crate) fn home_of_run() -> Result<PathBuf, Box<dyn Error>> {
-    let run = env::var("NEXTEST_RUN_ID").map_err(|_| "NEXTEST_RUN_ID is not set. Run this case through `cargo nextest run --profile host`, whose cases share a home")?;
+pub(crate) fn home_of_run() -> Outcome<PathBuf> {
+    let run = run_id()?;
     let home = PathBuf::from(format!("/tmp/zirbana.{run:.8}"));
     fs_err::create_dir_all(&home)?;
     Ok(home)
@@ -112,17 +110,22 @@ pub(crate) fn home_of_run() -> Result<PathBuf, Box<dyn Error>> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn until<T>(mut observe: impl AsyncFnMut() -> Result<T, Box<dyn Error>>, is_reached: impl Fn(&T) -> bool) -> Result<T, Box<dyn Error>> {
+pub(crate) async fn until<T>(mut observe: impl AsyncFnMut() -> Outcome<T>, is_reached: impl Fn(&T) -> bool) -> Outcome<T> {
     let deadline = Instant::now() + WITHIN;
     loop {
-        match timeout(WITHIN, observe()).await.map_err(|_| "what the case waits for gives no answer")?? {
+        match timeout(2 * WITHIN, observe()).await.map_err(|_| "what the case waits for gives no answer")?? {
             observed if is_reached(&observed) || Instant::now() > deadline => break Ok(observed),
-            _ => sleep(Duration::from_millis(20)).await,
+            _ => sleep(Duration::from_millis(50)).await,
         }
     }
 }
 
-pub(crate) async fn artifacts(trial: &Checkout) -> Result<BTreeSet<String>, Box<dyn Error>> {
+pub(crate) async fn settles<T: Debug + PartialEq<Want>, Want: Debug>(observe: impl AsyncFnMut() -> Outcome<T>, expected: Want, subject: &str) -> Outcome {
+    let observed = until(observe, |observed| *observed == expected).await?;
+    (observed == expected).ok_or_else(move || format!("{subject}: {observed:?} in place of {expected:?}").into())
+}
+
+pub(crate) async fn artifacts(trial: &Checkout) -> Outcome<BTreeSet<String>> {
     let filters = Some(HashMap::from([("reference".to_owned(), vec![format!("{NAMESPACE}/{}.*/*", trial.backend)])]));
     let images = trial.docker.api().list_images(Some(ListImagesOptions { filters, ..ListImagesOptions::default() })).await?;
     let folders = zirbana_filesystem::existing(fs_err::read_dir(EngineHome::User(trial.home.path()).path(Location::Checkouts)))?;
@@ -131,7 +134,7 @@ pub(crate) async fn artifacts(trial: &Checkout) -> Result<BTreeSet<String>, Box<
     Ok(images.into_iter().flat_map(|image| image.repo_tags).chain(leased).collect())
 }
 
-pub(crate) async fn tenants(observer: &mut PgConnection) -> Result<Vec<String>, Box<dyn Error>> {
+pub(crate) async fn tenants(observer: &mut PgConnection) -> Outcome<Vec<String>> {
     const HELD: &str = "SELECT 'database ' || datname FROM pg_database UNION ALL SELECT 'role ' || rolname FROM pg_roles ORDER BY 1";
     Ok(sqlx::query_scalar(HELD).fetch_all(observer).await?)
 }

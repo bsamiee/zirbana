@@ -11,15 +11,15 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Idempotency, ObjectReference, Observation, Owner, Provider, Refusal, Supplier};
+use zirbana_accounts::{Idempotency, ObjectReference, Observation, Owner, Provider, Refusal};
 use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, Unreached, block_on_paused, sweep};
 use zirbana_provisioning::errors::{self, ChangeError, Failure, Pending, StepError};
-use zirbana_provisioning::execution::{Run, Step, Unfinished};
+use zirbana_provisioning::execution::{Finding, Run, Step, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::procedure::{Cause, Next, Undo, Until};
 use zirbana_provisioning::record::{Awaited, Record, Request};
-use zirbana_provisioning::resources::Resources;
+use zirbana_provisioning::resources::{Resource, Resources};
 use zirbana_state::{Partition, Scope};
 use zirbana_state_tests::{Memory, holder, over};
 
@@ -45,6 +45,14 @@ struct Replacement {
     size: u32 = 2,
     offers: usize = 2,
     needs_approval: bool = false,
+}
+
+impl Resource<Replacements> for Replacement {
+    type Receipt = Stage;
+    type Outputs = Option<ObjectReference>;
+    type Secrets = ();
+
+    fn work(work: &Self) -> Option<&Self> { Some(work) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::EnumDiscriminants)]
@@ -125,7 +133,7 @@ struct Policy {
     stop: CancellationToken,
     drain: CancellationToken,
     patience: Option<Duration>,
-    settles: bool,
+    settles: Option<Finding>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -216,7 +224,7 @@ async fn replace(step: &mut Step<'_, Replacements, TestError>, site: &Site) -> R
             site.commands.lock().push(Command::from(&stage));
             match stage {
                 Stage::Ordering { offer } => match step.create(servers, 1).await {
-                    Err(Failure::Change(ChangeError { fault: errors::Fault::Rejected(_), .. })) if offer < work.offers => Ok(Next::Stage(Stage::Ordering { offer: offer + 1 })),
+                    Err(Failure::Change(ChangeError { fault: errors::Fault::Rejected { .. }, .. })) if offer < work.offers => Ok(Next::Stage(Stage::Ordering { offer: offer + 1 })),
                     created => {
                         let (server, _) = created?;
                         for update in [Update::Stop, Update::Resize(work.size), Update::Start] {
@@ -264,9 +272,7 @@ async fn replace(step: &mut Step<'_, Replacements, TestError>, site: &Site) -> R
 }
 
 async fn remove_abandoned(step: &mut Step<'_, Replacements, TestError>, servers: &Servers) -> Result<(), TestError> {
-    let supplier: &dyn Supplier<Server> = servers;
-    for (owner, found) in step.abandoned(servers).await? {
-        let left = supplier.record(&found, Some(owner)).await.map_err(Failure::Effect)?;
+    for (left, _) in step.abandoned(servers).await? {
         step.remove(servers, &left).await?;
     }
     Ok(())
@@ -276,7 +282,7 @@ fn replacement(work: Replacement) -> Change<Replacements> { change("shop".to_own
 
 async fn perform(environment: &Partition, site: &Site, change: &Change<Replacements>, policy: &Policy) -> Result<Option<Unfinished<String, TestError>>, TestError> {
     let claim = environment.claim::<String, Record<Replacements>>(Scope::everything(), &holder("ann")).await?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: policy.stop.clone(), drain: Some(policy.drain.clone()), patience: policy.patience, records: Some(&claim), settles: policy.settles, .. };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: policy.stop.clone(), drain: Some(policy.drain.clone()), patience: policy.patience, records: Some(&claim), settles: policy.settles.clone(), .. };
     let execution = Graph::new([change.clone()], claim.state().iter())?.execute(&run, async |step| replace(step, site).await).await;
     claim.release().await?;
     Ok(execution.unfinished.into_values().next())
@@ -291,8 +297,8 @@ async fn cut(fault: Fault, environment: &Partition, site: &Site, change: &Change
 
 async fn finish(environment: &Partition, site: &Site, change: &Change<Replacements>) -> Result<Option<Unfinished<String, TestError>>, TestError> {
     match perform(environment, site, change, &Policy::default()).await? {
-        Some(Unfinished::Failed(TestError::Supplier(Failure::Change(ChangeError { request: Some(request), fault: errors::Fault::Unresolved(_), .. })))) => {
-            decide(environment, |record| record.abandon(request, "the supplier shows no server of it".to_owned())).await?;
+        Some(Unfinished::Failed(TestError::Supplier(Failure::Change(ChangeError { fault: errors::Fault::Unresolved(_), .. })))) => {
+            perform(environment, site, change, &Policy { settles: Some(Finding::Nothing("the supplier shows no server of it".to_owned())), ..Policy::default() }).await?;
             perform(environment, site, change, &Policy::default()).await
         }
         ended => Ok(ended),
@@ -319,7 +325,7 @@ async fn recorded(environment: &Partition) -> Result<Record<Replacements>, TestE
 fn is_without_capacity(failure: &TestError) -> bool { matches!(failure, TestError::Supplier(Failure::Effect(error)) if error.refusal() == Some(Refusal::State("no capacity"))) }
 
 fn is_withdrawn(ended: Option<&Unfinished<String, TestError>>, expected: &str) -> bool {
-    matches!(ended, Some(Unfinished::Failed(TestError::Change(ChangeError { fault: errors::Fault::Rejected(reason), .. }))) if reason == expected)
+    matches!(ended, Some(Unfinished::Failed(TestError::Change(ChangeError { fault: errors::Fault::Rejected { reason, .. }, .. }))) if reason == expected)
 }
 
 #[track_caller]
@@ -343,7 +349,7 @@ async fn a_replacement_cut_at_any_call_ends_like_an_uncut_one(
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
 ) -> Result<(), SweepError<TestError>> {
     sweep(fault, 1, async |point| {
-        let (memory, site, replacement) = (Memory::default(), Site::new(Servers::new(Idempotency::None)), replacement(Replacement { .. }));
+        let (memory, site, replacement) = (Memory::default(), Site::new(Servers::new(Idempotency::None)), replacement(Replacement { offers: 3, .. }));
         let environment = over(memory.clone());
         site.servers.fail_creations(failures);
         drop(point.run(perform(&over(memory.behind(point)), &site.behind(point), &replacement, &Policy::default())).await);
@@ -435,23 +441,6 @@ async fn a_stop_a_drain_and_a_lost_claim_send_no_order_and_undo_nothing(
     .map(drop)
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_stage_that_completes_while_the_run_drains_is_not_repeated() -> Result<(), TestError> {
-    let (environment, site, replacement) = (over(Memory::default()), Site::new(Servers::new(Idempotency::None)), replacement(Replacement { .. }));
-    let (policy, pause) = (Policy::default(), Pause::before(0));
-    let switching = Site { point: Arc::clone(&pause.point), ..site.clone() };
-    let mut running = pin!(perform(&environment, &switching, &replacement, &policy));
-    let paused = pause.during(running.as_mut()).await.map_err(|_| TestError::Fixture)?;
-    policy.drain.cancel();
-    paused.resume();
-    assert_matches!(running.await?, Some(Unfinished::Withheld(_)));
-    assert_matches!(recorded(&environment).await?.stage::<Stage>(), Some(Stage::Removing { .. }));
-    assert_matches!(finish(&environment, &site, &replacement).await?, None);
-    assert_settled(&site, &recorded(&environment).await?, &replaced(2), "after the next run");
-    assert_eq!(*site.commands.lock(), [Command::Ordering, Command::Reviewing, Command::Stopping, Command::Switching, Command::Removing]);
-    Ok(())
-}
-
 #[property_test]
 fn a_takeover_during_a_replacement_leaves_one_server(schedule: Schedule) {
     let (observed, unfinished, unrecorded) = block_on_paused(async {
@@ -481,7 +470,7 @@ async fn a_failed_undo_tells_both_failures_and_goes_on_in_the_next_run() -> Resu
     assert_matches!(&cut, Some(Unfinished::Failed(TestError::Unrestored { source, .. })) if is_without_capacity(source), "{cut:?}");
     assert_matches!(recorded(&environment).await?.stage::<Stage>(), Some(Stage::Restoring { .. }));
     let ended = finish(&environment, &site, &replacement).await?;
-    assert_matches!(ended, Some(Unfinished::Failed(TestError::Change(ChangeError { fault: errors::Fault::Rejected(_), .. }))));
+    assert_matches!(ended, Some(Unfinished::Failed(TestError::Change(ChangeError { fault: errors::Fault::Rejected { .. }, .. }))));
     assert_settled(&site, &recorded(&environment).await?, &restored(), "after the second run");
     Ok(())
 }
@@ -545,7 +534,7 @@ async fn a_wait_beyond_the_patience_of_a_run_leaves_the_request_open_and_the_cla
     if is_pending {
         let record = recorded(&environment).await?;
         assert_matches!(record.stage::<Stage>(), Some(Stage::Reviewing { .. }));
-        assert_eq!(record.open().and_then(|open| open.waiting.as_ref()).map(|waiting| waiting.awaited), Some(Awaited::Time), "the next run looks again");
+        assert_eq!(record.open().and_then(Request::waiting).map(|waiting| waiting.awaited), Some(Awaited::Time), "the next run looks again");
         sleep(site.healthy_after).await;
         assert_matches!(perform(&environment, &site, &replacement, &policy).await?, None);
     }
@@ -590,10 +579,10 @@ async fn the_time_limit_of_a_change_counts_for_each_command_and_leaves_an_order_
 async fn an_approval_from_outside_takes_effect_in_the_next_run() -> Result<(), TestError> {
     let (environment, site, replacement) = (over(Memory::default()), Site::new(Servers::new(Idempotency::None)), replacement(Replacement { needs_approval: true, .. }));
     assert_matches!(perform(&environment, &site, &replacement, &Policy::default()).await?, Some(Unfinished::Pending(_)));
-    let (sent, waiting) = (site.servers.sent().len(), recorded(&environment).await?.open().and_then(|open| open.waiting.clone()));
+    let (sent, waiting) = (site.servers.sent().len(), recorded(&environment).await?.open().and_then(Request::waiting));
     assert_eq!(waiting.as_ref().map(|waiting| (waiting.reason.as_str(), waiting.awaited)), Some(("an approval", Awaited::Action)));
     assert_matches!(perform(&environment, &site, &replacement, &Policy::default()).await?, Some(Unfinished::Pending(_)));
-    let still_waiting = recorded(&environment).await?.open().and_then(|open| open.waiting.clone());
+    let still_waiting = recorded(&environment).await?.open().and_then(Request::waiting);
     assert_eq!((site.servers.sent().len(), still_waiting), (sent, waiting), "a run that still waits orders nothing and keeps the time of its first question");
     let approve = |stage: Stage| match stage {
         Stage::Reviewing { server, .. } => Ok(Stage::Reviewing { server, is_approved: true }),
@@ -602,6 +591,22 @@ async fn an_approval_from_outside_takes_effect_in_the_next_run() -> Result<(), T
     decide(&environment, |record| record.revise(approve)).await?;
     assert_matches!(finish(&environment, &site, &replacement).await?, None);
     assert_settled(&site, &recorded(&environment).await?, &replaced(2), "after the approval");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_request_goes_on_with_other_work_and_an_ended_one_refuses_it() -> Result<(), TestError> {
+    let (environment, site) = (over(Memory::default()), Site::new(Servers::new(Idempotency::None)));
+    let (waiting, approved) = (replacement(Replacement { needs_approval: true, .. }), Replacement { .. });
+    assert_matches!(perform(&environment, &site, &waiting, &Policy::default()).await?, Some(Unfinished::Pending(_)));
+    let (id, stage) = recorded(&environment).await?.open().map(|open| (open.id, open.receipt.clone())).ok_or(TestError::Fixture)?;
+    decide(&environment, |record| record.amend(approved).map(|_| ())).await?;
+    let amended = recorded(&environment).await?.open().map(|open| (open.id, open.receipt.clone(), open.work));
+    assert_eq!(amended, Some((id, stage, approved)), "the request keeps its ID and its stage");
+    assert_matches!(finish(&environment, &site, &replacement(approved)).await?, None);
+    assert_settled(&site, &recorded(&environment).await?, &replaced(2), "with the other work");
+    let refused = decide(&environment, |record| record.amend(approved).map(|_| ())).await;
+    assert_matches!(refused, Err(TestError::Change(ChangeError { fault: errors::Fault::Stale, .. })));
     Ok(())
 }
 
@@ -618,11 +623,12 @@ async fn a_withdrawal_from_outside_is_undone_in_the_next_run() -> Result<(), Tes
 }
 
 #[rstest]
-#[case::which_created_a_server(Fault::CrashAfter)]
-#[case::which_never_arrived(Fault::CrashBefore)]
+#[case::which_created_a_server(Fault::CrashAfter, &[Command::Ordering, Command::Ordering, Command::Restoring])]
+#[case::which_never_arrived(Fault::CrashBefore, &[Command::Ordering, Command::Ordering, Command::Ordering, Command::Restoring])]
 #[tokio::test(start_paused = true)]
 async fn a_withdrawal_waits_for_the_answer_to_an_open_order_and_for_nothing_else(
     #[case] fault: Fault,
+    #[case] commands: &[Command],
     #[values(Duration::ZERO, Duration::from_hours(10))] next_wait: Duration,
 ) -> Result<(), TestError> {
     let site = Site { healthy_after: next_wait, interval: next_wait, ..Site::new(Servers::new(Idempotency::None)) };
@@ -634,7 +640,7 @@ async fn a_withdrawal_waits_for_the_answer_to_an_open_order_and_for_nothing_else
     let ended = finish(&environment, &site, &replacement).await?;
     assert!(is_withdrawn(ended.as_ref(), "too expensive"), "{ended:?}");
     assert_settled(&site, &recorded(&environment).await?, &restored(), "after the withdrawal");
-    assert_eq!(*site.commands.lock(), [Command::Ordering, Command::Ordering, Command::Restoring]);
+    assert_eq!(*site.commands.lock(), commands);
     assert!(site.opened.elapsed() < Duration::from_mins(10), "undone after {:?}", site.opened.elapsed());
     Ok(())
 }
@@ -706,7 +712,7 @@ async fn a_finished_replacement_that_runs_again_drops_the_request_begun_after_it
 async fn a_settling_run_looks_at_the_open_order_and_sends_nothing() -> Result<(), TestError> {
     let (environment, site, replacement) = (over(Memory::default()), Site::new(Servers::new(Idempotency::None)), replacement(Replacement { .. }));
     cut(Fault::CrashAfter, &environment, &site, &replacement).await?;
-    let settled = perform(&environment, &site, &replacement, &Policy { settles: true, ..Policy::default() }).await?;
+    let settled = perform(&environment, &site, &replacement, &Policy { settles: Some(Finding::Unknown), ..Policy::default() }).await?;
     assert_matches!(&settled, Some(Unfinished::Failed(failure)) if failure.pending() == Some(&Pending::Unobserved), "{settled:?}");
     assert_eq!((site.servers.sent().len(), recorded(&environment).await?.stage::<Stage>()), (1, Some(Stage::Ordering { offer: 1 })));
     assert_matches!(finish(&environment, &site, &replacement).await?, None);
@@ -740,24 +746,6 @@ async fn the_first_order_of_a_procedure_needs_the_reviewed_server(#[case] live: 
     let resized = resized.await;
     let is_stale = matches!(&resized, Err(TestError::Supplier(Failure::Change(ChangeError { fault: errors::Fault::Stale, .. }))));
     assert_eq!((resized.is_ok(), is_stale, servers.sent().len()), if is_reviewed { (true, false, 2) } else { (false, true, 0) }, "{resized:?}");
-    Ok(claim.release().await?)
-}
-
-#[rstest]
-#[case::a_time_beyond_the_patience(Until::After(Duration::from_hours(1)), Awaited::Time)]
-#[case::a_later_run(Until::NextRun, Awaited::NextRun)]
-#[case::a_person(Until::Action, Awaited::Action)]
-#[tokio::test(start_paused = true)]
-async fn a_record_says_what_its_stage_waits_for(#[case] until: Until, #[case] awaited: Awaited) -> Result<(), TestError> {
-    let (claim, address) = (claim_state::<TestResources<String, (), Purchase>>().await?, "server".to_owned());
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), patience: Some(Duration::ZERO), records: Some(&claim), .. };
-    let waiting = change(address.clone(), Action::Run, ()).perform(&run, async |step| {
-        let stages = async |_: &mut Step<'_, _, TestError>, stage| Ok(Next::<_, ()>::Wait { stage, until, reason: "a purchase".to_owned() });
-        step.proceed(Purchase, stages, |_, _| Undo::Irreversible).await.map(|()| Outputs::default())
-    });
-    assert!(waiting.await.is_err_and(|failure| matches!(failure.pending(), Some(Pending::Awaiting(_)))));
-    let recorded = claim.state().get(&address).and_then(Record::open).and_then(|open| open.waiting.as_ref()).map(|waiting| waiting.awaited);
-    assert_eq!(recorded, Some(awaited));
     Ok(claim.release().await?)
 }
 

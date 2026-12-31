@@ -13,9 +13,9 @@ use zirbana_faults::Failpoint;
 
 use super::scaling::{REGION, SIZE, price_list};
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, internet, undisturbed};
+use crate::support::deployment::{Deployment, internet, undisturbed};
 use crate::support::suppliers::DigitalOcean;
-use crate::support::{BUSYBOX, Report, unique};
+use crate::support::{BUSYBOX, Report, WITHIN, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,7 +57,7 @@ RUN head -c 16 /dev/urandom | base64 > /installed
 COPY page.html /page
 CMD mkdir -p /www && cat /page /installed > /www/index.html && exec httpd -f -p 8080 -h /www"
     );
-    for (checkout, page) in [(&shop.author, &first), (&shop.runner, &second)] {
+    for (checkout, page) in [(&shop.root, &first), (&shop.runner, &second)] {
         committed(checkout.path(), &[("Dockerfile", &recipe), ("public/page.html", &format!("{page}\n"))], &[])?;
     }
     let served = async || -> Outcome<[String; 2]> {
@@ -96,7 +96,7 @@ fn a_deployment_rents_the_server_that_builds_and_gives_it_back_whether_or_not_it
     let systems = Runtime::new()?;
     let mut shop = systems.block_on(Deployment::start("built-on-order"))?;
     let key = shop.credentials.get("ZIRBANA_MACHINE_WEB_KEY").cloned().ok_or("the machine has no login")?;
-    shop.credentials.insert("ZIRBANA_MACHINE_BUILDER_1_KEY".to_owned(), key);
+    shop.author.credentials.insert("ZIRBANA_MACHINE_BUILDER_1_KEY".to_owned(), key);
     let (shop, supplier, registry, page) = (&shop, &DigitalOcean::new(&shop, 1, price_list), Service::registry(None)?, unique("page"));
     let (stored, subnet) = (shop.network.join(&registry.container)?, shop.network.subnet().to_string());
     let host = format!("{}:{}", stored.address, registry.port);
@@ -118,7 +118,7 @@ fn a_deployment_rents_the_server_that_builds_and_gives_it_back_whether_or_not_it
         shop.define_in(&json!({ "registries": { host.as_str(): "http" } }), &json!([app]), &with(shop.routed("app:web/process:serve"), &rented))?;
         let written = |step: &str| {
             let recipe = format!("FROM {BUSYBOX}\nRUN {step}\nCMD exec httpd -f -p 8080 -h /www\n");
-            committed(shop.author.path(), &[("Dockerfile", &recipe)], &[])
+            committed(shop.root.path(), &[("Dockerfile", &recipe)], &[])
         };
         let requests = Arc::new(Mutex::new(BTreeSet::new()));
         let requested = Arc::clone(&requests);

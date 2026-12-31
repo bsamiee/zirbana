@@ -29,38 +29,38 @@ tailscale = [
     "dep:secrecy",
     "dep:serde_json",
     "dep:serde_with",
+    "dep:tokio",
     "dep:zirbana-filesystem",
     "reqwest/form",
 ]
-wireguard = ["dep:base64", "dep:futures", "dep:serde_json", "dep:serde_with", "dep:zirbana-reachability", "dep:zirbana-service-manager"]
+wireguard = ["dep:base64", "dep:futures", "dep:serde_with", "dep:zirbana-reachability", "dep:zirbana-service-manager"]
 
 [dependencies]
+async-trait.workspace = true
 base64 = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc"], optional = true }
+derive_more = { workspace = true, features = ["from"] }
+futures = { workspace = true, features = ["std"], optional = true }
 hex-literal = { workspace = true, optional = true }
+ipnet = { workspace = true, features = ["serde"] }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 jsonc-parser = { workspace = true, features = ["cst", "serde_json"], optional = true }
+nonempty-collections = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, optional = true }
+schemars.workspace = true
 secrecy = { workspace = true, features = ["serde"], optional = true }
+serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["sync"], optional = true }
-zirbana-filesystem = { workspace = true, optional = true }
-zirbana-reachability = { workspace = true, optional = true }
-zirbana-service-manager = { workspace = true, features = ["manager"], optional = true }
-
-async-trait.workspace = true
-derive_more = { workspace = true, features = ["display"] }
-ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
-nonempty-collections = { workspace = true, features = ["serde"] }
-schemars = { workspace = true, features = ["derive", "std"] }
-serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"], optional = true }
 uuid.workspace = true
 zirbana-accounts.workspace = true
+zirbana-filesystem = { workspace = true, optional = true }
 zirbana-firewall.workspace = true
 zirbana-machine.workspace = true
+zirbana-reachability = { workspace = true, optional = true }
+zirbana-service-manager = { workspace = true, features = ["manager"], optional = true }
 
 [dev-dependencies]
 rstest.workspace = true

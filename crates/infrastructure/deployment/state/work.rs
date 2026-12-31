@@ -1,52 +1,32 @@
+use core::{iter, time::Duration};
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Either;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zirbana::machine::Retirement;
 use zirbana::names::Name;
-use zirbana::provider::{DnsZone, Store};
-use zirbana::reference::{Address, Origin, RecordedAddress};
+use zirbana::reference::{Address, Id, Kind, Origin, RecordedAddress};
 use zirbana_accounts::ObjectReference;
-use zirbana_certificates::acme::AccountKey;
-use zirbana_placement::services::Delivery;
-use zirbana_provisioning::execution::Step;
-use zirbana_provisioning::graph::Graph;
+use zirbana_placement::candidates::Assignment;
+use zirbana_placement::services::{Delivery, ShareKind};
+use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption};
 use zirbana_provisioning::outputs;
 use zirbana_provisioning::record::{Outcome, Record, Request};
-use zirbana_provisioning::resources::Resources;
+use zirbana_provisioning::resources::{Resource, Resources};
 use zirbana_state::exchange;
 
-use self::branches::{ArchiveServer, BranchStage};
-use self::certificates::{AuthorityAccount, CertificateRequest, IssuedCertificate, KeyMaterial, OrderProgress, RegisteredAccount};
-use self::clusters::{Cluster, ClusterDetails, ClusterTokens};
-use self::continuity::{Archive, CompletedRestore, Copying, Load, LoadStage, Restoration, RestoreStage, StoredArchive, Submission};
-use self::databases::{Database, Endpoint, Message, MoveStage, Share};
-use self::duties::Duty;
-use self::failover::{Takeover, TakeoverStage};
-use self::filesystems::{
-    DiskExport, ExportedDisk, FilesystemDetails, FilesystemMount, HostedFilesystem, MountStage, MountTarget, MountTargetDetails, MountedFilesystem, StoppingWriters, Unexport, Unmount,
-    UnmountedFilesystem,
-};
-use self::lifecycle::{AdditionStage, ChangeStage, LossStage, MachineAddition, MachineChange, MachineLoss};
-use self::machines::{Daemon, HostKey, HostRuntime, MachineOrder, RetiredMachine, Runtime, Unit, UnitSecrets};
-use self::meshes::{ConnectedMesh, JoinedMesh, MembershipRequest, MembershipStage, MeshConfiguration};
-use self::networks::{NetworkDetails, NetworkPart};
+use self::databases::{Message, Share};
+use self::machines::UnitSecrets;
 use self::observed::Observed;
-use self::recovery::{RecoveredServer, ReturnStage, ServerReturn};
 use self::registration::Registration;
-use self::rotation::{PhaseProgress, ReplacedCredentials, Rotation};
-use self::routes::{Announcement, HostnameRecords, Proxy, Routes, Tunnel};
-use self::servers::{CopiedServer, CopyStage, Disposal, DisposedServer, HostedDetails, HostedServer, Replacement, ReplacementStage, RestoredServer, Server};
-use self::sessions::{HostEffects, Parts};
-use self::storage::{
-    AddressDetails, AttachedServer, Attachment, Detachment, DetachmentStage, Disk, DiskDetails, Filesystem, Image, ImageDetails, MountedDisk, ReservedAddress, Snapshot, SnapshotDetails, Volume,
-};
-use self::workloads::{Artifacts, Attempt, Command, Commands, Container, Containers, Generation, Process, ProcessOutputs};
-use self::zones::{ZoneMove, ZoneMoveStage};
+use self::steps::operation_timeout;
+use self::workloads::{Containers, Generation, ProcessOutputs};
 use super::release::{Contents, RolloutStage, Running};
-use crate::definition::disclosure::{Withheld, disclosed};
+use super::{is_operating, is_released};
+use crate::definition::disclosure::disclosed;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -69,6 +49,7 @@ pub mod rotation;
 pub mod routes;
 pub mod servers;
 pub mod sessions;
+pub(crate) mod steps;
 pub mod storage;
 pub mod workloads;
 pub mod zones;
@@ -81,46 +62,61 @@ macro_rules! Rewrite {
     derive() ($($item:tt)+) => { zirbana::Rewrite! { $crate::state::work::Infrastructure; $($item)+ } };
 }
 
+// --- [STORED_VALUES]
+
+macro_rules! stored {
+    attr(stage $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis enum $name:ident { $($cases:tt)* } } => {
+        $crate::state::work::stored! { @enum (strum::IntoStaticStr $(, $derive)*) #[strum(serialize_all = "camelCase", const_into_str)] $(#[$attr])* $vis enum $name { $($cases)* } }
+
+        impl $name {
+            pub(crate) const fn stage(&self) -> &'static str { self.into_str() }
+        }
+    };
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis enum $($shape:tt)* } => { $crate::state::work::stored! { @enum ($($derive),*) $(#[$attr])* $vis enum $($shape)* } };
+    attr(flattened $(, $derive:path)*) { $($shape:tt)* } => { $crate::state::work::stored! { @struct [] ($($derive),*) $($shape)* } };
+    attr($($derive:path),*) { $($shape:tt)* } => { $crate::state::work::stored! { @struct [deny_unknown_fields] ($($derive),*) $($shape)* } };
+    (@struct [$($strict:ident)?] ($($derive:path),*) $(#[$attr:meta])* $vis:vis struct $name:ident $(<$param:ident = $argument:ty>)? {
+        $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)?
+    }) => {
+        ::pastey::paste! {
+            #[serde_with::skip_serializing_none]
+            #[serde_with::serde_as]
+            #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, $crate::state::work::Rewrite $(, $derive)*)]
+            #[serde(rename_all = "camelCase" $(, $strict)?)]
+            $(#[$attr])*
+            $vis struct $name $(<$param = $argument>)? {
+                $($(#[$rule])* $(#[serde(
+                    default = "<" $name " as crate::state::work::FieldDefault<" ${index(1)} ">>::value",
+                    skip_serializing_if = "<" $name " as crate::state::work::FieldDefault<" ${index(1)} ">>::is_value"
+                )] ${ignore($default)})? $seen $field: $type $(= $default)?),*
+            }
+        }
+
+        $($(impl $crate::state::work::FieldDefault<{ ${index(1)} }> for $name {
+            type Value = $type;
+
+            fn value() -> $type { $default }
+        })?)*
+    };
+    (@enum ($($derive:path),*) $($shape:tt)*) => {
+        #[serde_with::serde_as]
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, $crate::state::work::Rewrite $(, $derive)*)]
+        #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+        $($shape)*
+    };
+}
+
+pub(crate) trait FieldDefault<const FIELD: usize> {
+    type Value: PartialEq;
+
+    fn value() -> Self::Value;
+
+    fn is_value(value: &Self::Value) -> bool { *value == Self::value() }
+}
+
 // --- [KINDS]
 
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is no work of a kind in the table of `state/work.rs`",
-    note = "a new kind takes one line there, `Case(Work) {{ receipt: …, supplied: … or outputs: …, secrets: … }}`, with the parts it has"
-)]
-pub(crate) trait Resource: Into<Work> + 'static {
-    type Receipt;
-    type Outputs;
-    type Secrets;
-
-    fn work(work: &Work) -> Option<&Self>;
-
-    fn receipt(_: &Receipt) -> Option<&Self::Receipt> { None }
-
-    fn outputs(_: &Outputs) -> Option<&Self::Outputs> { None }
-
-    fn secrets(_: &Secrets) -> Option<&Self::Secrets> { None }
-
-    fn into_outputs(_: Self::Outputs) -> Outputs { Outputs::None }
-
-    fn into_secrets(_: Self::Secrets) -> Secrets { Secrets::None }
-
-    fn complete(outputs: Self::Outputs, secrets: Self::Secrets) -> outputs::Outputs<Infrastructure> { outputs::Outputs::new(Self::into_outputs(outputs)).with_secrets(Self::into_secrets(secrets)) }
-}
-
-#[diagnostic::on_unimplemented(
-    message = "the receipt `{Self}` names no stage",
-    note = "reports show `stage`, `exclusion` says how to end what keeps others from starting, and `effect` is what else the state changes when a request enters the stage"
-)]
-pub(crate) trait Staged {
-    fn stage(&self) -> &'static str;
-
-    fn exclusion(&self, environment: &Name) -> Option<String>;
-
-    fn effect<'request>(&'request self, _: &'request Address, _: &'request Request<Infrastructure>) -> Option<Box<dyn FnOnce(&mut super::Snapshot) + 'request>> { None }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Supplied<Details = ()> {
     pub object: ObjectReference,
     pub origin: Origin,
@@ -133,11 +129,31 @@ impl<Details> Supplied<Details> {
     }
 }
 
+#[derive(Clone, Copy, derive_more::From)]
+pub(crate) enum Place<'work> {
+    Machine(&'work Id<{ Kind::Machine }>),
+    Assigned(&'work Assignment),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Requirements<'work> {
+    pub on: Place<'work> = Place::Assigned(&Assignment(BTreeMap::new())),
+    pub credentials: &'work BTreeSet<Generation> = &BTreeSet::new(),
+    pub imports: &'work BTreeMap<RecordedAddress, exchange::Receipt> = &BTreeMap::new(),
+}
+
 macro_rules! kinds {
-    (@part) => { () };
-    (@part $part:ty) => { $part };
-    ($($case:ident($work:ty) $({ $(receipt: $receipt:tt$(,)?)? $(supplied: $details:tt$(,)?)? $(outputs: $outputs:tt$(,)?)? $(secrets: $secrets:tt)? })?,)+) => {
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
+    (@or) => { () };
+    (@or $part:ty) => { $part };
+    (@part $union:ident::$case:ident, $read:ident, $write:ident, $part:ty) => {
+        fn $read(parts: &$union) -> Option<&$part> { if let $union::$case(part) = parts { Some(part) } else { None } }
+
+        fn $write(part: $part) -> $union { $union::$case(part) }
+    };
+    (@table $($case:ident($work:path $({ $($requirement:ident),+ })?) => ($interruption:ident, $data:ident) $({
+        $(by: $supplier:ident,)? $(receipt: $receipt:ty,)? $(exclusion: $exclusion:path,)? $(effect: $effect:path,)? $(supplied: $details:ty,)? $(outputs: $outputs:ty,)? $(secrets: $secrets:ty,)?
+    })?,)+) => {
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite, derive_more::From)]
         #[serde(rename_all = "camelCase")]
         pub enum Work {
             #[default]
@@ -145,7 +161,12 @@ macro_rules! kinds {
             $($case($work),)+
         }
 
-        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Rewrite)]
+        #[derive(Clone, Copy)]
+        pub(crate) enum SupplierKind {
+            $($($(${ignore($supplier)} $case,)? $(${ignore($details)} $case,)?)?)+
+        }
+
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Rewrite, derive_more::From, derive_more::TryInto)]
         #[serde(rename_all = "camelCase")]
         pub enum Receipt {
             $($($($case($receipt),)?)?)+
@@ -168,10 +189,53 @@ macro_rules! kinds {
         }
 
         impl Work {
-            pub(crate) fn settings(&self) -> Value {
+            pub(crate) fn requirements(&self) -> Requirements<'_> {
                 match self {
-                    Self::None => Value::Null,
-                    $(Self::$case(work) => encoded(work),)+
+                    $($(Self::$case($work { $($requirement,)+ .. }) => Requirements { $($requirement: $requirement.into(),)+ .. },)?)+
+                    _ => Requirements { .. },
+                }
+            }
+
+            pub(crate) const fn usual_effects(&self) -> (Interruption, DataEffect) {
+                match self {
+                    Self::None => (Interruption::None, DataEffect::Retained),
+                    $(Self::$case(_) => (Interruption::$interruption, DataEffect::$data),)+
+                }
+            }
+
+            pub(crate) const fn at_supplier(&self) -> Option<SupplierKind> {
+                match self {
+                    $($($(Self::$case(_) => ${ignore($supplier)} Some(SupplierKind::$case),)? $(Self::$case(_) => ${ignore($details)} Some(SupplierKind::$case),)?)?)+
+                    _ => None,
+                }
+            }
+
+            pub(crate) const fn is_supplied(&self) -> bool {
+                match self {
+                    $($($(Self::$case(_) => ${ignore($details)} true,)?)?)+
+                    _ => false,
+                }
+            }
+        }
+
+        impl Receipt {
+            pub(crate) fn stage(&self) -> &'static str {
+                match self {
+                    $($($(Self::$case(receipt) => ${ignore($receipt)} receipt.stage(),)?)?)+
+                }
+            }
+
+            pub(super) fn exclusion(&self, environment: &Name) -> Option<String> {
+                match self {
+                    $($($(Self::$case(receipt) => $exclusion(receipt, environment),)?)?)+
+                    _ => None,
+                }
+            }
+
+            pub(super) fn effect<'request>(&'request self, address: &'request Address, request: &'request Request<Infrastructure>) -> Option<Box<dyn FnOnce(&mut super::Snapshot) + 'request>> {
+                match self {
+                    $($($(Self::$case(receipt) => $effect(receipt, address, request).map(|effect| Box::new(effect) as Box<dyn FnOnce(&mut super::Snapshot) + 'request>),)?)?)+
+                    _ => None,
                 }
             }
         }
@@ -183,205 +247,161 @@ macro_rules! kinds {
                     _ => None,
                 }
             }
-
-            pub(crate) fn settings(&self) -> Value {
-                match self {
-                    Self::None => Value::Null,
-                    $($($(Self::$case(outputs) => encoded::<Supplied<$details>>(outputs),)? $(Self::$case(outputs) => encoded::<$outputs>(outputs),)?)?)+
-                }
-            }
         }
 
-        impl Staged for Receipt {
-            fn stage(&self) -> &'static str {
-                match self {
-                    $($($(Self::$case(receipt) => <$receipt as Staged>::stage(receipt),)?)?)+
-                }
-            }
+        $(impl Resource<Infrastructure> for $work {
+            type Receipt = kinds!(@or $($($receipt)?)?);
+            type Outputs = kinds!(@or $($(Supplied<$details>)? $($outputs)?)?);
+            type Secrets = kinds!(@or $($($secrets)?)?);
 
-            fn exclusion(&self, environment: &Name) -> Option<String> {
-                match self {
-                    $($($(Self::$case(receipt) => <$receipt as Staged>::exclusion(receipt, environment),)?)?)+
-                }
-            }
+            fn work(work: &Work) -> Option<&Self> { if let Work::$case(work) = work { Some(work) } else { None } }
 
-            fn effect<'request>(&'request self, address: &'request Address, request: &'request Request<Infrastructure>) -> Option<Box<dyn FnOnce(&mut $crate::state::Snapshot) + 'request>> {
-                match self {
-                    $($($(Self::$case(receipt) => <$receipt as Staged>::effect(receipt, address, request),)?)?)+
-                }
-            }
-        }
-
-        $(
-            impl From<$work> for Work {
-                fn from(work: $work) -> Self { Self::$case(work) }
-            }
-
-            impl Resource for $work {
-                type Receipt = kinds!(@part $($($receipt)?)?);
-                type Outputs = kinds!(@part $($(Supplied<$details>)? $($outputs)?)?);
-                type Secrets = kinds!(@part $($($secrets)?)?);
-
-                fn work(work: &Work) -> Option<&Self> { if let Work::$case(work) = work { Some(work) } else { None } }
-
+            $(
                 $(
-                    $(
-                        fn receipt(receipt: &Receipt) -> Option<&$receipt> { if let Receipt::$case(receipt) = receipt { Some(receipt) } else { None } }
-                    )?
+                    fn receipt(receipt: &Receipt) -> Option<&$receipt> { if let Receipt::$case(receipt) = receipt { Some(receipt) } else { None } }
 
-                    $(
-                        fn outputs(outputs: &Outputs) -> Option<&Supplied<$details>> { if let Outputs::$case(outputs) = outputs { Some(outputs) } else { None } }
-
-                        fn into_outputs(outputs: Supplied<$details>) -> Outputs { Outputs::$case(outputs) }
-                    )?
-
-                    $(
-                        fn outputs(outputs: &Outputs) -> Option<&$outputs> { if let Outputs::$case(outputs) = outputs { Some(outputs) } else { None } }
-
-                        fn into_outputs(outputs: $outputs) -> Outputs { Outputs::$case(outputs) }
-                    )?
-
-                    $(
-                        fn secrets(secrets: &Secrets) -> Option<&$secrets> { if let Secrets::$case(secrets) = secrets { Some(secrets) } else { None } }
-
-                        fn into_secrets(secrets: $secrets) -> Secrets { Secrets::$case(secrets) }
-                    )?
+                    fn into_receipt(receipt: $receipt) -> Option<Receipt> { Some(receipt.into()) }
                 )?
-            }
-
-            $($(
-                impl From<$receipt> for Receipt {
-                    fn from(receipt: $receipt) -> Self { Self::$case(receipt) }
-                }
-
-                impl TryFrom<Receipt> for $receipt {
-                    type Error = ();
-
-                    fn try_from(receipt: Receipt) -> Result<Self, ()> { if let Receipt::$case(receipt) = receipt { Ok(receipt) } else { Err(()) } }
-                }
-            )?)?
-        )+
+                $(kinds! { @part Outputs::$case, outputs, into_outputs, Supplied<$details> })?
+                $(kinds! { @part Outputs::$case, outputs, into_outputs, $outputs })?
+                $(kinds! { @part Secrets::$case, secrets, into_secrets, $secrets })?
+            )?
+        })+
     };
+    ($($case:ident $work:tt => $effects:tt $({ $($parts:tt)+ })?,)+) => { kinds! { @table $($case $work => $effects $({ $($parts)+, })?,)+ } };
 }
 
 kinds! {
     // --- [WORKLOADS]
 
-    Artifacts(Artifacts),
-    Process(Process) { receipt: Attempt, outputs: ProcessOutputs, secrets: Command },
-    Container(Container) { outputs: Containers, secrets: Command },
-    Release(Contents) { receipt: RolloutStage, outputs: Running, secrets: Commands },
+    Artifacts(workloads::Artifacts) => (None, Retained),
+    Process(workloads::Process) => (Connections, Retained) { receipt: workloads::Attempt, effect: workloads::Attempt::effect, outputs: ProcessOutputs, secrets: Option<Registration> },
+    Container(workloads::Container { on, credentials, imports }) => (Connections, Retained) { outputs: Containers, secrets: Option<Registration> },
+    Release(Contents { credentials, imports }) => (Connections, Retained) { receipt: RolloutStage, outputs: Running, secrets: BTreeMap<Address, Registration> },
 
     // --- [SERVERS]
 
-    Server(Server) { outputs: Containers },
-    HostedServer(HostedServer) { supplied: HostedDetails },
-    ArchiveServer(ArchiveServer) { receipt: BranchStage, supplied: () },
-    RestoredServer(RestoredServer) { receipt: ReplacementStage, supplied: Replacement },
-    CopiedServer(CopiedServer) { receipt: CopyStage },
-    Disposal(Disposal) { outputs: DisposedServer },
+    Server(servers::Server { on }) => (Service, Retained) { outputs: Containers },
+    HostedServer(servers::HostedServer) => (Connections, Retained) { supplied: servers::HostedDetails },
+    ArchiveServer(branches::ArchiveServer) => (None, Copied) { supplied: () },
+    RestoredServer(servers::RestoredServer) => (None, Retained) { receipt: servers::ReplacementStage, effect: servers::ReplacementStage::effect, supplied: servers::Replacement },
+    ServerCopy(servers::ServerCopy) => (None, Copied) { receipt: servers::CopyStage, supplied: () },
+    Disposal(servers::Disposal) => (Service, Retained) { outputs: zirbana::reference::RecordedName },
 
     // --- [DATABASES]
 
-    Database(Database),
-    Share(Share),
-    Message(Message) { receipt: MoveStage },
-    Endpoint(Endpoint),
+    Share(Share) => (None, Retained),
+    Message(Message) => (None, Retained) { receipt: databases::MoveStage },
+    Endpoint(databases::Endpoint) => (None, Retained),
 
     // --- [MACHINES]
 
-    Machine(MachineOrder) { supplied: () },
-    Login(HostKey),
-    Retirement(Retirement) { outputs: RetiredMachine },
-    Runtime(Runtime) { outputs: HostRuntime },
-    Daemon(Daemon) { outputs: Unit, secrets: UnitSecrets },
-    Duty(Duty) { outputs: Unit, secrets: UnitSecrets },
+    Machine(machines::MachineOrder) => (Service, Retained) { supplied: () },
+    Login(machines::HostKey) => (Service, Retained),
+    Retirement(zirbana::machine::Retirement) => (Service, Retained) { by: Supplier, outputs: Option<ObjectReference> },
+    Runtime(machines::Runtime) => (Unknown, Retained) { outputs: machines::HostRuntime },
+    Daemon(machines::Daemon { on, credentials, imports }) => (Service, Retained) { outputs: machines::Unit, secrets: UnitSecrets },
+    Duty(duties::Duty) => (Service, Retained) { outputs: machines::Unit, secrets: UnitSecrets },
 
     // --- [CLUSTERS]
 
-    Cluster(Cluster) { outputs: ClusterDetails, secrets: ClusterTokens },
+    Cluster(clusters::Cluster) => (None, None) { by: Supplier, outputs: clusters::ClusterDetails, secrets: clusters::ClusterTokens },
 
     // --- [LIFECYCLE]
 
-    MachineAddition(MachineAddition) { receipt: AdditionStage },
-    MachineLoss(MachineLoss) { receipt: LossStage },
-    MachineChange(MachineChange) { receipt: ChangeStage },
-    Takeover(Takeover) { receipt: TakeoverStage },
+    MachineOperation(lifecycle::MachineOperation) => (None, Retained) { receipt: lifecycle::MachineStage },
+    Takeover(failover::Takeover) => (Service, Retained) { receipt: failover::TakeoverStage },
 
     // --- [STORAGE]
 
-    Disk(Disk) { supplied: DiskDetails },
-    Filesystem(Filesystem) { outputs: MountedDisk },
-    Volume(Volume),
-    Attachment(Attachment) { outputs: AttachedServer },
-    Detachment(Detachment) { receipt: DetachmentStage },
-    Snapshot(Snapshot) { supplied: SnapshotDetails },
-    Image(Image) { supplied: ImageDetails },
-    Address(ReservedAddress) { supplied: AddressDetails },
+    Disk(storage::Disk) => (None, None) { supplied: storage::DiskDetails },
+    Filesystem(storage::Filesystem { on }) => (None, Retained) { outputs: storage::MountedDisk },
+    Volume(storage::Volume { on }) => (None, Retained),
+    Attachment(storage::Attachment { on }) => (None, Retained) { by: Supplier, outputs: storage::AttachedServer },
+    Detachment(storage::Detachment) => (None, Retained) { by: Supplier, receipt: storage::DetachmentStage },
+    Snapshot(storage::Snapshot) => (None, Copied) { supplied: () },
+    Image(storage::Image) => (None, Copied) { supplied: () },
+    Address(storage::ReservedAddress) => (None, None) { supplied: Option<core::net::IpAddr> },
 
     // --- [SHARED_FILESYSTEMS]
 
-    HostedFilesystem(HostedFilesystem) { supplied: FilesystemDetails },
-    MountTarget(MountTarget) { supplied: MountTargetDetails },
-    Export(DiskExport) { outputs: ExportedDisk },
-    Unexport(Unexport),
-    Mount(FilesystemMount) { receipt: MountStage, outputs: MountedFilesystem },
-    Unmount(Unmount) { receipt: StoppingWriters, outputs: UnmountedFilesystem },
+    HostedFilesystem(filesystems::HostedFilesystem) => (None, Retained) { supplied: filesystems::FilesystemDetails },
+    MountTarget(filesystems::MountTarget) => (None, Retained) { supplied: filesystems::MountTargetDetails },
+    Export(filesystems::DiskExport { on }) => (None, Retained) { outputs: filesystems::ExportedDisk },
+    Unexport(filesystems::Unexport { on }) => (Service, Retained),
+    Mount(filesystems::FilesystemMount { on }) => (None, Retained) { receipt: filesystems::MountStage, outputs: filesystems::MountedFilesystem },
+    Unmount(filesystems::Unmount { on }) => (Service, Retained) { receipt: filesystems::UnmountStage, outputs: continuity::PausedWriters },
 
     // --- [NETWORKS]
 
-    Network(NetworkPart) { supplied: NetworkDetails },
-    Membership(MembershipRequest) { receipt: MembershipStage, outputs: JoinedMesh },
-    Mesh(MeshConfiguration) { outputs: ConnectedMesh },
-    Zone(DnsZone) { supplied: () },
-    Tunnel(Tunnel) { supplied: () },
-    Account(AuthorityAccount) { outputs: RegisteredAccount, secrets: AccountKey },
-    Certificate(CertificateRequest) { receipt: OrderProgress, outputs: IssuedCertificate, secrets: KeyMaterial },
-    Ingress(Proxy),
-    Routes(Routes),
-    Route(Announcement) { receipt: HostnameRecords, outputs: HostnameRecords },
-    ZoneMove(ZoneMove) { receipt: ZoneMoveStage, outputs: ZoneMoveStage },
+    Network(networks::NetworkPart) => (None, Retained) { supplied: networks::NetworkDetails },
+    Membership(meshes::MembershipRequest) => (Connections, None) { receipt: meshes::MembershipStage, outputs: meshes::JoinedMesh },
+    Mesh(meshes::MeshConfiguration) => (None, None) { outputs: meshes::ConnectedMesh },
+    Zone(zirbana::provider::DnsZone) => (None, Retained) { supplied: () },
+    Tunnel(routes::Tunnel) => (None, Retained) { supplied: () },
+    Account(certificates::AuthorityAccount) => (None, None) { by: Supplier, outputs: certificates::RegisteredAccount, secrets: zirbana_certificates::acme::AccountKey },
+    Certificate(certificates::CertificateRequest) => (None, None) { receipt: certificates::OrderProgress, outputs: certificates::IssuedCertificate, secrets: certificates::KeyMaterial },
+    Ingress(routes::Proxy) => (None, Retained),
+    Routes(routes::Routes) => (Connections, None),
+    Route(routes::Announcement) => (None, Retained) { receipt: routes::HostnameRecords, outputs: routes::HostnameRecords },
+    ZoneMove(zones::ZoneMove) => (None, Retained) { receipt: zones::ZoneMoveStage, effect: zones::ZoneMoveStage::effect, outputs: zones::ZoneMoveStage },
 
     // --- [CREDENTIALS]
 
-    Rotation(Rotation) { receipt: PhaseProgress, secrets: ReplacedCredentials },
+    Rotation(rotation::Rotation) => (None, Retained) {
+        receipt: rotation::PhaseProgress, exclusion: rotation::PhaseProgress::exclusion, effect: rotation::PhaseProgress::effect, secrets: rotation::ReplacedCredentials
+    },
 
     // --- [CONTINUITY]
 
-    Archive(Archive) { receipt: Submission, outputs: StoredArchive },
-    Copying(Copying),
-    Load(Load) { receipt: LoadStage },
-    Restoration(Restoration) { receipt: RestoreStage, outputs: CompletedRestore },
-    ServerRecovery(ServerReturn) { receipt: ReturnStage, outputs: RecoveredServer },
+    Copying(continuity::Copying) => (None, Copied),
+    Load(continuity::Load) => (None, Retained) { receipt: continuity::LoadStage, effect: continuity::LoadStage::effect },
+    Restoration(continuity::Restoration) => (None, Retained) {
+        receipt: continuity::RestoreStage, exclusion: continuity::exclusion, effect: continuity::RestoreStage::effect, outputs: continuity::CompletedRestore
+    },
+    ServerRecovery(recovery::ServerReturn) => (Service, Retained) { receipt: recovery::ReturnStage, exclusion: continuity::exclusion, outputs: recovery::RecoveredServer },
 
     // --- [SESSIONS]
 
-    Parts(Parts),
-    Effects(HostEffects),
+    Parts(sessions::Parts) => (Service, Retained),
+    Effects(sessions::HostEffects) => (Unknown, Retained),
+}
+
+impl Resource<Infrastructure> for () {
+    type Outputs = ();
+    type Receipt = ();
+    type Secrets = ();
+
+    fn work(work: &Work) -> Option<&Self> { matches!(work, Work::None).then_some(&()) }
+}
+
+impl From<()> for Work {
+    fn from((): ()) -> Self { Self::None }
 }
 
 impl Work {
-    pub(crate) const fn credentials(&self) -> Option<&BTreeSet<Generation>> {
-        if let Self::Release(Contents { credentials, .. }) | Self::Container(Container { credentials, .. }) | Self::Daemon(Daemon { credentials, .. }) = self { Some(credentials) } else { None }
-    }
+    pub(crate) fn of<K: Resource<Infrastructure>>(&self) -> Option<&K> { K::work(self) }
 
-    pub(crate) fn queue<'work>(&'work self, address: &'work Address) -> Option<(&'work str, &'work Address, &'work Delivery)> {
-        match self {
-            Self::Message(Message { name, store, delivery }) => Some((name, store, delivery)),
-            Self::Database(database) => database.messages.iter().find(|message| message.name == *address).map(|message| (message.native_name.as_str(), address, &message.delivery)),
-            _ => None,
+    pub(crate) fn settings(&self) -> Value { settings(self) }
+
+    pub(crate) fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
+        match self.requirements().on {
+            Place::Machine(machine) => Either::Left(iter::once(machine)),
+            Place::Assigned(assignment) => Either::Right(assignment.machines()),
         }
     }
 
-    pub(crate) const fn imports(&self) -> Option<&BTreeMap<RecordedAddress, exchange::Receipt>> {
-        if let Self::Release(Contents { imports, .. }) | Self::Container(Container { imports, .. }) | Self::Daemon(Daemon { imports, .. }) = self { Some(imports) } else { None }
+    pub(crate) fn queue<'work>(&'work self, address: &'work Address) -> Option<(&'work str, &'work Address, &'work Delivery)> {
+        let bound = || self.of::<Share>()?.kind.messages().find(|message| message.name == *address);
+        let message = self.of::<Message>().map(|Message { name, store, delivery }| (name.as_str(), store, delivery));
+        message.or_else(|| bound().map(|message| (message.native_name.as_str(), address, &message.delivery)))
     }
 }
 
 impl Outputs {
-    pub(crate) fn object(&self) -> Option<&ObjectReference> { self.supplied().map(|(object, _)| object) }
+    pub(crate) fn settings(&self) -> Value { settings(self) }
 
-    pub(crate) fn engine(&self) -> Option<&str> { if let Self::Runtime(runtime) = self { runtime.engine.as_deref() } else { None } }
+    pub(crate) fn object(&self) -> Option<&ObjectReference> { self.supplied().map(|(object, _)| object) }
 
     pub(crate) const fn containers(&self) -> Option<&Containers> {
         if let Self::Process(ProcessOutputs::Copies(containers)) | Self::Container(containers) | Self::Server(containers) = self { Some(containers) } else { None }
@@ -391,21 +411,12 @@ impl Outputs {
 impl Secrets {
     pub(crate) const fn registration(&self) -> Option<&Registration> {
         match self {
-            Self::Process(Command { registration }) | Self::Container(Command { registration }) | Self::Daemon(UnitSecrets { registration, .. }) | Self::Duty(UnitSecrets { registration, .. }) =>
-                registration.as_ref(),
+            Self::Process(registration) | Self::Container(registration) | Self::Daemon(UnitSecrets { registration, .. }) | Self::Duty(UnitSecrets { registration, .. }) => registration.as_ref(),
             Self::None | Self::Release(_) | Self::Cluster(_) | Self::Account(_) | Self::Certificate(_) | Self::Rotation(_) => None,
         }
     }
 
-    pub(crate) fn registrations(&self) -> impl Iterator<Item = (&Address, &Registration)> {
-        if let Self::Release(Commands { registrations }) = self { Some(registrations) } else { None }.into_iter().flatten()
-    }
-}
-
-impl<'outputs> TryFrom<&'outputs Outputs> for &'outputs ObjectReference {
-    type Error = ();
-
-    fn try_from(outputs: &'outputs Outputs) -> Result<Self, ()> { outputs.object().ok_or(()) }
+    pub(crate) fn registrations(&self) -> impl Iterator<Item = (&Address, &Registration)> { if let Self::Release(registrations) = self { Some(registrations) } else { None }.into_iter().flatten() }
 }
 
 // --- [DEPLOYMENTS]
@@ -425,80 +436,39 @@ impl Resources for Infrastructure {
 
     fn supplied(outputs: &outputs::Outputs<Self>) -> Option<ObjectReference> { outputs.values.object().cloned() }
 
+    fn object(outputs: &outputs::Outputs<Self>) -> Option<&ObjectReference> { outputs.values.object() }
+
     fn native_fields(observed: &Observed) -> Result<Value, serde_json::Error> { Ok(observed.native_fields()) }
+
+    fn supersedes(address: &Address, action: Action, work: &Work) -> bool {
+        let changes_in_place = match work {
+            Work::Membership(_) | Work::Release(_) | Work::Endpoint(_) | Work::Message(_) => true,
+            Work::Share(share) => match share.kind {
+                ShareKind::Database { .. } => true,
+                ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => false,
+            },
+            _ => false,
+        };
+        action == Action::Remove && is_released(address) || changes_in_place
+    }
+
+    fn within(address: &Address) -> Option<Duration> { Some(operation_timeout(address)).filter(|limit| !limit.is_zero()) }
 }
 
 zirbana::Rewrite! {
     Infrastructure:
     [u8; 32], i32,
-    ObjectReference, Withheld<Store>,
-    secrecy::SecretString,
-    nonempty_collections::NEBTreeSet<zirbana_certificates::SubjectName>,
-    std::ffi::OsString,
-    zirbana_accounts::Identity,
-    zirbana_backup::Archive,
-    zirbana_backup::Subject,
-    zirbana_build::Sources,
-    zirbana_certificates::Trust,
-    zirbana_certificates::Certificate,
-    zirbana_certificates::PrivateKey,
-    zirbana_certificates::acme::AccountKey,
-    zirbana_certificates::acme::Order,
-    zirbana_code_hosts::Commit,
-    zirbana_compute::disks::Image,
-    zirbana_compute::disks::Snapshot,
-    zirbana_compute::hardware::DiskKind,
-    zirbana_dns::Publication,
-    zirbana_dns::moves::Move,
-    zirbana_firewall::Policy,
-    zirbana_jobs::postgres::schema::Discarded,
-    zirbana_k3s::configuration::TokenHash,
-    zirbana_maintenance::Maintenance,
-    zirbana_managed_databases::copies::CopyOrder,
-    zirbana_managed_databases::copies::Cutoff,
-    zirbana_managed_databases::servers::Source,
-    zirbana_mesh_networks::Membership,
-    zirbana_object_storage::BucketRestore,
-    zirbana_object_storage::servers::Engine,
-    zirbana_postgres::Demand,
-    zirbana_postgres::backup::ExcludedExtension,
-    zirbana_postgres::connection::NamedPool,
-    zirbana_postgres::connection::Tls,
-    zirbana_postgres::docker::ArchiveReader,
-    zirbana_postgres::docker::Cleared,
-    zirbana_postgres::docker::Restoration,
-    zirbana_postgres::docker::Restoration<zirbana_postgres::docker::Installed>,
-    zirbana_postgres::docker::Successor,
-    zirbana_postgres::docker::Successor<zirbana_postgres::docker::Ready>,
-    zirbana_postgres::docker::Successor<zirbana_postgres::docker::Recovered>,
-    zirbana_postgres::docker::Successor<zirbana_postgres::docker::Serving>,
-    zirbana_postgres::docker::SuccessorStage,
-    zirbana_postgres::installation::Installation,
-    zirbana_postgres::pgbackrest::Recovery,
-    zirbana_postgres::replication::Election,
-    zirbana_postgres::replication::LastPosition,
-    zirbana_postgres::replication::Loss,
-    zirbana_postgres::replication::Position,
-    zirbana_postgres::replication::Quorum,
-    zirbana_provisioning::outputs::Secret,
-    zirbana_reachability::networks::Attachment,
-    zirbana_reverse_proxy::traefik::Change,
-    zirbana_reverse_proxy::traefik::Routes,
-    zirbana_rollouts::rollout::Rollout,
-    zirbana_service_manager::ServiceId,
-    zirbana_volumes::Export,
-    zirbana_volumes::VersionId,
-    zirbana_volumes::filesystems::Redundancy,
-    zirbana_volumes::filesystems::Throughput,
-    zirbana_volumes::mounts::DiskFilesystem,
-    zirbana_volumes::mounts::Format,
-    zirbana_volumes::mounts::Mount,
-    zirbana_state::Holder,
+    ObjectReference,
     exchange::Receipt,
+    secrecy::SecretString,
+    zirbana_accounts::Identity,
+    zirbana_certificates::Trust,
+    zirbana_maintenance::Maintenance,
+    zirbana_provisioning::outputs::Secret,
+    zirbana_service_manager::ServiceId,
+    zirbana_state::Holder,
     zirbana_state::records::Fingerprint,
     zirbana_state::records::Revision,
-    zirbana_valkey::Engine,
-    zirbana_valkey::container::Capacity,
 }
 
 // --- [REPORTS]
@@ -526,40 +496,33 @@ impl Stage {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [OUTPUTS]
-
-pub(crate) trait Settled {
-    fn settled(&self) -> Option<&outputs::Outputs<Infrastructure>>;
-
-    fn outputs_of<K: Resource>(&self) -> Option<&K::Outputs> { K::outputs(&self.settled()?.values) }
-
-    fn secrets_of<K: Resource>(&self) -> Option<&K::Secrets> { K::secrets(&self.settled()?.secrets) }
-}
-
-impl Settled for outputs::Outputs<Infrastructure> {
-    fn settled(&self) -> Option<&Self> { Some(self) }
-}
-
-impl Settled for Request<Infrastructure> {
-    fn settled(&self) -> Option<&outputs::Outputs<Infrastructure>> { self.outputs() }
-}
-
-impl Settled for Record<Infrastructure> {
-    fn settled(&self) -> Option<&outputs::Outputs<Infrastructure>> { self.outputs() }
-}
-
-impl<E> Settled for Step<'_, Infrastructure, E> {
-    fn settled(&self) -> Option<&outputs::Outputs<Infrastructure>> { self.current() }
-}
+// --- [RECORDS]
 
 impl super::Snapshot {
-    pub(crate) fn outputs<K: Resource>(&self, address: &Address) -> Option<&K::Outputs> { self.record(address)?.outputs_of::<K>() }
+    pub(super) fn entry(&mut self, address: &Address) -> Entry<'_, Address, Record<Infrastructure>> {
+        if is_operating(address) { self.operations.entry(address.subject()) } else { self.records.entry(address.clone()) }
+    }
 
-    pub(crate) fn secrets<K: Resource>(&self, address: &Address) -> Option<&K::Secrets> { self.record(address)?.secrets_of::<K>() }
+    pub fn place(&mut self, address: &Address, request: Request<Infrastructure>) {
+        let record = self.entry(address).or_default();
+        record.place(Request { basis: request.basis.or_else(|| record.basis()), protected: request.protected || record.is_protected(), ..request });
+    }
+
+    pub(crate) fn change(&self, address: Address, action: Action, work: Work) -> Change<Infrastructure> { Change::over(self.record(&address), address, action, work) }
+
+    pub(crate) fn work_of<K: Resource<Infrastructure>>(&self, address: &Address) -> Option<&K> { self.record(address)?.work_of::<K>() }
+
+    pub(crate) fn outputs<K: Resource<Infrastructure>>(&self, address: &Address) -> Option<&K::Outputs> { self.record(address)?.outputs_of::<K>() }
+
+    pub(crate) fn secrets<K: Resource<Infrastructure>>(&self, address: &Address) -> Option<&K::Secrets> { self.record(address)?.secrets_of::<K>() }
+
+    pub(crate) fn stands_on(&self, address: &Address, machine: &Id<{ Kind::Machine }>) -> bool { self.work(address).is_some_and(|work| work.machines().any(|on| on == machine)) }
+
+    pub(crate) fn works<K: Resource<Infrastructure>>(&self) -> impl Iterator<Item = (&Address, &K)> { self.records.iter().filter_map(|(address, record)| Some((address, record.work_of::<K>()?))) }
 }
 
 pub(super) fn sustained<'origin>(earlier: Option<&'origin Origin>, stated: &'origin Origin) -> &'origin Origin {
-    earlier.filter(|origin| matches!((stated, origin), (Origin::Create, Origin::Adopt(_)))).unwrap_or(stated)
+    earlier.filter(|origin| matches!((stated, origin), (Origin::Create, Origin::Adopt { .. }))).unwrap_or(stated)
 }
 
 // --- [REPORTS]
@@ -584,6 +547,8 @@ impl Disclosed {
 
 fn encoded<T: Serialize>(settings: &T) -> Value { serde_json::to_value(settings).unwrap_or_else(|error| Value::from(format!("cannot be encoded: {error}"))) }
 
+fn settings(case: &impl Serialize) -> Value { if let Value::Object(case) = encoded(case) { case.into_iter().next().map_or_default(|(_, settings)| settings) } else { Value::Null } }
+
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use Rewrite;
+pub(crate) use {Rewrite, stored};

@@ -188,7 +188,7 @@ pub enum Refusal {
 
 #[derive(Debug)]
 pub(crate) struct Table<'declared> {
-    name: &'declared QualifiedName,
+    pub(crate) name: &'declared QualifiedName,
     partitioning: &'declared Partitioning,
     owner: String,
     storage: String,

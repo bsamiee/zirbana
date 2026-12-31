@@ -1,5 +1,4 @@
 use core::{iter, time::Duration};
-use std::io::ErrorKind;
 use std::path::Path;
 
 use futures::future::OptionFuture;
@@ -78,7 +77,6 @@ pub struct Installation {
 
 impl Installation {
     pub async fn observe(machine: &Machine, group: &str) -> Result<Self, MachineError> {
-        const SUBJECT: &str = "Docker daemon and login state";
         const FACTS: &str = r#"
             service() {
                 if test -d /run/systemd/system; then systemctl is-active docker.service docker.socket
@@ -89,9 +87,8 @@ impl Installation {
             release=$server
             test -n "$release" || ! command -v dockerd >/dev/null || release=$(dockerd --version) || exit
             printf '%s\0' "$(id -u)" "$(id -nG)" "$(id -nG -- "$(id -un)")" "$client" "$server" "$release" "$(service)""#;
-        let reply = machine.exec(shell(FACTS).args([SOCKET])).await?;
-        let facts = machine.records(SUBJECT, &reply)?.pop().ok_or_else(|| machine.malformed(SUBJECT, None))?;
-        let [user, session_groups, account_groups, client, server, release, services] = facts.map(String::from_utf8_lossy);
+        let facts = machine.record("Docker daemon and login state", shell(FACTS).args([SOCKET])).await?;
+        let [user, session_groups, account_groups, client, server, release, services] = facts.map(String::from_utf8_lossy_owned);
         let is_member = |groups: &str| groups.split_ascii_whitespace().any(|name| name == group);
         let release = release.trim_start_matches("Docker version ").split(',').next().filter(|release| !release.is_empty());
         Ok(Self {
@@ -112,7 +109,6 @@ impl Installation {
         })
     }
 
-    #[must_use]
     pub fn changes(&self, minimum: &Version) -> Vec<Change> {
         let software: &[Change] = match (&self.release, self.daemon) {
             (None, _) => &[Change::Install, Change::Start],
@@ -130,10 +126,10 @@ impl Installation {
         [software, access].concat()
     }
 
-    pub async fn prepare(self, mut machine: Machine, minimum: &Version, receipt: &Path, within: Duration) -> Result<Machine, PreparationError> {
+    pub async fn prepare(self, mut machine: Machine, minimum: &Version, receipt: &Path, within: Duration) -> Result<Machine, MachineError> {
         for change in self.changes(minimum) {
             let performed = self.perform(change, &mut machine, minimum, receipt, within).await;
-            performed.map_err(|source| PreparationError { change, source: Box::new(source) })?;
+            performed.map_err(|source| machine.failed(format!("{change} Docker"), Some(source.into())))?;
         }
         Ok(machine)
     }
@@ -146,11 +142,8 @@ impl Installation {
             exit 1";
         const JOIN: &str = r#"if command -v usermod >/dev/null 2>&1; then exec usermod -aG "$1" "$2"; else exec addgroup "$2" "$1"; fi"#;
         match change {
-            Change::Install => {
-                machine.root().place([(receipt, Content::file(Vec::new(), 0o644))]).await?;
-                install(machine, minimum, within).await
-            }
-            Change::Update => install(machine, minimum, within).await,
+            Change::Install => install(machine, Some(receipt), minimum, within).await,
+            Change::Update => install(machine, None, minimum, within).await,
             Change::AddClient => machine.ensure_packages(&["docker-cli"], within).await,
             Change::Start => machine.root().exec(shell(START)).await.map(drop),
             Change::AddToGroup => machine.root().exec(shell(JOIN).args([&self.group, &machine.user().await?])).await.map(drop),
@@ -162,22 +155,15 @@ impl Installation {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("could not {change} Docker")]
-pub struct PreparationError {
-    pub change: Change,
-    pub source: Box<MachineError>,
-}
-
-impl PreparationError {
-    #[must_use]
-    pub fn kind(&self) -> ErrorKind { self.source.kind() }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn install(machine: &Machine, release: &Version, within: Duration) -> Result<(), MachineError> {
-    let manager = Distribution::observe(machine).await?.package_manager();
+pub fn supports(distribution: &Distribution) -> bool { repository(distribution).is_some() }
+
+async fn install(machine: &Machine, receipt: Option<&Path>, release: &Version, within: Duration) -> Result<(), MachineError> {
+    let distribution = Distribution::observe(machine).await?;
+    supports(&distribution).ok_or_else(|| machine.failed(format!("install Docker on {distribution}, for which Docker publishes no packages"), None))?;
+    machine.root().place(receipt.map(|path| (path, Content::file(Vec::new(), 0o644)))).await?;
+    let manager = distribution.package_manager();
     let packages = PACKAGES.map(|package| match manager {
         Some(PackageManager::Apt) if package.starts_with("docker-ce") => format!("{package}=5:{release}-*"),
         Some(PackageManager::Dnf) if package.starts_with("docker-ce") => format!("{package}-{release}"),
@@ -223,11 +209,11 @@ fn repository(distribution: &Distribution) -> Option<Repository> {
             let family = if distribution.is_like("ubuntu") { "ubuntu" } else { "debian" };
             Some(Repository::Apt { uri: address(family), suite: distribution.codename.clone()?, components: vec!["stable".to_owned()], key: DEBIAN })
         }
-        PackageManager::Dnf => {
+        PackageManager::Dnf if distribution.id != "amzn" => {
             let family = if distribution.id == "fedora" { "fedora" } else { "centos" };
             Some(Repository::Dnf { base_url: format!("{}/$releasever/$basearch/stable", address(family)), key: CENTOS })
         }
-        PackageManager::Apk | PackageManager::Pacman | PackageManager::Zypper => None,
+        PackageManager::Dnf | PackageManager::Apk | PackageManager::Pacman | PackageManager::Zypper => None,
     }
 }
 

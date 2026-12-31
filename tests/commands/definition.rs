@@ -7,6 +7,7 @@ use rstest::rstest;
 use serde_json::json;
 use sysexits::ExitCode;
 use zirbana::app::source::Source;
+use zirbana::declaration::Lookup;
 use zirbana::decoding::read;
 use zirbana::diagnostics::Diagnostic;
 use zirbana::machine::{Capacity, Ssh};
@@ -177,7 +178,7 @@ fn a_team_starts_in_its_language_and_reads_which_lines_of_the_next_backend_are_w
     let document = evaluate("assets")?;
     let [app] = document.apps.as_array::<1>().ok_or("expected a single runnable app")?;
     assert_eq!((&app.source, app.processes.get(&literal!(Name, "web")).and_then(|web| web.port)), (&read::<Source>(source.as_bytes())?, NonZero::new(8080)));
-    let production = document.environment(&literal!(Name, "production")).ok_or("missing deployment environment")?;
+    let production = document.environments.find(&literal!(Name, "production")).ok_or("missing deployment environment")?;
     let [machine] = production.machines.as_array::<1>().ok_or("expected one deployment machine")?;
     assert_eq!(machine.capacity, Capacity::Ssh(Ssh { host: host.parse()?, .. }));
     assert_eq!(production.ingress.iter().flat_map(Ingress::machines).collect::<Vec<_>>(), [&machine.id]);

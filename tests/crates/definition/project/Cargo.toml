@@ -18,12 +18,13 @@ path = "main.rs"
 [dependencies]
 fs-err.workspace = true
 hex.workspace = true
-itertools = { workspace = true, features = ["use_alloc"] }
+itertools.workspace = true
 nonempty-collections.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 zirbana.workspace = true
+zirbana-declarations.workspace = true
 zirbana-filesystem = { workspace = true, features = ["digests"] }
 
 [dev-dependencies]

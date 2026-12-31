@@ -29,7 +29,7 @@ Each request names version `2026-03-10` of the REST API. `GitHubError::Limited` 
 
 `GitHub::open` resolves a repository name to its ID and clone URL. All later requests use the ID, so they follow a rename. Every operation on a `Commit` refuses one of another repository. `checkout` fetches from the saved clone URL. After a rename, use `GitHub::by_id` to reopen the repository and refresh it.
 
-`GitHub::commit` turns a pull request’s `head.sha` into a `Commit`, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
+`Commit { repository: github.id(), id: pull.head.sha }` names the head of a pull request, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
 
 `GitHub::merged_pulls` returns the pull requests that brought commits into a branch. Merge queues push a whole group at once, so pass `job.event.commits()` with the commit of the job last. It starts at the newest one, leaves out what a pull request it found already brought, and stops after 100 commits, as a token of Actions has 1,000 requests an hour.
 
@@ -49,7 +49,7 @@ GitHub takes no idempotency key for any of them, so a reply that got lost can hi
 
 `Attempt` says what the caller knows. `First` looks once before it posts. `Repeated` looks up to four times, for a call that may have gone out before the program ended. Somebody has to remember that across the restart:
 - In Actions, GitHub does. `Attempt::from(&job.run)` is `Repeated` from the second attempt of a run on
-- Elsewhere, save the arguments with `Attempt::First`. `attempt.begin(save)` stores `Repeated` for a later call and returns the attempt to pass now
+- Elsewhere, save `Publication::Pending(Attempt::First)`. `publication.publish(save, post)` saves before and after it posts, and answers once it has
 
 ```rust
 use zirbana_code_hosts::github::actions::Context;
@@ -89,7 +89,7 @@ When a writer holds a claim, use `github.clone().fenced(claim)` for its publicat
 
 Jobs with an `environment` get a deployment from Actions, which ends it with the job. Such a deployment has the task `deploy` and no payload. It says `success` when the job succeeds, and earlier deployments of the environment become inactive, also those of `production`.
 
-`deployments` streams what an environment has, newest first, each with its latest status. Use it to learn which commit an environment runs, or to post a status for a deployment that Actions made:
+`deployments` streams what an environment has, newest first, each with its latest status, or `Pending` while it has none. Use it to learn which commit an environment runs, or to post a status for a deployment that Actions made:
 
 ```rust
 use std::pin::pin;
@@ -211,6 +211,8 @@ fn main() {
 - `Expression::context` takes any property, such as `github.event_name`, and `Expression::call` any function, such as `case` or `cancelled`
 - `escape_pattern` turns a branch name into a filter for that branch alone. `Expression::literal` quotes a text for a condition
 - `other` on a workflow, trigger, job or step takes any key without a field here, such as `timeout-minutes`
+
+`Toolchain` in `github::actions::toolchain` installs a language on the runner. `Toolchain::Node { version: Expression::literal("27") }.steps()` gives the steps, with Corepack for the package manager of the project. `Bun`, `Uv`, `DotNet` and `Rust` stand beside it. None restores a cache, as a job with credentials would then run what another job had stored. Actions are pinned by commit, and the name of a step says which release that is.
 
 `Login` signs in through OpenID Connect and needs `id-token: write`. Its step is skipped while the role, provider or identity is empty, so one workflow can serve repositories that configure different suppliers.
 

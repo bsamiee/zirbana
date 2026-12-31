@@ -1,6 +1,6 @@
 use core::future::ready;
+use core::iter;
 use core::time::Duration;
-use core::{error::Error, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
@@ -8,24 +8,27 @@ use std::{env, io};
 
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana::environment::Environment;
 use zirbana::project::Version;
+use zirbana_accounts_tests::Outcome;
 use zirbana_build::Edit;
+use zirbana_declarations::{Environment, HostFile, Upkeep};
+use zirbana_declarations::{alert_receiver, alert_webhook, backend, cluster, container, environment, json, k3s, tree};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::definition::disclosure::Withheld;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_filesystem::locks::{Access, LockFile};
+use zirbana_project_tests::document;
 
+use crate::closed;
 use crate::environments::{host, runtime};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) fn evaluated(host: &Host) -> Result<Definition, Box<dyn Error>> { evaluated_during(host, ready(Ok(()))) }
+pub(crate) fn evaluated(host: &Host) -> Outcome<Definition> { evaluated_during(host, ready(Ok(()))) }
 
-fn evaluated_during(host: &Host, work: impl Future<Output = io::Result<()>>) -> Result<Definition, Box<dyn Error>> {
+fn evaluated_during(host: &Host, work: impl Future<Output = io::Result<()>>) -> Outcome<Definition> {
     const SDKS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks");
     let evaluators = [("ZIRBANA_EVALUATOR", "typescript/zirbana/evaluation.ts"), ("PYTHONPATH", "python/zirbana/python")].map(|(name, path)| (name, Some(format!("{SDKS}/{path}"))));
     let run = Run::new("config", host.started);
@@ -34,7 +37,7 @@ fn evaluated_during(host: &Host, work: impl Future<Output = io::Result<()>>) -> 
     Ok(definition?)
 }
 
-fn evaluated_during_install(host: &Host, lock: &Path, (package, installed): (&Path, &str)) -> Result<Definition, Box<dyn Error>> {
+fn evaluated_during_install(host: &Host, lock: &Path, (package, installed): (&Path, &str)) -> Outcome<Definition> {
     const INSTALL: Duration = Duration::from_millis(500);
     let lock = LockFile::existing(lock).lock(Access::Exclusive)?;
     evaluated_during(host, async {
@@ -74,7 +77,7 @@ fn an_edit_affects_the_definition_that_read_the_file_or_ran_a_program(
     #[case] names: [&str; 2],
     #[case] tested: Option<&str>,
     #[values(false, true)] runs_a_program: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Outcome {
     let ([part, manifest], folder) = (names, TempDir::new()?);
     let checkout = fs_err::canonicalize(folder.path())?;
     let read = [("shared.txt", ""), ("team/site/index.html", ""), ("team/apps/web/server.js", ""), ("team/.git", ""), (manifest, "{}")];
@@ -108,7 +111,7 @@ fn an_edit_affects_the_definition_that_read_the_file_or_ran_a_program(
 #[rstest]
 #[case::npm("package-lock.json", &["node_modules/.modules.yaml", "node_modules/.package-lock.json"])]
 #[case::bun("bun.lock", &["node_modules", "node_modules/.bun", "node_modules/.modules.yaml", "node_modules/.package-lock.json", "team/node_modules"])]
-fn a_definition_of_a_workspace_reads_what_an_install_changes_last(#[case] lockfile: &str, #[case] changed: &[&str]) -> Result<(), Box<dyn Error>> {
+fn a_definition_of_a_workspace_reads_what_an_install_changes_last(#[case] lockfile: &str, #[case] changed: &[&str]) -> Outcome {
     let folder = TempDir::new()?;
     let checkout = fs_err::canonicalize(folder.path())?;
     let team = checkout.join("team");
@@ -123,7 +126,7 @@ fn a_definition_of_a_workspace_reads_what_an_install_changes_last(#[case] lockfi
 }
 
 #[test]
-fn a_definition_loads_the_packages_that_uv_is_installing() -> Result<(), Box<dyn Error>> {
+fn a_definition_loads_the_packages_that_uv_is_installing() -> Outcome {
     let folder = TempDir::new()?;
     let checkout = fs_err::canonicalize(folder.path())?;
     let environment = checkout.join(".venv");
@@ -144,7 +147,7 @@ fn a_definition_loads_the_packages_that_uv_is_installing() -> Result<(), Box<dyn
 }
 
 #[test]
-fn a_definition_loads_the_packages_that_bun_is_linking() -> Result<(), Box<dyn Error>> {
+fn a_definition_loads_the_packages_that_bun_is_linking() -> Outcome {
     let folder = TempDir::new()?;
     let checkout = fs_err::canonicalize(folder.path())?;
     let (packages, backend) = (checkout.join("node_modules"), format!(r#"import {{ name }} from "part"; export default {{ schema: "{}", backend: name }};"#, Version::VERSION));
@@ -159,28 +162,24 @@ fn a_definition_loads_the_packages_that_bun_is_linking() -> Result<(), Box<dyn E
 
 #[rstest]
 #[case::of_a_variable(
-    |text: &str| json!({ "id": "container:search", "image": "busybox:1.37.0", "env": { "PLAIN": text, "NESTED": { "json": { "value": { "object": { "token": text } } } } } }),
-    "containers",
-    ["hush", "<withheld>"],
+    |text: &str| environment("production").machines(closed("web")).containers(container("search", "busybox:1.37.0").env("PLAIN", text).env("NESTED", json(tree!({ "token": text })))),
+    ["hush", "<withheld>"]
 )]
 #[case::of_a_file_on_a_host(
-    |text: &str| json!({ "id": "machine:web", "capacity": { "ssh": { "host": "web.internal" } }, "upkeep": { "files": { "/etc/shop.conf": { "content": text } } } }),
-    "machines",
-    ["hush", "<withheld>"],
+    |text: &str| environment("production").machines(closed("web").upkeep(Upkeep::new().files("/etc/shop.conf", HostFile::new(text)))),
+    ["hush", "<withheld>"]
 )]
 #[case::in_a_url(
-    |text: &str| json!({ "name": "team", "transport": { "alertWebhook": { "endpoint": text } } }),
-    "receivers",
-    ["https://trial:hush@alerts.example.com/shop?token=hush", "https://alerts.example.com/shop?token=withheld"],
+    |text: &str| environment("production").receivers(alert_receiver("team", alert_webhook(text))),
+    ["https://trial:hush@alerts.example.com/shop?token=hush", "https://alerts.example.com/shop?token=withheld"]
 )]
 #[case::in_the_address_of_a_database(
-    |text: &str| json!({ "id": "cluster:main", "distribution": { "k3s": { "version": "v1.37.4+k3s1", "servers": ["machine:web"], "settings": { "datastore-endpoint": text } } } }),
-    "clusters",
-    ["postgres://trial:hush@db.internal/k3s", "postgres://db.internal/k3s"],
+    |text: &str| environment("production").machines(closed("web")).clusters(cluster("main", k3s("v1.37.4+k3s1", closed("web")).settings("datastore-endpoint", text))),
+    ["postgres://trial:hush@db.internal/k3s", "postgres://db.internal/k3s"]
 )]
-fn a_declaration_in_a_report_withholds_the_text(#[case] declared: fn(&str) -> Value, #[case] field: &str, #[case] texts: [&str; 2]) -> Result<(), Box<dyn Error>> {
-    let [stated, shown] = texts;
-    let environment = |text| serde_path_to_error::deserialize::<_, Environment>(json!({ "id": "environment:production", (field): [declared(text)] }));
-    assert_eq!(json!(Withheld::from(environment(stated)?)), json!(environment(shown)?));
+fn a_declaration_in_a_report_withholds_the_text(#[case] declared: fn(&str) -> Environment, #[case] texts: [&str; 2]) -> Outcome {
+    let environments = texts.try_map(|text| Outcome::Ok(document(&backend("tools").environments(declared(text)))?.environments.pop().ok_or("no declared environment")?));
+    let [stated, shown] = environments?;
+    assert_eq!(json!(Withheld::from(stated)), json!(shown));
     Ok(())
 }

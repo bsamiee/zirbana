@@ -10,7 +10,7 @@ use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{DropIn, Exec, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
 use crate::errors::FirewallError;
-use crate::listing::{Difference, compare, declared_rules, live_rules};
+use crate::listing::{Difference, listed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,11 +49,9 @@ pub struct Observation {
     pub is_saved: bool,
     pub is_enabled: bool,
     pub difference: Difference,
-    pub admitted: BTreeSet<String>,
 }
 
 impl Observation {
-    #[must_use]
     pub const fn is_current(&self) -> bool { self.is_saved && self.is_enabled && self.difference.is_empty() }
 }
 
@@ -70,7 +68,7 @@ impl Ruleset {
     pub async fn install(&self, machine: &Machine, within: Duration) -> Result<(), FirewallError> {
         let (root, path, text, unit, ids) = (machine.root(), path(&self.name), self.text(), self.unit(), self.ids());
         root.ensure_program("nft", "nftables", within).await?;
-        let declared = declared_rules(&root, &text).await?;
+        let declared = listed(&root, &ids, Some(&text)).await?;
         let former = saved_tables(&root.read(&path).await?.unwrap_or_default());
         let units = Units::connect(machine, Scope::System).await?;
         root.place([(path, Content::file(text, 0o644))]).await?;
@@ -78,7 +76,7 @@ impl Ruleset {
         units.override_units(&self.name, &[self.reload()]).await?;
         units.restart([&unit]).await?;
         delete_tables(&root, &former - &ids).await?;
-        let (difference, _) = compare(&declared, &live_rules(&root, &ids).await?);
+        let difference = Difference::between(&declared, &listed(&root, &ids, None).await?);
         difference.is_empty().ok_or_else(|| FirewallError::Contested { host: machine.host().into_owned(), ruleset: self.name.clone(), difference })
     }
 
@@ -86,9 +84,9 @@ impl Ruleset {
         let (root, path, text, unit, reload, ids) = (machine.root(), path(&self.name), self.text(), self.unit(), self.reload(), self.ids());
         let units = Units::connect(machine, Scope::System).await?;
         let (is_installed, reloads) = (units.are_installed(slice::from_ref(&unit)), units.are_overridden(&self.name, slice::from_ref(&reload)));
-        let (saved, is_installed, reloads, declared, live) = tokio::join!(root.read(&path), is_installed, reloads, declared_rules(&root, &text), live_rules(&root, &ids));
-        let (difference, admitted) = compare(&declared?, &live?);
-        Ok(Observation { is_saved: saved?.is_some_and(|saved| saved == text.as_bytes()), is_enabled: is_installed? && reloads?, difference, admitted })
+        let (saved, is_installed, reloads, declared, live) = tokio::join!(root.read(&path), is_installed, reloads, listed(&root, &ids, Some(&text)), listed(&root, &ids, None));
+        let difference = Difference::between(&declared?, &live?);
+        Ok(Observation { is_saved: saved?.is_some_and(|saved| saved == text.as_bytes()), is_enabled: is_installed? && reloads?, difference })
     }
 
     pub async fn remove(machine: &Machine, name: &str) -> Result<(), FirewallError> {

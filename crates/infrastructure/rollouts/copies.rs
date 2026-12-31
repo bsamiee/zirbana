@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 // --- [VERSIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Version {
     Candidate,
     Stable,
@@ -35,7 +35,9 @@ pub struct Versions<T> {
 }
 
 impl<T> Versions<T> {
-    fn from_fn(value: impl Fn(Version) -> T) -> Self { Self { candidate: value(Version::Candidate), stable: value(Version::Stable) } }
+    pub fn from_fn(value: impl Fn(Version) -> T) -> Self { Self { candidate: value(Version::Candidate), stable: value(Version::Stable) } }
+
+    pub const fn both(&self) -> [&T; 2] { [&self.candidate, &self.stable] }
 }
 
 impl<T> Index<Version> for Versions<T> {
@@ -50,7 +52,6 @@ impl<T> Index<Version> for Versions<T> {
 }
 
 impl Versions<usize> {
-    #[must_use]
     pub const fn total(self) -> usize { self.candidate + self.stable }
 }
 
@@ -97,10 +98,18 @@ pub enum Split {
 }
 
 impl Split {
-    const fn destination(self) -> Version {
+    pub const fn destination(self) -> Version {
         match self {
             Self::Stable => Version::Stable,
             Self::Both(_) => Version::Candidate,
+        }
+    }
+
+    pub fn versions(self) -> &'static [Version] {
+        match self {
+            Self::Stable => &[Version::Stable],
+            Self::Both(weight) if weight < Weight::WHOLE => &Version::BOTH,
+            Self::Both(_) => &[Version::Candidate],
         }
     }
 
@@ -122,8 +131,13 @@ impl Split {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Serving,
+    Ready,
     Draining,
     Stopped,
+}
+
+impl State {
+    const SERVING: [Self; 2] = [Self::Serving, Self::Ready];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,22 +155,23 @@ pub enum Members<Id> {
 }
 
 impl<Id> Members<Id> {
-    fn count(&self, state: State) -> usize {
-        match (self, state) {
-            (Self::Count(serving), State::Serving) => *serving,
-            (Self::Count(_), State::Draining | State::Stopped) => 0,
-            (Self::Each(members), _) => members.iter().filter(|member| member.state == state).count(),
+    fn serving(&self) -> usize {
+        match self {
+            Self::Count(serving) => *serving,
+            Self::Each(_) => self.each(State::SERVING).count(),
         }
     }
 
-    fn own(&self) -> usize { self.count(State::Serving) - self.each(State::Serving).filter(|member| member.is_superseded).count() }
+    fn visited(&self) -> usize { self.serving() - self.each([State::Ready]).count() }
 
-    fn each(&self, state: State) -> impl Iterator<Item = &Member<Id>> {
+    fn own(&self) -> usize { self.serving() - self.each(State::SERVING).filter(|member| member.is_superseded).count() }
+
+    fn each<const N: usize>(&self, states: [State; N]) -> impl Iterator<Item = &Member<Id>> {
         let members = match self {
             Self::Count(_) => &[][..],
             Self::Each(members) => members,
         };
-        members.iter().filter(move |member| member.state == state).sorted_by_key(|member| (!member.is_superseded, member.is_busy))
+        members.iter().filter(move |member| states.contains(&member.state)).sorted_by_key(|member| (!member.is_superseded, member.is_busy))
     }
 }
 
@@ -171,7 +186,7 @@ pub struct Place<Id> {
 impl<Id> Place<Id> {
     fn capacity(&self) -> usize { self.room.map_or(usize::MAX, |room| self.desired.saturating_add(room)) }
 
-    fn serving(&self) -> Versions<usize> { Versions::from_fn(|version| self.members[version].count(State::Serving)) }
+    fn serving(&self) -> Versions<usize> { Versions::from_fn(|version| self.members[version].serving()) }
 
     fn own(&self) -> Versions<usize> { Versions::from_fn(|version| self.members[version].own()) }
 
@@ -189,8 +204,8 @@ impl<Id> Place<Id> {
 
     fn departures<'workload, Key>(&'workload self, key: &'workload Key, split: Split, version: Version) -> impl Iterator<Item = Departure<'workload, Key, Id>> {
         let (serving, kept) = (self.serving(), self.kept(split)[version]);
-        let members = self.members[version].each(State::Serving).map(|member| (member.is_superseded, member.is_busy, Some(&member.id)));
-        members.pad_using(serving[version], |_| (false, false, None)).enumerate().map(move |(index, (is_superseded, is_busy, id))| Departure {
+        let members = self.members[version].each(State::SERVING).map(|member| (member.is_superseded, member.is_busy, member.state == State::Serving && !self.is_exclusive, Some(&member.id)));
+        members.pad_using(serving[version], |_| (false, false, true, None)).enumerate().map(move |(index, (is_superseded, is_busy, is_visited, id))| Departure {
             standing: match (is_superseded, index < serving[version] - kept) {
                 (true, _) => Standing::Superseded,
                 (false, true) => Standing::Misplaced,
@@ -201,13 +216,14 @@ impl<Id> Place<Id> {
             place: key,
             version,
             id,
+            is_visited,
         })
     }
 }
 
 // --- [ACTIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action<'workload, Key, Id> {
     Resume(&'workload Id),
     Start { place: &'workload Key, version: Version },
@@ -244,6 +260,7 @@ struct Departure<'workload, Key, Id> {
     place: &'workload Key,
     version: Version,
     id: Option<&'workload Id>,
+    is_visited: bool,
 }
 
 struct Bounds {
@@ -261,19 +278,46 @@ pub struct Workload<Key, Id> {
 }
 
 impl<Key: Ord, Id: Ord> Workload<Key, Id> {
-    #[must_use]
+    pub fn renewed(self, is_outdated: impl Fn(&Id) -> bool) -> Self {
+        let has_room = self.surge > 0 && self.places.values().any(|place| place.room != Some(0));
+        let places = self.places.into_iter().map(|(key, place)| {
+            let is_replaced = |id: &Id| has_room && !place.is_exclusive && is_outdated(id);
+            let renewed = |members: Members<Id>| match members {
+                Members::Count(serving) => Members::Count(serving),
+                Members::Each(members) => Members::Each(members.into_iter().map(|member| Member { is_superseded: member.is_superseded || is_replaced(&member.id), ..member }).collect()),
+            };
+            let Versions { candidate, stable } = place.members;
+            (key, Place { members: Versions { candidate: renewed(candidate), stable: renewed(stable) }, ..place })
+        });
+        Self { places: places.collect(), ..self }
+    }
+
     pub fn serving(&self) -> Versions<usize> { self.count(Place::serving) }
 
-    #[must_use]
-    pub fn weights(&self, split: Split) -> Versions<Option<Weight>> { split.weights(self.desired, self.serving()) }
+    fn visited(&self) -> Versions<usize> { self.count(|place| Versions::from_fn(|version| place.members[version].visited())) }
 
-    #[must_use]
+    pub fn weights(&self, split: Split) -> Versions<Option<Weight>> { split.weights(self.desired, self.visited()) }
+
     pub fn actions(&self, split: Split) -> Vec<Action<'_, Key, Id>> {
+        let (serving, visited) = (self.serving().total(), self.visited().total());
+        let returns = split == Split::Stable && self.only != Some(Version::Stable);
+        let spare = if visited == serving || returns { serving } else { visited.saturating_sub(self.desired) };
+        let (arrivals, departures) = self.changes(split);
+        let (visited, others): (Vec<_>, Vec<_>) = departures.into_iter().partition(|departure| departure.is_visited);
+        self.combined(arrivals, others.into_iter().chain(visited.into_iter().take(spare)).collect())
+    }
+
+    pub(crate) fn is_reached(&self, split: Split) -> bool {
+        let (arrivals, departures) = self.changes(split);
+        self.combined(arrivals, departures).is_empty()
+    }
+
+    fn changes(&self, split: Split) -> (Vec<Arrival<'_, Key, Id>>, Vec<Departure<'_, Key, Id>>) {
         let is_waiting = matches!(split, Split::Both(_)) && self.capacity() < self.desired && self.serving().total() < self.desired;
         self.round(split, !is_waiting)
     }
 
-    fn round(&self, split: Split, may_replace: bool) -> Vec<Action<'_, Key, Id>> {
+    fn round(&self, split: Split, may_replace: bool) -> (Vec<Arrival<'_, Key, Id>>, Vec<Departure<'_, Key, Id>>) {
         let (serving, own, kept) = (self.serving(), self.count(Place::own), self.count(|place| place.kept(split)));
         let (wanted, Bounds { candidate, stable, needed }) = (self.wanted(split), self.bounds(split));
         let moved = Versions::from_fn(|version| own[version] - kept[version]);
@@ -304,10 +348,9 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
         let is_stuck = may_replace && arrivals.is_empty() && departures.is_empty();
         let mut short = [first, second].into_iter().filter(|&version| is_stuck && missing[version] > 0);
         let replaced = short.find_map(|version| self.replaced(split, version, placed, Versions { candidate, stable: needed }));
-        self.combined(arrivals, departures.into_iter().chain(replaced.into_iter().flatten()).collect())
+        (arrivals, departures.into_iter().chain(replaced.into_iter().flatten()).collect())
     }
 
-    #[must_use]
     pub fn outlook(&self, split: Split) -> (Versions<usize>, Versions<Option<Weight>>) {
         let places = self.places.iter().map(|(key, place)| {
             let members = Versions::from_fn(|version| Members::<()>::Count(place.members[version].own()));
@@ -360,15 +403,15 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
             let (kept, capacity, serving) = (place.kept(split), place.capacity(), place.serving().total());
             let earlier = taken.iter().filter(|arrival| arrival.place == key).collect_vec();
             let is_named = &|id: &Id| earlier.iter().any(|arrival| matches!(arrival.action, Action::Resume(named) | Action::Stop(named) if named == id));
-            let superseded = place.members[version].each(State::Draining).filter(|member| member.is_superseded);
-            let foreign = iter::chain(place.members[version.other()].each(State::Draining), superseded).filter(|member| !is_named(&member.id)).collect_vec();
+            let superseded = place.members[version].each([State::Draining]).filter(|member| member.is_superseded);
+            let foreign = iter::chain(place.members[version.other()].each([State::Draining]), superseded).filter(|member| !is_named(&member.id)).collect_vec();
             let is_open = !place.is_exclusive || (earlier.is_empty() && serving == place.own()[version]);
             let is_vacant = !place.is_exclusive || foreign.is_empty();
 
-            let draining = Version::BOTH.into_iter().map(|version| place.members[version].count(State::Draining)).sum::<usize>();
+            let draining = Version::BOTH.into_iter().map(|version| place.members[version].each([State::Draining]).count()).sum::<usize>();
             let starting = earlier.iter().filter(|arrival| arrival.opening == Opening::Free).count();
             let free = if is_vacant { capacity.saturating_sub(serving + draining + starting) } else { 0 };
-            let resumed = |state| place.members[version].each(state).filter(move |member| !member.is_superseded && !is_named(&member.id)).map(|member| Action::Resume(&member.id));
+            let resumed = |state| place.members[version].each([state]).filter(move |member| !member.is_superseded && !is_named(&member.id)).map(|member| Action::Resume(&member.id));
             let returning = resumed(State::Draining).filter(|_| is_vacant).map(|action| (Opening::Draining, action));
             let started = resumed(State::Stopped).chain(iter::repeat_with(|| Action::Start { place: key, version })).take(free).map(|action| (Opening::Free, action));
             let vacated = foreign.iter().map(|member| (Opening::Occupied, Action::Stop(&member.id)));
@@ -404,7 +447,11 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
             let kept = departures.iter().filter(|departure| departure.standing == Standing::Kept).count();
             !departures.is_empty() && (kept == 0 || placed[short.other()] >= needed[short.other()] + kept)
         };
-        vacating.chain(elsewhere).filter(may_leave).min()
+        let crowded = || {
+            let returning = self.places.iter().filter(|(_, place)| split == Split::Stable && !place.is_exclusive && place.kept(split)[short] < place.capacity());
+            returning.flat_map(|(key, place)| place.departures(key, split, short.other())).min().map(|departure| vec![departure])
+        };
+        vacating.chain(elsewhere).filter(may_leave).min().or_else(crowded)
     }
 
     fn combined<'workload>(&'workload self, arrivals: Vec<Arrival<'workload, Key, Id>>, departures: Vec<Departure<'workload, Key, Id>>) -> Vec<Action<'workload, Key, Id>> {
@@ -428,7 +475,8 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
 
 impl<Key: Copy + Ord> Workload<Key, ()> {
     fn scaled(&self, split: Split) -> Option<Self> {
-        let actions = self.round(split, true);
+        let (arrivals, departures) = self.round(split, true);
+        let actions = self.combined(arrivals, departures);
         let count = |key: Key, version: Version| {
             actions.iter().find_map(|action| match *action {
                 Action::Scale { place, version: scaled, copies } if *place == key && scaled == version => Some(copies),

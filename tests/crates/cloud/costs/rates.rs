@@ -37,7 +37,7 @@ fn a_declared_rate_is_written_as_somebody_declared_it(#[case] amount: f64, #[cas
 
 #[rstest]
 #[case::below_zero(json!({ "amount": -1, "currency": "USD", "per": "hour" }))]
-#[case::with_a_cap_that_no_limit_has(json!({ "amount": 1, "currency": "USD", "per": "hour", "monthly": 1 }))]
+#[case::with_a_cap_below_zero(json!({ "amount": 1, "currency": "USD", "per": "hour", "monthly": -1 }))]
 #[case::currency_nobody_issues(json!({ "amount": 1, "currency": "FOO", "per": "hour" }))]
 #[case::currency_in_small_letters(json!({ "amount": 1, "currency": "usd", "per": "hour" }))]
 #[case::currency_by_its_sign(json!({ "amount": 1, "currency": "$", "per": "hour" }))]
@@ -81,7 +81,7 @@ fn a_cap_stays_through_sums_and_multiples_and_is_written_beside_the_hour() -> Ou
     let (server, disk) = (dollars("0.14286")?.capped(96.into())?, Rate::new(8.into(), Currency::USD, Period::Month)?);
     let both = server.plus(disk)?;
     let months = |amount: u32| Outcome::Ok(Rate::new(amount.into(), Currency::USD, Period::Month)?);
-    assert_eq!([both.count_within(months(104)?), both.count_within(months(103)?), both.times(3).count_within(months(312)?)], [Some(1), Some(0), Some(1)], "{both}");
+    assert_eq!([both.count_within(months(104)?), both.count_within(months(103)?), both.times(3.into()).count_within(months(312)?)], [Some(1), Some(0), Some(1)], "{both}");
     assert_eq!(json!(server), json!({ "amount": 0.142_86, "currency": "USD", "per": "hour", "monthly": 96.0 }));
     assert_eq!(json!(dollars("0.1")?.capped(96.into())?), json!({ "amount": 0.1, "currency": "USD", "per": "hour" }), "73 a month never reach the cap");
     Ok(())
@@ -94,11 +94,16 @@ fn rates_compare_and_add_up_within_one_currency() -> Outcome {
     assert_eq!(Rate::sum([Ok(server), Ok(disk)]), Ok(monthly("15.592")?));
     assert_eq!(server.plus(disk)?.count_within(monthly("155.92")?), Some(10), "ten of both cost ten times their sum");
     let (thirds, sevenths) = (disk.split(NonZero::new(3).ok_or("parts")?), disk.split(NonZero::new(7).ok_or("parts")?));
-    assert_eq!([thirds.count_within(disk), sevenths.count_within(disk), thirds.plus(sevenths)?.times(21).count_within(disk.times(10))], [Some(3), Some(7), Some(1)], "parts add up to the whole");
+    assert_eq!(
+        [thirds.count_within(disk), sevenths.count_within(disk), thirds.plus(sevenths)?.times(21.into()).count_within(disk.times(Decimal::TEN))],
+        [Some(3), Some(7), Some(1)],
+        "parts add up to the whole"
+    );
     assert_eq!(Rate::sum([Ok(server), Ok(address)]), Err(Unrated::Currencies(Currency::USD, address.currency())));
-    assert_eq!(Rate::sum([Ok(server), Err(Unrated::Unsized), Ok(disk)]), Err(Unrated::Unsized));
+    assert_eq!(Rate::sum([Ok(server), Err(Unrated::Metered), Ok(disk)]), Err(Unrated::Metered));
+    assert_eq!(Rate::sum([Ok(Rate::free(Currency::USD)), Ok(address), Ok(Rate::free(Currency::USD))]), Ok(address), "nothing costs the same in every currency");
     assert_eq!(Rate::sum([]), Err(Unrated::Unknown(Vec::new())));
-    assert_eq!(Rate::by_currency([server, address, disk.times(2)]), [address, monthly("23.592")?]);
+    assert_eq!(Rate::by_currency([server, address, disk.times(Decimal::TWO)]), [address, monthly("23.592")?]);
     assert_eq!([server.partial_cmp(&disk), server.partial_cmp(&address)], [Some(Ordering::Less), None]);
     Ok(())
 }

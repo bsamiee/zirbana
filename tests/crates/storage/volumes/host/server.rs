@@ -50,7 +50,7 @@ fn export(exports: &Exports, directory: &str, client: &Computer) -> Result<Expor
 
 async fn takes_lock(client: &Machine) -> Result<bool, Box<dyn Error>> {
     let output = client.run(shell(r#"exec 9<>"$1/file" && exec timeout 60 flock --nonblock 9"#).args([MOUNTPOINT])).await?;
-    Ok(output.success(|| "flock".to_owned()).is_ok())
+    Ok(output.success("flock").is_ok())
 }
 
 fn shorten_lease(server: &Computer) -> io::Result<String> { server.sh(r"mkdir -p /etc/nfs.conf.d && printf '[nfsd]\nlease-time=10\ngrace-time=10\n' >/etc/nfs.conf.d/lease.conf") }

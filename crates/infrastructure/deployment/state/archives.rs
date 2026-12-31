@@ -2,7 +2,6 @@ use core::cmp::Reverse;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use zirbana::backups::Backups;
 use zirbana::environment::Environment;
 use zirbana::reference::Address;
@@ -10,13 +9,12 @@ use zirbana_state::StateFailure;
 use zirbana_state::records::Fingerprint;
 
 use super::partitions::Located;
-use super::work::Rewrite;
+use super::work::stored;
 use super::{Snapshot, environment_address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub(crate) struct FormerStore {
     pub policy: Backups,
     #[schemars(with = "String")]

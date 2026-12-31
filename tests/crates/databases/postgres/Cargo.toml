@@ -15,7 +15,7 @@ bench   = false
 bollard.workspace = true
 secrecy.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker.workspace = true
 zirbana-docker-tests.workspace = true

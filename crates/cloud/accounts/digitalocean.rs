@@ -1,19 +1,20 @@
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use derive_more::{Deref, From};
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
+use derive_more::Deref;
+use futures::{StreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use reqwest::{Method, StatusCode};
-use serde::de::{DeserializeOwned, Error};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal, present};
-use crate::http::{self, omit_nulls};
+use crate::errors::{ProviderError, Refusal};
+use crate::http::{self, Protocol, Response, omit_nulls};
 use crate::natives::{Kind, Natives};
-use crate::operations::{MutationBatch, Operation, OperationReceipt, Progress};
+use crate::operations::{Mutations, Operation, Progress, gone};
 use crate::orders::Submission;
 use crate::provider::Provider;
 use crate::resource::{Location, Lookup, Observation, Owner};
@@ -27,53 +28,38 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [CLIENTS]
 
-#[derive(Debug, Clone, Deref, From)]
+#[derive(Debug, Clone, Deref)]
 pub struct Client(http::Client);
 
+impl From<http::Client> for Client {
+    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, page_size: Some(("per_page", "200")), .. })) }
+}
+
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self::from) }
 
-    pub fn rows<'client, 'path, 'query, Item>(
-        &'client self,
-        path: impl IntoIterator<Item = &'path str>,
-        query: impl IntoIterator<Item = (&'query str, &'query str)>,
-    ) -> BoxStream<'client, Result<Item, ProviderError>>
-    where
-        Item: DeserializeOwned + Send + 'static,
-    {
-        let first = self.url(path).map(|mut url| {
-            url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
-            url
-        });
-        stream::iter([first]).map_ok(|first| self.follow(first, |page: Answer<Option<Vec<Item>>>| (page.item.unwrap_or_default(), page.links.pages.and_then(|pages| pages.next)))).try_flatten().boxed()
+    pub async fn account(&self) -> Result<Account, ProviderError> { self.get(["account"], &[]).await }
+
+    pub async fn team(&self) -> Result<Option<String>, ProviderError> {
+        let read = async || self.account().await.map(|account| account.team.and_then(|team| team.uuid).filter(|id| !id.is_empty()));
+        self.cache.get("team", read).await
     }
 
-    pub async fn list<'path, 'query, Item>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Vec<Item>, ProviderError>
-    where Item: DeserializeOwned + Send + 'static {
-        self.rows(path, query).try_collect().await
-    }
-
-    pub async fn account(&self) -> Result<Account, ProviderError> { self.get::<Answer<_>>(["account"], &[]).await.map(|answer| answer.item) }
-
-    pub async fn team(&self) -> Result<Option<String>, ProviderError> { self.cache.get("team", async || self.account().await.map(|account| account.team().map(str::to_owned))).await }
-
-    pub async fn tag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
-        match self.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
-            Err(error) if error.status() == Some(StatusCode::CONFLICT) => Ok(()),
-            answered => answered,
-        }?;
+    pub async fn tag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<Operation, ProviderError> {
+        let created = match self.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
+            Err(error) if error.status() == Some(StatusCode::CONFLICT) => Operation::default(),
+            answered => answered?,
+        };
         match resources(kind, ids).as_slice() {
-            [] => Ok(()),
+            [] => Ok(created),
             resources => self.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": resources }))).await,
         }
     }
 
-    pub async fn untag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
-        present(self.submit(Method::DELETE, ["tags", tag, "resources"], Some(&json!({ "resources": resources(kind, ids) }))).await).map(drop)
+    async fn untag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<Operation, ProviderError> {
+        gone(self.submit(Method::DELETE, ["tags", tag, "resources"], Some(&json!({ "resources": resources(kind, ids) }))).await)
     }
 }
-
-// --- [ACCOUNTS]
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Account {
@@ -81,45 +67,66 @@ pub struct Account {
     team: Option<TeamReference>,
 }
 
-impl Account {
-    #[must_use]
-    pub fn team(&self) -> Option<&str> { self.team.as_ref()?.uuid.as_deref().filter(|id| !id.is_empty()) }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 struct TeamReference {
     uuid: Option<String>,
 }
 
-// --- [RESPONSES]
+// --- [ANSWERS]
 
-#[derive(Debug, Deserialize)]
-pub struct Answer<T> {
-    #[serde(default)]
-    links: Links,
-    #[serde(flatten, deserialize_with = "decode_item", bound(deserialize = "T: DeserializeOwned"))]
-    pub item: T,
+fn open(answer: Response) -> Result<Response, ProviderError> {
+    let answer = answer.accepted()?;
+    if answer.body.is_empty() {
+        return Ok(answer);
+    }
+    let call = &answer.call;
+    let Frame { links: Links { pages, actions }, meta, next_page_token, total_pages } = answer.decode()?;
+    let following = || total_pages.filter(|last| call.page() < *last).map(|_| call.next_page());
+    let next = pages.and_then(|pages| pages.next).or_else(|| next_page_token.filter(|token| !token.is_empty()).map(|token| call.with("page_token", &token))).or_else(following);
+    let members = answer.decode::<BTreeMap<String, &RawValue>>()?;
+    let has_listing = members.values().any(|member| is_listing(member));
+    let content = members.into_iter().filter(|(name, member)| !matches!(name.as_str(), "links" | "meta") && is_listing(member) == has_listing).exactly_one().ok();
+    let body = content.map_or_else(|| answer.body.clone(), |(_, content)| answer.body.slice_ref(content.get().as_bytes()));
+    Ok(Response { body, next, total: meta.and_then(|meta| meta.total), operation: actions.into_iter().map(Operation::from).collect(), ..answer })
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn is_listing(member: &RawValue) -> bool { member.get().starts_with('[') }
+
+#[derive(Deserialize)]
+struct Frame {
+    #[serde(default)]
+    links: Links,
+    meta: Option<Meta>,
+    next_page_token: Option<String>,
+    total_pages: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
 struct Links {
     pages: Option<Pages>,
     #[serde(default)]
     actions: Vec<Action>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Pages {
     next: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
+struct Meta {
+    total: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Action {
     id: NonZero<u64>,
     status: Option<ActionStatus>,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum ActionStatus {
     Completed,
@@ -130,7 +137,7 @@ enum ActionStatus {
 }
 
 impl From<Action> for Operation {
-    fn from(action: Action) -> Self { Self::new(PROVIDER, action.id.get().into()) }
+    fn from(action: Action) -> Self { Self::new(action.id.get()) }
 }
 
 // --- [TEAMS]
@@ -142,21 +149,30 @@ pub struct Team {
 }
 
 impl Team {
-    #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
     pub async fn post(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
-        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &omit_nulls(body)).await?;
-        let id = ["id", "ip", "name"].into_iter().find_map(|field| match item.get(field)? {
-            Value::String(id) => Some(id.clone()),
-            Value::Number(id) => Some(id.to_string()),
-            _ => None,
-        });
-        Ok(Submission { id, operation: Operation::collect(links.actions.into_iter().map(Operation::from)) })
+        let (created, operation) = self.client.start::<Map<String, Value>>(Method::POST, path.iter().copied(), &omit_nulls(body)).await?;
+        let id = ["id", "ip", "name"].into_iter().find_map(|field| created.get(field).filter(|id| !id.is_null()));
+        Ok(Submission { id: id.map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned)), operation })
     }
 
-    pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
-        self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &omit_nulls(body)).await.map(|started| started.item.into())
+    pub async fn act<T>(&self, id: &str, body: Value) -> Result<Operation, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
+        let path = || T::ENDPOINT.at(id).into_iter().chain(["actions"]);
+        match self.client.write::<Action>(Method::POST, path(), &omit_nulls(body)).await {
+            Err(refused) if refused.status() == Some(StatusCode::UNPROCESSABLE_ENTITY) => {
+                let actions = self.client.get::<Vec<Action>>(path(), &[]).await.unwrap_or_default();
+                let running = actions.into_iter().find(|action| action.status == Some(ActionStatus::InProgress));
+                Err(running.map_or(refused, |Action { kind, .. }| {
+                    PROVIDER.refuse(format_args!("{} {id}, on which the action {kind} runs", T::KIND), Refusal::State("DigitalOcean changes it once that action ends"))
+                }))
+            }
+            started => started.map(Operation::from),
+        }
     }
 }
 
@@ -168,17 +184,15 @@ impl Scope for Team {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.team().await }
 
-    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
-        const READ: &str = "read the action";
-        let id = receipt.decode::<NonZero<u64>>(PROVIDER)?;
-        let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
-        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, READ)(format!("requested action {id}, received {}", found.item.id)))?;
-        match found.item.status {
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
+        let id = PROVIDER.decode::<NonZero<u64>>(receipt)?;
+        let Some(action) = self.client.find::<Action>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
+        match action.status {
             Some(ActionStatus::InProgress) => Ok(Progress::Pending { after: None }),
             Some(ActionStatus::Completed) => Ok(Progress::Finished),
             Some(ActionStatus::Errored) => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
             Some(ActionStatus::Other(status)) => Ok(Progress::unrecognized(PROVIDER, format_args!("action {id}"), status)),
-            None => Err(ProviderError::sdk(PROVIDER, READ)(format!("action {id} has no status"))),
+            None => Err(ProviderError::incomplete(PROVIDER, format_args!("action {id}"))),
         }
     }
 }
@@ -191,59 +205,44 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    #[must_use]
     pub fn at(self, id: &str) -> [&str; 2] { [(self.collection)(id), id] }
 }
 
+pub const DROPLETS: Endpoint = Endpoint { collection: |_| "droplets", listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
+
 #[async_trait]
-impl Natives<Value> for Team {
+impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Team {
     type Endpoint = Endpoint;
 
-    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Value, ProviderError>> {
-        let listed = endpoint.listings.iter().map(|(collection, query)| self.client.rows([*collection], query.iter().copied()));
-        stream::iter(listed).flatten().boxed()
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> {
+        stream::iter(endpoint.listings).flat_map(|(collection, query)| self.client.rows([*collection], query.iter().copied())).boxed()
     }
 
-    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.at(id)).await?.map(|answer| answer.item)) }
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<N>, ProviderError> { self.client.find(endpoint.at(id)).await }
 
-    async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (id, tag) = (found.identity.id.as_str(), owner_tag(owner));
+    async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
+        #[derive(Deserialize)]
+        struct Tagged {
+            tags: Option<Vec<String>>,
+        }
+        let (id, mark) = (found.identity.id.as_str(), owner_tag(owner));
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
-        let native = self.fetch(endpoint, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        let tags = native.get("tags").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        let former = tags.filter(|held| *held != tag && held.split_once(':').is_some_and(|(key, _)| key == Owner::KEY));
-        let untagged = former.map(|former| self.client.untag(former, kind, [id]).map_ok(|()| None)).collect::<Vec<_>>();
-        let tagged = MutationBatch::default().then([self.client.tag(&tag, kind, [id]).map_ok(|()| None)]).await?;
-        tagged.then(untagged).await.map(|sent| sent.operation)
+        let Tagged { tags } = self.client.find(endpoint.at(id)).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+        let former = tags.iter().flatten().filter(|held| **held != mark && held.split_once(':').is_some_and(|(key, _)| key == Owner::KEY));
+        Mutations::new().then([self.client.tag(&mark, kind, [id])]).then(former.map(|former| self.client.untag(former, kind, [id]))).await
     }
 
-    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.delete(endpoint.at(&found.identity.id)).await.map(|()| None)
-    }
+    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.client.delete(endpoint.at(&found.identity.id)).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn resources<'id>(kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Vec<Value> { ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect() }
 
-#[must_use]
 pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }
 
-#[must_use]
 pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
 
 pub fn marks<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> impl Iterator<Item = (&'tag str, &'tag str)> { tags.into_iter().filter_map(|tag| tag.split_once(':')) }
 
 pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> { Owner::among(marks(tags)) }
-
-fn decode_item<'wire, D, T>(response: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'wire>,
-    T: DeserializeOwned,
-{
-    let fields = Map::<String, Value>::deserialize(response)?;
-    let is_listing = fields.values().any(Value::is_array);
-    let (name, field) =
-        fields.into_iter().filter(|(name, field)| name != "meta" && field.is_array() == is_listing).exactly_one().map_err(|rest| Error::custom(format_args!("it holds {} values", rest.count())))?;
-    serde_path_to_error::deserialize(field).map_err(|error| Error::custom(format_args!("{name}.{error}")))
-}

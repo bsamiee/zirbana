@@ -9,7 +9,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use serde_with::{DeserializeFromStr, FromInto, SerializeDisplay, SetPreventDuplicates};
+use serde_with::{DeserializeFromStr, FromInto, SerializeDisplay};
 use zirbana_service_manager::supervision::{Check, Reload, Stop};
 
 use crate::app::api::Api;
@@ -52,7 +52,6 @@ pub struct Process {
     pub api: Option<Api> = None,
     #[schemars(description = "Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.")]
     #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
-    #[serde_as(as = "SetPreventDuplicates<_>")]
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub after: BTreeSet<Address> = BTreeSet::new(),
     #[schemars(description = "Memory requested and limited per replica. Omit for no limit.")]
@@ -95,10 +94,8 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    #[must_use]
     pub const fn is_task(&self) -> bool { !matches!(self, Self::Continuous) }
 
-    #[must_use]
     pub const fn is_deferred(&self) -> bool { matches!(self, Self::Schedule(_) | Self::Manual) }
 }
 
@@ -127,7 +124,6 @@ impl<P> Default for Lifecycle<P> {
 }
 
 impl Lifecycle {
-    #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> {
         let Self { ready, live, reload, drain, stop } = self;
         Lifecycle { ready: ready.and_then(|ready| ready.at(port)), live: live.and_then(|live| live.at(port)), reload, drain, stop }
@@ -151,10 +147,8 @@ impl Lifecycle {
 }
 
 impl<P> Lifecycle<P> {
-    #[must_use]
     pub fn drains_within(&self) -> Duration { self.drain.unwrap_or(self.stop.within) }
 
-    #[must_use]
     pub fn starts_within(&self) -> Duration { self.ready.as_ref().map_or(Ready::within(), |ready| ready.within) }
 }
 
@@ -182,10 +176,8 @@ pub struct Ready<P = Option<NonZero<u16>>> {
 }
 
 impl Ready {
-    #[must_use]
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
 
-    #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Option<Ready<NonZero<u16>>> { Some(Ready { probe: self.probe.at(port)?, within: self.within }) }
 }
 
@@ -245,7 +237,6 @@ impl Live {
     pub const WITHIN: Duration = Duration::from_secs(const { NonZero::new(2).unwrap() });
     pub const FAILURES: NonZero<u32> = const { NonZero::new(3).unwrap() };
 
-    #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Option<Live<NonZero<u16>>> {
         let Self { probe, every, within, failures } = self;
         Some(Live { probe: probe.at(port)?, every, within, failures })
@@ -297,7 +288,6 @@ pub enum Liveness<P = Option<NonZero<u16>>> {
 }
 
 impl Liveness {
-    #[must_use]
     pub fn at(self, port: Option<NonZero<u16>>) -> Option<Liveness<NonZero<u16>>> {
         match self {
             Self::Notify(silence) => Some(Liveness::Notify(silence)),

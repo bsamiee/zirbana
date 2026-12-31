@@ -66,7 +66,6 @@ impl WorkingTree {
         reading.await
     }
 
-    #[must_use]
     pub fn changes(&self, earlier: &Self) -> BTreeMap<PathBuf, Edit> {
         let pairs = self.files.iter().merge_join_by(&earlier.files, |(path, _), (other, _)| path.cmp(other));
         let edits = pairs.filter_map(|pair| match pair {
@@ -79,7 +78,6 @@ impl WorkingTree {
 
     // --- [CONTENT]
 
-    #[must_use]
     pub const fn tree(&self) -> ObjectId { self.source.tree }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> { self.files.keys().chain(self.refusals.keys()).map(PathBuf::as_path) }

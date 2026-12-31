@@ -4,12 +4,13 @@ use genco::quote;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::names::DOTNET_MEMBERS;
+use zirbana_bindings::csharp::literal;
+use zirbana_bindings::{pascal, unique_names};
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::statements::{BuiltIn, Digits};
 
-use super::{file, literal, template};
+use super::{file, template};
 use crate::access::Access;
-use crate::names::{pascal, unique_names};
 use crate::queries::{Column, Database, Driver, Enumeration, Function, Items, Parameter, QueryError, Scalar, Value, resolve};
 
 // --- [VALUES] --------------------------------------------------------------------------

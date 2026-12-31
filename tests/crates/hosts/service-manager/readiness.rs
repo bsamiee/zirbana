@@ -20,7 +20,7 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 use tonic::Code;
-use zirbana_machine::Machine;
+use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::readiness::wait;
 use zirbana_service_manager::supervision::{Check, Scope};
 use zirbana_service_manager::{CheckError, HealthError, Readiness, ServiceError};
@@ -39,14 +39,14 @@ const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad 
 
 const ENDLESS: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\nindex";
 
-async fn checked(check: Check, within: Duration) -> Result<(), CheckError> {
-    wait(&Machine::LOCAL, Scope::User, "example.web", &Readiness::Check { check, within, runner: Vec::new() }).await.map_err(|refused| match refused {
+async fn checked(check: Check, within: Duration) -> Result<(), CheckError<MachineError>> {
+    wait(&Machine::LOCAL, Scope::User, "example.web", &Readiness::Check { check, within, .. }).await.map_err(|refused| match refused {
         ServiceError::NotReady { source, .. } => *source,
-        other => CheckError::Connect(io::Error::other(other)),
+        other => CheckError::Reach(io::Error::other(other).into()),
     })
 }
 
-fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
+pub(super) fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
     let (first, second) = (TcpSocket::new_v6()?, TcpSocket::new_v4()?);
     first.bind((Ipv6Addr::LOCALHOST, 0).into())?;
     second.bind((Ipv4Addr::LOCALHOST, first.local_addr()?.port()).into())?;
@@ -118,7 +118,7 @@ async fn a_grpc_server_that_stalls_after_a_refusal_is_reported_by_the_refusal() 
 }
 
 #[tokio::test]
-async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError> { checked(Check::Command(nev!["sleep".to_owned(), "0.6".to_owned()]), 2 * WITHIN).await }
+async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError<MachineError>> { checked(Check::Command(nev!["sleep".to_owned(), "0.6".to_owned()]), 2 * WITHIN).await }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]

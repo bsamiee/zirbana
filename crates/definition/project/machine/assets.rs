@@ -1,14 +1,21 @@
 use core::{iter, num::NonZero};
 
-use crate::errors::{Refusal, Site};
-use crate::provider::{AssetOption, ProviderLocation, ProviderScope};
+use crate::machine::Machine;
+use crate::provider::{AssetOption, ProviderScope};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
 use crate::{names::VariableName, provider::ProviderName, quantities::Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy)]
+pub struct AssetSite<'environment> {
+    pub holder: Asset<'environment>,
+    pub machine: &'environment Machine,
+    pub scope: ProviderScope<'environment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, derive_more::From)]
 #[serde(untagged)]
 pub enum Asset<'environment> {
     Disk(&'environment Disk),
@@ -18,6 +25,7 @@ pub enum Asset<'environment> {
 }
 
 pub(crate) struct AssetReferences<'environment> {
+    address: Address,
     origin: &'environment Origin,
     pub(crate) credential: Option<&'environment VariableName> = None,
     pub(crate) on: Option<(&'static str, &'environment Id<{ Kind::Machine }>)> = None,
@@ -28,58 +36,42 @@ pub(crate) struct AssetReferences<'environment> {
 impl<'environment> Asset<'environment> {
     pub(crate) fn references(self) -> AssetReferences<'environment> {
         match self {
-            Self::Disk(Disk { on, snapshot, detached, credential, origin, .. }) => {
+            Self::Disk(Disk { id, on, snapshot, detached, credential, origin, .. }) => {
                 let source = snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot)));
-                AssetReferences { origin, credential: credential.as_ref(), on: Some(("on", on)), source, attached: !detached }
+                AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on: Some(("on", on)), source, attached: !detached }
             }
-            Self::Snapshot(DiskSnapshot { source, credential, origin, .. }) => {
+            Self::Snapshot(DiskSnapshot { id, source, credential, origin, .. }) => {
                 let (on, source) = match source {
                     SnapshotSource::Disk(disk) => (None, Some(("source", Address::from(disk)))),
                     SnapshotSource::Machine(machine) => (Some(("source", machine)), None),
                 };
-                AssetReferences { origin, credential: credential.as_ref(), on, source, .. }
+                AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on, source, .. }
             }
-            Self::Address(ReservedAddress { on, detached, credential, origin, .. }) => AssetReferences { origin, credential: credential.as_ref(), on: Some(("on", on)), attached: !detached, .. },
-            Self::Image(Image { machine, origin, .. }) => AssetReferences { origin, on: Some(("machine", machine)), .. },
+            Self::Address(ReservedAddress { id, on, detached, credential, origin, .. }) =>
+                AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on: Some(("on", on)), attached: !detached, .. },
+            Self::Image(Image { id, machine, origin, .. }) => AssetReferences { address: id.into(), origin, on: Some(("machine", machine)), .. },
         }
     }
 
-    #[must_use]
-    pub fn address(self) -> Address {
-        match self {
-            Self::Disk(spec) => Address::from(&spec.id),
-            Self::Snapshot(spec) => Address::from(&spec.id),
-            Self::Address(spec) => Address::from(&spec.id),
-            Self::Image(spec) => Address::from(&spec.id),
-        }
-    }
+    pub fn address(self) -> Address { self.references().address }
 
-    #[must_use]
     pub fn origin(self) -> &'environment Origin { self.references().origin }
 
-    #[must_use]
-    pub fn credential_scope(self) -> Option<&'environment VariableName> { self.references().credential }
-
-    #[must_use]
     pub fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> { self.references().on.map(|(_, machine)| machine) }
 
-    #[must_use]
     pub fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
         let AssetReferences { on, attached, .. } = self.references();
         on.filter(|_| attached).map(|(_, machine)| machine)
     }
 
-    #[must_use]
     pub fn dependency(self) -> Option<Address> { self.references().source.map(|(_, source)| source) }
 
-    #[must_use]
-    pub fn compatible_with(self, source: ProviderScope<'_>, target: ProviderScope<'_>) -> bool {
-        let is_in_place = match (self, source.location, target.location.zone()) {
-            (Self::Disk(_), ProviderLocation::Aws { region, zone: Some(zone) }, Some(other)) => zone == other || zone.starts_with(region) != other.starts_with(region),
-            (Self::Disk(_), ProviderLocation::Aws { .. }, _) | (Self::Snapshot(_) | Self::Address(_) | Self::Image(_), ..) => true,
-            (Self::Disk(_), location, other) => location.zone() == other,
-        };
-        source.shares_region(target) && is_in_place
+    pub(crate) fn placement(self) -> Option<&'environment str> {
+        match self {
+            Self::Disk(disk) => disk.placement.as_ref().map(|(DiskPlacement::ResourceGroup(name) | DiskPlacement::StoragePool(name))| &**name),
+            Self::Address(reserved) => reserved.resource_group.as_deref(),
+            Self::Snapshot(_) | Self::Image(_) => None,
+        }
     }
 
     pub(crate) fn provider_options(self) -> Vec<(&'static str, AssetOption)> {
@@ -104,18 +96,6 @@ impl<'environment> Asset<'environment> {
             }
             Self::Snapshot(_) | Self::Image(_) => Vec::new(),
         }
-    }
-
-    pub(crate) fn check(self, at: &Site) -> Option<Refusal> {
-        let (field, reason) = match self {
-            Self::Disk(Disk { id, size: None, origin: Origin::Create, .. }) => ("size", format!("`{id}` is a new disk. State its size, such as `50 GB`")),
-            Self::Disk(Disk { id, snapshot: Some(_), origin: Origin::Existing(_) | Origin::Adopt(_), .. }) =>
-                ("snapshot", format!("`{id}` is a disk that exists and holds its own data. Drop `snapshot`")),
-            Self::Snapshot(DiskSnapshot { id, source: SnapshotSource::Machine(_), origin: Origin::Create, .. }) =>
-                ("source", format!("`{id}` is a new snapshot, which captures a disk. State a declared disk")),
-            Self::Disk(_) | Self::Snapshot(_) | Self::Address(_) | Self::Image(_) => return None,
-        };
-        Some(at.key(field).refuse(reason))
     }
 }
 
@@ -149,7 +129,6 @@ pub struct Disk {
 }
 
 impl Disk {
-    #[must_use]
     pub const fn is_mounted(&self) -> bool { !self.detached && self.filesystem.is_some() }
 }
 

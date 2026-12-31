@@ -20,7 +20,7 @@ use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::units::{EnvironmentFile, Exec, KillMode, Limit, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
-use crate::configuration::{Configuration, ENTRY, FOLDER, Join, NodeName, OPTIONS, Phase, REVISION, Role, Token, TokenHash, Traffic, with_token};
+use crate::configuration::{self, Configuration, ENTRY, FOLDER, NodeName, Phase, REVISION, Role, TOKEN, Token, TokenHash, Traffic};
 use crate::convergence::PAUSE;
 use crate::errors::{K3sError, Unsuitable};
 use crate::release::{InvalidVersion, Release, Version};
@@ -67,7 +67,6 @@ pub enum Database {
 }
 
 impl Database {
-    #[must_use]
     pub const fn store(&self) -> Option<&Store> {
         match self {
             Self::Initialized(store) | Self::Reset(store) => Some(store),
@@ -75,7 +74,6 @@ impl Database {
         }
     }
 
-    #[must_use]
     pub fn holds(&self, name: &str) -> bool { self.store().is_some_and(|store| store.member.as_deref() == Some(name)) }
 }
 
@@ -171,8 +169,7 @@ impl Expiration {
             #[serde(rename = "NOT YET VALID")]
             NotYetValid,
         }
-        let printed = machine.exec([BINARY, "certificate", "check", "--output", "json"]).await?;
-        let Listing { certificates } = machine.decode("list of its certificates", &printed)?;
+        let Listing { certificates } = machine.json("list of its certificates", [BINARY, "certificate", "check", "--output", "json"]).await?;
         let renewable = certificates.into_iter().flatten().filter(|certificate| !certificate.usages.iter().any(|usage| usage == "CertSign"));
         let expirations = renewable.filter_map(|Certificate { expiry_time: end, residual_time, status, .. }| {
             let (left, lifetime) = (SignedDuration::from_nanos(residual_time), end.duration_since(started));
@@ -202,12 +199,12 @@ pub struct Host {
 
 impl Host {
     pub async fn observe(machine: &Machine) -> Result<Option<Self>, K3sError> {
-        const TOKEN: &str = "/var/lib/rancher/k3s/server/token";
+        const PRESENT: &str = "/var/lib/rancher/k3s/server/token";
         const MEMBER: &str = "/var/lib/rancher/k3s/server/db/etcd/name";
         const TOMBSTONE: &str = "/var/lib/rancher/k3s/server/db/etcd/tombstone";
         let machine = machine.root();
         let Some(role) = installed(&machine).await? else { return Ok(None) };
-        let paths = [ENTRY, REVISION, STARTED, TOKEN, MEMBER, TOMBSTONE, LOG, RESET].map(Path::new);
+        let paths = [ENTRY, TOKEN, STARTED, PRESENT, MEMBER, TOMBSTONE, LOG, RESET].map(Path::new);
         let (nodes, state) = tokio::join!(machine.observe::<Vec<u8>>(paths), State::read(&machine, role));
         let (nodes, state) = (nodes?, state?);
         let exists = |path: &str| nodes.contains_key(Path::new(path));
@@ -222,10 +219,10 @@ impl Host {
             (false, true, false) => Database::Initialized(store().await?),
             (false, true, true) => Database::Reset(store().await?),
         };
-        let configured = text(REVISION).and_then(|record| Token::from_record(record.split_ascii_whitespace().nth(1)?));
         let started = text(STARTED).and_then(|started| {
-            let [revision, token, at, _, _, release] = started.split_ascii_whitespace().next_array()?;
-            Some(Started { release: release.parse(), revision: revision.to_owned(), token: Token::from_record(token)?, at: Timestamp::from_second(at.parse().ok()?).ok()? })
+            let (facts, token) = started.split_at(started.find('{')?);
+            let [revision, at, _, _, release] = facts.split_ascii_whitespace().next_array()?;
+            Some(Started { release: release.parse(), revision: revision.to_owned(), token: Token::read(token)?, at: Timestamp::from_second(at.parse().ok()?).ok()? })
         });
         let expiration = match (state.activity, &started) {
             (Activity::Running, Some(started)) => Expiration::read(&machine, started.at).await?,
@@ -236,22 +233,14 @@ impl Host {
             role,
             activity: state.activity,
             phase,
-            configured,
+            configured: text(TOKEN).and_then(|token| Token::read(&token)),
             started,
             expiration,
-            token: text(TOKEN).map(|token| token.parse()).transpose()?,
+            token: text(PRESENT).map(|token| token.parse()).transpose()?,
             database,
             failure: state.fatal.filter(|_| state.activity != Activity::Running),
         }))
     }
-
-    pub(crate) fn is_current<const ROLE: Role>(&self, Member { configuration: Configuration { revision, token, .. }, release }: &Member<ROLE>) -> bool {
-        let is_declared = |other: &Token| other.hash() == token.hash();
-        let is_started = self.started.as_ref().is_some_and(|started| started.release == Ok(release.version) && started.revision == *revision && is_declared(&started.token));
-        is_started && self.configured.as_ref().is_some_and(is_declared) && (self.activity != Activity::Running || self.token.as_ref().is_none_or(is_declared))
-    }
-
-    pub(crate) fn may_join_again(&self) -> bool { self.role == Role::Server && self.phase != Phase::Voting }
 
     pub(crate) const fn has_expired(&self) -> bool { matches!(self.expiration, Some(Expiration::Passed(_))) }
 
@@ -286,7 +275,7 @@ impl State {
             log=$(journalctl --quiet --boot --output cat --lines 2000 "_SYSTEMD_INVOCATION_ID=$invocation" | grep -E 'level=(fatal|error)|not ready: ')
             printf 'Fatal=%s\n' "$(printf '%s\n' "$log" | grep level=fatal | tail -n 1)"
             printf 'Last=%s\n' "$(printf '%s\n' "$log" | tail -n 1)""#;
-        let printed = String::from_utf8_lossy_owned(machine.exec(shell(READ).args([role.unit().to_string()])).await?);
+        let printed = machine.text(shell(READ).args([role.unit().to_string()])).await?;
         let fields = printed.lines().filter_map(|line| line.split_once('=')).filter(|(_, value)| !matches!(*value, "" | "0")).collect::<BTreeMap<_, _>>();
         let activity = match (fields.get("ActiveState").copied(), fields.contains_key("Job")) {
             (Some("active"), false) => Activity::Running,
@@ -303,108 +292,78 @@ impl State {
 // --- [INSTALLATION]
 
 #[derive(Debug, Clone)]
-pub(crate) struct Member<const ROLE: Role> {
-    pub(crate) configuration: Configuration<ROLE>,
-    pub(crate) release: Release,
+pub(crate) struct Member {
+    pub(crate) role: Role,
+    pub(crate) configuration: Configuration,
+    pub(crate) node: configuration::Node,
 }
 
-impl<const ROLE: Role> Member<ROLE> {
-    pub(crate) async fn install(&self, machine: &Machine, phase: &Phase, within: Duration) -> Result<(), K3sError> {
+impl Member {
+    pub(crate) async fn install(&self, machine: &Machine, release: &Release, token: &Token, phase: &Phase, within: Duration) -> Result<(), K3sError> {
         let machine = &machine.root();
-        match installed(machine).await? {
-            Some(role) if role != ROLE => return Err(K3sError::OtherRole { host: machine.host().into_owned(), role }),
-            Some(_) => (),
-            None => Manager::active(machine).await?.map_or(Ok(()), |manager| Err(unsuitable(machine, Unsuitable::Firewall(manager))))?,
+        match (installed(machine).await?, phase) {
+            (Some(role), _) if role != self.role => return Err(K3sError::OtherRole { host: machine.host().into_owned(), role }),
+            (Some(Role::Server), Phase::Founding | Phase::Joining(_)) => clear(machine).await?,
+            (Some(_), _) => (),
+            (None, _) => Manager::active(machine).await?.map_or(Ok(()), |manager| Err(unsuitable(machine, Unsuitable::Firewall(manager))))?,
         }
         let (platform, distribution, interfaces) = tokio::join!(Platform::observe(machine), Distribution::observe(machine), Interface::observe(machine));
-        let (platform, distribution, address) = (platform?, distribution?, self.configuration.address);
-        let interface = interfaces?.into_iter().find(|interface| interface.addresses.iter().any(|assigned| assigned.network.addr() == address));
+        let (platform, distribution, address) = (platform?, distribution?, *self.node.addresses.first());
+        let interface = interfaces?.into_iter().find(|interface| interface.addresses.iter().any(|assigned| assigned.ip == address));
         let interface = interface.ok_or_else(|| unsuitable(machine, Unsuitable::Address(address)))?;
         load_modules(machine, self.configuration.traffic, &platform, &distribution, within).await?;
         let is_enforcing = install_policy(machine, &distribution, within).await?;
-        Units::connect(machine, Scope::System).await?.install(slice::from_ref(&Self::unit(&interface.name, is_enforcing))).await?;
-        self.release.install(machine, &platform, Path::new(BINARY), within).await?;
+        Units::connect(machine, Scope::System).await?.install(slice::from_ref(&unit(self.role, &interface.name, is_enforcing))).await?;
+        release.install(machine, &platform, Path::new(BINARY), within).await?;
         if is_enforcing {
             machine.exec(["restorecon", BINARY]).await?;
         }
-        let known = match ROLE {
+        let known = match self.role {
             Role::Server => None,
             Role::Agent => Some(agent_options(machine).await?),
         };
         let files = self.configuration.files(|option| known.as_ref().is_none_or(|known| known.contains(option)));
-        Ok(machine.place(files.into_iter().chain([self.configuration.entry(phase)])).await.map(drop)?)
+        Ok(machine.place(files.into_iter().chain([token.file(), phase.entry(token)])).await.map(drop)?)
     }
+}
 
-    pub(crate) async fn redirect(&self, machine: &Machine, join: Join) -> Result<(), K3sError> { Ok(machine.root().place([self.configuration.entry(&Phase::Joining(join))]).await.map(drop)?) }
-
-    fn unit(interface: &str, is_enforcing: bool) -> Unit {
-        const HAS_CLUSTER: &str = r#"test -e "$0" || test -d "$1" || { echo 'level=error msg="this host has neither a cluster to join nor a database"'; exit 1; }"#;
-        const RECORD: &str = r#"mkdir -p "${0%/*}" && umask 077 && { cat "$1" && echo && date +%s && "$2" --version; } >"$0""#;
-        const OPEN_FILES: u64 = 1_048_576;
-        let script = |script: &str, arguments: &[&str]| Exec::from(NEVec::from(("/bin/sh".to_owned(), iter::chain(["-c", script], arguments.iter().copied()).map(str::to_owned).collect::<Vec<_>>())));
-        let options = [ROLE.to_string(), format!("--flannel-iface={interface}")].into_iter().chain(is_enforcing.then(|| "--selinux".to_owned()));
-        let UnitName { prefix: name, .. } = ROLE.unit();
-        let environment_files = ["/etc/default", "/etc/sysconfig"].map(|folder| EnvironmentFile { path: Path::new(folder).join(&name), is_optional: true });
-        let service = ServiceUnit {
-            name,
-            r#type: ServiceType::Notify,
-            exec_condition: vec![script(HAS_CLUSTER, &[ENTRY, LOG])],
-            exec_start_pre: vec![script(RECORD, &[STARTED, REVISION, BINARY])],
-            exec_start: vec![Exec::from(NEVec::from((BINARY.to_owned(), options.collect::<Vec<_>>())))],
-            restart: Some(Restart::Always),
-            restart_delay: Some(Duration::from_secs(5)),
-            timeout_start: Some(Limit::Infinity),
-            kill_mode: Some(KillMode::Process),
-            environment_files: environment_files.into(),
-            delegate: Some(true),
-            tasks_max: Some(Limit::Infinity),
-            limit_core: Some(Limit::Infinity),
-            limit_nofile: NonZero::new(OPEN_FILES).map(Limit::At),
-            limit_nproc: Some(Limit::Infinity),
-            ..
-        };
-        let network = BTreeSet::from([UnitName::new("network-online", UnitType::Target)]);
-        let options = UnitOptions { description: Some(DESCRIPTION.to_owned()), wants: network.clone(), after: network, start_limit_interval: Some(Limit::At(Duration::ZERO)), .. };
-        Unit { definition: service.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }
-    }
+fn unit(role: Role, interface: &str, is_enforcing: bool) -> Unit {
+    const HAS_CLUSTER: &str = r#"test -e "$0" || test -d "$1" || { echo 'level=error msg="this host has neither a cluster to join nor a database"'; exit 1; }"#;
+    const RECORD: &str = r#"mkdir -p "${0%/*}" && umask 077 && { cat "$1" && echo && date +%s && "$2" --version && cat "$3"; } >"$0""#;
+    const OPEN_FILES: u64 = 1_048_576;
+    let script = |script: &str, arguments: &[&str]| Exec::from(NEVec::from(("/bin/sh".to_owned(), iter::chain(["-c", script], arguments.iter().copied()).map(str::to_owned).collect::<Vec<_>>())));
+    let options = [role.to_string(), format!("--flannel-iface={interface}")].into_iter().chain(is_enforcing.then(|| "--selinux".to_owned()));
+    let UnitName { prefix: name, .. } = role.unit();
+    let environment_files = ["/etc/default", "/etc/sysconfig"].map(|folder| EnvironmentFile { path: Path::new(folder).join(&name), is_optional: true });
+    let service = ServiceUnit {
+        name,
+        r#type: ServiceType::Notify,
+        exec_condition: vec![script(HAS_CLUSTER, &[ENTRY, LOG])],
+        exec_start_pre: vec![script(RECORD, &[STARTED, REVISION, BINARY, TOKEN])],
+        exec_start: vec![Exec::from(NEVec::from((BINARY.to_owned(), options.collect::<Vec<_>>())))],
+        restart: Some(Restart::Always),
+        restart_delay: Some(Duration::from_secs(5)),
+        timeout_start: Some(Limit::Infinity),
+        kill_mode: Some(KillMode::Process),
+        environment_files: environment_files.into(),
+        delegate: Some(true),
+        tasks_max: Some(Limit::Infinity),
+        limit_core: Some(Limit::Infinity),
+        limit_nofile: NonZero::new(OPEN_FILES).map(Limit::At),
+        limit_nproc: Some(Limit::Infinity),
+        ..
+    };
+    let network = BTreeSet::from([UnitName::new("network-online", UnitType::Target)]);
+    let options = UnitOptions { description: Some(DESCRIPTION.to_owned()), wants: network.clone(), after: network, start_limit_interval: Some(Limit::At(Duration::ZERO)), .. };
+    Unit { definition: service.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }
 }
 
 // --- [START]
 
-#[derive(Debug)]
-pub(crate) struct Launch {
-    role: Role,
-    former: Option<String>,
-    process: Option<String>,
-}
-
-impl Launch {
-    pub(crate) async fn begun(&self, machine: &Machine, within: Duration) -> Result<(), K3sError> {
-        let (machine, deadline) = (machine.root(), Instant::now() + within);
-        loop {
-            match State::read(&machine, self.role).await? {
-                State { process, .. } if process.is_some() && process != self.process => break Ok(()),
-                State { activity: Activity::Stopped, .. } => break Ok(()),
-                State { last, .. } if Instant::now() >= deadline => break Err(K3sError::NotReady { host: machine.host().into_owned(), role: self.role, reason: last }),
-                State { .. } => sleep(PAUSE).await,
-            }
-        }
-    }
-
-    pub(crate) async fn ready(&self, machine: &Machine, within: Duration) -> Result<(), K3sError> {
-        let (machine, role, deadline) = (machine.root(), self.role, Instant::now() + within);
-        let host = || machine.host().into_owned();
-        loop {
-            let State { activity, invocation, fatal, last, .. } = State::read(&machine, role).await?;
-            match (activity, fatal.filter(|_| invocation != self.former)) {
-                (Activity::Running, _) => break Ok(()),
-                (_, Some(reason)) => break Err(K3sError::Failed { host: host(), role, reason: Some(reason) }),
-                (Activity::Stopped, None) => break Err(K3sError::Failed { host: host(), role, reason: last }),
-                (Activity::Starting | Activity::Stopping, None) if Instant::now() < deadline => sleep(PAUSE).await,
-                (Activity::Starting | Activity::Stopping, None) => break Err(K3sError::NotReady { host: host(), role, reason: last }),
-            }
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Milestone {
+    Process,
+    Readiness,
 }
 
 // --- [END]
@@ -449,7 +408,7 @@ fn unsuitable(machine: &Machine, reason: Unsuitable) -> K3sError { K3sError::Uns
 
 async fn load_modules(machine: &Machine, traffic: Traffic, platform: &Platform, distribution: &Distribution, within: Duration) -> Result<(), K3sError> {
     const LOAD: &str = r#"for module do test -d "/sys/module/$module" || modprobe -- "$module" 2>/dev/null || printf '%s\n' "$module"; done"#;
-    let load = async || Ok::<_, MachineError>(String::from_utf8_lossy_owned(machine.exec(shell(LOAD).args(["br_netfilter", traffic.module()])).await?));
+    let load = async || machine.text(shell(LOAD).args(["br_netfilter", traffic.module()])).await;
     let missing = match (load().await?, distribution.package_manager()) {
         (missing, Some(PackageManager::Dnf)) if !missing.is_empty() => {
             machine.ensure_packages(&[&format!("kernel-modules-extra-{}", platform.kernel)], within).await?;
@@ -479,24 +438,35 @@ async fn install_policy(machine: &Machine, distribution: &Distribution, within: 
 }
 
 async fn agent_options(machine: &Machine) -> Result<BTreeSet<String>, MachineError> {
-    let help = String::from_utf8_lossy_owned(machine.exec([BINARY, "agent", "--help"]).await?);
+    let help = machine.text([BINARY, "agent", "--help"]).await?;
     Ok(help.lines().filter_map(|line| line.trim_start().strip_prefix("--")?.split([' ', ',']).next()).map(str::to_owned).collect())
 }
 
 // --- [ACTIVATION]
 
-pub(crate) async fn start(machine: &Machine, role: Role) -> Result<Launch, K3sError> {
-    let (machine, unit) = (machine.root(), role.unit());
-    let State { invocation: former, process, .. } = State::read(&machine, role).await?;
+pub(crate) async fn start(machine: &Machine, role: Role, milestone: Milestone, within: Duration) -> Result<(), K3sError> {
+    let (machine, unit, deadline) = (machine.root(), role.unit(), Instant::now() + within);
+    let (host, former) = (|| machine.host().into_owned(), State::read(&machine, role).await?);
     let units = Units::connect(&machine, Scope::System).await?;
     units.enable([unit.clone()]).await?;
     units.begin_restart(&unit).await?;
-    Ok(Launch { role, former, process })
+    loop {
+        let State { activity, invocation, process, fatal, last } = State::read(&machine, role).await?;
+        let has_begun = activity == Activity::Stopped || process.is_some() && process != former.process;
+        match (activity, fatal.filter(|_| invocation != former.invocation)) {
+            _ if milestone == Milestone::Process && has_begun => break Ok(()),
+            (Activity::Running, _) => break Ok(()),
+            (_, Some(reason)) => break Err(K3sError::Failed { host: host(), role, reason: Some(reason) }),
+            (Activity::Stopped, None) => break Err(K3sError::Failed { host: host(), role, reason: last }),
+            (Activity::Starting | Activity::Stopping, None) if Instant::now() < deadline => sleep(PAUSE).await,
+            (Activity::Starting | Activity::Stopping, None) => break Err(K3sError::NotReady { host: host(), role, reason: last }),
+        }
+    }
 }
 
 pub(crate) async fn resume(machine: &Machine, Host { role, activity, .. }: &Host, within: Duration) -> Result<(), K3sError> {
     match activity {
-        Activity::Stopped | Activity::Stopping => start(machine, *role).await?.begun(machine, within).await,
+        Activity::Stopped | Activity::Stopping => start(machine, *role, Milestone::Process, within).await,
         Activity::Starting | Activity::Running => Ok(Units::connect(&machine.root(), Scope::System).await?.enable([role.unit()]).await?),
     }
 }
@@ -505,15 +475,7 @@ pub(crate) async fn resume(machine: &Machine, Host { role, activity, .. }: &Host
 
 pub(crate) async fn confirm(machine: &Machine) -> Result<(), K3sError> { Ok(machine.root().place([(ENTRY, Content::Absent)]).await.map(drop)?) }
 
-pub(crate) async fn configure(machine: &Machine, token: &Token) -> Result<(), K3sError> {
-    let machine = machine.root();
-    let files = machine.contents::<Vec<u8>>([OPTIONS, REVISION].map(Path::new)).await?;
-    let [options, record] = [OPTIONS, REVISION].map(|path| files.get(Path::new(path)).map_or_default(Vec::as_slice));
-    let record = String::from_utf8_lossy(record);
-    let revision = record.split_ascii_whitespace().next().ok_or_else(|| machine.malformed(REVISION, None))?;
-    let files = with_token(machine.decode(OPTIONS, options)?, revision, token);
-    Ok(machine.place(files).await.map(drop)?)
-}
+pub(crate) async fn configure(machine: &Machine, token: &Token, phase: &Phase) -> Result<(), K3sError> { Ok(machine.root().place([token.file(), phase.entry(token)]).await.map(drop)?) }
 
 // --- [END]
 
@@ -546,7 +508,7 @@ pub async fn halt(machine: &Machine, grace: Duration) -> Result<Halted, K3sError
         units.disable([role.unit()]).await?;
         units.stop([role.unit()]).await?;
     }
-    let printed = String::from_utf8_lossy_owned(machine.exec(shell(END).args([grace.as_secs().max(1).to_string()])).await?);
+    let printed = machine.text(shell(END).args([grace.as_secs().max(1).to_string()])).await?;
     let host = machine.host().into_owned();
     match NEVec::try_from_vec(printed.lines().map(str::to_owned).collect()) {
         Some(left) => Err(K3sError::StillRunning { host, left }),
@@ -564,6 +526,7 @@ pub(crate) async fn clear(machine: &Machine) -> Result<(), K3sError> {
 
 pub(crate) async fn remove(machine: &Machine, retained: &BTreeSet<Data>, grace: Duration, within: Duration) -> Result<(), K3sError> {
     const DISCONNECT: &str = r#"
+        case $(systemctl show --property ActiveState --value -- "$3") in active|activating|reloading) echo 'K3s was started again while it was being removed' >&2; exit 1;; esac
         PATH=$PATH:$1/data/current/bin:$1/data/current/bin/aux
         for link in cni0 flannel.1 flannel-v6.1 flannel-wg flannel-wg-v6 kube-ipvs0; do ip link delete "$link" 2>/dev/null; done
         for tables in iptables ip6tables; do
@@ -594,7 +557,7 @@ pub(crate) async fn remove(machine: &Machine, retained: &BTreeSet<Data>, grace: 
     let machine = machine.root();
     let Some(role) = installed(&machine).await? else { return Ok(()) };
     halt(&machine, grace).await.map(drop)?;
-    machine.exec(shell(DISCONNECT).args([DATA, KUBELET])).await?;
+    machine.exec(shell(DISCONNECT).args([DATA, KUBELET, &role.unit().to_string()])).await?;
     let retained = retained.iter().flat_map(|data| [data.path().to_owned(), format!("{}/*", data.path())]).flat_map(|path| ["!".to_owned(), "-path".to_owned(), path]).collect::<Vec<_>>();
     for path in PATHS {
         machine.exec(shell(DELETE).args([path]).args(&retained)).await?;

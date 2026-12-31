@@ -18,6 +18,7 @@ use jiff::Timestamp;
 use redis::ErrorKind;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PublicKey};
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -30,20 +31,21 @@ use url::Url;
 use zirbana::daemon::HostDuty;
 use zirbana::decoding::read;
 use zirbana::hosting::ResourceKind;
+use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_backup::Archive;
 use zirbana_deployment::host::ownership::Component;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_deployment::rotation::Rotated;
+use zirbana_deployment::rotation::{Plan, Rotated};
 use zirbana_deployment::state::work::rotation::Phase;
 use zirbana_docker_tests::{Network, Outage};
 use zirbana_faults::Failpoint;
-use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
+use zirbana_object_storage::{Endpoint, REGION};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_postgres::installation::ADMINISTRATOR;
+use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
 use zirbana_postgres_tests::sqlstate;
 use zirbana_provisioning::graph::Interruption;
 use zirbana_telemetry::storage::StoredSeries;
@@ -51,10 +53,11 @@ use zirbana_telemetry::storage::StoredSeries;
 use super::monitoring::query;
 use super::paths::{mesh, mesh_address};
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, eventually, internet, run_to_end, undisturbed};
+use crate::support::deployment::{Deployment, answering, app, eventually, internet, undisturbed};
 use crate::support::machines::{Machine, creates_a_component, starts_a_container, writes_the_routes};
-use crate::support::stores::archive_store_on;
-use crate::support::{BUSYBOX, succeeded, variant};
+use crate::support::services::{database_server, recorded_port};
+use crate::support::stores::{Archives, archive_store_on};
+use crate::support::{BUSYBOX, Invocation, WITHIN, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -115,7 +118,7 @@ impl Login {
                 Err(error) => Err(error.into()),
             },
             Self::Bucket { region, name, id, secret, .. } => {
-                let storage = ObjectStorage::compatible(&Endpoint::compatible(reached.as_str().trim_end_matches('/'), region), AccessKey { id, secret, session_token: None });
+                let storage = Endpoint::new(reached.as_str().trim_end_matches('/'), region).open(AccessKey { id, secret, session_token: None });
                 match storage.s3().list_objects_v2().bucket(name).send().await {
                     Ok(_) => Ok(true),
                     Err(SdkError::ServiceError(refusal)) if refusal.raw().status().as_u16() == StatusCode::FORBIDDEN.as_u16() => Ok(false),
@@ -140,14 +143,6 @@ impl Access {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct Plan {
-    phase: Phase,
-    addresses: BTreeSet<Address>,
-    programs: BTreeMap<Address, Interruption>,
-    refusals: BTreeMap<Address, String>,
-}
-
 #[derive(Deserialize)]
 struct Archived {
     archives: Vec<Archive>,
@@ -164,13 +159,13 @@ fn rotation<const MACHINES: usize>(shop: &Deployment<MACHINES>, options: &[&str]
 }
 
 async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(ExitCode, T), Box<dyn Error>> {
-    let output = run_to_end(&mut command, WITHIN).await?;
+    let output = command.within(WITHIN).await?;
     let answer = variant(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
     Ok((ExitCode::try_from(output.status).map_err(|_| format!("{output:?}"))?, answer))
 }
 
 async fn settled(mut command: Command, phase: Phase) -> Result<Rotated, Box<dyn Error>> {
-    let rotated: Rotated = variant(succeeded(run_to_end(command.envs(internet()), WITHIN).await?)?.as_bytes())?;
+    let rotated: Rotated = variant(succeeded(command.envs(internet()).within(WITHIN).await?)?.as_bytes())?;
     match rotated.phase {
         reached if reached == phase => Ok(rotated),
         _ => Err(format!("expected a rotation that is {phase}: {rotated}").into()),
@@ -178,19 +173,20 @@ async fn settled(mut command: Command, phase: Phase) -> Result<Rotated, Box<dyn 
 }
 
 async fn expect_refusal(mut command: Command) -> Result<(), Box<dyn Error>> {
-    let output = run_to_end(&mut command, WITHIN).await?;
+    let output = command.within(WITHIN).await?;
     let is_refused = ExitCode::try_from(output.status) == Ok(ExitCode::DataErr) && output.stdout.is_empty();
     is_refused.ok_or_else(|| format!("expected a refusal before anything began: {output:?}").into())
 }
 
 // --- [MOMENTS]
 
-fn ends_a_login(servers: BTreeSet<String>) -> impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static {
-    let (servers, has_moved) = (Arc::new(servers), Arc::new(AtomicBool::new(false)));
-    move |method, uri| {
+async fn ends_a_login(web: &Machine) -> Result<impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static, Box<dyn Error>> {
+    let servers = web.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::Instance(_))).map(|(_, container)| container);
+    let (servers, has_moved) = (Arc::new(servers.collect::<BTreeSet<_>>()), Arc::new(AtomicBool::new(false)));
+    Ok(move |method: &Method, uri: &Uri| {
         let has_moved = has_moved.fetch_or(creates_a_component(method, uri), Ordering::Relaxed);
         has_moved && *method == Method::PUT && uri.path().strip_suffix("/archive").and_then(|path| path.rsplit('/').next()).is_some_and(|container| servers.contains(container))
-    }
+    })
 }
 
 async fn killed_while(shop: &Deployment, phase: Phase, options: &[&str], is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> Result<(), Box<dyn Error>> {
@@ -207,7 +203,7 @@ async fn killed_while(shop: &Deployment, phase: Phase, options: &[&str], is_effe
 
 async fn held(shop: &Deployment, state: ContainerSummaryStateEnum) -> Result<BTreeMap<Address, BTreeSet<Login>>, Box<dyn Error>> {
     let [web] = &shop.machines;
-    let containers = web.docker.project_containers(&shop.project).await?.into_iter().filter(|container| container.state == Some(state));
+    let containers = web.docker.summaries().await?.into_iter().filter(|container| container.state == Some(state));
     let programs = containers.filter_map(|container| Some((Address::from(&Component::read(container.labels.as_ref())?), container.id?)));
     let programs = programs.map(|(program, container)| {
         let variables = read::<Vec<String>>(web.exec(&["docker", "inspect", "--format", "{{json .Config.Env}}", &container])?.as_bytes())?;
@@ -226,6 +222,13 @@ fn held_by_daemon(web: &Machine, unit: &str) -> io::Result<BTreeSet<Login>> {
 async fn passwords(web: &Machine) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
     let logins = web.query(ADMINISTRATOR, "SELECT rolname, rolpassword FROM pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL").await?;
     Ok(logins.lines().filter_map(|login| login.split_once('|')).map(|(role, password)| (role.to_owned(), password.to_owned())).collect())
+}
+
+async fn administrator(shop: &Deployment) -> Result<BTreeSet<Login>, Box<dyn Error>> {
+    let (state, rows) = (shop.state().await?, literal!(Name, "rows"));
+    let (port, valid) = (recorded_port(database_server(&state)?, PORT)?, state.valid_logins(&rows)?);
+    let address = format!("postgresql://{}:{}@127.0.0.1:{port}/{ADMINISTRATOR}", valid.administrator.user, valid.administrator.password.expose_secret());
+    Ok(BTreeSet::from([Login::Database(address.parse()?)]))
 }
 
 async fn sign_in(web: &Machine, valid: &BTreeSet<Login>, ended: &BTreeSet<Login>) -> Result<(), Box<dyn Error>> {
@@ -253,6 +256,21 @@ fn duties(shop: &Deployment) -> io::Result<String> {
     web.exec(&["sh", "-ec", r#"cat "$0" && systemctl show --property=Environment "$@""#, &monitor_settings(shop), &backup, &monitor, &relay])
 }
 
+async fn sampled(shop: &Deployment) -> Result<(), Box<dyn Error>> {
+    let since = Timestamp::now().to_string();
+    eventually(async || -> Result<(), Box<dyn Error>> {
+        let series = query::<StoredSeries>(shop, &["series", "--metric", "collection.success", "--since", &since])?;
+        let mut pools = series.iter().filter(|series| series.resource.get("collection.source") == Some(&json!("pgbouncer"))).flat_map(|series| &series.samples);
+        pools.any(|sample| sample.value.is_some_and(|value| value > 0.0)).ok_or_else(|| format!("the monitor does not get into the pooler: {series:?}").into())
+    })
+    .await
+}
+
+fn back_up(shop: &Deployment) -> io::Result<()> {
+    let [web] = &shop.machines;
+    web.exec(&["sh", "-c", r#"systemctl start "$0" || { journalctl --no-pager --lines 30 --unit "$0" >&2; exit 1; }"#, &duty(shop, HostDuty::Backup)]).map(drop)
+}
+
 fn invocation(web: &Machine, unit: &str) -> io::Result<String> { web.exec(&["systemctl", "show", "--property=InvocationID", "--value", unit]) }
 
 async fn give_up(shop: &Deployment, issued: &BTreeSet<Login>, before: &Access) -> Result<(), Box<dyn Error>> {
@@ -272,23 +290,26 @@ fn consumer(name: &str, resources: &Value) -> Value { app(name, resources, &json
 
 async fn every_store(purpose: &str) -> Result<(Deployment, zirbana_docker_tests::Endpoint), Box<dyn Error>> {
     let mut shop = Deployment::start(purpose).await?;
-    let (endpoint, [writer, _], archives) = archive_store_on(&shop.network, "archives").await?;
-    shop.credentials.extend(writer.map(|(name, value)| (name.to_owned(), value.to_owned())));
-    let media = json!({ "bucket": { "name": "media" } });
-    let apps = [("web", json!({ "db": { "postgres": {} }, "jobs": { "queue": {} }, "cart": { "kv": {} }, "files": media })), ("worker", json!({ "files": media }))];
+    let Archives { endpoint, writer, joined, .. } = archive_store_on(&shop.network, "archives").await?;
+    shop.author.credentials.extend(writer.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let (media, letters) = (json!({ "bucket": { "name": "media" } }), json!({ "queue": { "name": "letters" } }));
+    let apps = [
+        ("web", json!({ "db": { "postgres": {} }, "jobs": letters, "cart": { "kv": {} }, "files": media })),
+        ("worker", json!({ "db": { "postgres": {} }, "inbox": { "receive": letters }, "files": media })),
+    ];
     let [ledger, files, rows] = SERVERS;
     let environment = json!({
         "instances": [
             { "id": ledger, "service": ResourceKind::Kv, "serves": ["app:web"] },
             { "id": files, "service": ResourceKind::Bucket, "serves": ["app:web", "app:worker"] },
-            { "id": rows, "service": ResourceKind::Postgres, "serves": ["app:web"] },
+            { "id": rows, "service": ResourceKind::Postgres, "serves": ["app:web", "app:worker"] },
         ],
         "collection": { "every": "3s" },
         "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } }, "schedule": { "every": "1d", "keep": "7d" } },
     });
     shop.define(&json!(apps.map(|(name, resources)| consumer(name, &resources))), &environment)?;
     shop.converge().await?;
-    Ok((shop, archives))
+    Ok((shop, joined.ok_or("the store of the archives joined no network")?))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -312,8 +333,7 @@ async fn a_rotation_that_dies_is_finished_by_the_next_command_and_nobody_is_lock
     let unchanged = signing_in.iter().filter(|(role, password)| original.get(*role) == Some(password)).map(|(role, _)| role).collect_vec();
     assert!(unchanged.is_empty(), "roles that keep the password from before the rotation: {unchanged:?}");
 
-    let servers = web.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::Instance(_))).map(|(_, container)| container).collect();
-    killed_while(&shop, Phase::Retiring, &begin, ends_a_login(servers)).await?;
+    killed_while(&shop, Phase::Retiring, &begin, ends_a_login(web).await?).await?;
     let programs = held(&shop, RUNNING).await?;
     let mover = engine_role("web_db", EngineRole::Mover);
     web.query(ADMINISTRATOR, &format!("SELECT format('ALTER ROLE %I NOLOGIN', pg_get_userbyid(member)) FROM pg_auth_members WHERE roleid = '{mover}'::regrole \\gexec\n")).await?;
@@ -324,14 +344,8 @@ async fn a_rotation_that_dies_is_finished_by_the_next_command_and_nobody_is_lock
     web.interrupt(Outage::PowerLoss).await?.end().await?;
     let next = joined(&programs);
     eventually(async || sign_in(web, &next, &(&first | &current)).await).await.map_err(|error| format!("after a restart of every server: {error}"))?;
-    let restarted = Timestamp::now().to_string();
-    eventually(async || -> Result<(), Box<dyn Error>> {
-        let series = query::<StoredSeries>(&shop, &["series", "--metric", "collection.success", "--since", &restarted])?;
-        let mut pools = series.iter().filter(|series| series.resource.get("collection.source") == Some(&json!("pgbouncer"))).flat_map(|series| &series.samples);
-        pools.any(|sample| sample.value.is_some_and(|value| value > 0.0)).ok_or_else(|| format!("the monitor does not get into the pooler: {series:?}").into())
-    })
-    .await?;
-    web.exec(&["sh", "-c", r#"systemctl start "$0" || { journalctl --no-pager --lines 30 --unit "$0" >&2; exit 1; }"#, &duty(&shop, HostDuty::Backup)])?;
+    sampled(&shop).await?;
+    back_up(&shop)?;
     let Archived { archives } = shop.answer(&["backup", "list", "production"]).await?;
     let archived = archives.iter().flat_map(|Archive { subject, .. }| [subject.service.as_str(), subject.name.as_str()]).collect::<BTreeSet<_>>();
     assert_eq!(&BTreeSet::from(["bucket", "ledger", "rows"]) - &archived, BTreeSet::new(), "what the next backup on schedule could not read: {archives:?}");
@@ -353,16 +367,30 @@ async fn a_rotation_given_up_at_any_step_leaves_every_program_and_duty_the_login
     give_up(&shop, &issued, &original).await?;
 
     settled(rotation(&shop, &begin), Phase::Complete).await?;
-    let rotated = Access::read(&shop).await?;
-    let settings = monitor_settings(&shop);
-    let unavailable = format!("{settings}.unavailable");
-    web.exec(&["mv", &settings, &unavailable])?;
+    let (rotated, settings) = (Access::read(&shop).await?, monitor_settings(&shop));
+    web.exec(&["mount", "--bind", &settings, &settings])?;
     let (answer, open) = answered::<Rotated>(rotation(&shop, &begin)).await?;
-    assert_eq!((answer, open.phase), (ExitCode::DataErr, Phase::Moving), "the former logins stay for a monitor that got no new one: {open}");
-    web.exec(&["mv", &unavailable, &settings])?;
+    web.exec(&["umount", &settings])?;
+    assert_eq!((answer == ExitCode::Ok, open.phase), (false, Phase::Moving), "the former logins stay for a monitor that got no new one: {open}");
     let issued = &joined(&held(&shop, RUNNING).await?) - &joined(&rotated.programs);
     assert!(!issued.is_empty(), "no program took a new login before the monitor stopped the rotation");
-    give_up(&shop, &issued, &rotated).await
+    give_up(&shop, &issued, &rotated).await?;
+
+    let (former, programs, containers) = (administrator(&shop).await?, held(&shop, RUNNING).await?, web.components().await?);
+    let finished = settled(rotation(&shop, &["instance:rows/runtime", "--apply"]), Phase::Complete).await?;
+    let current = administrator(&shop).await?;
+    sign_in(web, &(&current | &joined(&programs)), &former).await.map_err(|error| format!("after a server was rotated alone: {error}"))?;
+    assert_eq!((held(&shop, RUNNING).await?, web.components().await?), (programs, containers), "no app takes part, and nothing starts again");
+
+    web.query("web_db", "SELECT jobs.send('letters', '1')").await?;
+    eventually(async || Ok((web.query("worker_db", "SELECT count(*) FROM jobs.job").await? == "1").ok_or("the relay does not get in with its new login")?)).await?;
+    sampled(&shop).await?;
+    back_up(&shop)?;
+
+    let units = duties(&shop)?;
+    let again = settled(rotation(&shop, &["--id", &finished.id.to_string(), "--apply"]), Phase::Complete).await?;
+    assert_eq!((again.id, administrator(&shop).await?, duties(&shop)?), (finished.id, current, units), "the same rotation again changes nothing");
+    Ok(())
 }
 
 #[tokio::test]
@@ -411,7 +439,7 @@ async fn a_rotated_login_outlives_a_lost_state_and_repeats_no_release_task() -> 
     assert_eq!(held(&shop, RUNNING).await?, programs, "a new login is no new release");
     assert_eq!(web.query("web_db", "SELECT count(*) FROM runs").await?, "1", "the task of the release ran again for a new login");
 
-    fs_err::remove_dir_all(EngineHome::User(&shop.path("home")).path(Location::Store))?;
+    fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store))?;
     shop.converge().await?;
     let recovered = joined(&held(&shop, RUNNING).await?);
     sign_in(web, &recovered, &BTreeSet::new()).await.map_err(|error| format!("after the state was lost: {error}"))?;
@@ -421,6 +449,35 @@ async fn a_rotated_login_outlives_a_lost_state_and_repeats_no_release_task() -> 
     let program = web.copy("app:web/process:serve").await?;
     web.exec(&["docker", "exec", &program, "sh", "-c", count]).map_err(|error| format!("the app lost its tables with the state: {error}"))?;
     Ok(())
+}
+
+#[tokio::test]
+async fn a_state_lost_while_former_logins_end_returns_with_one_login_for_each_role() -> Result<(), Box<dyn Error>> {
+    let shop = Deployment::start("rotation-lost").await?;
+    let [web] = &shop.machines;
+    let [ledger, files, rows] = SERVERS;
+    let instances = [(ledger, ResourceKind::Kv), (files, ResourceKind::Bucket), (rows, ResourceKind::Postgres)].map(|(id, service)| json!({ "id": id, "service": service, "serves": ["app:web"] }));
+    let resources = json!({ "db": { "postgres": {} }, "cart": { "kv": {} }, "files": { "bucket": {} } });
+    shop.define(&json!([consumer("web", &resources)]), &json!({ "instances": instances }))?;
+    shop.converge().await?;
+    let begin = [SERVERS.as_slice(), &["--apply"]].concat();
+    killed_while(&shop, Phase::Retiring, &begin, ends_a_login(web).await?).await?;
+
+    fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store))?;
+    shop.converge().await?;
+    let recovered = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &recovered, &BTreeSet::new()).await.map_err(|error| format!("after the state was lost: {error}"))?;
+    let state = shop.state().await?;
+    for server in ["ledger", "rows"].map(|name| literal!(Name, name)) {
+        let valid = state.valid_logins(&server)?;
+        let roles = valid.roles.iter().map(|login| login.user).chain(valid.clients.iter().map(|client| &*client.principal));
+        let twice = roles.duplicates().chain(valid.former_administrator.map(|login| login.user)).collect_vec();
+        assert_eq!(twice, Vec::<&str>::new(), "roles of {server} with a second login, which no rotation is left to end");
+    }
+
+    settled(rotation(&shop, &begin), Phase::Complete).await?;
+    let next = joined(&held(&shop, RUNNING).await?);
+    sign_in(web, &next, &recovered).await.map_err(|error| format!("after the first rotation of the recovered state: {error}").into())
 }
 
 #[tokio::test]

@@ -1,54 +1,53 @@
 use core::error::Error;
 use core::num::NonZero;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use nonempty_collections::NEBTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Host;
+use uuid::Uuid;
 use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Origin, RecordedName, Segment};
 use zirbana::values::SettingValue;
 use zirbana_accounts::{Identity, ObjectReference};
-use zirbana_managed_databases::copies::{CopyOrder, Cutoff};
+use zirbana_managed_databases::copies::CopyOrder;
 use zirbana_managed_databases::servers::Source;
+use zirbana_placement::candidates::Assignment;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::connection::{NamedPool, Tls};
 use zirbana_provisioning::procedure::{Cause, Undo};
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_reachability::paths::{self, Audience, Binding, Listener, Port, Transport, Trust};
+use zirbana_reachability::paths::{self, Binding, Listener, Port, Transport, Trust};
 
-use super::branches::ServerBranch;
-use super::{Infrastructure, Outputs, Resource, Rewrite, Staged, Supplied};
+use super::branches::{BranchedArchive, ServerBranch};
+use super::continuity::{RecoveryStage, RestorePhase};
+use super::{Infrastructure, Outputs, Rewrite, Supplied, stored};
 use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Server {
     pub category: ServiceKind,
-    pub on: BTreeSet<Id<{ Kind::Machine }>>,
+    pub on: Assignment,
     pub image: ImageDigest,
-    pub major: Option<NonZero<u16>>,
-    pub memory: Option<Size>,
-    pub cpus: Option<Cpus>,
-    pub volume: Option<Id<{ Kind::Volume }>>,
-    pub settings: BTreeMap<String, SettingValue>,
-    pub journal: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub fronts: BTreeSet<Address>,
+    pub major: Option<NonZero<u16>> = None,
+    pub memory: Option<Size> = None,
+    pub cpus: Option<Cpus> = None,
+    pub volume: Option<Id<{ Kind::Volume }>> = None,
+    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
+    pub journal: bool = false,
+    pub fronts: BTreeSet<Address> = BTreeSet::new(),
 }
 
 // --- [SUPPLIERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct HostedServer {
     pub instance: RecordedName,
     pub resource: String,
@@ -56,18 +55,15 @@ pub struct HostedServer {
     pub major: NonZero<u16>,
     pub consumers: BTreeSet<ComputeTarget>,
     pub origin: Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<ServerBranch>,
+    pub branch: Option<ServerBranch> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct HostedDetails {
-    pub sources: Option<BTreeSet<Source>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub machines: BTreeMap<Id<{ Kind::Machine }>, AdmittedMachine>,
-    pub endpoint: Option<PublicEndpoint>,
-    pub pools: Option<PoolAccess>,
+    pub sources: Option<BTreeSet<Source>> = None,
+    pub machines: BTreeMap<Id<{ Kind::Machine }>, AdmittedMachine> = BTreeMap::new(),
+    pub endpoint: Option<PublicEndpoint> = None,
+    pub pools: Option<PoolAccess> = None,
 }
 
 impl HostedDetails {
@@ -89,19 +85,17 @@ impl HostedDetails {
             Tls::Server(certificates) => Transport::Tls(Trust::Server(certificates.clone())),
         };
         let ports = NEBTreeMap::new(ServiceEngine::Postgres.to_string(), Port { transport, hostname: Some(host.clone()), number: Some(*port) });
-        Some(paths::Server { host: None, listeners: vec![Listener { binding: Binding::Internet { admits: ranges }, audience: Audience::Callers, ports }] })
+        Some(paths::Server { host: None, listeners: vec![Listener { binding: Binding::Internet { admits: ranges }, ports }] })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct AdmittedMachine {
-    pub server: Option<Identity>,
-    pub sources: BTreeSet<Source>,
+    pub server: Option<Identity> = None,
+    pub sources: BTreeSet<Source> = BTreeSet::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct PublicEndpoint {
     pub host: Host<String>,
     pub port: NonZero<u16>,
@@ -112,8 +106,7 @@ impl PublicEndpoint {
     pub(crate) const fn socket(&self) -> (&Host<String>, NonZero<u16>) { (&self.host, self.port) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub enum PoolAccess {
     Direct,
     Pooler { host: Host<String>, port: NonZero<u16> },
@@ -129,19 +122,16 @@ impl PoolAccess {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
+#[schemars(rename = "RestoredServerOrder")]
 pub struct RestoredServer {
     pub offering: HostedService,
     pub region: Option<String>,
     pub copy: CopyOrder,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub unsent: BTreeSet<String>,
+    pub unsent: BTreeSet<String> = BTreeSet::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite, strum::IntoStaticStr)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[strum(serialize_all = "camelCase", const_into_str)]
+#[stored(stage)]
 pub enum ReplacementStage {
     Ordering,
     Preparing(ObjectReference),
@@ -149,8 +139,12 @@ pub enum ReplacementStage {
     Removing { replacement: Option<ObjectReference>, reason: String },
 }
 
-impl ReplacementStage {
-    pub(crate) fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+impl RecoveryStage for ReplacementStage {
+    const FIRST: Self = Self::Ordering;
+
+    fn phase(&self) -> RestorePhase { RestorePhase { finishes_alone: matches!(self, Self::Moving(_) | Self::Removing { .. }), .. } }
+
+    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
         match (self, cause) {
             (Self::Ordering, Cause::Failed(_)) => Undo::Nothing,
             (Self::Ordering, Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: None, reason: withdrawal.to_string() }),
@@ -161,20 +155,16 @@ impl ReplacementStage {
     }
 }
 
-impl Staged for ReplacementStage {
-    fn stage(&self) -> &'static str { self.into_str() }
-
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
-
-    fn effect<'request>(&'request self, address: &'request Address, request: &'request Request<Infrastructure>) -> Option<Box<dyn FnOnce(&mut Snapshot) + 'request>> {
+impl ReplacementStage {
+    pub(super) fn effect(&self, address: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let (Self::Moving(replacement), None) = (self, &request.outcome) else { return None };
-        let (runtime, source) = (address.parent()?.child(Segment::Runtime), &RestoredServer::work(&request.work)?.copy.source);
-        Some(Box::new(move |state: &mut Snapshot| {
+        let (runtime, source) = (address.parent()?.child(Segment::Runtime), &request.work_of::<RestoredServer>()?.copy.source);
+        Some(move |state: &mut Snapshot| {
             state.serving_mut(&runtime, source).into_iter().for_each(|serving| {
                 serving.object.clone_from(replacement);
                 (serving.details.endpoint, serving.details.pools) = (None, None);
             });
-        }))
+        })
     }
 }
 
@@ -187,49 +177,64 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Replacement {
     pub former: ObjectReference,
 }
 
 // --- [COPIES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CopiedServer {
+#[stored]
+pub struct ServerCopy {
+    pub resource: String,
+    pub instance: RecordedName,
     pub offering: HostedService,
+    pub major: NonZero<u16>,
     pub copy: CopyOrder,
+    pub archives: BTreeMap<Address, BranchedArchive> = BTreeMap::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite, strum::IntoStaticStr)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[strum(serialize_all = "camelCase", const_into_str)]
+#[stored(stage)]
 pub enum CopyStage {
     Ordering,
-    Preparing(ObjectReference),
-    Sanitizing { server: ObjectReference, cutoff: Cutoff },
+    Copying(ObjectReference),
     Removing { server: Option<ObjectReference>, failure: Option<String> },
 }
 
 impl CopyStage {
     pub(crate) fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
-        let failure = match cause {
-            Cause::Failed(failure) => Report::new(failure).to_string(),
-            Cause::Withdrawn(withdrawal) => withdrawal.to_string(),
+        let server = match self {
+            Self::Ordering => None,
+            Self::Copying(server) => Some(server),
+            removing @ Self::Removing { .. } => return Undo::Stage(removing),
         };
-        Undo::Stage(match self {
-            Self::Ordering => Self::Removing { server: None, failure: Some(failure) },
-            Self::Preparing(server) | Self::Sanitizing { server, .. } => Self::Removing { server: Some(server), failure: Some(failure) },
-            removing @ Self::Removing { .. } => removing,
-        })
+        Undo::Stage(Self::Removing { server, failure: Some(cause.to_string()) })
     }
 }
 
-impl Staged for CopyStage {
-    fn stage(&self) -> &'static str { self.into_str() }
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArchiveBranch<'state> {
+    pub address: &'state Address,
+    pub request: Uuid,
+    pub copy: &'state ServerCopy,
+    pub object: &'state ObjectReference,
+}
 
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
+impl Snapshot {
+    pub(crate) fn unfinished_copies(&self) -> impl Iterator<Item = Address> {
+        self.all_records().filter(|(_, record)| record.open().is_some_and(|open| open.work_of::<ServerCopy>().is_some())).map(|(address, _)| address)
+    }
+
+    pub(crate) fn archive_branches(&self) -> impl Iterator<Item = ArchiveBranch<'_>> {
+        self.works::<ServerCopy>().filter_map(|(address, copy)| Some(ArchiveBranch { address, request: self.record(address)?.current.as_ref()?.id, copy, object: self.object(address)? }))
+    }
+
+    pub(crate) fn forget_ended(&mut self, address: &Address) {
+        let is_kept = self.object(address).is_some() || self.record(address).is_some_and(|record| record.open().is_some() || !record.abandoned.is_empty());
+        if let (false, Entry::Occupied(ended)) = (is_kept, self.entry(address)) {
+            ended.remove();
+        }
+    }
 }
 
 // --- [REMOVAL]
@@ -237,8 +242,4 @@ impl Staged for CopyStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
 pub struct Disposal;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DisposedServer {
-    pub server: Option<RecordedName>,
-}
+zirbana::Rewrite! { Infrastructure: CopyOrder, NamedPool, Source, Tls }

@@ -1,48 +1,86 @@
-use core::{future::pending, pin::pin};
-use std::{io, os::fd::AsFd};
+use core::pin::{Pin, pin};
+use core::{future::pending, ops::ControlFlow};
+use std::{error::Report, io, os::fd::AsFd};
 
+use futures::future::Either;
+use futures::{Stream, TryStreamExt};
 use rustix::termios::Winsize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, empty};
 
-use crate::errors::{TerminalError, during};
 use crate::process::ignore_closed;
 use crate::raw_mode::{RawGuard, Terminal};
 use crate::standard_streams::{Reader, Writer};
+use crate::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub struct Console<Stdin = Reader, Stdout = Writer, Stderr = Writer> {
-    input: Stdin,
-    output: OutputStreams<Stdout, Stderr>,
-    terminal: Option<Terminal>,
+#[derive(derive_more::Debug)]
+pub struct Console<'caller> {
+    #[debug(skip)]
+    pub input: Option<Pin<Box<dyn AsyncRead + Send + 'caller>>>,
+    #[debug(skip)]
+    pub stdout: Option<Box<dyn AsyncWrite + Unpin + Send + 'caller>>,
+    #[debug(skip)]
+    pub stderr: Option<Box<dyn AsyncWrite + Unpin + Send + 'caller>>,
+    pub terminal: Option<Terminal>,
 }
 
-impl Console {
+impl<'caller> Console<'caller> {
+    // --- [CONSTRUCTION]
+
     pub fn stdio() -> Result<Self, TerminalError> {
         let terminal = Terminal::open(io::stdin().as_fd(), io::stdout().as_fd())?;
-        Ok(Self::new(Reader::stdin()?, Writer::stdout()?, Writer::stderr()?, terminal))
+        Ok(Self { terminal, ..Self::new(Writer::stdout()?, Writer::stderr()?).with_input(Reader::stdin()?) })
     }
-}
 
-impl<Stdin, Stdout, Stderr> Console<Stdin, Stdout, Stderr> {
-    #[must_use]
-    pub const fn new(input: Stdin, stdout: Stdout, stderr: Stderr, terminal: Option<Terminal>) -> Self { Self { input, output: OutputStreams::new(stdout, stderr), terminal } }
+    pub fn new(stdout: impl AsyncWrite + Unpin + Send + 'caller, stderr: impl AsyncWrite + Unpin + Send + 'caller) -> Self {
+        Self { input: None, stdout: Some(Box::new(stdout)), stderr: Some(Box::new(stderr)), terminal: None }
+    }
 
-    #[must_use]
-    pub const fn terminal(&self) -> Option<&Terminal> { self.terminal.as_ref() }
-}
+    pub fn with_input(self, input: impl AsyncRead + Send + 'caller) -> Self { Self { input: Some(Box::pin(input)), ..self } }
 
-impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> Console<Stdin, Stdout, Stderr> {
+    // --- [OUTPUT]
+
+    pub const fn has_closed_stream(&self) -> bool { self.terminal.is_none() && (self.stdout.is_none() || self.stderr.is_none()) }
+
+    pub async fn write<Bytes: AsRef<[u8]>>(&mut self, frame: Either<Bytes, Bytes>) -> Result<(), TerminalError> {
+        let (stream, operation) = match &frame {
+            Either::Left(_) => (&mut self.stdout, "write standard output"),
+            Either::Right(_) => (&mut self.stderr, "write standard error"),
+        };
+        let Some(writer) = stream else { return Ok(()) };
+        let written = write_and_flush(writer, frame.into_inner().as_ref()).await.inspect_err(|_| *stream = None);
+        match ignore_closed(written).map_err(during(operation)) {
+            Err(error) if self.terminal.is_some() => {
+                tracing::error!(error = %Report::new(error), "could not write to the terminal");
+                Ok(())
+            }
+            written => written,
+        }
+    }
+
+    pub async fn relay<Bytes: AsRef<[u8]>, Error: From<TerminalError>>(&mut self, frames: impl Stream<Item = Result<Either<Bytes, Bytes>, Error>>) -> Result<ControlFlow<()>, Error> {
+        let mut frames = pin!(frames);
+        while let Some(frame) = frames.try_next().await? {
+            self.write(frame).await?;
+            if self.has_closed_stream() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    // --- [SESSIONS]
+
     pub async fn interact<Value, Error>(
-        self,
+        mut self,
         destination: impl AsyncWrite,
-        receive: impl AsyncFnOnce(&mut OutputStreams<Stdout, Stderr>) -> Result<Value, Error>,
+        receive: impl AsyncFnOnce(&mut Self) -> Result<Value, Error>,
         mut resize: impl AsyncFnMut(Winsize) -> Result<(), Error>,
         failed: impl Fn(TerminalError) -> Error,
     ) -> Result<Value, Error> {
-        let Self { input, mut output, terminal } = self;
-        let mut raw = terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
+        let input = self.input.take().unwrap_or_else(|| Box::pin(empty()));
+        let mut raw = self.terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
         let sending = async {
             copy_input(input, destination).await.map_err(&failed)?;
             pending().await
@@ -55,45 +93,11 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
         };
         let ended = tokio::select! {
             biased;
-            result = receive(&mut output) => result,
+            result = receive(&mut self) => result,
             result = sending => result,
             result = resizing => result,
         };
         ended.and_then(|value| raw.map_or(Ok(()), RawGuard::restore).map(|()| value).map_err(failed))
-    }
-}
-
-#[derive(Debug)]
-pub struct OutputStreams<Stdout, Stderr> {
-    pub stdout: Output<Stdout>,
-    pub stderr: Output<Stderr>,
-}
-
-impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
-    #[must_use]
-    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Output::new(stdout, "write standard output"), stderr: Output::new(stderr, "write standard error") } }
-
-    #[must_use]
-    pub const fn has_closed_stream(&self) -> bool { self.stdout.writer.is_none() || self.stderr.writer.is_none() }
-}
-
-#[derive(Debug)]
-pub struct Output<Stream> {
-    writer: Option<Stream>,
-    operation: &'static str,
-}
-
-impl<Stream> Output<Stream> {
-    const fn new(writer: Stream, operation: &'static str) -> Self { Self { writer: Some(writer), operation } }
-
-    pub fn close(&mut self) { self.writer = None; }
-}
-
-impl<Stream: AsyncWrite + Unpin> Output<Stream> {
-    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
-        let Some(writer) = &mut self.writer else { return Ok(()) };
-        let written = write_and_flush(writer, bytes).await.inspect_err(|_| self.writer = None);
-        ignore_closed(written).map_err(during(self.operation))
     }
 }
 

@@ -59,7 +59,7 @@ pub(crate) struct Member {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Settings {
+pub struct Settings {
     pub credentials: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub limits: Limits,
@@ -305,11 +305,10 @@ impl Fleet {
 
     pub(crate) async fn prune(&self, claim: &Claim<String, Enrollment>) -> Result<(), StateFailure> {
         let enrollment = claim.state().get(&String::new()).cloned().unwrap_or_default();
-        claim.attachments(&String::new()).retain(&enrollment.desired.iter().flat_map(|update| update.blobs.values().cloned()).collect::<BTreeSet<_>>()).await?;
-        let heartbeats = self.enrollment.child(HEARTBEATS);
+        claim.retain_attached(&String::new(), &enrollment.desired.iter().flat_map(|update| update.blobs.values().cloned()).collect::<BTreeSet<_>>()).await?;
         let members = enrollment.machines.values().map(|member| member.id.to_string()).collect::<BTreeSet<_>>();
-        for obsolete in heartbeats.store.list(&heartbeats.root).await?.iter().filter(|path| path.filename().is_some_and(|member| !members.contains(member))) {
-            heartbeats.store.remove(obsolete).await?;
+        for (_, obsolete) in self.enrollment.child(HEARTBEATS).documents::<Heartbeat>().await?.iter().filter(|(member, _)| !members.contains(*member)) {
+            obsolete.remove().await?;
         }
         Ok(())
     }
@@ -331,16 +330,16 @@ pub(super) async fn moves(main: &Partition, renames: &Renames) -> Result<BTreeMa
 
 pub(super) async fn rename(main: &Partition, renames: &Renames, holder: &Holder) -> Result<(), StateFailure> {
     let enrollments = main.child(CONTROLLERS);
-    if !enrollments.is_initialized().await? {
+    if enrollments.location().await?.is_none() {
         return Ok(());
     }
     let claim = enrollments.claim_until::<String, Enrollment>(Scope::everything(), holder, sleep(main.lease)).await?;
-    let renaming = async {
+    let renaming = claim.during(async |claim| {
         let enrollment = claim.found().get(&String::new()).cloned();
         let (renamed, _) = renames.apply(|renaming| Rewrite::<Infrastructure>::rewritten(enrollment, renaming)).map_err(conflict)?;
         claim.set(String::new(), renamed).await
-    };
-    renaming.await.and(claim.release().await)
+    });
+    renaming.await
 }
 
 // --- [QUESTIONS]
@@ -356,6 +355,9 @@ pub(crate) async fn observe_enrollment(
 ) -> Result<(), DeploymentError> {
     let fleet = Fleet::open(main.clone()).await?;
     let reader = fleet.enrollment.claim_until::<String, Enrollment>(Scope::default().reading([""]), holder, sleep(main.lease)).await?;
-    let session = reader.found().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
-    DeploymentError::cleaned(write(session, &reader).await, reader.release().await.map_err(DeploymentError::from))
+    let writing = reader.during(async |reader| {
+        let session = reader.found().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
+        write(session, reader).await
+    });
+    writing.await
 }

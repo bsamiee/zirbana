@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use itertools::iproduct;
 use nonempty_collections::NEVec;
 use zirbana_machine::{Machine, files::Entry};
 
 use crate::service::{Activation, FileKind, Service, ServiceId};
 use crate::supervision::{Field, Manager, Scope};
-use crate::{bus, errors::ServiceError};
+use crate::{errors::ServiceError, units};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,12 +32,8 @@ pub struct ServiceManager {
 }
 
 impl ServiceManager {
-    #[must_use]
     pub const fn new(machine: Machine, home: PathBuf, user: Folders, system: Folders) -> Self {
-        let manager = match machine.client() {
-            None => Manager::LOCAL,
-            Some(_) => Manager::Systemd,
-        };
+        let manager = if machine.is_local() { Manager::LOCAL } else { Manager::Systemd };
         Self { machine, manager, home, user, system }
     }
 
@@ -50,16 +47,12 @@ impl ServiceManager {
         locked.await
     }
 
-    pub(crate) async fn uid(&self, login: Option<&str>) -> Result<u32, ServiceError> {
-        let printed = self.machine.exec(["id", "-u"].into_iter().chain(login)).await?;
-        Ok(self.machine.decode("login UID", &printed)?)
-    }
+    pub(crate) async fn uid(&self, login: Option<&str>) -> Result<u32, ServiceError> { Ok(self.machine.json("login UID", ["id", "-u"].into_iter().chain(login)).await?) }
 
     pub(crate) fn offline(&self, scope: Scope) -> ServiceError { ServiceError::Offline { manager: self.manager, scope, folder: self.unit_folder(scope) } }
 
     // --- [FILES]
 
-    #[must_use]
     pub const fn folders(&self, scope: Scope) -> &Folders {
         match scope {
             Scope::User => &self.user,
@@ -71,12 +64,11 @@ impl ServiceManager {
         match (self.manager, scope) {
             (Manager::Launchd, Scope::User) => self.home.join("Library/LaunchAgents"),
             (Manager::Launchd, Scope::System) => PathBuf::from("/Library/LaunchDaemons"),
-            (Manager::Systemd, Scope::User) => self.home.join(bus::USER_UNITS),
-            (Manager::Systemd, Scope::System) => PathBuf::from(bus::SYSTEM_UNITS),
+            (Manager::Systemd, Scope::User) => self.home.join(units::USER_UNITS),
+            (Manager::Systemd, Scope::System) => PathBuf::from(units::SYSTEM_UNITS),
         }
     }
 
-    #[must_use]
     pub fn unit_path(&self, id: &ServiceId, start: Activation) -> PathBuf {
         match (self.manager, start) {
             (Manager::Launchd, Activation::OnRequest | Activation::Stopped) => self.state_path(id, "plist"),
@@ -85,7 +77,6 @@ impl ServiceManager {
         }
     }
 
-    #[must_use]
     pub fn owned_paths(&self, id: &ServiceId) -> BTreeMap<PathBuf, FileKind> {
         let unit = self.unit_path(id, Activation::Automatic);
         let (programs, record) = ((self.program_directory(id), FileKind::Programs), (self.record_path(id), FileKind::Record));
@@ -93,25 +84,18 @@ impl ServiceManager {
             Manager::Launchd => [programs, record, (unit, FileKind::Plist), (self.unit_path(id, Activation::OnRequest), FileKind::Plist), (self.state_path(id, "logs"), FileKind::Logs)].into(),
             Manager::Systemd => {
                 let timer = unit.with_extension("timer");
-                let links = [&unit, &timer].map(|unit| (bus::wants_link(unit, id.scope), FileKind::Link));
+                let links = [&unit, &timer].map(|unit| (units::wants_link(unit, id.scope), FileKind::Link));
                 links.into_iter().chain([programs, record, (unit, FileKind::Service), (timer, FileKind::Timer), (self.state_path(id, "env"), FileKind::Env)]).collect()
             }
         }
     }
 
-    #[must_use]
-    pub fn identify(&self, scope: Scope, path: &Path) -> Option<(ServiceId, FileKind)> {
-        let folders = self.folders(scope);
-        let id = ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope);
-        let kind = match FileKind::of(path) {
-            Some(FileKind::Journal) if path.parent()? == folders.state => Some(FileKind::Journal),
-            _ => self.owned_paths(&id).remove(path),
-        };
-        match kind {
-            Some(kind) => Some((id, kind)),
-            None if folders.programs != folders.state && path.parent()? == folders.programs => Some((ServiceId::new(path.file_name()?.to_str()?.to_owned(), scope), FileKind::Programs)),
-            None => None,
-        }
+    pub fn identify(&self, path: &Path) -> Option<(ServiceId, FileKind)> {
+        iproduct!(Scope::ALL, [path.file_stem()?, path.file_name()?]).find_map(|(scope, name)| {
+            let (id, Folders { state, programs, .. }) = (ServiceId::new(name.to_str()?.to_owned(), scope), self.folders(scope));
+            let kind = if path == self.journal_path(&id) { FileKind::Journal } else { self.owned_paths(&id).remove(path)? };
+            (kind != FileKind::Programs || programs != state).then_some((id, kind))
+        })
     }
 
     pub(crate) fn state_path(&self, ServiceId { name, scope }: &ServiceId, extension: &str) -> PathBuf { self.folders(*scope).state.join(format!("{name}.{extension}")) }
@@ -122,7 +106,6 @@ impl ServiceManager {
 
     pub(crate) fn program_directory(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).programs.join(name) }
 
-    #[must_use]
     pub fn log_path(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).logs.join(format!("{name}.log")) }
 
     pub(crate) fn upload_paths<'service>(&self, Service { id, program, upload, .. }: &'service Service) -> Option<(PathBuf, &'service PathBuf)> {

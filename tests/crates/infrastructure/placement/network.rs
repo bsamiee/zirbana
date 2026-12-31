@@ -1,98 +1,209 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use rstest::rstest;
-use zirbana::filesystem::{SharedFilesystem, Source};
-use zirbana::project::Document;
-use zirbana::provider::aws;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana::volume::Access;
+use zirbana::literal;
+use zirbana::reference::Address;
+use zirbana_declarations::digitalocean::{Launch, droplet};
+use zirbana_declarations::{App, Backend, Environment, Expression, MachineConnection, Place, Process, Public, Replicas, ResourceKind, Standbys, Unnamed, VolumeAccess};
+use zirbana_declarations::{app, aws, bucket, cloudflare, cluster, ingress, instance, k3s, machine_pool, node, place, postgres, queue, receive, route, shared_filesystem, volume};
+use zirbana_placement::inventory::{Availability, Resource};
+use zirbana_placement::placement::Placement;
+use zirbana_placement::scheduling::proxy;
 use zirbana_placement::{PlacementConflict, PlanError};
-use zirbana_placement::{inventory::Evidence, placement::Placement};
-use zirbana_placement_tests::{observed, solved};
-use zirbana_project_tests::decode;
-use zirbana_reachability::networks::{Attachment, Host, Interface};
 
-use crate::{DB, Failure, app, backend, target, web_app};
+use crate::{Failure, Fleet, copies, office, on, production, program, refusals, server, studio, waking, web};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn apart(network: &str) -> Result<(Document, Evidence), Failure> {
-    let place = r#""place":[{"workload":"app:shop/process:web","on":"machine:web"},{"workload":"postgres","on":"machine:box"}]"#;
-    let document = decode(&backend("", &["box", "web"], &[app("shop", DB)], &format!(r#","networks":[{network}],{place}"#)))?;
-    let evidence = observed(target(&document)?);
-    Ok((document, evidence))
+fn joined() -> Environment { production(["box", "web"]).networks(office(["box", "web"])) }
+
+fn files() -> Address { Address::from(&literal!(Id<Volume>, "files")) }
+
+fn at(program: &str, machine: &str) -> Place { place(app(program, node(program)).select("web")).on(server(machine)) }
+
+fn storing(production: Environment) -> Backend {
+    let shop = app("shop", node("shop")).resources("db", postgres());
+    studio(production.place((at("shop", "web"), place(ResourceKind::Postgres).on(server("box"))))).apps(shop)
 }
 
-fn database_from_web() -> Result<PlacementConflict, Failure> {
-    Ok(PlacementConflict::Unreachable { workload: "app:shop/process:web".parse()?, machine: "web".parse()?, destination: "instance:main-app-shop-db".to_owned() })
+fn repeating(production: Environment) -> Backend {
+    let shop = app("shop", node("shop")).resources("db", postgres());
+    studio(production.place(at("shop", "web")).instances(instance(ResourceKind::Postgres, "main").standbys(Standbys::new(1)))).apps(shop)
 }
 
-fn refused(placement: Placement) -> Vec<PlacementConflict> { placement.refused.into_values().flatten().collect() }
+fn calling(production: Environment) -> Backend {
+    let api = program("api", Process::new().port(8_080));
+    studio(production).apps([app("shop", node("shop")).resources("api", &api), api])
+}
 
-fn conflicts(outcome: Result<Vec<PlacementConflict>, PlanError>) -> Result<Vec<PlacementConflict>, Failure> {
-    let conflicts = match outcome {
-        Err(PlanError::Conflicts(conflicts)) => Vec::from(conflicts),
-        answered => answered?,
-    };
-    Ok(conflicts.into_iter().filter(|conflict| !matches!(conflict, PlacementConflict::Count { .. })).collect())
+fn sleeping(production: Environment, rule: Place) -> Backend {
+    let mail = app("mail", node("mail")).resources("mail", receive(queue("mail")));
+    let main = instance(ResourceKind::Postgres, "main");
+    studio(production.place((rule.replicas(waking()), place(&main).on(server("box")))).instances(main)).apps(mail)
+}
+
+fn relaying(production: Environment, sending: zirbana_declarations::Instance, rule: Option<Place>) -> Backend {
+    let shop = app("shop", node("shop")).resources("db", postgres()).resources("mail", queue("mail"));
+    let blog = app("blog", node("blog")).resources("mail", receive(queue("mail")));
+    let rules = [at("shop", "web"), at("blog", "box"), place(ResourceKind::Postgres).on(server("box"))].into_iter().chain(rule);
+    studio(production.place(rules).instances(sending.serves(&shop))).apps([shop, blog])
+}
+
+fn mounting(production: Environment) -> Backend {
+    let media = shared_filesystem("media", aws::efs("eu-central-1").subnets("subnet-1"));
+    let files = volume("files").storage(&media).access(VolumeAccess::shared());
+    let shop = program("shop", Process::new().mounts("/media", &files));
+    studio(production.place(at("shop", "web")).shared_filesystems(media).volumes(files)).apps(shop)
+}
+
+fn reading(production: Environment, address: fn(&App) -> Expression<Public>) -> Backend {
+    let api = program("api", Process::new().port(8_080));
+    let shop = program("shop", Process::new().env("API", address(&api)));
+    studio(production.place([at("api", "box"), at("shop", "web")])).apps([api, shop])
+}
+
+fn entered(production: Environment) -> Backend {
+    let shop = program("shop", Process::new().port(3_000));
+    let production = production.zone(cloudflare::zone("example.com")).ingress(ingress([server("box"), server("web")])).routes(route(&shop));
+    studio(production.place(at("shop", "web"))).apps(shop)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [PATHS]
+
+#[rstest]
+#[case::its_database(storing, "app:shop/process:web", "instance:main-app-shop-db", &["main-app-shop-db"])]
+#[case::every_server_with_standbys(repeating, "app:shop/process:web", "instance:main", &["main"])]
+#[case::its_queue_to_wake(|production: Environment| sleeping(production, at("mail", "web")), "app:mail/process:web", "instance:main", &["main"])]
+#[case::its_queue_to_wake_in_a_cluster(
+    |production: Environment| {
+        let main = cluster("main", k3s("v1.37.4+k3s1", server("web")));
+        sleeping(production.clusters(&main), place(app("mail", node("mail"))).on(main))
+    },
+    "app:mail/process:web", "instance:main", &[]
+)]
+#[case::the_receiver_of_what_it_relays(
+    |production: Environment| relaying(production, instance(ResourceKind::Postgres, "primary"), Some(place(instance(ResourceKind::Postgres, "primary")).on(server("web")))),
+    "instance:primary", "instance:main-app-blog-mail", &["main-app-blog-mail"]
+)]
+#[case::the_receiver_of_what_it_relays_for_a_supplier(
+    |production: Environment| relaying(production, instance(ResourceKind::Postgres, "primary").hosted(aws::rds("eu-west-1", "db.t4g.medium")), None),
+    "app:shop/process:web", "instance:main-app-blog-mail", &["main-app-blog-mail"]
+)]
+#[case::the_filesystem_of_a_supplier(mounting, "app:shop/process:web", "shared-filesystem:media", &[])]
+#[case::a_program_it_calls(|production: Environment| calling(production.place([at("shop", "web"), at("api", "box")])), "app:shop/process:web", "app:api/process:web", &[])]
+#[case::a_program_at_its_private_address(|production: Environment| reading(production, |api| api.select("web").url()), "app:shop/process:web", "app:api/process:web", &[])]
+#[case::every_entrance_that_leads_to_it(entered, "app:shop/process:web", "machine:box", &[])]
+fn a_workload_has_to_reach(#[case] declared: fn(Environment) -> Backend, #[case] workload: Address, #[case] destination: &str, #[case] servers: &[&str]) -> Result<(), Failure> {
+    let machines = ["box", "web"];
+    let paths =
+        |conflicts: Vec<PlacementConflict>| conflicts.into_iter().filter(|conflict| matches!(conflict, PlacementConflict::Unreachable { workload: from, .. } if *from == workload)).collect_vec();
+    let unreached = vec![PlacementConflict::Unreachable { workload: workload.clone(), machine: literal!(Name, "web"), destination: destination.to_owned() }];
+
+    let joined = Fleet::new(&declared(production(machines).networks(office(machines))))?;
+    let placement = joined.clone().unaddressed().placed()?;
+    assert_eq!(placement.refused, BTreeMap::new());
+    assert_eq!([joined.admission(&placement)?, paths(joined.unaddressed().admission(&placement)?)], [Vec::new(), unreached.clone()], "before the machines have an address");
+    let crossed = [literal!(Id<Machine>, "web"), literal!(Id<Machine>, "box")];
+    let connected = placement.connections().into_iter().flat_map(|(ends, servers)| servers.into_iter().map(move |server| (ends, server.to_string()))).collect_vec();
+    assert_eq!(connected, servers.iter().map(|server| (crossed.each_ref(), (*server).to_owned())).collect_vec());
+
+    assert_eq!(paths(refusals(Fleet::new(&declared(production(machines)))?.placed())?), unreached, "without a network");
+    Ok(())
+}
+
 #[test]
-fn a_missing_link_names_the_server_that_is_out_of_reach() -> Result<(), Failure> {
-    let (document, evidence) = apart("")?;
-    assert_eq!(conflicts(solved(&document, target(&document)?, evidence).map(refused))?, [database_from_web()?]);
+fn a_public_address_needs_no_path() -> Result<(), Failure> {
+    let placement = Fleet::new(&reading(production(["box", "web"]), |api| api.select("web").public_url()))?.placed()?;
+    assert_eq!((copies(&placement, "shop"), placement.refused), (on(&[("web", 1)]), BTreeMap::new()));
     Ok(())
 }
 
 #[rstest]
-#[case::beside_another_machine(&["box", "web"], "box", &["app:api/process:web"])]
-#[case::beside_its_caller_and_another_machine(&["box", "web"], "web", &["app:api/process:web"])]
-#[case::on_the_only_machine(&["web"], "web", &[])]
-fn the_proxy_of_a_caller_fronts_what_it_calls(#[case] machines: &[&str], #[case] serving: &str, #[case] fronted: &[&str]) -> Result<(), Failure> {
-    let apps = [web_app("api", "", r#"{"port":8080}"#), web_app("shop", r#""api":{"process":"app:api/process:web"}"#, "{}")];
-    let place = format!(r#""place":[{{"workload":"app:shop/process:web","on":"machine:web"}},{{"workload":"app:api/process:web","on":"machine:{serving}"}}]"#);
-    let network = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}"#;
-    let networks = if machines.len() > 1 { format!(r#""networks":[{network}],"#) } else { String::new() };
-    let document = decode(&backend("", machines, &apps, &format!(",{networks}{place}")))?;
-    let environment = target(&document)?;
-    let placement = solved(&document, environment, observed(environment))?;
-    let at = |machine: &str| Ok::<_, Failure>(placement.fronted(&format!("machine:{machine}").parse()?).into_iter().map(ToString::to_string).collect::<Vec<_>>());
-    assert_eq!((at("web")?, at("box")?), (fronted.iter().map(ToString::to_string).collect(), Vec::new()), "nobody calls from the other machine");
+#[case::in_two_places(
+    |fleet: Fleet| fleet.running(files(), on(&[("box", 1), ("web", 1)])),
+    |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unsuitable { workload, machine, .. } if *workload == files() && *machine == literal!(Name, "box"))
+)]
+#[case::on_another_machine(
+    |fleet: Fleet| fleet.running(files(), on(&[("box", 1)])).storing(files(), &["box"]),
+    |conflict: &PlacementConflict| *conflict == PlacementConflict::Unreachable { workload: web("shop"), machine: literal!(Name, "web"), destination: files().to_string() }
+)]
+fn admission_refuses_a_program_whose_volume_is(#[case] observed: fn(Fleet) -> Fleet, #[case] is_told: fn(&PlacementConflict) -> bool) -> Result<(), Failure> {
+    let apps = ["shop", "blog"].map(|name| program(name, Process::new().mounts("/uploads", volume("files"))));
+    let fleet = Fleet::new(&studio(production(["box", "web"]).volumes(volume("files"))).apps(apps))?.running(files(), on(&[("web", 1)]));
+    let placement = fleet.applied("app:shop".parse()?)?;
+    let conflicts = observed(fleet).admission(&placement)?;
+    assert!(conflicts.first().is_some_and(is_told), "{conflicts:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::an_entrance_in_service(|fleet: Fleet| fleet.each(|limits| limits.availability = Availability::Unreachable), |workload: Address| PlacementConflict::Unreachable {
+    workload, machine: literal!(Name, "web"), destination: "machine:web".to_owned()
+})]
+#[case::a_running_program(Fleet::stopped, |workload: Address| PlacementConflict::Count { workload, copies: 1, assigned: 0 })]
+fn a_route_alone_needs(#[case] observed: fn(Fleet) -> Fleet, #[case] want: fn(Address) -> PlacementConflict) -> Result<(), Failure> {
+    let shop = program("shop", Process::new().port(3_000));
+    let closed = Fleet::new(&studio(production(["web"])).apps(&shop))?;
+    let running = closed.placed()?;
+    let opened = production(["web"]).zone(cloudflare::zone("example.com")).ingress(ingress(server("web"))).routes(route(&shop));
+    let open = Fleet { evidence: closed.deployed(&running).evidence, ..Fleet::new(&studio(opened).apps(shop))? };
+    let (chosen, want) = ("route:example.com".parse::<Address>()?, vec![want(web("shop"))]);
+    let published = open.applied(chosen.clone())?;
+    let now = observed(open);
+    assert_eq!([refusals(now.applied(chosen))?, now.admission(&published)?], [want.clone(), want]);
+    Ok(())
+}
+
+// --- [PROXIES]
+
+#[rstest]
+#[case::a_caller_that_has_to_run_there(calling(joined().place([at("shop", "web"), at("api", "box")])), Fleet::placed, &["web"], &["app:api/process:web"])]
+#[case::a_caller_beside_what_it_calls(calling(joined().place([at("shop", "web"), at("api", "web")])), Fleet::placed, &["web"], &["app:api/process:web"])]
+#[case::a_caller_that_may_run_there(calling(joined().place(at("api", "box"))), Fleet::placed, &["box", "web"], &["app:api/process:web"])]
+#[case::a_caller_on_a_new_member_before_its_first_copy(
+    calling(joined().place(at("api", "box")).machine_pools(
+        machine_pool("burst", droplet("s-2vcpu-4gb").region("fra1").launch(Launch::new("ubuntu-24-04-x64")), 3).connection(MachineConnection::new().user("deploy"))
+    )),
+    |fleet: &Fleet| fleet.clone().with("burst-1", |limits| limits.availability = Availability::Active).placed(), &["box", "burst-1", "web"], &["app:api/process:web"]
+)]
+#[case::no_caller_while_it_is_the_only_machine(calling(production(["web"])), Fleet::placed, &[], &[])]
+#[case::buckets_alone_beside_the_caller_of_a_program_that_is_not_deployed(
+    calling(joined().place(place(ResourceKind::Bucket).on(server("web")))).apps(app("blog", node("blog")).resources("files", bucket(Unnamed))),
+    |fleet: &Fleet| fleet.clone().running(web("shop"), on(&[("web", 1)])).applied(Address::from(&literal!(Id<App>, "blog"))), &["web"], &[]
+)]
+#[case::a_server_of_buckets(
+    studio(joined().place(place(ResourceKind::Bucket).on(server("box")))).apps(app("shop", node("shop")).resources("files", bucket(Unnamed))), Fleet::placed, &["box"], &[]
+)]
+fn a_machine_gets_a_proxy_for(#[case] declared: Backend, #[case] applied: fn(&Fleet) -> Result<Placement, PlanError>, #[case] machines: &[&str], #[case] called: &[&str]) -> Result<(), Failure> {
+    let placement = applied(&Fleet::new(&declared)?)?;
+    let proxies = placement.allocations().filter(|held| *held.workload == proxy(held.machine)).map(|held| held.machine);
+    let fronted = proxies.map(|machine| (machine.name().to_string(), placement.fronted(machine).into_iter().map(ToString::to_string).collect_vec())).collect_vec();
+    assert_eq!(fronted, machines.iter().map(|machine| ((*machine).to_owned(), called.iter().map(ToString::to_string).collect_vec())).collect_vec());
+    Ok(())
+}
+
+#[rstest]
+#[case::wherever_a_caller_may_run(None, &["app:shop"])]
+#[case::unless_its_rule_leaves_the_machine_out(Some(at("shop", "web")), &[])]
+fn a_proxy_needs_its_room(#[case] rule: Option<Place>, #[case] want: &[&str]) -> Result<(), Failure> {
+    let blog = program("blog", Process::new().memory("256MiB"));
+    let fleet = Fleet::new(&calling(joined().place([at("api", "web"), at("blog", "box")]).place(rule)).apps(blog))?;
+    let placement = fleet.with("box", |limits| limits.memory_bytes = Some(256 << 20)).placed()?;
+    let proxy = proxy(&literal!(Id<Machine>, "box"));
+    let is_short = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Memory, needed, .. } if needed.get(&proxy) == Some(&(64 << 20)));
+    let refused = placement.refused.iter().map(|(app, conflicts)| (app.to_string(), conflicts.iter().any(is_short))).collect_vec();
+    assert_eq!(refused, want.iter().map(|app| ((*app).to_owned(), true)).collect_vec());
     Ok(())
 }
 
 #[test]
-fn admission_waits_until_the_address_of_a_new_machine_is_seen() -> Result<(), Failure> {
-    let (document, evidence) = apart(r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web","machine:box"]}]}"#)?;
-    let environment = target(&document)?;
-    let mut ordered = evidence.clone();
-    ordered.hosts.iter_mut().flat_map(|host| &mut host.interfaces).for_each(|interface| interface.attachment.address = None);
-    let placement = solved(&document, environment, ordered.clone())?;
-    assert_eq!(conflicts(placement.admit(&ordered).result.map(|()| Vec::new()))?, [database_from_web()?]);
-    Ok(placement.admit(&evidence).result?)
-}
-
-#[rstest]
-#[case::in_a_network_of_the_machine(true)]
-#[case::nowhere_near(false)]
-fn a_program_needs_a_path_to_the_filesystem_a_supplier_runs(#[case] is_joined: bool) -> Result<(), Failure> {
-    let office = r#","volumes":[{"id":"volume:files"}],"networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]}]}]"#;
-    let mut document = decode(&backend("", &["web"], &[web_app("shop", "", r#"{"mounts":{"/media":"volume:files"}}"#)], office))?;
-    let environment = document.environments.first_mut().ok_or(Failure::Missing("environment"))?;
-    let media = "shared-filesystem:media".parse::<Id<{ Kind::SharedFilesystem }>>()?;
-    environment.shared_filesystems.push(SharedFilesystem { id: media.clone(), source: Source::AwsEfs(aws::Efs { region: "eu-central-1".parse()?, .. }), .. });
-    environment.volumes.iter_mut().for_each(|volume| (volume.storage, volume.access) = (Some(media.clone().into()), Access::Shared));
-    let mut evidence = observed(target(&document)?);
-    let interfaces = evidence
-        .hosts
-        .iter()
-        .flat_map(|host| host.interfaces.iter().cloned())
-        .map(|interface| Interface { attachment: Attachment { address: interface.attachment.range.hosts().nth(100), ..interface.attachment }, ..interface });
-    let mounted = Host { id: Address::from(&media), addresses: BTreeSet::new(), egress: None, interfaces: interfaces.collect() };
-    evidence.hosts.extend(is_joined.then_some(mounted));
-    let unreached = PlacementConflict::Unreachable { workload: "app:shop/process:web".parse()?, machine: "web".parse()?, destination: media.to_string() };
-    assert_eq!(conflicts(solved(&document, target(&document)?, evidence).map(refused))?, if is_joined { Vec::new() } else { vec![unreached] });
+fn a_caller_gets_a_place_while_what_it_calls_runs_on_every_machine() -> Result<(), Failure> {
+    let rule = place(program("api", Process::new())).replicas(Replicas::each());
+    let fleet = Fleet::new(&calling(joined().place(rule)))?.running(web("api"), on(&[("box", 1), ("web", 1)]));
+    let placement = fleet.applied("app:shop".parse()?)?;
+    assert_eq!(copies(&placement, "shop").copies(), 1, "no machine is nearer to it than another: {}", placement.selection);
     Ok(())
 }

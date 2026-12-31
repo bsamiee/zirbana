@@ -1,7 +1,6 @@
 use core::{assert_matches, num::NonZero};
 
 use futures::{StreamExt, TryStreamExt};
-use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts::github::actions::Run;
@@ -20,25 +19,20 @@ fn states(state: &State, id: u64) -> Vec<String> { state.deployment_statuses.get
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::by_its_name(None, json!({}))]
-#[case::production(Some(DeploymentTier::Production), json!({ "transient_environment": false, "production_environment": true }))]
-#[case::preview(Some(DeploymentTier::Transient), json!({ "transient_environment": true, "production_environment": false }))]
-fn a_deployment_waits_for_no_check_and_keeps_its_payload(#[case] tier: Option<DeploymentTier>, #[case] environment: Value) -> Outcome {
-    let payload = json!({ "app:web": "sha256:0a1b", "app:api": null });
+#[test]
+fn a_tier_says_which_deployments_github_ends_by_itself() -> Outcome {
     with_api(State::default(), async |_, hosts, github, commit| {
-        github.deployment(Attempt::First, commit, Deployment { environment: "eu", task: "deploy:42", tier, payload: Some(&payload), .. }).await?;
-        let mut created = hosts.state().deployments.first().and_then(Value::as_object).cloned().ok_or("GitHub holds no deployment")?;
-        created.retain(|field, _| !["id", "sha", "html_url"].contains(&field.as_str()));
-        let mut expected = json!({ "ref": COMMIT, "environment": "eu", "task": "deploy:42", "auto_merge": false, "required_contexts": [], "payload": payload });
-        expected.as_object_mut().into_iter().for_each(|fields| fields.extend(environment.as_object().cloned().into_iter().flatten()));
-        assert_eq!(Value::Object(created), expected, "{tier:?}");
+        for (task, tier) in [("by its name", None), ("live", Some(DeploymentTier::Production)), ("preview", Some(DeploymentTier::Transient))] {
+            github.deployment(Attempt::First, commit, Deployment { environment: "eu", task, tier, .. }).await?;
+        }
+        let flags = hosts.state().deployments.iter().map(|record| ["production_environment", "transient_environment"].map(|flag| record.get(flag).and_then(Value::as_bool))).collect::<Vec<_>>();
+        assert_eq!(flags, [[Some(false), Some(true)], [Some(true), Some(false)], [None, None]], "a preview, a production and an environment of no tier");
         Ok(())
     })
 }
 
 #[test]
-fn deactivation_leaves_failures_and_what_came_after_the_replacement_and_ends_at_the_first_inactive_deployment() -> Outcome {
+fn deactivation_goes_back_to_the_first_inactive_deployment_and_leaves_failures() -> Outcome {
     let histories: [(u64, &str, &[&str]); 7] =
         [(9, "pr-7", &["waiting"]), (8, "pr-8", &["success"]), (5, "pr-7", &["success"]), (4, "pr-7", &["failure"]), (3, "pr-7", &["success"]), (2, "pr-7", &["inactive"]), (1, "pr-7", &["success"])];
     let state = State {
@@ -76,7 +70,7 @@ fn a_deployment_goes_on_after_the_job_that_actions_made_it_for() -> Outcome {
         assert_eq!(histories, ["success in_progress", "in_progress success in_progress"], "deployments of runs 1730 and 173");
 
         let record = github.deployments("production").skip(1).boxed_local().try_next().await?.ok_or("GitHub lists the deployment")?;
-        assert_eq!((record.id, record.commit, record.latest.map(|latest| latest.description)), (reopened, commit, Some("Waits for the certificate".to_owned())));
+        assert_eq!((record.id, record.commit, record.status.description.as_str()), (reopened, commit, "Waits for the certificate"));
         let elsewhere = github.reopen_deployment(&run, commit, "staging", "").await;
         assert_matches!(elsewhere, Err(GitHubError::NotEnded { environment, .. }) if environment == "staging", "an environment the run deploys nothing to");
         Ok(())

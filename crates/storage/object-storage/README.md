@@ -21,7 +21,7 @@ zirbana-object-storage = { git = "https://github.com/bsamiee/zirbana", rev = "<r
 |  [03]   | `servers`   | Buckets and users of a SeaweedFS or RustFS server                  |
 |  [04]   | `docker`    | `servers`, and the server itself in a container                    |
 
-Without any feature, the package is `Endpoint` with the `PORT` and `REGION` of a SeaweedFS or RustFS server, and depends on nothing. `Endpoint` holds the URL, region, addressing style, checksum mode and certificate authority of a store. Use the nightly Rust in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+Without any feature, the package is `Endpoint` with the `PORT` and `REGION` of a SeaweedFS or RustFS server, and depends on nothing. `Endpoint` holds the URL and region of a store, whether it takes the bucket in the host name, its checksum mode and its certificate authority. Use the nightly Rust in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 This function creates a public bucket on Amazon S3 that deletes its objects after 30 days, and stores a file in it.
 
@@ -33,13 +33,13 @@ use std::time::Duration;
 
 use aws_types::SdkConfig;
 use uuid::Uuid;
-use zirbana_accounts::{Location, Supplier};
+use zirbana_accounts::{Provider, Supplier};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 use zirbana_object_storage::transfers::{Condition, Properties, Upload, Uploaded};
 
 async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), Box<dyn Error>> {
-    let storage = ObjectStorage::aws(config, Location::default());
+    let storage = ObjectStorage::open(Provider::Aws, config);
     let buckets: &dyn Supplier<Bucket> = &storage;
     let spec = BucketSpec { public: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
 
@@ -55,23 +55,27 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 }
 ```
 
-`create` makes a private bucket, and `change` gives it the settings. Store `owner` before the first call, and use a new one for each bucket. After an interruption, run the function again with the same `owner`, and it continues with the bucket it made.
+`Supplier::order` makes a private bucket and then gives it the settings. Store `owner` before the first call, and use a new one for each bucket. After an interruption, run the function again with the same `owner`, and it continues with the bucket it made.
 
 ## [02]-[STORES]
 
 | [INDEX] | [STORE]   | [SUPPLIER]                     | [VERSIONS]        | [LOCK]            |
 | :-----: | :-------- | :----------------------------- | :---------------- | :---------------- |
-|  [01]   | Amazon S3 | `ObjectStorage::aws`           | Yes               | Object Lock       |
+|  [01]   | Amazon S3 | `ObjectStorage::open`          | Yes               | Object Lock       |
 |  [02]   | R2        | `buckets::cloudflare::Buckets` | Refused           | R2 lock rule      |
-|  [03]   | Spaces    | `ObjectStorage::digitalocean`  | Yes               | Refused           |
+|  [03]   | Spaces    | `Endpoint::open`               | Yes               | Refused           |
 |  [04]   | B2        | `buckets::backblaze::Buckets`  | Always            | Object Lock       |
-|  [05]   | Others    | `ObjectStorage::compatible`    | If the server can | If the server can |
+|  [05]   | Others    | `Endpoint::open`               | If the server can | If the server can |
 
-Every store but Amazon S3 opens with an `aws_sdk::AccessKey` of `zirbana-accounts`. `ObjectStorage::compatible` takes an `Endpoint`, and `Endpoint::aws` finds the address of S3 in a region. With a URL alone, `ObjectStorage::from_url` tells S3, R2, Spaces and other servers apart by the host. Uploads to R2 and B2 go through the field `storage`. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `ObjectStorage::cloudflare` moves objects alone.
+With a URL and an `aws_sdk::AccessKey` of `zirbana-accounts`, open the store with `Endpoint::new(url, region).open(key)`. The host tells whether it is S3, R2, Spaces, B2 or another server. `ObjectStorage::open` takes the supplier and an `SdkConfig` of AWS, whose login can also be a role. What the store offers and how it is addressed follow from the supplier.
+
+Buckets at R2 and B2 have settings that their S3 API does not cover, so manage them with `cloudflare::Buckets` and `backblaze::Buckets`. The field `storage` of both moves the objects. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `backblaze::Buckets::bucket` gives other clients the endpoint and login of a bucket.
+
+`ObjectStorage::within` sets the region of requests and listings. Without a region in it, the listing covers all regions of the account.
 
 If a private authority signed the certificate of a store, put the PEM certificates of that authority in `Endpoint::authority`. They replace the public authorities. State the old and the new authority together while a store changes its certificate. If one cannot be read, no request is sent and each fails with the reason.
 
-`ObjectStorage::holder` compares the account you expect with the one that holds a bucket. R2 names it in the host. S3 compares it for a login that can list the bucket. Every other answer is `Holder::Unknown`.
+`ObjectStorage::is_held_by` compares the account you expect with the one that holds a bucket. R2 names it in the host. S3 compares it for a login that can list the bucket. Every other answer is `None`, as nobody tells.
 
 Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create` is lost elsewhere, a repeated `create` is refused. Read the bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity.
 
@@ -86,6 +90,7 @@ Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create
 - DigitalOcean Spaces has no access block, so ACLs count there also when `public` is `false`
 - `versions` leaves versions as they are by default. `Enabled` keeps replaced and deleted objects, `Suspended` stops that, and `Locked` holds them too
 - `expiration_days` deletes objects that many days after they were written
+- `unfinished_upload_days` ends uploads in parts that many days after they began. State `BucketSpec::UNFINISHED_UPLOAD_DAYS` for seven
 - `origins` lists the web origins, such as `https://shop.example.com`, whose pages the bucket answers
 
 Pages of these origins may send GET, HEAD, PUT, POST and DELETE with any header, and read `ETag`, which an upload in parts needs. Browsers alone obey this rule. It gives nobody access, so a page also needs a signed URL or a public object. B2 refuses a rule of 1,000 bytes or more, which limits the number of origins.
@@ -94,7 +99,9 @@ Pages of these origins may send GET, HEAD, PUT, POST and DELETE with any header,
 
 `Bucket::settings` returns what a bucket has. A setting that the store does not know is `None`. One that your login cannot read is `None` too, and `unresolved` gives the reason. `change` refuses whatever depends on such a setting and leaves it as it is.
 
-Expiry covers objects that already exist. If you add or shorten it, the older ones are deleted and nothing brings them back. In a bucket with versions, an object is hidden first and deleted after the same time again. Unfinished uploads are deleted after seven days.
+Expiry covers objects that already exist. If you add or shorten it, the older ones are deleted and nothing brings them back. In a bucket with versions, an object is hidden first and deleted after the same time again. Unfinished uploads end after seven days, unless you state another time.
+
+Parts of an unfinished upload stay in the store, which charges for them, until something ends it. A bucket without `expiration_days` and `unfinished_upload_days` keeps them. If another rule of the whole bucket ends them in time, as R2 sets one in each new bucket, no second one is written. When the store has no such rule, or does not show its rules to your login, nothing is written or refused.
 
 Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `browser-access` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. The access block goes on ignoring public ACLs after a bucket is given up. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
 
@@ -169,7 +176,7 @@ Adding a missing key requires `If-None-Match: *`. Replacing or removing a visibl
 |  [03]   | Backblaze B2                             | Recoverable       | Recoverable |
 |  [04]   | DigitalOcean Spaces and other S3 servers | Requested         | Requested   |
 
-Use `servers::Server::storage` to identify SeaweedFS or RustFS. Support assumes the [server versions in the placement catalog](../../infrastructure/placement/images.toml) and the service selected at construction. The client does not detect the software behind an endpoint. With `ObjectStorage::compatible` or a client supplied through `From`, the server is unknown.
+Use `servers::Server::storage` to identify SeaweedFS or RustFS. Support assumes the [server versions in the placement catalog](../../infrastructure/placement/images.toml) and the service selected at construction. The client does not detect the software behind an endpoint. With `Provider::S3Compatible` or a client supplied through `From`, the server is unknown.
 
 Requested means the client sends the header but the server might ignore it. No restore retries a rejected condition without the header. Recoverable means that no condition is sent. The client reads the object before each change, and what a write or deletion replaces stays as a version. [R2](https://developers.cloudflare.com/r2/api/s3/api/) and [B2](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api) keep no object tags and no website redirects. Archives with them are refused there. An archive with fewer keys than an R2 bucket is refused too, so restore it into an empty bucket.
 
@@ -187,11 +194,12 @@ Review a fresh plan after `BucketError::Changed` or `BucketError::Concurrent`. A
 
 ## [05]-[SERVERS]
 
-This function starts RustFS in Docker and gives the app `shop` a bucket with its own key. `image` is a `PinnedImage` of `zirbana-registry`. The keys are yours to choose, and the encryption key is 32 random bytes as Base64.
+This function starts RustFS in Docker and gives the app `shop` a bucket with its own key. `docker` is the client of your project, from `Docker::project`, and `image` a `PinnedImage` of `zirbana-registry`. The key of the app is yours to choose, and the encryption key is 32 random bytes as Base64.
 
 ```toml
 [dependencies]
 secrecy = "0.10"
+zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["aws-sdk"] }
 zirbana-docker = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 zirbana-object-storage = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["docker"] }
 zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
@@ -206,37 +214,30 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{ProjectClient, projects::plan};
 use zirbana_object_storage::buckets::BucketSpec;
-use zirbana_object_storage::container::{Container, ServerConfig, Software, Storage};
-use zirbana_object_storage::servers::{Desired, Grant, Management};
+use zirbana_object_storage::container::{Container, ServerConfig, Storage};
+use zirbana_object_storage::servers::{Desired, Engine, Grant, Management};
 use zirbana_registry::PinnedImage;
 
-const WITHIN: Duration = Duration::from_secs(90);
-
 async fn serve(
-    docker: &Docker,
-    project: &Project,
+    docker: &ProjectClient,
     image: PinnedImage,
-    [administrator, app]: [AccessKey<'_>; 2],
+    app: AccessKey<'_>,
     encryption_key: &SecretString,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (software, name) = (Software::Rustfs, project.container_name("objects"));
-    let config = ServerConfig { software, encryption_key, storage: Storage::Durable { volume: Some(name.clone()) }, .. };
-    docker.converge(&config.container(project, "objects", image, NonZero::new(8333))?).await.map_err(|failures| format!("{failures:?}"))?;
-
-    let server = Container { docker, namespace: &project.namespace, name: &name, engine: software.into(), .. };
-    server.change_administrator(administrator, None, WITHIN).await?;
+    let (engine, name) = (Engine::Rustfs, docker.project.container_name("objects"));
+    let config = ServerConfig { engine, encryption_key, storage: Storage::Durable { volume: Some(name.clone()) }, .. };
+    let container = config.container(&docker.project, "objects", image, NonZero::new(8333))?;
+    docker.converge(&plan::Desired { keeps_undeclared: true, ..container.into() }).await?;
 
     let desired = Desired {
         buckets: [("shop", Management::Create(BucketSpec::default()))].into(),
         users: [("shop", Some(Grant { bucket: "shop", key: app, .. }))].into(),
     };
-    server
-        .connected(administrator, WITHIN, async |server| {
-            let plan = server.plan(&desired, NonZero::<usize>::MIN).await?;
-            let failed = server.apply(plan, NonZero::<usize>::MIN).await.into_errors().next();
-            failed.map_or(Ok(()), |error| Err(error.into()))
+    Container { docker, name: &name, engine, .. }
+        .with_server(Duration::from_secs(90), async |server| {
+            Ok(server.converge(&desired, docker.concurrency).await?)
         })
         .await
 }
@@ -248,18 +249,19 @@ async fn serve(
 - Variables of RustFS and their `_FILE` form count as one setting
 - `Storage::Durable` keeps the data in the volume you name. Without a name, the data goes with the container
 - `Storage::Disposable` keeps it in a volume that goes with the container, and lets SeaweedFS reserve less for each bucket
-- `Software::Seaweedfs` takes its administrators at the start, and `memory_target` for its runtime. `ContainerSpec` limits the container
+- `memory_target` is a goal for the runtime of SeaweedFS. RustFS has none and ignores it. `ContainerSpec` limits the container
 - `encryption_key` encrypts objects written with SSE-S3. Without it, nobody can read them
+- Each container gets a random root password in a private file of its own, which this package never gives out. A new container draws another one
 
-`Container::connected` opens the server for the work you pass. Uploads that you cancel within it end their parts before the connection closes. If the server does not delete them, `connected` fails and names the upload. When you drop the call, that goes on behind it, and `Docker::finished` waits for it. Await that before the program ends or disconnects from the host.
+`Container::with_server` signs in with the root login of the container and opens the server for the work you pass. Uploads that you cancel within it end their parts before the connection closes. If the server does not delete them, `with_server` fails and names the upload. When you drop the call, that goes on behind it, and `Docker::finished` waits for it. Await that before the program ends or disconnects from the host.
 
-`Container::change_administrator` makes `active` the administrator and returns once the server accepts it, and with it the former one that is to overlap. RustFS knows its root user alone until then, with a password this package draws and never shows. Pass the former administrator as `Former::Overlapping` while programs move to the new key, and as `Former::Retired` afterwards. Every other administrator key ends. `credentials` reads the encryption key from a running container, and on SeaweedFS the administrator too.
+`Container::encryption_key` reads the encryption key back.
 
 SeaweedFS opens more ports than the one of S3, and those of its filer and volumes ask for no login. Give the container a network that no other program shares.
 
 ### [05.1]-[BUCKETS_AND_USERS]
 
-`servers::Server` brings buckets and users to the state you pass, and `Server::connect` opens a server that runs without Docker. `plan` reads the server and changes nothing. `BucketPlan` and `UserPlan` name each difference, and whether a change lets the server delete objects. `apply` carries the plan out and returns what failed for each bucket and user. After a failure or an interruption, plan again and apply the rest.
+`servers::Server` brings buckets and users to the state you pass, and `Server::connect` opens a server that runs without Docker. `plan` reads the server and changes nothing. `BucketPlan` has the changes of a bucket, each with its difference and whether it lets the server delete objects, and `UserPlan` has the differences of a user. `apply` carries the plan out and returns what failed for each bucket and user. `converge` does both and returns the first failure. After a failure or an interruption, plan again and apply the rest.
 
 | [INDEX] | [MANAGEMENT] | [BUCKET]                                                                        |
 | :-----: | :----------- | :------------------------------------------------------------------------------ |
@@ -272,7 +274,7 @@ Each user has one bucket and an access key you choose. Users can share a bucket,
 
 - `Access::Write` lets a user read, add, replace and delete objects. `Append` leaves out replacement and deletion, and `Read` all changes
 - Users who add objects can also list and abort uploads in parts
-- `Access::Policy` is a policy document of your own
+- `Access::Policy` is a `zirbana_accounts::aws_sdk::policies::Policy` of your own, which also decodes from JSON
 - Users with `Write` get `Append` while their bucket is locked, whoever locked it through this package. `Plan::locked` names those buckets
 - Object Lock that somebody else set on a bucket keeps its own rule
 - Users with `Write` can still hide an object there, and its versions stay. Grant them `Append` to prevent that
@@ -284,9 +286,9 @@ Each user has one bucket and an access key you choose. Users can share a bucket,
 
 Call `Server::rotate` with a new key and the ID of the former one to let both work. Call it again without the former ID after clients switch. `Server::revoke` ends a user and returns once the server refuses its key. `Server::remove` ends the users you name, closes their bucket to readers without a login and deletes it with all it holds.
 
-RustFS remembers for up to a minute that it does not know a key. When you delete a key and give it back, clients that used it in between are refused for that long. `apply`, `rotate` and `change_administrator` wait until the server knows a key, and `revoke` until it refuses one. Any other refusal fails at once.
+RustFS remembers for up to a minute that it does not know a key. When you delete a key and give it back, clients that used it in between are refused for that long. `apply` and `rotate` wait until the server knows a key, and `revoke` until it refuses one. Any other refusal fails at once.
 
-Time limits that you pass to `connect`, `connected` or `change_administrator` end each of these calls as a whole, and in `apply` the change of each user. For RustFS, choose 90 seconds or more. A server made with `Server::new` takes the operation timeout of its configuration, or 90 seconds without one.
+Time limits that you pass to `connect` or `with_server` end each change of a key as a whole, and in `apply` the change of each user. For RustFS, choose 90 seconds or more. A server made with `Server::new` takes the operation timeout of its configuration, or 90 seconds without one.
 
 ### [05.2]-[LOCKED_BUCKETS]
 

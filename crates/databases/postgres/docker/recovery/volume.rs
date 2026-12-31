@@ -7,7 +7,7 @@ use itertools::chain;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 use zirbana_docker::containers::{exec::Limits, temporary};
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_registry::PinnedImage;
 
 use crate::docker::Container;
@@ -25,8 +25,7 @@ const ISOLATED: &str = "isolated-";
 
 #[derive(Debug, Clone)]
 pub(super) struct DataVolume {
-    docker: Docker,
-    project: Project,
+    docker: ProjectClient,
     server: String,
     image: String,
     mounts: Option<Vec<Mount>>,
@@ -39,22 +38,22 @@ pub(super) struct Current {
 
 impl DataVolume {
     pub(super) async fn of(container: &Container<'_>, image: String) -> Result<Self, PostgresError> {
-        let (Container { docker, project, .. }, server) = (*container, container.primary_name());
+        let (docker, server) = (container.docker, container.primary_name());
         let mounts = match docker.container(&server).await? {
             Some(held) => held.volumes().next().and_then(|volume| mounted(&held, volume)),
             None => docker.volume(&server).await?.and_then(|volume| Storage::Durable.mount(Some(volume.name))),
         };
-        docker.ensure_network(&project.namespace, project.network()).await?;
-        Ok(Self { docker: docker.clone(), project: project.clone(), server, image, mounts })
+        docker.ensure_network(docker.project.network()).await?;
+        Ok(Self { docker: docker.clone(), server, image, mounts })
     }
 
     pub(super) async fn retained(self, identity: &str) -> Result<Self, PostgresError> {
         match self.mounts {
             Some(_) => Ok(self),
             None => {
-                let Self { docker, project, server, .. } = &self;
+                let Self { docker, server, .. } = &self;
                 docker.container(server).await?.map_or(Ok(()), |_| Err(PostgresError::refused("server", "keeps its data in its container and not on a volume")))?;
-                let created = docker.ensure_volume(&project.namespace, project.volume(server.clone(), identity, None)).await?;
+                let created = docker.ensure_volume(docker.project.volume(server.clone(), identity, None)).await?;
                 Ok(Self { mounts: Storage::Durable.mount(Some(created.name)), ..self })
             }
         }
@@ -65,13 +64,13 @@ impl DataVolume {
     fn name(&self) -> Option<&str> { self.mounts.iter().flatten().find_map(|mount| mount.source.as_deref()) }
 
     fn body(&self, directory: &str) -> ContainerCreateBody {
-        let host = HostConfig { mounts: self.mounts.clone(), network_mode: Some(self.project.network().name), ..HostConfig::default() };
+        let host = HostConfig { mounts: self.mounts.clone(), network_mode: Some(self.docker.project.network().name), ..HostConfig::default() };
         let environment = vec![format!("PGDATA={directory}"), "TZ=UTC".to_owned()];
         ContainerCreateBody { image: Some(self.image.clone()), env: Some(environment), host_config: Some(host), ..ContainerCreateBody::default() }
     }
 
     pub(super) async fn with_directory<T>(&self, directory: &str, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        with_container(&self.docker, &self.project.namespace, self.body(directory), (ADMINISTRATOR, None), run).await
+        with_container(&self.docker, self.body(directory), (ADMINISTRATOR, None), run).await
     }
 
     // --- [CONSUMERS]
@@ -109,7 +108,7 @@ impl DataVolume {
         let Some(_) = self.mounts else { return Ok(()) };
         self.end_run(own).await?;
         let folder = parent(own);
-        let helper = temporary::Container::start(&self.docker, &self.project.namespace, self.body(folder), None).await?;
+        let helper = temporary::Container::start(&self.docker, self.body(folder), None).await?;
         let discarding = async {
             let listed = output(&helper, ["sh", "-ec", LIST, "sh", folder].map(str::to_owned).into()).await?;
             let runs = self.runs().await?;
@@ -145,7 +144,7 @@ impl Container<'_> {
 
 async fn output(helper: &temporary::Container, command: Vec<String>) -> Result<Vec<u8>, DockerError> {
     let program = command.join(" ");
-    helper.run(command, Limits { within: Duration::MAX, .. }).await?.success(|| program).map_err(DockerError::exited(helper.id()))
+    helper.run(command, Limits { within: Duration::MAX, .. }).await?.success(program).map_err(DockerError::exited(helper.id()))
 }
 
 fn mounted(container: &zirbana_docker::containers::Container, volume: &str) -> Option<Vec<Mount>> {

@@ -80,19 +80,6 @@ pub enum Next {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-enum Direction {
-    Advancing { weight: Weight, rollback: Rollback },
-    Returning(Cause),
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Copies and visitors move toward one split."))]
-#[serde(transparent)]
-pub struct Shift(Direction);
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
 enum Progress {
     Comparing,
     Paused(Pause),
@@ -100,149 +87,117 @@ enum Progress {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Both versions serve at one weight and are compared."))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Both versions serve at the weight of a step and are compared."))]
 #[serde(deny_unknown_fields)]
 pub struct Analysis {
-    weight: Weight,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     since: Timestamp,
     progress: Progress,
-    rollback: Rollback,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::From)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "How far a new version has taken over from the former one."))]
-#[serde(rename_all = "camelCase")]
-pub enum Rollout {
-    Shift(Shift),
-    Analysis(Analysis),
-}
-
-impl Rollout {
-    #[must_use]
-    pub fn begin<Time, Key: Ord, Id: Ord>(strategy: &Strategy<Time>, rollback: Rollback, fleet: &[Workload<Key, Id>]) -> Option<Self> {
-        following(strategy, fleet, None).map(|weight| Shift(Direction::Advancing { weight, rollback }).into())
-    }
-
-    #[must_use]
-    pub const fn split(&self) -> Split {
-        match self {
-            Self::Shift(shift) => shift.split(),
-            Self::Analysis(Analysis { weight, .. }) => Split::Both(*weight),
-        }
-    }
-
-    #[must_use]
-    pub const fn rollback(&self) -> Option<&Rollback> {
-        match self {
-            Self::Shift(Shift(Direction::Advancing { rollback, .. })) | Self::Analysis(Analysis { rollback, .. }) => Some(rollback),
-            Self::Shift(Shift(Direction::Returning(_))) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_rollback(self, rollback: Rollback) -> Self {
-        match self {
-            Self::Shift(Shift(Direction::Advancing { weight, .. })) => Shift(Direction::Advancing { weight, rollback }).into(),
-            Self::Analysis(analysis) => Analysis { rollback, ..analysis }.into(),
-            Self::Shift(Shift(Direction::Returning(_))) => self,
-        }
-    }
-
-    #[must_use]
-    pub fn undo(self, cause: Cause) -> Option<Self> {
-        match self {
-            Self::Shift(Shift(Direction::Returning(_))) => Some(self),
-            Self::Shift(Shift(Direction::Advancing { rollback, .. })) | Self::Analysis(Analysis { rollback, .. }) => match rollback {
-                Rollback::Possible => Some(Shift(Direction::Returning(cause)).into()),
-                Rollback::Blocked(_) => None,
-            },
-        }
-    }
-
-    #[must_use]
-    pub fn promote(self, now: Timestamp) -> Option<Self> {
-        match self {
-            Self::Analysis(analysis) => Some(Analysis { progress: Progress::Promoted, ..analysis }.into()),
-            Self::Shift(Shift(Direction::Advancing { weight, rollback })) if weight < Weight::WHOLE => Some(Analysis { weight, since: now, progress: Progress::Promoted, rollback }.into()),
-            Self::Shift(Shift(Direction::Advancing { .. } | Direction::Returning(_))) => None,
-        }
-    }
-}
-
-impl Next {
-    fn beyond<Time, Key: Ord, Id: Ord>(reached: Weight, rollback: Rollback, strategy: &Strategy<Time>, fleet: &[Workload<Key, Id>]) -> Self {
-        following(strategy, fleet, Some(reached)).map_or(Self::Complete, |weight| Self::Stage(Shift(Direction::Advancing { weight, rollback }).into()))
-    }
-}
-
-impl Shift {
-    const fn split(&self) -> Split {
-        match self.0 {
-            Direction::Advancing { weight, .. } => Split::Both(weight),
-            Direction::Returning(_) => Split::Stable,
-        }
-    }
-
-    #[must_use]
-    pub fn next<Time, Key: Ord, Id: Ord>(self, strategy: &Strategy<Time>, fleet: &[Workload<Key, Id>], every: Duration, now: Timestamp) -> Next {
-        let is_reached = is_reached(fleet, self.split());
-        let lacks_room = match self.0 {
-            Direction::Advancing { .. } => fleet.iter().any(Workload::is_short),
-            Direction::Returning(_) => fleet.iter().any(|workload| workload.serving().candidate > 0),
-        };
-        match self.0 {
-            direction if !is_reached => Next::Stage(Self(direction).into()),
-            direction if lacks_room => Next::Wait { stage: Self(direction).into(), after: Some(every) },
-            Direction::Advancing { weight, rollback } if strategy.bake.is_some() && has_former(fleet) => Next::Stage(Analysis { weight, since: now, progress: Progress::Comparing, rollback }.into()),
-            Direction::Advancing { weight, rollback } => Next::beyond(weight, rollback, strategy, fleet),
-            Direction::Returning(cause) => Next::Undone(cause),
-        }
-    }
 }
 
 impl Analysis {
-    #[must_use]
     pub const fn since(&self) -> Timestamp { self.since }
 
-    #[must_use]
     pub const fn pause(&self) -> Option<&Pause> {
         match &self.progress {
             Progress::Paused(pause) => Some(pause),
             Progress::Comparing | Progress::Promoted => None,
         }
     }
+}
 
-    #[must_use]
-    pub fn next<Time: Copy + Into<Duration>, Key: Ord, Id: Ord>(
-        self,
-        verdict: Verdict,
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "How far a new version has taken over from the former one."))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum Rollout {
+    Advancing {
+        weight: Weight,
         rollback: Rollback,
-        strategy: &Strategy<Time>,
-        fleet: &[Workload<Key, Id>],
-        every: Duration,
-        now: Timestamp,
-    ) -> Next {
-        let served = Duration::try_from(now.duration_since(self.since)).unwrap_or_default();
-        let left = |time: Option<Time>| time.and_then(|time| time.into().checked_sub(served)).filter(|left| !left.is_zero()).map(|left| left.min(every));
-        let (least, most) = (left(strategy.bake.as_ref().map(|bake| bake.time)), left(strategy.bake.as_ref().and_then(|bake| bake.within)));
-        let has_candidate = fleet.iter().any(|workload| workload.outlook(Split::Both(self.weight)).0.candidate > 0);
-        let is_short = fleet.iter().any(Workload::is_short);
-        let wait = |progress, rollback, after| Next::Wait { stage: Self { progress, rollback, ..self }.into(), after };
-        match (self.progress, verdict, rollback) {
-            (Progress::Promoted, _, rollback) if is_short => wait(Progress::Promoted, rollback, Some(every)),
-            (Progress::Promoted, _, rollback) => Next::beyond(self.weight, rollback, strategy, fleet),
-            (_, Verdict::Exceeded(measures), Rollback::Possible) => Next::Stage(Shift(Direction::Returning(Cause::Exceeded(measures))).into()),
-            (_, Verdict::Exceeded(measures), Rollback::Blocked(obstacles)) =>
-                wait(Progress::Paused(Pause::Irreversible { measures, obstacles: obstacles.clone() }), Rollback::Blocked(obstacles), None),
-            (paused @ Progress::Paused(Pause::Irreversible { .. }), Verdict::Within(_) | Verdict::Inconclusive(_), rollback) => wait(paused, rollback, None),
-            (_, Verdict::Within(_) | Verdict::Inconclusive(_), rollback) if is_short || !is_reached(fleet, Split::Both(self.weight)) =>
-                Next::Stage(Shift(Direction::Advancing { weight: self.weight, rollback }).into()),
-            (_, Verdict::Within(_) | Verdict::Inconclusive(_), rollback) if least.is_some() => wait(Progress::Comparing, rollback, least),
-            (_, Verdict::Within(_), rollback) => Next::beyond(self.weight, rollback, strategy, fleet),
-            (_, Verdict::Inconclusive(_), rollback) if !has_candidate => Next::beyond(self.weight, rollback, strategy, fleet),
-            (_, Verdict::Inconclusive(gaps), rollback) if most.is_none() || gaps.iter().any(|gap| matches!(gap, Gap::Coarse(_))) => wait(Progress::Paused(Pause::Inconclusive(gaps)), rollback, None),
-            (_, Verdict::Inconclusive(_), rollback) => wait(Progress::Comparing, rollback, most),
+        #[serde(skip_serializing_if = "Option::is_none")]
+        analysis: Option<Analysis>,
+    },
+    Returning(Cause),
+}
+
+impl Rollout {
+    pub fn begin<Time, Key: Ord, Id: Ord>(strategy: &Strategy<Time>, rollback: Rollback, fleet: &[Workload<Key, Id>]) -> Option<Self> {
+        following(strategy, fleet, None).map(|weight| Self::Advancing { weight, rollback, analysis: None })
+    }
+
+    pub const fn split(&self) -> Split {
+        match self {
+            Self::Advancing { weight, .. } => Split::Both(*weight),
+            Self::Returning(_) => Split::Stable,
+        }
+    }
+
+    pub const fn analysis(&self) -> Option<&Analysis> { if let Self::Advancing { analysis: Some(analysis), .. } = self { Some(analysis) } else { None } }
+
+    pub const fn rollback(&self) -> Option<&Rollback> { if let Self::Advancing { rollback, .. } = self { Some(rollback) } else { None } }
+
+    pub fn with_rollback(self, rollback: Rollback) -> Self {
+        match self {
+            Self::Advancing { weight, analysis, .. } => Self::Advancing { weight, rollback, analysis },
+            Self::Returning(_) => self,
+        }
+    }
+
+    pub fn undo(self, cause: Cause) -> Option<Self> {
+        match self {
+            Self::Advancing { rollback: Rollback::Possible, .. } => Some(Self::Returning(cause)),
+            Self::Advancing { rollback: Rollback::Blocked(_), .. } => None,
+            Self::Returning(_) => Some(self),
+        }
+    }
+
+    pub fn promote(self, now: Timestamp) -> Option<Self> {
+        match self {
+            Self::Advancing { weight, rollback, analysis } if analysis.is_some() || weight < Weight::WHOLE => {
+                let since = analysis.map_or(now, |analysis| analysis.since);
+                Some(Self::Advancing { weight, rollback, analysis: Some(Analysis { since, progress: Progress::Promoted }) })
+            }
+            Self::Advancing { .. } | Self::Returning(_) => None,
+        }
+    }
+
+    pub fn next<Time: Copy + Into<Duration>, Key: Ord, Id: Ord>(self, verdict: Option<Verdict>, strategy: &Strategy<Time>, fleet: &[Workload<Key, Id>], every: Duration, now: Timestamp) -> Next {
+        let split = self.split();
+        let (is_reached, is_short) = (fleet.iter().all(|workload| workload.is_reached(split)), fleet.iter().any(Workload::is_short));
+        let beyond = |reached: Weight, rollback| {
+            let following = following(strategy, fleet, Some(reached));
+            following.map_or(Next::Complete, |weight| Next::Stage(Self::Advancing { weight, rollback, analysis: None }))
+        };
+        match self {
+            Self::Advancing { weight, rollback, analysis: Some(Analysis { since, progress }) } => {
+                let served = Duration::try_from(now.duration_since(since)).unwrap_or_default();
+                let left = |time: Option<Time>| time.and_then(|time| time.into().checked_sub(served)).filter(|left| !left.is_zero()).map(|left| left.min(every));
+                let (least, most) = (left(strategy.bake.as_ref().map(|bake| bake.time)), left(strategy.bake.as_ref().and_then(|bake| bake.within)));
+                let has_candidate = fleet.iter().any(|workload| workload.outlook(split).0.candidate > 0);
+                let wait = |progress, rollback, after| Next::Wait { stage: Self::Advancing { weight, rollback, analysis: Some(Analysis { since, progress }) }, after };
+                match (progress, verdict, rollback) {
+                    (Progress::Promoted, _, rollback) if is_short => wait(Progress::Promoted, rollback, Some(every)),
+                    (Progress::Promoted, _, rollback) => beyond(weight, rollback),
+                    (_, Some(Verdict::Exceeded(measures)), Rollback::Possible) => Next::Stage(Self::Returning(Cause::Exceeded(measures))),
+                    (_, Some(Verdict::Exceeded(measures)), Rollback::Blocked(obstacles)) =>
+                        wait(Progress::Paused(Pause::Irreversible { measures, obstacles: obstacles.clone() }), Rollback::Blocked(obstacles), None),
+                    (paused @ Progress::Paused(Pause::Irreversible { .. }), Some(Verdict::Within(_) | Verdict::Inconclusive(_)) | None, rollback) => wait(paused, rollback, None),
+                    (_, _, rollback) if is_short || !is_reached => Next::Stage(Self::Advancing { weight, rollback, analysis: None }),
+                    (_, _, rollback) if least.is_some() => wait(Progress::Comparing, rollback, least),
+                    (_, Some(Verdict::Within(_)), rollback) => beyond(weight, rollback),
+                    (_, Some(Verdict::Inconclusive(_)), rollback) if !has_candidate => beyond(weight, rollback),
+                    (_, Some(Verdict::Inconclusive(gaps)), rollback) if most.is_none() || gaps.iter().any(|gap| matches!(gap, Gap::Coarse(_))) =>
+                        wait(Progress::Paused(Pause::Inconclusive(gaps)), rollback, None),
+                    (_, Some(Verdict::Inconclusive(_)), rollback) => wait(Progress::Comparing, rollback, most),
+                    (progress, None, rollback) => wait(progress, rollback, Some(every)),
+                }
+            }
+            moving @ (Self::Advancing { .. } | Self::Returning(_)) if !is_reached => Next::Stage(moving),
+            moving @ Self::Advancing { .. } if is_short => Next::Wait { stage: moving, after: Some(every) },
+            Self::Advancing { weight, rollback, analysis: None } if strategy.bake.is_some() && has_former(fleet) =>
+                Next::Stage(Self::Advancing { weight, rollback, analysis: Some(Analysis { since: now, progress: Progress::Comparing }) }),
+            Self::Advancing { weight, rollback, analysis: None } => beyond(weight, rollback),
+            moving @ Self::Returning(_) if fleet.iter().any(|workload| workload.serving().candidate > 0) => Next::Wait { stage: moving, after: Some(every) },
+            Self::Returning(cause) => Next::Undone(cause),
         }
     }
 }
@@ -250,9 +205,8 @@ impl Analysis {
 impl fmt::Display for Rollout {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shift(Shift(Direction::Advancing { weight, .. })) => write!(out, "advances to {weight}"),
-            Self::Shift(Shift(Direction::Returning(cause))) => write!(out, "returns to the former version, {cause}"),
-            Self::Analysis(Analysis { weight, since, progress, .. }) => {
+            Self::Advancing { weight, analysis: None, .. } => write!(out, "advances to {weight}"),
+            Self::Advancing { weight, analysis: Some(Analysis { since, progress }), .. } => {
                 write!(out, "compares both versions at {weight} since {since}")?;
                 match progress {
                     Progress::Comparing => Ok(()),
@@ -260,6 +214,7 @@ impl fmt::Display for Rollout {
                     Progress::Promoted => out.write_str(", passed on request"),
                 }
             }
+            Self::Returning(cause) => write!(out, "returns to the former version, {cause}"),
         }
     }
 }
@@ -272,8 +227,6 @@ fn following<Time, Key: Ord, Id: Ord>(strategy: &Strategy<Time>, fleet: &[Worklo
     let is_step = |weight: Weight| weight == Weight::WHOLE || has_former(fleet);
     strategy.steps.weights().find(|&weight| Some(weight) > reached && is_step(weight) && is_change(weight))
 }
-
-fn is_reached<Key: Ord, Id: Ord>(fleet: &[Workload<Key, Id>], split: Split) -> bool { fleet.iter().all(|workload| workload.actions(split).is_empty()) }
 
 fn has_former<Key, Id>(fleet: &[Workload<Key, Id>]) -> bool { fleet.iter().any(|workload| workload.only != Some(Version::Candidate)) }
 

@@ -4,66 +4,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rstest::rstest;
-use serde_json::{Value, json};
-use zirbana_accounts::{ProviderError, Refusal};
-use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, connected};
+use serde_json::json;
+use tokio::runtime::Builder;
+use zirbana_accounts::{ProviderError, Refusal, aws, aws_sdk::AccessKey};
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts, online};
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, Protocol};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, SubnetSpec, Topology};
 
-use super::accounts::{account, project, spec, subscription, team};
+use super::fixtures::{azure, digitalocean, google, spec, topology, with_subnet};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn aws() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(account()?)) }
-
-fn digitalocean() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(team()?)) }
-
-fn azure() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(subscription()?)) }
-
-fn google() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(project()?)) }
-
-fn with_subnet(range: &str, subnet: SubnetSpec) -> Outcome<NetworkSpec> { Ok(NetworkSpec { subnets: BTreeMap::from([(range.parse()?, subnet)]), ..spec("10.20.0.0/16")? }) }
-
-fn routed(destination: &str, subnet: SubnetSpec) -> Outcome<NetworkSpec> {
-    with_subnet("10.20.1.0/24", SubnetSpec { routes: BTreeMap::from([(destination.parse()?, Some("router".to_owned()))]), ..subnet })
+fn aws() -> Outcome<Arc<dyn Networks>> {
+    let key = AccessKey { id: "testing", secret: "testing", session_token: None };
+    Ok(Arc::new(Builder::new_current_thread().enable_all().build()?.block_on(aws::Account::connect(aws::Credential::Key(key), Some("us-west-2")))))
 }
+
+fn shop(subnet: SubnetSpec) -> Outcome<NetworkSpec> { with_subnet(&spec("10.20.0.0/16", &[])?, "10.20.1.0/24", subnet) }
+
+fn routed(destination: &str, subnet: SubnetSpec) -> Outcome<NetworkSpec> { shop(SubnetSpec { routes: BTreeMap::from([(destination.parse()?, Some("router".to_owned()))]), ..subnet }) }
 
 fn behind(uplink: &str) -> Outcome<NetworkSpec> {
     let nat = NatSpec { uplink: Some(uplink.parse()?), ..NatSpec::default() };
-    Ok(NetworkSpec { ingress: Some(BTreeSet::new()), ..with_subnet("10.20.1.0/24", SubnetSpec { nat: Some(nat), ..SubnetSpec::default() })? })
+    Ok(NetworkSpec { ingress: Some(BTreeSet::new()), ..shop(SubnetSpec { nat: Some(nat), ..SubnetSpec::default() })? })
 }
 
-fn refused(networks: impl IntoIterator<Item = (&'static str, Arc<dyn Networks>, NetworkSpec)>) -> Outcome<(String, Discriminant<Refusal>)> {
-    match Topology::new(networks.into_iter().map(|(name, account, spec)| (name.to_owned(), account, spec)), BTreeMap::new()) {
+fn refused(declared: Result<Topology, ProviderError>) -> Outcome<(String, Discriminant<Refusal>)> {
+    match declared {
         Err(ProviderError::Refused { resource, refusal, .. }) => Ok((resource, discriminant(&refusal))),
         Err(other) => Err(other.into()),
         Ok(topology) => Err(format!("a topology of {:?} was accepted", topology.keys()).into()),
     }
 }
 
-fn zones(request: &Request<Bytes>) -> Option<Value> {
-    let zone = |name: &str, state: &str| format!("<item><zoneName>{name}</zoneName><zoneState>{state}</zoneState></item>");
-    let held = [zone("us-west-2a", "available"), zone("us-west-2b", "available"), zone("us-west-2d", "constrained")].concat();
-    let is_asked = str::from_utf8(request.body()).is_ok_and(|form| form.starts_with("Action=DescribeAvailabilityZones"));
-    is_asked.then(|| json!(format!("<DescribeAvailabilityZonesResponse><availabilityZoneInfo>{held}</availabilityZoneInfo></DescribeAvailabilityZonesResponse>")))
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::a_subnet_outside_its_network(digitalocean, || with_subnet("10.30.1.0/24", SubnetSpec::default()), "subnet 10.30.1.0/24 of shop", Refusal::Invalid)]
-#[case::an_ipv6_range_nobody_assigns(digitalocean, || Ok(NetworkSpec { ipv6: true, ..spec("10.20.0.0/16")? }), "network of shop", Refusal::Unsupported)]
-#[case::internal_ipv6_in_a_network_without_it(
-    google,
-    || with_subnet("10.20.1.0/24", SubnetSpec { ipv6: Some(Ipv6Access::Internal), ..SubnetSpec::default() }),
-    "the internal IPv6 range of 10.20.1.0/24",
-    Refusal::Invalid
-)]
-#[case::a_subnet_too_small_for_its_supplier(azure, || with_subnet("10.20.1.0/30", SubnetSpec::default()), "the new subnet 10.20.1.0/30", Refusal::Unsupported)]
+#[case::a_subnet_outside_its_network(digitalocean, || spec("10.20.0.0/16", &["10.30.1.0/24"]), "subnet 10.30.1.0/24 of shop", Refusal::Invalid)]
+#[case::an_ipv6_range_nobody_assigns(digitalocean, || Ok(NetworkSpec { ipv6: true, ..spec("10.20.0.0/16", &[])? }), "network of shop", Refusal::Unsupported)]
+#[case::internal_ipv6_in_a_network_without_it(google, || shop(SubnetSpec { ipv6: Some(Ipv6Access::Internal), ..SubnetSpec::default() }), "subnet 10.20.1.0/24 of shop", Refusal::Invalid)]
+#[case::a_subnet_too_small_for_its_supplier(azure, || spec("10.20.0.0/16", &["10.20.1.0/30"]), "10.20.1.0/30", Refusal::Unsupported)]
 #[case::a_rule_its_supplier_does_not_filter(
     azure,
-    || Ok(NetworkSpec { ingress: Some(BTreeSet::from([IngressRule { protocol: Protocol::Icmp, source: "::/0".parse()? }])), ..spec("10.20.0.0/16")? }),
+    || Ok(NetworkSpec { ingress: Some(BTreeSet::from([IngressRule { protocol: Protocol::Icmp, source: "::/0".parse()? }])), ..spec("10.20.0.0/16", &[])? }),
     "icmp from ::/0",
     Refusal::Unsupported
 )]
@@ -77,19 +61,35 @@ fn zones(request: &Request<Bytes>) -> Option<Value> {
 #[case::a_way_out_through_a_machine_behind_it(
     azure,
     || routed("0.0.0.0/0", SubnetSpec { machines: BTreeSet::from(["router".to_owned()]), ..SubnetSpec::default() }),
-    "the route of 10.20.1.0/24 to 0.0.0.0/0",
+    "route table for 10.20.1.0/24 of shop",
     Refusal::Invalid
 )]
 #[case::a_gateway_behind_itself(aws, || behind("10.20.1.0/24"), "NAT gateway for 10.20.1.0/24 of shop", Refusal::Invalid)]
 #[case::a_gateway_in_a_subnet_nobody_declares(aws, || behind("10.20.2.0/24"), "NAT gateway for 10.20.1.0/24 of shop", Refusal::Invalid)]
-#[case::a_gateway_in_a_subnet_where_its_supplier_has_none(azure, || behind("10.20.2.0/24"), "the NAT gateway of 10.20.1.0/24", Refusal::Unsupported)]
+#[case::a_gateway_in_a_subnet_where_its_supplier_has_none(azure, || behind("10.20.2.0/24"), "the NAT gateway", Refusal::Unsupported)]
 fn a_network_no_supplier_can_build_is_refused_without_a_request(
-    #[case] account: fn() -> Outcome<Arc<dyn Networks>>,
+    #[case] networks: fn() -> Outcome<Arc<dyn Networks>>,
     #[case] declared: fn() -> Outcome<NetworkSpec>,
     #[case] resource: &str,
     #[case] refusal: fn(&'static str) -> Refusal,
 ) -> Outcome {
-    assert_eq!(refused([("shop", account()?, declared()?)])?, (resource.to_owned(), discriminant(&refusal(""))));
+    assert_eq!(refused(topology(&networks()?, [("shop", declared()?)]))?, (resource.to_owned(), discriminant(&refusal(""))));
+    Ok(())
+}
+
+#[rstest]
+#[case::two_private_blocks(&["10.2.0.0/16", "192.168.0.0/16"], false)]
+#[case::the_first_two_of_a_private_block(&["10.0.0.0/16", "10.1.0.0/16"], true)]
+#[case::both_halves_of_the_first(&["10.0.0.0/17", "10.0.128.0/17"], false)]
+#[case::that_of_default_networks(&["172.31.0.0/16"], true)]
+#[case::that_of_default_networks_beside_another(&["172.16.0.0/16", "172.31.0.0/16"], false)]
+#[case::shared_addresses_before_those_of_benchmarks(&["100.64.0.0/16", "198.19.0.0/16"], true)]
+#[case::private_addresses_beside_those_of_benchmarks(&["10.2.0.0/16", "198.19.0.0/16"], false)]
+#[case::link_local(&["169.254.0.0/16"], false)]
+fn a_vpc_has_the_ranges_that_aws_adds_to_its_first(#[case] ranges: &[&str], #[case] is_built: bool) -> Outcome {
+    let declared = NetworkSpec { prefixes: ranges.iter().map(|range| range.parse()).collect::<Result<_, _>>()?, ..spec("10.20.0.0/16", &[])? };
+    let topology = topology(&aws()?, [("shop", declared)]);
+    assert_eq!(topology.is_ok(), is_built, "{ranges:?}: {:?}", topology.err());
     Ok(())
 }
 
@@ -105,9 +105,10 @@ fn networks_that_cannot_stand_together_are_refused_without_a_request(
     #[case] peers: &[&str],
     #[case] resource: &str,
 ) -> Outcome {
-    let shop = NetworkSpec { peers: peers.iter().map(|peer| (*peer).to_owned()).collect(), ..spec("10.20.0.0/16")? };
-    let depot = beside(&shop, spec(range)?);
-    assert_eq!(refused([("shop", digitalocean()?, shop), ("depot", account()?, depot)])?, (resource.to_owned(), discriminant(&Refusal::Invalid(""))));
+    let shop = NetworkSpec { peers: peers.iter().map(|peer| (*peer).to_owned()).collect(), ..spec("10.20.0.0/16", &[])? };
+    let depot = beside(&shop, spec(range, &[])?);
+    let declared = Topology::new([("shop".to_owned(), digitalocean()?, shop), ("depot".to_owned(), account()?, depot)], BTreeMap::new());
+    assert_eq!(refused(declared)?, (resource.to_owned(), discriminant(&Refusal::Invalid(""))));
     Ok(())
 }
 
@@ -117,16 +118,18 @@ fn networks_that_cannot_stand_together_are_refused_without_a_request(
 #[case::behind_a_subnet_in_an_open_zone("us-west-2d", Some("us-west-2b"), true)]
 #[case::behind_a_subnet_in_a_constrained_zone("us-west-2a", Some("us-west-2d"), false)]
 fn a_new_nat_gateway_needs_a_zone_that_makes_one(#[case] own: &str, #[case] beside: Option<&str>, #[case] is_made: bool) -> Outcome {
-    let edge = "10.20.2.0/24";
-    let subnet = |zone: &str| SubnetSpec { location: Some(zone.to_owned()), ..SubnetSpec::default() };
-    let nat = NatSpec { uplink: beside.map(|_| edge.parse()).transpose()?, ..NatSpec::default() };
-    let behind = [("10.20.1.0/24".parse()?, SubnetSpec { nat: Some(nat), ..subnet(own) })];
-    let subnets = behind.into_iter().chain(beside.map(|zone| Outcome::Ok((edge.parse()?, subnet(zone)))).transpose()?).collect();
-    let declared = NetworkSpec { ingress: Some(BTreeSet::new()), subnets, ..spec("10.20.0.0/16")? };
-    connected(Answers(zones), |_, runtime| {
-        let topology = Topology::new([("shop".to_owned(), aws()?, declared)], BTreeMap::new())?;
-        let checked = runtime.block_on(topology.check_gateways("shop", &Observed::default()));
-        let refused = checked.err().map(|error| error.to_string());
+    let zones = |objects: &mut Objects| {
+        for (zone, state) in [("us-west-2a", "available"), ("us-west-2b", "available"), ("us-west-2d", "constrained")] {
+            objects.stock("AvailabilityZones", &format!("AvailabilityZones/{zone}"), &json!({ "zoneName": zone, "zoneState": state }));
+        }
+    };
+    online(Shelf::aws(zones), async |internet| {
+        let (networks, edge): (Arc<dyn Networks>, _) = (Arc::new(accounts::aws(internet, "us-west-2").await), "10.20.2.0/24");
+        let subnet = |zone: &str| SubnetSpec { location: Some(zone.to_owned()), ..SubnetSpec::default() };
+        let nat = NatSpec { uplink: beside.map(|_| edge.parse()).transpose()?, ..NatSpec::default() };
+        let behind = NetworkSpec { ingress: Some(BTreeSet::new()), ..shop(SubnetSpec { nat: Some(nat), ..subnet(own) })? };
+        let declared = beside.map_or_else(|| Ok(behind.clone()), |zone| with_subnet(&behind, edge, subnet(zone)))?;
+        let refused = topology(&networks, [("shop", declared)])?.check_gateways("shop", &Observed::default()).await.err().map(|error| error.to_string());
         assert_eq!(refused.is_none(), is_made, "{refused:?}");
         assert!(refused.is_none_or(|reason| reason.contains("us-west-2d (zones that have one: us-west-2a, us-west-2b)")), "the plan names the zones to choose from");
         Ok(())

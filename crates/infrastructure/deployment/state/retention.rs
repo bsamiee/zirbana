@@ -6,7 +6,7 @@ use nonempty_collections::NEBTreeSet;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
@@ -21,7 +21,7 @@ use super::release::{Contents, ReleaseVersion};
 use super::replicas::{Member, Service};
 use super::work::continuity::Restoration;
 use super::work::workloads::Container;
-use super::work::{Infrastructure, Resource, Work};
+use super::work::{Infrastructure, Work};
 use super::{Committed, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -40,7 +40,7 @@ impl<E> FromIterator<Result<Vec<OpenWork>, E>> for OpenJobs {
 
 // --- [CONSUMERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Consumer {
     #[display("it is the current release")]
@@ -69,7 +69,6 @@ pub enum Consumer {
 }
 
 impl Consumer {
-    #[must_use]
     pub const fn runs(&self) -> bool {
         match self {
             Self::Current | Self::Rollout | Self::Serving | Self::Draining { .. } | Self::Recovery | Self::Jobs { .. } | Self::UnreadJobs => true,
@@ -97,19 +96,16 @@ pub struct Retained<'state> {
 }
 
 impl<'state> Retained<'state> {
-    #[must_use]
     pub fn runs(&self) -> bool { self.consumers.iter().any(Consumer::runs) }
 
-    #[must_use]
-    pub fn contents(&self) -> Option<&'state Contents> { Contents::work(&self.request.work) }
+    pub fn contents(&self) -> Option<&'state Contents> { self.request.work_of::<Contents>() }
 
-    #[must_use]
     pub fn schema(&self, database: &Address) -> Option<&'state str> { self.contents()?.schema(database) }
 
     pub fn images(&self) -> impl Iterator<Item = (&'state ComputeTarget, &'state Digest)> + use<'state> { images(self.request) }
 
     pub fn references(&self) -> impl Iterator<Item = Reference> + use<'state> {
-        let container = Container::work(&self.request.work).and_then(|container| container.image.as_ref()).map(|image| image.reference.clone());
+        let container = self.request.work_of::<Container>().and_then(|container| container.declared.image.as_ref()).map(|image| image.reference.clone());
         container.into_iter().chain(ReleaseVersion::read(self.request).into_iter().flat_map(|version| version.contents.registry_images(version.images.values())))
     }
 
@@ -121,7 +117,6 @@ impl<'state> Retained<'state> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Snapshot {
-    #[must_use]
     pub fn retained(&self, jobs: &OpenJobs) -> Vec<Retained<'_>> {
         let programs = self.programs().collect::<Vec<_>>();
         let version = |owner: &Segment, release: Uuid| programs.iter().find(|(root, request)| *root == owner && request.release.unwrap_or(request.id) == release).map(|(_, request)| request.id);
@@ -161,13 +156,11 @@ impl Snapshot {
         retained.collect()
     }
 
-    #[must_use]
-    pub fn retired(&self, jobs: &OpenJobs) -> Vec<(&Address, &Request<Infrastructure>)> {
+    pub fn retired(&self, jobs: &OpenJobs) -> Vec<(Address, &Request<Infrastructure>)> {
         let retained = self.retained(jobs).iter().map(|entry| entry.request.id).collect::<BTreeSet<_>>();
         self.archived().filter(|(_, request)| !retained.contains(&request.id)).collect()
     }
 
-    #[must_use]
     pub fn without_jobs(&self, jobs: &OpenJobs) -> BTreeSet<Uuid> {
         let needed = self.retained(jobs).iter().filter(|release| release.runs()).map(|release| release.request.id).collect::<BTreeSet<_>>();
         let copied = self.replicas.iter().flat_map(|(process, replicas)| replicas.members.values().map(move |member| (process.root(), member.release))).collect::<BTreeSet<_>>();
@@ -184,12 +177,12 @@ impl Snapshot {
     fn programs(&self) -> impl Iterator<Item = (&Segment, &Request<Infrastructure>)> {
         let recorded = self.records.iter().flat_map(|(address, record)| record.latest.iter().chain(&record.current).map(move |request| (address.root(), request)));
         let programs = recorded.filter(|(_, request)| matches!(request.work, Work::Release(_) | Work::Container(_) | Work::Daemon(_)));
-        let waiting = self.waiting.iter().map(|(app, release)| (app, &release.request));
-        programs.chain(self.archived().chain(waiting).map(|(app, request)| (app.root(), request))).unique_by(|(_, request)| request.id)
+        let waiting = self.waiting.iter().map(|(app, release)| (app.root(), &release.request));
+        programs.chain(self.former_releases()).chain(waiting).unique_by(|(_, request)| request.id)
     }
 
     fn restoring(&self) -> impl Iterator<Item = &Segment> {
-        let restored = self.records.values().filter_map(|record| Restoration::work(&record.open()?.work)).flat_map(|restoration| &restoration.entries).flat_map(|entry| &entry.owners);
+        let restored = self.records.values().filter_map(|record| record.open()?.work_of::<Restoration>()).flat_map(|restoration| &restoration.entries).flat_map(|entry| &entry.owners);
         let awaiting = self.conditions.values().flat_map(|condition| condition.awaiting.values()).flat_map(|archive| &archive.owners);
         restored.chain(awaiting).map(Address::root).unique()
     }
@@ -202,15 +195,15 @@ impl Snapshot {
         let resumed = self.releases.returning().map(|(target, _)| target);
         let chosen = resumed.and_then(|target| self.releases.history().find(|committed| committed.release.revision.id == target));
         let whole = chain!(self.previous(), self.earlier(), chosen).flat_map(|committed| committed.apps.into_values());
-        let is_replaced = move |(app, request): &(&Address, &Request<Infrastructure>)| self.work(&app.child(Segment::Release)).is_some_and(|current| request.work != *current);
-        let former = self.released().filter(is_replaced).unique_by(|(app, _)| *app).map(|(_, request)| request.id);
+        let is_replaced = move |(app, request): &(Address, &Request<Infrastructure>)| self.work(&app.child(Segment::Release)).is_some_and(|current| request.work != *current);
+        let former = self.released().filter(is_replaced).unique_by(|(app, _)| app.clone()).map(|(_, request)| request.id);
         chain!(whole, former, resumed)
     }
 }
 
 fn images(request: &Request<Infrastructure>) -> impl Iterator<Item = (&ComputeTarget, &Digest)> {
-    let container = Container::work(&request.work).and_then(|container| container.on.as_ref().zip(container.image.as_ref()));
-    container.map(|(on, image)| (on, &image.digest)).into_iter().chain(ReleaseVersion::read(request).into_iter().flat_map(|version| version.images))
+    let containers = request.work_of::<Container>().into_iter().flat_map(|container| container.on.0.keys().zip(&container.declared.image));
+    containers.map(|(on, image)| (on, &image.digest)).chain(ReleaseVersion::read(request).into_iter().flat_map(|version| version.images))
 }
 
 fn makers(programs: &[(&Segment, &Request<Infrastructure>)], WorkerOrigin { process, release }: &WorkerOrigin) -> Vec<Uuid> {
@@ -222,5 +215,5 @@ fn makers(programs: &[(&Segment, &Request<Infrastructure>)], WorkerOrigin { proc
 
 fn receives_jobs(work: &Work) -> bool {
     let is_received = |request: &resource::Request| matches!(request, resource::Request::Stream(_)) || matches!(request.queue_role(), Some(Role::Private | Role::Receiver));
-    Contents::work(work).is_some_and(|contents| contents.app.resources.values().any(is_received))
+    work.of::<Contents>().is_some_and(|contents| contents.app.resources.values().any(is_received))
 }

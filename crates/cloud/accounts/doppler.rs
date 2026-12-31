@@ -4,7 +4,7 @@ use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::errors::{ProviderError, present};
-use crate::http::{self, Response};
+use crate::http;
 use crate::provider::Provider;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -22,7 +22,7 @@ impl Client {
     pub async fn download(&self, project: &str, config: &str) -> Result<Option<BTreeMap<String, SecretString>>, ProviderError> {
         let request =
             self.0.request(Method::GET, ["configs", "config", "secrets", "download"])?.query(&[("project", project), ("config", config), ("format", "json"), ("include_dynamic_secrets", "false")]);
-        let Some(response) = present(self.0.send(request).await.and_then(Response::accepted))? else { return Ok(None) };
+        let Some(response) = present(self.0.send(request).await)? else { return Ok(None) };
         let resource = core::fmt::from_fn(|out| write!(out, "config `{config}` of project `{project}`"));
         let values = response.secret_payload::<BTreeMap<String, SecretString>>(&resource)?;
         match ["DOPPLER_PROJECT", "DOPPLER_CONFIG"].map(|key| values.get(key).map(SecretString::expose_secret)) {

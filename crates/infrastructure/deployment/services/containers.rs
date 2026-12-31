@@ -9,17 +9,21 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana::app::process::Lifecycle;
 use zirbana::container::Container;
 use zirbana::errors::{Site, repeated};
-use zirbana::reference::{Id, Segment};
+use zirbana::reference::{Address, Id, Segment};
 use zirbana_docker::ports::{PublishedPort, publish, requested};
-use zirbana_docker::{ContainerSpec, DockerError, Gateway, Owner, Project};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::{ContainerSpec, DockerError, Gateway, Owner, Project, ProjectClient, SharedNetwork};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::docker::Storage;
+use zirbana_postgres::docker;
+use zirbana_postgres::installation::Installation;
 use zirbana_service_manager::supervision::{Logs, Stop};
 
+use super::ServiceTarget;
+use super::operations::{Installing, OperationPart};
 use crate::DeploymentError;
-use crate::containers::spec;
-use crate::host::ownership::{Component, NAMESPACE, ServiceRole, WorkloadLabel};
+use crate::containers::Base;
+use crate::host::ownership::{Component, NAMESPACE, ServiceRole, WorkloadLabel, network_alias};
 use crate::state::record::{InstanceRecord, MemberRecord};
 use crate::state::volumes::VolumeSource;
 
@@ -34,11 +38,11 @@ pub(crate) enum ServiceLifetime<'owner> {
 }
 
 impl ServiceLifetime<'_> {
-    pub(super) const fn storage(self) -> Storage {
+    pub(super) const fn storage(self) -> docker::Storage {
         match self {
-            Self::Session { .. } | Self::Durable => Storage::Durable,
-            Self::Disposable { .. } => Storage::Memory,
-            Self::Restartable { .. } => Storage::Unsynced,
+            Self::Session { .. } | Self::Durable => docker::Storage::Durable,
+            Self::Disposable { .. } => docker::Storage::Memory,
+            Self::Restartable { .. } => docker::Storage::Unsynced,
         }
     }
 
@@ -56,14 +60,13 @@ impl ServiceLifetime<'_> {
         }
     }
 
-    fn host(self, project: &Project, unit: &str, host: HostConfig) -> (Project, HostConfig) {
-        let owned = |owner: &Owner| project.clone().owned_by(owner.clone());
+    fn host(self, project: &Project, unit: &str, host: HostConfig) -> (Option<Owner>, HostConfig) {
         let removed = |host: HostConfig| HostConfig { auto_remove: Some(true), restart_policy: None, ..host };
         match self {
-            Self::Session { owner, durable } if !durable.contains(unit) => (owned(owner), removed(host)),
-            Self::Session { .. } | Self::Durable => (project.clone(), host),
-            Self::Disposable { owner } => (owned(owner), removed(host)),
-            Self::Restartable { owner } => (owned(owner), HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }), ..host }),
+            Self::Session { owner, durable } if !durable.contains(unit) => (Some(owner.clone()), removed(host)),
+            Self::Session { .. } | Self::Durable => (project.owner.clone(), host),
+            Self::Disposable { owner } => (Some(owner.clone()), removed(host)),
+            Self::Restartable { owner } => (Some(owner.clone()), HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }), ..host }),
         }
     }
 }
@@ -80,21 +83,28 @@ pub(crate) struct ServiceHost<'host> {
 pub(crate) struct ServiceInstance<'record> {
     pub(super) stored: MemberRecord<'record>,
     pub(super) engine: ServiceEngine,
-    pub(super) containers: NEVec<ContainerSpec>,
+    pub(crate) containers: NEVec<ContainerSpec>,
     pub(super) networks: NEVec<String>,
+    pub(super) peers: Vec<SharedNetwork>,
+    pub(super) postgres: Option<(docker::Configuration, Installation)>,
+    pub(super) has_certificate: bool,
 }
 
 impl ServiceInstance<'_> {
+    pub(super) fn address(&self) -> Address { self.stored.instance.address(self.stored.name) }
+
+    pub(super) fn units(&self) -> impl Iterator<Item = String> { self.containers.iter().flat_map(|spec| [spec.image.reference.whole(), spec.name.clone()]) }
+
     fn ports(&self) -> Result<Vec<NonZero<u16>>, PlanError> {
         let MemberRecord { stored, member, .. } = self.stored;
         let required = self.engine.ports().iter().map(|port| member.ports.get(port).copied().ok_or_else(|| PlanError::unpublished(stored.name, &[*port])));
         required.chain(self.engine.tls_port().and_then(|port| member.ports.get(&port)).into_iter().chain(member.fronts.values()).copied().map(Ok)).collect()
     }
 
-    fn specs(self, project: &Project, ServiceHost { gateway, lifetime, addresses, unencrypted }: ServiceHost<'_>) -> Result<NEVec<ContainerSpec>, DeploymentError> {
-        let Self { stored: MemberRecord { stored: InstanceRecord { name, instance }, member, .. }, engine, containers, networks } = self;
+    fn assembled(self, project: &Project, ServiceHost { gateway, lifetime, addresses, unencrypted }: ServiceHost<'_>) -> Result<Self, DeploymentError> {
+        let (MemberRecord { stored: InstanceRecord { name, instance }, member, .. }, engine) = (self.stored, self.engine);
         let unit = project.container_name(name);
-        let assembled = containers.into_nonempty_iter().map(|container| {
+        let assembled = self.containers.into_nonempty_iter().map(|container| {
             let role = ServiceRole::of(engine).iter().copied().find(|role| role.alias(name) == container.identity);
             let role = role.ok_or_else(|| DockerError::Missing { subject: format!("role of {} in {name}", container.identity) })?;
             let is_server = role == ServiceRole::Server;
@@ -110,7 +120,7 @@ impl ServiceInstance<'_> {
                 ..
             };
             let body = container.body.0;
-            let (project, host) = lifetime.host(project, &unit, body.host_config.unwrap_or_default());
+            let (owner, host) = lifetime.host(project, &unit, body.host_config.unwrap_or_default());
             let mounted = |mount: Mount| match volume {
                 Some(VolumeSource { volume, subpath, .. }) if mount.typ == Some(MountType::VOLUME) => {
                     let options = MountVolumeOptions { subpath: subpath.clone(), ..mount.volume_options.unwrap_or_default() };
@@ -135,22 +145,41 @@ impl ServiceInstance<'_> {
                 ..body
             };
             let component = Component::Service { instance: name.clone(), role };
-            let ContainerSpec { project, name, identity, body, .. } = spec(&project, &component, &row, body, gateway, &container.image, &networks)?;
-            Ok::<_, DeploymentError>(ContainerSpec { project, name, identity, body, existing_volumes: volume.into_iter().map(|source| source.volume.clone()).collect(), ..container })
+            let alias = Some(network_alias(project, &container.identity));
+            let base = Base { project, component, gateway, image: &container.image, networks: self.networks.clone(), alias, body };
+            let ContainerSpec { name, identity, body, .. } = base.spec(&row)?;
+            let existing_volumes = volume.into_iter().map(|source| source.volume.clone()).collect();
+            Ok::<_, DeploymentError>(ContainerSpec { name, identity, owner, body, existing_volumes, ..container }.sharing(project, self.peers.iter().cloned()))
         });
-        assembled.collect()
+        let containers = assembled.collect::<Result<NEVec<_>, _>>()?;
+        Ok(Self { containers, ..self })
+    }
+
+    pub(super) async fn pending_restart(&self, docker: &ProjectClient, observed: &Observation) -> Result<Option<String>, DeploymentError> {
+        let Some((configuration, _)) = &self.postgres else { return Ok(None) };
+        let server = ServiceTarget { docker, stored: self.stored }.postgres()?;
+        Ok(server.needs_restart(self.containers.first(), configuration, observed).await?)
+    }
+
+    pub(super) fn installing(self) -> (NEVec<ContainerSpec>, (Address, OperationPart)) {
+        let (owner, MemberRecord { stored: InstanceRecord { name, instance }, machine, member }) = (self.address(), self.stored);
+        let keeps_volumes = member.volume.is_none() && instance.keeps_data();
+        let mounts = self.containers.iter().filter(|_| keeps_volumes).flat_map(|spec| spec.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()));
+        let volumes = mounts.filter(|mount| mount.typ == Some(MountType::VOLUME)).filter_map(|mount| Some((mount.target.clone()?, mount.source.clone()?))).collect();
+        let server = Installing { name: name.clone(), machine: machine.cloned(), postgres: self.postgres, has_certificate: self.has_certificate, volumes };
+        (self.containers, (owner, OperationPart { server: Some(server), ..OperationPart::default() }))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn specs(
+pub(crate) fn assemble<'record>(
     project: &Project,
     host: ServiceHost<'_>,
-    instances: Vec<ServiceInstance<'_>>,
+    services: Vec<ServiceInstance<'record>>,
     declared: &[Container<Lifecycle<NonZero<u16>>>],
-) -> Result<Vec<NEVec<ContainerSpec>>, DeploymentError> {
-    let sites = instances.iter().map(|instance| (Site::from(Segment::Instance(instance.stored.name.clone())), instance)).collect::<Vec<_>>();
+) -> Result<Vec<ServiceInstance<'record>>, DeploymentError> {
+    let sites = services.iter().map(|instance| (Site::from(Segment::Instance(instance.stored.name.clone())), instance)).collect::<Vec<_>>();
     let containers = sites.iter().flat_map(|(site, instance)| instance.containers.iter().map(move |container| (container.identity.as_str(), site.clone())));
     let names = declared.iter().map(|container| (container.id.name().as_ref(), Site::from(&container.id))).chain(containers);
     let ports = sites.iter().map(|(site, instance)| Ok(instance.ports()?.into_iter().map(move |port| (port, site.clone())))).collect::<Result<Vec<_>, PlanError>>()?;
@@ -159,5 +188,5 @@ pub(crate) fn specs(
         repeated(ports.into_iter().flatten(), |port| format!("port {port} is recorded for more than one container")),
     );
     NEVec::try_from_vec(clashes.collect()).map_or(Ok(()), |refusals| Err(PlanError::Refused(refusals)))?;
-    instances.into_iter().map(|instance| instance.specs(project, host)).collect()
+    services.into_iter().map(|service| service.assembled(project, host)).collect()
 }

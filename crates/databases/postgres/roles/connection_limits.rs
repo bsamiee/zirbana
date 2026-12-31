@@ -1,5 +1,5 @@
 use core::{array, fmt, iter, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::installation::Fraction;
 use crate::pgbouncer::{OPEN_FILES, PoolerLimits, UserLimits};
-use crate::roles::LoginSpec;
+use crate::roles::{Client, LoginSpec};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,59 +28,85 @@ impl Demand {
     fn pools(&self) -> u64 { u64::from(self.poolers).min(self.copies() + 1).max(1) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sessions {
-    PerCopy,
-    Shared,
-}
-
+#[derive(Clone, Copy)]
 struct Claimant<'spec> {
     app: &'spec str,
     consumer: &'spec str,
     login: &'spec str,
     demand: Demand,
-    sessions: Sessions,
+    claims: [u64; 4],
+    served: [u64; 4] = [0; 4],
+    spare: u64 = 0,
 }
 
 impl<'spec> Claimant<'spec> {
     fn all(spec: &ServerSpec<'spec>) -> impl Iterator<Item = Self> {
         let databases = spec.databases.iter().map(|database| (database.roles.writer.as_str(), database.roles.writer.as_str(), Some(database.roles.reader.as_str()), database.demand));
-        let clients = spec.clients.iter().map(|client| {
-            let own = spec.databases.iter().find(|database| database.roles.iter().any(|role| role == client.login.principal));
-            (own.map_or(client.login.user, |database| &database.roles.writer), client.login.user, client.reader.map(|reader| reader.user), client.demand)
+        let clients = spec.clients.iter().map(|Client { login, reader, demand }| {
+            let app = login.principal.group().map_or(login.user, |roles| &roles.writer);
+            (app, login.user, reader.map(|reader| reader.user), *demand)
         });
-        databases.chain(clients).flat_map(|(app, writer, reader, demand)| {
-            let reading = if demand.direct_readers || demand.poolers == 0 { Sessions::PerCopy } else { Sessions::Shared };
-            let writing = Self { app, consumer: writer, login: writer, demand, sessions: Sessions::PerCopy };
-            iter::once(writing).chain(reader.map(|login| Self { app, consumer: writer, login, demand, sessions: reading }))
+        databases.chain(clients).flat_map(|(app, consumer, reader, demand)| {
+            let (pools, copies, surge) = (demand.pools(), demand.replicas as u64, demand.surge as u64);
+            let reads = if demand.direct_readers || demand.poolers == 0 { [0, copies, 0, surge] } else { [pools, 0, 0, 0] };
+            let writer = Self { app, consumer, login: consumer, demand, claims: [pools, copies, surge, 0], .. };
+            iter::once(writer).chain(reader.map(|login| Self { login, claims: reads, ..writer }))
         })
+    }
+
+    fn serve(claimants: Vec<Self>, available: u64) -> Vec<Self> {
+        let mut left = available;
+        let mut rounds = array::from_fn::<_, 4, _>(|round| {
+            let claims = claimants.iter().filter_map(move |claimant| claimant.claims.into_iter().nth(round));
+            let portion = left.min(claims.clone().sum());
+            left -= portion;
+            portions(portion, claims).collect::<Vec<_>>().into_iter()
+        });
+        let spares = portions(left, claimants.iter().map(Self::weight)).collect::<Vec<_>>();
+        iter::zip(claimants, spares).map(|(claimant, spare)| Self { served: rounds.each_mut().map(|round| round.next().unwrap_or_default()), spare, ..claimant }).collect()
     }
 
     fn is_writer(&self) -> bool { self.login == self.consumer }
 
-    fn claims(&self) -> [u64; 4] {
-        let Demand { replicas, surge, .. } = self.demand;
-        match (self.sessions, self.is_writer()) {
-            (Sessions::PerCopy, true) => [self.demand.pools(), replicas as u64, surge as u64, 0],
-            (Sessions::PerCopy, false) => [0, replicas as u64, 0, surge as u64],
-            (Sessions::Shared, _) => [self.demand.pools(), 0, 0, 0],
-        }
-    }
-
-    fn weight(&self) -> u64 {
-        match self.claims() {
+    const fn weight(&self) -> u64 {
+        match self.claims {
             [0, ..] => 0,
             [pools, copies, ..] => pools + copies,
         }
     }
 
-    fn copies(&self, ([_, copies, surge, reading_surge], spare): &([u64; 4], u64)) -> u64 {
-        let idle = u64::from(self.demand.poolers).saturating_sub(self.demand.pools());
-        match self.sessions {
-            Sessions::PerCopy => copies + surge + reading_surge + (spare / 2).max(spare.saturating_sub(idle)),
-            Sessions::Shared if *spare < idle => self.demand.copies() + spare,
-            Sessions::Shared => u64::MAX,
+    fn sessions(&self) -> u64 {
+        let [_, sessions @ ..] = self.served;
+        sessions.iter().sum()
+    }
+
+    fn transactions(&self) -> u64 {
+        let [pools, ..] = self.served;
+        (pools + self.spare) / self.demand.pools()
+    }
+
+    fn pooled(&self) -> u64 {
+        match (self.claims, self.served) {
+            ([needed, ..], [pools, ..]) if pools < needed => 0,
+            _ if self.is_writer() => self.transactions(),
+            _ => u64::MAX,
         }
+    }
+
+    fn copies(&self) -> u64 {
+        let (idle, spare) = (u64::from(self.demand.poolers).saturating_sub(self.demand.pools()), self.spare);
+        match self.claims {
+            [0, ..] => self.sessions(),
+            _ if self.is_writer() => self.sessions() + (spare / 2).max(spare.saturating_sub(idle)),
+            _ if spare < idle => self.demand.copies() + spare,
+            _ => u64::MAX,
+        }
+    }
+
+    fn shortage(&self) -> Option<Shortage> {
+        let ([_, copies, writing, reading], served) = (self.claims, self.sessions());
+        let surge = writing + reading;
+        (served < copies + surge).then_some(Shortage { served, copies, surge })
     }
 }
 
@@ -110,11 +136,13 @@ impl<'spec> Share<'spec> {
         let pooled = (login.poolers > 0).then_some(Pooled { transactions, sessions, copies: sessions });
         Self { login: login.role, consumer: login.role, connections: sessions + pools * transactions, pooled }
     }
+}
 
-    fn claimed(&Claimant { login, consumer, demand, .. }: &Claimant<'spec>, ([pools, sessions @ ..], spare): &([u64; 4], u64)) -> Self {
-        let sessions = sessions.iter().sum::<u64>();
-        let pooled = (demand.poolers > 0).then(|| Pooled { transactions: (pools + spare) / demand.pools(), sessions, copies: demand.copies() });
-        Self { login, consumer, connections: pools + sessions + spare + u64::from(demand.reserved_connections), pooled }
+impl<'spec> From<&Claimant<'spec>> for Share<'spec> {
+    fn from(claimant: &Claimant<'spec>) -> Self {
+        let (&Claimant { login, consumer, demand, served, spare, .. }, sessions) = (claimant, claimant.sessions());
+        let pooled = (demand.poolers > 0).then(|| Pooled { transactions: claimant.transactions(), sessions, copies: demand.copies() });
+        Self { login, consumer, connections: served.iter().sum::<u64>() + spare + u64::from(demand.reserved_connections), pooled }
     }
 }
 
@@ -160,7 +188,6 @@ pub struct ConnectionLimits<'spec> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'spec> ConnectionLimits<'spec> {
-    #[must_use]
     pub fn divide(spec: &ServerSpec<'spec>, capacity: Capacity, concurrency: NonZero<usize>) -> Self {
         let claimants = Claimant::all(spec).collect::<Vec<_>>();
         let declared = spec.databases.iter().filter_map(Share::owning).chain(spec.logins.iter().map(Share::declared)).collect::<Vec<_>>();
@@ -168,30 +195,12 @@ impl<'spec> ConnectionLimits<'spec> {
         let reserved = [capacity.reserved_connections, spec.other_sessions].into_iter().chain(claimants.iter().map(|claimant| claimant.demand.reserved_connections)).map(u64::from).sum::<u64>();
         let unshared = administrators + reserved + declared.iter().map(|share| share.connections).sum::<u64>();
         let available = u64::from(capacity.max_connections).saturating_sub(unshared);
-        let required = unshared + claimants.iter().flat_map(Claimant::claims).sum::<u64>();
+        let required = unshared + claimants.iter().flat_map(|claimant| claimant.claims).sum::<u64>();
 
-        let served = serve(available, &claimants.iter().map(Claimant::claims), claimants.iter().map(Claimant::weight));
-        let served = iter::zip(&claimants, served).collect::<Vec<_>>();
-        let pooled = served.iter().map(|(claimant, ([pools, ..], spare))| {
-            let [needed, ..] = claimant.claims();
-            (
-                claimant.consumer,
-                if *pools < needed {
-                    0
-                } else if claimant.is_writer() {
-                    (pools + spare) / claimant.demand.pools()
-                } else {
-                    u64::MAX
-                },
-            )
-        });
-        let copies = served.iter().map(|(claimant, served)| (claimant.consumer, claimant.copies(served)));
-        let unserved = served.iter().filter_map(|(claimant, ([_, copies, surge, reading_surge], _))| {
-            let [_, claimed, surging, reading] = claimant.claims();
-            let shortage = Shortage { served: copies + surge + reading_surge, copies: claimed, surge: surging + reading };
-            (shortage.served < claimed + shortage.surge).then_some((claimant.login, shortage))
-        });
-        let shares = served.iter().map(|(claimant, served)| Share::claimed(claimant, served)).chain(declared).collect::<Vec<_>>();
+        let claimants = Claimant::serve(claimants, available);
+        let pooled = claimants.iter().map(|claimant| (claimant.consumer, claimant.pooled())).into_grouping_map().min();
+        let copies = claimants.iter().map(|claimant| (claimant.consumer, claimant.copies())).into_grouping_map().min();
+        let shares = claimants.iter().map(Share::from).chain(declared).collect::<Vec<_>>();
 
         let sessions = shares.iter().map(|share| (share.login, share.connections)).into_grouping_map().sum();
         let apps = claimants.iter().map(|claimant| (claimant.app, sessions.get(claimant.login).copied().unwrap_or_default())).into_grouping_map().sum();
@@ -200,23 +209,18 @@ impl<'spec> ConnectionLimits<'spec> {
         Self {
             roles: sessions.iter().map(|(role, sessions)| (*role, backends(*sessions))).collect(),
             temp_files: capacity.free_bytes.map_or_default(temp_files),
-            pooled: pooled.into_grouping_map().min().into_iter().collect(),
-            copies: copies.into_grouping_map().min().into_iter().collect(),
-            unserved: unserved.collect(),
+            pooled: pooled.into_iter().collect(),
+            copies: copies.into_iter().collect(),
+            unserved: claimants.iter().filter_map(|claimant| Some((claimant.login, claimant.shortage()?))).collect(),
             available: backends(available),
             required: u32::try_from(required).unwrap_or(u32::MAX),
             shares,
-            issued: spec.issued.iter().map(|login| (login.user, login.principal)).collect(),
+            issued: spec.issued.iter().map(|login| (login.user, login.principal.role())).collect(),
         }
     }
 
-    #[must_use]
-    pub fn poolers<Id: Clone + Ord>(&self, consumers: &BTreeMap<Id, BTreeSet<&str>>) -> BTreeMap<Id, PoolerLimits> {
-        consumers.iter().map(|(pooler, consumers)| (pooler.clone(), self.pooler(consumers))).collect()
-    }
-
-    fn pooler(&self, consumers: &BTreeSet<&str>) -> PoolerLimits {
-        let present = self.shares.iter().filter(|share| consumers.contains(share.consumer));
+    pub fn pooler(&self, serves: impl Fn(&str) -> bool) -> PoolerLimits {
+        let present = self.shares.iter().filter(|share| serves(share.consumer));
         let pooled = present.filter_map(|share| Some((share.login, share.pooled.filter(|pooled| pooled.transactions > 0)?))).collect::<Vec<_>>();
         let clients = OPEN_FILES.saturating_sub(pooled.iter().map(|(_, pooled)| pooled.transactions + pooled.sessions).sum());
         let admitted = portions(clients, pooled.iter().map(|(_, pooled)| pooled.copies + 1));
@@ -232,17 +236,6 @@ fn temp_file_limit(free: u64, database: &DatabaseSpec<'_>, apps: &HashMap<&str, 
     let (part, sessions) = own.unwrap_or_else(|| (Fraction::HALF, apps.values().sum()));
     let kibibytes = part.of(free) / 1024 / sessions.max(1);
     i32::try_from(kibibytes).unwrap_or(i32::MAX).isolate_highest_one()
-}
-
-fn serve<const CLAIMS: usize>(amount: u64, claims: &(impl Iterator<Item = [u64; CLAIMS]> + Clone), weights: impl Iterator<Item = u64> + Clone) -> Vec<([u64; CLAIMS], u64)> {
-    let mut left = amount;
-    let mut served = array::from_fn::<_, CLAIMS, _>(|round| {
-        let claims = claims.clone().filter_map(move |claims| claims.into_iter().nth(round));
-        let portion = left.min(claims.clone().sum());
-        left -= portion;
-        portions(portion, claims).collect::<Vec<_>>().into_iter()
-    });
-    portions(left, weights).map(|spare| (served.each_mut().map(|round| round.next().unwrap_or_default()), spare)).collect()
 }
 
 fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> + Clone {

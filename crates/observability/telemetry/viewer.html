@@ -72,7 +72,7 @@
     metrics: batches('Metrics', 'metrics', 'metric'),
     copies: { title: 'Copies', report: 'copies', fixed: { metric: 'container.cpu.usage' }, filters: [...PERIOD, ...ORIGIN, 'metric'], rows: copies },
     all: batches('All signals', '', 'event', 'severity', 'contains', 'metric'),
-    exports: { title: 'Export queues', report: 'exports', filters: [], rows: queues },
+    exports: { title: 'Export queues', report: 'exports', filters: [...PERIOD, ...ORIGIN], rows: queues },
   };
 
   const [form] = document.forms;
@@ -80,7 +80,7 @@
   const address = new URLSearchParams(location.search);
   const name = Object.hasOwn(VIEWS, address.get('view')) ? address.get('view') : address.has('trace') ? 'traces' : 'errors';
   const view = VIEWS[name];
-  const query = new URLSearchParams(view.fixed);
+  const query = new URLSearchParams({ limit: 100, ...view.fixed });
   let known;
 
   // --- [VALUES]
@@ -100,8 +100,8 @@
   const seconds = value => millis(value * 1e9);
   const duration = ({ value, low, high }) => high == null ? `${seconds(low)} or more` : `${seconds(value)}${low === high ? '' : ` (${seconds(low)} to ${seconds(high)})`}`;
   const percentiles = side => ['p50', 'p95', 'p99'].map(name => side[name] && `${name} ${duration(side[name])}`);
-  const timing = side => side ? list([`${side.failed} of ${side.requests} requests failed`, side.unknown > 0 && `${side.unknown} unknown`, ...percentiles(side)]) : 'no measured requests';
-  const rate = side => 100 * side.failed / Math.max(side.requests - side.unknown, 1);
+  const timing = side => side ? list([`${side.failed} of ${side.succeeded + side.failed + side.unknown} requests failed`, side.unknown > 0 && `${side.unknown} unknown`, ...percentiles(side)]) : 'no measured requests';
+  const rate = side => 100 * side.failed / Math.max(side.succeeded + side.failed, 1);
   const change = (side, before) => {
     const [slower, failing] = [side.p95 && before.p95 && side.p95.value - before.p95.value, rate(side) - rate(before)];
     return list([slower != null && `p95 ${signed(slower, seconds(slower))}`, `error rate ${signed(failing, failing.toFixed(2))} points`]);
@@ -126,9 +126,9 @@
     return node;
   }
 
-  function event({ at, name, severity, body, exception, attributes }, depth) {
+  function event({ at, name, severity, level, body, exception, attributes }, depth) {
     const { 'exception.stacktrace': stack, ...labels } = attributes;
-    const text = said([clock(at), !exception && name, body, exception && said([exception.kind, exception.message, place(exception)])]);
+    const text = said([clock(at), level, !exception && name, body && typeof body === 'object' ? JSON.stringify(body) : body, exception && said([exception.kind, exception.message, place(exception)])]);
     const has = Object.keys(labels).length > 0;
     return element('div', { class: 'event', style: { '--depth': depth } }, element('span', { class: exception || severity >= 17 ? 'failed' : '' }, exception ? element('strong', {}, 'Exception ') : '', text),
       stack && element('pre', {}, stack), has && !exception ? element('small', {}, ` ${Object.entries(labels).map(([key, value]) => `${key}=${typeof value === 'object' ? JSON.stringify(value) : value}`).join(' ')}`) : null);
@@ -228,10 +228,9 @@
     earlier.hidden = true;
     const response = await fetch(`query/${view.report}?${query}`).catch(error => new Response(error.message, { status: 503 }));
     if (!response.ok) return void (status.textContent = await response.text());
-    const page = await response.json();
-    const { records = page, after, omitted, since, until } = page;
-    const isLive = after != null && !query.has('until') && !query.has('before');
-    status.textContent = said([since && `${clock(since)} to ${clock(until)}`, omitted?.kind === 'records' && `${omitted.value} further records omitted`, isLive && 'following new records']);
+    const { records, after, omitted, since, until } = await response.json();
+    const isLive = !query.has('until') && !query.has('before');
+    status.textContent = said([`${clock(since)} to ${clock(until)}`, omitted?.kind === 'records' && `${omitted.value} further records omitted`, isLive && 'following new records']);
     show(records);
     earlier.hidden = omitted?.kind !== 'before';
     earlier.onclick = () => {

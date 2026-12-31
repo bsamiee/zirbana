@@ -6,7 +6,7 @@ export const protocol = "ded0a36d";
 
 export type JsonValue = null | boolean | number | bigint | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
-export type Action = ActionName | ActionOpen | ActionRecord;
+export type Action = ActionOpen | ActionRecord | ActionName;
 
 export type ActionName = "prepare" | "read";
 
@@ -58,10 +58,11 @@ export interface Failure {
 
 export interface Group {
     readonly name: string;
+    /** (default: "start") */
     readonly from?: InitialPosition;
 }
 
-export type InitialPosition = InitialPositionName | InitialPositionAt;
+export type InitialPosition = InitialPositionAt | InitialPositionName;
 
 export interface InitialPositionAt {
     readonly at: number | bigint;
@@ -72,15 +73,14 @@ export type InitialPositionName = "start" | "end";
 export interface Initialize {
     readonly protocol: string;
     readonly source: Source;
+    /** (default: 1) */
     readonly slots?: number;
     readonly worker?: WorkerConfig;
 }
 
 export type MissedTimes = "newest" | "all" | "skip";
 
-export type Operation = OperationCompletion | OperationStep | OperationEffect | OperationSleep | OperationWait;
-
-export type OperationCompletion = "completion";
+export type Operation = OperationStep | OperationEffect | OperationSleep | OperationWait | "completion";
 
 export interface OperationEffect {
     readonly effect: OperationEffectFields;
@@ -115,7 +115,7 @@ export interface OperationWaitFields {
     readonly timeout: string;
 }
 
-export type Outcome = OutcomeName | OutcomeRetry | OutcomeFailed;
+export type Outcome = OutcomeRetry | OutcomeFailed | OutcomeName;
 
 export interface OutcomeFailed {
     readonly failed: OutcomeFailedFields;
@@ -136,7 +136,7 @@ export interface OutcomeRetryFields {
     readonly reason?: string | null;
 }
 
-export type Request = RequestShutdown | RequestCall | RequestEnd | RequestComplete;
+export type Request = RequestCall | RequestEnd | RequestComplete | "shutdown";
 
 export interface RequestCall {
     readonly call: RequestCallFields;
@@ -167,15 +167,13 @@ export interface RequestEndFields {
     readonly failure?: Failure | null;
 }
 
-export type RequestShutdown = "shutdown";
-
 export interface Reservation {
     readonly key: string;
     readonly unknown: boolean;
     readonly receipt?: string | null;
 }
 
-export type Response = ResponseShutdown | ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke;
+export type Response = ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke | "shutdown";
 
 export interface ResponseAnswer {
     readonly answer: ResponseAnswerFields;
@@ -215,22 +213,26 @@ export interface ResponseRevokeFields {
     readonly reason: CancellationReason;
 }
 
-export type ResponseShutdown = "shutdown";
-
 export interface ResponseWork {
     readonly work: Envelope;
 }
 
 export interface RetryPolicy {
+    /** (default: 5) */
     readonly attempts?: number;
+    /** (default: "PT5M") */
     readonly cap?: string;
+    /** (default: "PT1S") */
     readonly initial?: string;
+    /** (default: false) */
     readonly jitter?: boolean;
 }
 
 export interface Schedule {
     readonly cron: string;
+    /** (default: "newest") */
     readonly missed?: MissedTimes;
+    /** (default: "") */
     readonly name?: string;
 }
 
@@ -242,12 +244,16 @@ export interface Source {
 }
 
 export interface WorkerConfig {
+    /** (default: "PT8S") */
     readonly grace_period?: string;
+    /** (default: "PT30S") */
     readonly lease?: string;
     readonly message?: JsonValue;
     readonly origin?: WorkerOrigin | null;
+    /** (default: "PT1S") */
     readonly poll_interval?: string;
     readonly replica?: string | null;
+    /** (default: {"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false}) */
     readonly retry?: RetryPolicy;
     readonly schedules?: ReadonlyArray<Schedule>;
     readonly timeout?: string | null;

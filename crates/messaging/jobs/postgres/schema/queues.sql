@@ -2,6 +2,10 @@ create or replace function jobs.now() returns timestamptz language sql stable as
     select greatest(clock_timestamp() + i.clock_offset, i.clock_read_at) from jobs.installation i
 $$;
 
+create or replace function jobs.lock_id(variadic parts text[]) returns bigint language sql stable as $$
+    select hashtextextended(to_json(array_prepend('jobs.', lock_id.parts))::text, 0)
+$$;
+
 create or replace function jobs.microseconds(length interval) returns bigint language sql immutable as $$
     select (extract(epoch from length) * 1000000)::bigint
 $$;
@@ -110,12 +114,6 @@ create or replace function jobs.takes_new(consumer jobs.consumer) returns boolea
     select not consumer.is_leaving or cardinality(consumer.staying_versions) = 0
 $$;
 
-create or replace function jobs.can_take(waiting jobs.job, consumer jobs.consumer) returns boolean language sql immutable as $$
-    select case when waiting.routed or waiting.run_version = any(consumer.living_versions)
-                then waiting.run_version = consumer.version and (consumer.is_leaving and waiting.run_version = any(consumer.staying_versions)) is not true
-                else jobs.takes_new(consumer) end
-$$;
-
 create or replace function jobs.is_next(waiting jobs.job) returns boolean language sql stable as $$
     select waiting.delivery is not null or not exists (
         select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key and e.finished_at is null
@@ -123,7 +121,9 @@ create or replace function jobs.is_next(waiting jobs.job) returns boolean langua
 $$;
 
 create or replace function jobs.is_available(waiting jobs.job, consumer jobs.consumer) returns boolean language sql stable as $$
-    select jobs.can_take(waiting, consumer) and (waiting.ordering_key is null or jobs.is_next(waiting))
+    select case when waiting.routed or waiting.run_version = any(consumer.living_versions)
+                then waiting.run_version = consumer.version and (consumer.is_leaving and waiting.run_version = any(consumer.staying_versions)) is not true
+                else jobs.takes_new(consumer) end and (waiting.ordering_key is null or jobs.is_next(waiting))
 $$;
 
 create or replace function jobs.is_ready(waiting jobs.job, visible_from timestamptz, at timestamptz) returns boolean language sql immutable as $$
@@ -190,7 +190,10 @@ $$;
 
 create or replace function jobs.queues(wanted text default null) returns jsonb language sql stable set enable_seqscan = off as $$
     select coalesce(jsonb_object_agg(q.name, jsonb_build_object(
-               'name', q.name, 'address', q.address, 'senders', q.senders, 'residence', jobs.residence(q), 'former', q.former, 'is_retired', q.retired, 'contents', array(
+               'name', q.name, 'address', q.address, 'senders', q.senders, 'former', q.former, 'is_retired', q.retired, 'route', q.route,
+               'moving', case when q.receiver = q.moving then jsonb_build_object('departing', jsonb_build_object('id', q.route, 'target', q.moving))
+                              when q.moving is not null then jsonb_build_object('arriving', jsonb_build_object('id', q.route, 'source', q.moving)) end,
+               'contents', array(
                    select c.contents from (values
                        ('work', work.is_left), ('records', work.is_left or jobs.holds_history(q)),
                        ('expiring', exists (select from jobs.job j where j.queue = q.name and j.finished_at is not null and not jobs.is_unresolved(j)
@@ -198,34 +201,25 @@ create or replace function jobs.queues(wanted text default null) returns jsonb l
                                             union all select from jobs.key_claim c where c.queue = q.name and c.expires_at > jobs.now())),
                        ('schedules', exists (select from jobs.schedule s where s.queue = q.name)),
                        ('undelivered', exists (select from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null))
-                   ) c (contents, is_held) where c.is_held))), '{}')
-    from jobs.queue q cross join lateral (select jobs.has_work(q) as is_left) work
+                   ) c (contents, is_held) where c.is_held)) || location.fields), '{}')
+    from jobs.queue q cross join lateral (select jobs.has_work(q) as is_left) work cross join lateral (
+        select case when q.stored then jsonb_build_object('retention', jobs.duration(q.retention), 'stream', (select to_jsonb(s) from jobs.stream s where s.name = q.name))
+                    else jsonb_build_object('destination', q.destination, 'is_stream', q.stream, 'receiver', (
+                        select jsonb_build_object('origin', q.receiver, 'former', '[]'::jsonb) where q.receiver is not null and q.moving is null)) end as fields) location
     where queues.wanted is null or q.name = queues.wanted
 $$;
-
-create or replace function jobs.drop_partitions(relations regclass[]) returns void language plpgsql as $$
-declare
-    dropped regclass;
-begin
-    for dropped in delete from jobs.stream_partition p where p.relation = any(drop_partitions.relations) returning p.relation loop
-        execute format('drop table %s', dropped);
-    end loop;
-end $$;
 
 create or replace function jobs.define_queue(definition jsonb) returns void language plpgsql as $$
 declare
     given record;
     held jobs.queue;
-    is_new boolean;
     changes boolean;
 begin
     select d.name, d.address, d.senders, d.destination, (d.receiver->>'origin')::uuid as receiver, d.receiver->'former' as former, d.retention, d.stream,
            d.is_stream is null as stored, coalesce(d.is_stream, d.stream is not null) as streams into given
         from jsonb_to_record(definition) d (name text, address text, senders text[], destination text, receiver jsonb, is_stream boolean, retention interval, stream jsonb);
-    insert into jobs.queue (name, stream, stored, destination, receiver, retention) values (given.name, given.streams, given.stored, given.destination, given.receiver, given.retention)
-        on conflict (name) do nothing;
-    is_new := found;
-    select q.* into held from jobs.queue q where q.name = given.name for no key update;
+    insert into jobs.queue as q (name, stream, stored, destination, receiver, retention, retired) values (given.name, given.streams, given.stored, given.destination, given.receiver, given.retention, true)
+        on conflict (name) do select for no key update returning q.* into held;
     if held.moving is not null then
         raise exception 'queue or stream % moves to another database', held.name using errcode = '55006';
     end if;
@@ -237,10 +231,7 @@ begin
                 raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
             end if;
             update jobs.queue q set former = default, pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default where q.name = held.name;
-            delete from jobs.schedule s where s.queue = held.name;
-            delete from jobs.consumer_group g where g.stream = held.name;
-            update jobs.stream_partition p set retired = true where p.stream = held.name;
-            delete from jobs.stream s where s.name = held.name;
+            perform jobs.clear_queue(held.name);
         end if;
     end if;
     update jobs.queue q set address = given.address, senders = given.senders, stream = given.streams, stored = given.stored, destination = given.destination, retired = false,
@@ -253,7 +244,7 @@ begin
         where given.stream is not null
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
     perform jobs.deliver_waiting(q) from jobs.queue q where q.name = given.name and q.stored and not held.stored;
-    perform jobs.notify_workers('') from jobs.queue q where q.name = given.name and (is_new or q is distinct from held);
+    perform jobs.notify_workers('') from jobs.queue q where q.name = given.name and q is distinct from held;
 end $$;
 
 create or replace function jobs.declare_queues(definitions jsonb) returns jsonb language plpgsql as $$
@@ -264,14 +255,10 @@ begin
     return jobs.queues();
 end $$;
 
-create or replace function jobs.lease_lock(queue text) returns bigint language sql immutable as $$
-    select hashtextextended(jsonb_build_array('jobs.lease', lease_lock.queue)::text, 0)
-$$;
-
 create or replace function jobs.pause(queue text, paused boolean default true) returns boolean language sql as $$
     select jobs.prepare_write();
     select jobs.require_stored(jobs.require_queue(pause.queue, (select q from jobs.queue q where q.name = pause.queue for no key update)), null, true);
-    select pg_advisory_xact_lock(jobs.lease_lock(pause.queue));
+    select pg_advisory_xact_lock(jobs.lock_id('lease', pause.queue));
     with changed as (update jobs.queue q set paused = pause.paused where q.name = pause.queue and q.paused <> pause.paused returning jobs.notify_workers(q.name))
     select exists (select from changed)
 $$;

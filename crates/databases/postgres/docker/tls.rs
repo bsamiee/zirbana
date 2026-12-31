@@ -80,10 +80,10 @@ pub(super) fn own_networks(pooler: &zirbana_docker::containers::Container) -> im
 
 impl Container<'_> {
     pub(super) async fn admit(&self, tls: &ServerTls) -> Result<(), PostgresError> {
-        let (namespace, unit) = (&self.project.namespace, self.pooler_name());
+        let unit = self.pooler_name();
         let Some(pooler) = self.docker.container(&unit).await?.filter(zirbana_docker::containers::Container::is_running) else { return Ok(()) };
         let [.., rules] = self::pooler(Some(tls), own_networks(&pooler));
-        self.docker.update_files(namespace, &unit, &FileUpdate { uploads: vec![rules], .. }).await?;
-        Ok(self.docker.signal(namespace, &unit, Signal::Hup).await?)
+        self.docker.update_files(&unit, &FileUpdate { uploads: vec![rules], .. }).await?;
+        Ok(self.docker.signal(&unit, Signal::Hup).await?)
     }
 }

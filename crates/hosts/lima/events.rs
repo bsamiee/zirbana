@@ -14,41 +14,37 @@ use crate::limactl::{Lima, LimaError, decode};
 
 // --- [REQUIREMENTS]
 
-#[derive(Deserialize)]
-struct ReportedRequirement {
-    step: u32,
-    total: u32,
-    description: String,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    failed: bool,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Requirement {
+    pub step: u32,
+    pub total: u32,
+    pub description: String,
+    #[serde(flatten)]
+    pub state: RequirementState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "Outcome")]
 pub enum RequirementState {
     Pending,
     Done,
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(from = "ReportedRequirement")]
-pub struct Requirement {
-    pub step: u32,
-    pub total: u32,
-    pub description: String,
-    pub state: RequirementState,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Outcome {
+    done: bool,
+    failed: bool,
 }
 
-impl From<ReportedRequirement> for Requirement {
-    fn from(ReportedRequirement { step, total, description, done, failed }: ReportedRequirement) -> Self {
-        let state = match (failed, done) {
-            (true, _) => RequirementState::Failed,
-            (false, true) => RequirementState::Done,
-            (false, false) => RequirementState::Pending,
-        };
-        Self { step, total, description, state }
+impl From<Outcome> for RequirementState {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome { failed: true, .. } => Self::Failed,
+            Outcome { done: true, .. } => Self::Done,
+            Outcome { .. } => Self::Pending,
+        }
     }
 }
 
@@ -78,7 +74,7 @@ struct WatchedEvent {
 impl Lima {
     pub(crate) async fn follow(&self, name: &str, command: Command, mut progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
         let watching = async {
-            let Ok(events) = Process::spawn(&mut self.command(&["watch", "--json", name])) else { return pending().await };
+            let Ok(events) = Process::<io::Error>::spawn(self.command(&["watch", "--json", name])) else { return pending().await };
             let mut lines = BufReader::new(events).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 decode(line.as_bytes()).ok().and_then(|watched: WatchedEvent| watched.event.status.requirement_progress).into_iter().for_each(&mut progress);
@@ -94,16 +90,11 @@ impl Lima {
 }
 
 pub(crate) async fn latest(log: &Path) -> io::Result<Option<AgentStatus>> {
-    let end = existing(end_of(log).await)?.unwrap_or_default();
-    let line = end.trim_ascii_end().rsplit(|&byte| byte == b'\n').next();
-    Ok(line.and_then(|line| decode(line).ok()).map(|event: Event| event.status))
-}
-
-async fn end_of(log: &Path) -> io::Result<Vec<u8>> {
-    let mut file = fs_err::tokio::File::open(log).await?;
+    let Some(mut file) = existing(fs_err::tokio::File::open(log).await)? else { return Ok(None) };
     let length = file.metadata().await?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(1 << 16))).await?;
     let mut end = Vec::new();
     file.read_to_end(&mut end).await?;
-    Ok(end)
+    let line = end.trim_ascii_end().rsplit(|&byte| byte == b'\n').next();
+    Ok(line.and_then(|line| decode(line).ok()).map(|event: Event| event.status))
 }

@@ -16,7 +16,6 @@ pub struct PinnedImage {
 }
 
 impl PinnedImage {
-    #[must_use]
     pub fn new(reference: &Reference, digest: Digest) -> Self {
         let pinned = match reference.tag() {
             Some(tag) => Reference::with_tag_and_digest(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned(), digest.to_string()),
@@ -25,7 +24,6 @@ impl PinnedImage {
         Self { reference: pinned, digest }
     }
 
-    #[must_use]
     pub fn with_digest(&self, digest: Digest) -> Self { Self { reference: self.reference.clone_with_digest(digest.to_string()), digest } }
 }
 
@@ -52,7 +50,6 @@ impl<'de> Deserialize<'de> for PinnedImage {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn tagged(repository: &Reference, tag: &str) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag.to_owned()) }
 
 pub(crate) fn digest(subject: &str, text: &str) -> Result<Digest, RegistryError> {
@@ -64,3 +61,5 @@ pub(crate) fn referrers_tag(subject: &Digest) -> String {
     const LONGEST_DIGEST: usize = 64;
     format!("{}-{}", subject.algorithm(), subject.digest().get(..LONGEST_DIGEST).unwrap_or_else(|| subject.digest()))
 }
+
+pub(crate) fn attachment_tags(subject: &Digest) -> [String; 3] { ["sig", "att", "sbom"].map(|kind| format!("{}.{kind}", referrers_tag(subject))) }

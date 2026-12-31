@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::raw_mode::Terminal;
 
-use super::pty;
+use crate::{open_terminal, resize};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,10 +31,10 @@ fn modes(peer: &OwnedFd) -> rustix::io::Result<(InputModes, OutputModes, LocalMo
 #[case::dropped(async || pending().await, true)]
 #[tokio::test]
 async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> io::Result<()>, #[case] is_broken: bool) -> Result<(), Box<dyn Error>> {
-    let (controller, peer) = pty::open()?;
+    let (controller, peer) = open_terminal()?;
     let before = modes(&peer)?;
     let (input, _typing) = duplex(64);
-    let console = Console::new(input, Vec::new(), Vec::new(), Some(opened(&peer)?));
+    let console = Console { terminal: Some(opened(&peer)?), ..Console::new(Vec::new(), Vec::new()).with_input(input) };
     let mut during = None;
     let receive = async |_: &mut _| {
         during = modes(&peer).ok();
@@ -50,7 +50,7 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
 
 #[tokio::test]
 async fn a_terminal_stays_raw_until_its_last_holder_leaves() -> Result<(), Box<dyn Error>> {
-    let (_controller, peer) = pty::open()?;
+    let (_controller, peer) = open_terminal()?;
     let before = modes(&peer)?;
     let (first, second) = (opened(&peer)?.raw()?, opened(&peer)?.raw()?);
     let raw = modes(&peer)?;
@@ -63,11 +63,11 @@ async fn a_terminal_stays_raw_until_its_last_holder_leaves() -> Result<(), Box<d
 
 #[tokio::test]
 async fn a_size_that_changed_while_nobody_waited_is_reported_once() -> Result<(), Box<dyn Error>> {
-    let (controller, peer) = pty::open()?;
+    let (controller, peer) = open_terminal()?;
     let terminal = opened(&peer)?;
     let mut guard = terminal.raw()?;
     for rows in 24..27 {
-        pty::resize(&controller, rows, 80)?;
+        resize(&controller, rows, 80)?;
         assert_eq!(timeout(Duration::from_secs(5), guard.resized()).await??.ws_row, rows);
         assert!(guard.resized().now_or_never().is_none(), "{rows} rows are reported again");
     }

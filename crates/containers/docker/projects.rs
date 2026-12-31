@@ -1,15 +1,13 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerSummary, Network, Volume};
 use bollard::query_parameters::ListNetworksOptions;
 use futures::{TryFutureExt, future};
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use serde::Serialize;
 
-use crate::client::{Docker, run_bounded};
+use crate::client::{ProjectClient, run_bounded};
 use crate::containers::{Container, files::Contents, names, summary_id};
 use crate::errors::DockerError;
 use crate::networks::members;
@@ -43,22 +41,20 @@ pub struct Storage<'held> {
 }
 
 impl Observation {
-    #[must_use]
+    pub fn running(&self, name: &str) -> Option<&Container> { self.containers.iter().find(|container| container.name == name && container.is_running()) }
+
     pub fn revision(&self, name: &str) -> Option<&Digest> {
         let container = self.containers.iter().find(|container| container.name == name)?;
         self.contents.get(&container.id)?.revision()
     }
 
-    #[must_use]
     pub fn invocation(&self, id: &str) -> Option<&ContainerSummary> {
         let member = self.network_members.values().find_map(|members| members.get(id))?;
         names(member).any(|name| self.project.owns_invocation(member.labels.as_ref(), name)).then_some(member)
     }
 
-    #[must_use]
     pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
 
-    #[must_use]
     pub fn storage<'held>(&self, container: &'held Container) -> Storage<'held> {
         let (kept, removed) = container.volumes().partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
         Storage { kept, removed }
@@ -67,29 +63,30 @@ impl Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Docker {
-    pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> {
-        self.containers(project.filter()).await.map(|mut listed| {
-            listed.retain(|held| project.manages(held.labels.as_ref()));
+impl ProjectClient {
+    pub async fn summaries(&self) -> Result<Vec<ContainerSummary>, DockerError> {
+        self.containers(self.project.filter()).await.map(|mut listed| {
+            listed.retain(|held| self.project.manages(held.labels.as_ref()));
             listed
         })
     }
 
-    pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
+    pub async fn observe(&self) -> Result<Observation, DockerError> {
         self.abandoned().await;
+        let project = &self.project;
         let (time, prefix) = (Timestamp::now(), project.container_name(""));
         let inspecting = async {
             let listed = self.containers(HashMap::new()).await?;
             let owned = listed.iter().filter(|held| project.manages(held.labels.as_ref())).map(async |held| {
-                let contents = self.contents(&project.namespace, held).await?;
+                let contents = self.contents(held).await?;
                 let container = self.container(summary_id(held)?).await?;
                 Ok::<_, DockerError>(container.map(|container| ((container.id.clone(), contents), container)))
             });
-            let (contents, containers): (BTreeMap<_, _>, Vec<_>) = run_bounded(owned.collect(), bound).await?.into_iter().flatten().unzip();
-            Ok::<_, NEVec<DockerError>>((listed, containers, contents))
+            let (contents, containers): (BTreeMap<_, _>, Vec<_>) = run_bounded(owned.collect(), self.concurrency).await?.into_iter().flatten().unzip();
+            Ok::<_, DockerError>((listed, containers, contents))
         };
-        let networks = self.api().list_networks(None::<ListNetworksOptions>).map_err(|refused| NEVec::new(DockerError::from(refused)));
-        let volumes = self.volume_inventory(HashMap::new()).map_err(NEVec::new);
+        let networks = self.api().list_networks(None::<ListNetworksOptions>).map_err(DockerError::from);
+        let volumes = self.volume_inventory(HashMap::new());
         let (inspected, networks, volumes) = future::join3(inspecting, networks, volumes).await;
         let ((mut listed, containers, contents), networks, (mut volumes, volumes_complete)) = (inspected?, networks?, volumes?);
 

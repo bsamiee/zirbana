@@ -8,10 +8,10 @@ use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     self, Affinity, Capabilities, Container, ContainerPort, EnvFromSource, ExecAction, GRPCAction, HTTPGetAction, HostAlias, KeyToPath, Lifecycle, LifecycleHandler, LocalObjectReference,
     NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolumeClaimVolumeSource, PodOS, PodSecurityContext, PodSpec, PodTemplateSpec, ResourceRequirements,
-    SeccompProfile, Secret, SecretEnvSource, SecretVolumeSource, SecurityContext, SleepAction, Sysctl, TCPSocketAction, TopologySpreadConstraint, Volume, VolumeMount,
+    SeccompProfile, Secret, SecretEnvSource, SecretVolumeSource, SecurityContext, SleepAction, Sysctl, TCPSocketAction, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
@@ -77,7 +77,6 @@ pub struct User {
 pub struct Value(SecretSlice<u8>);
 
 impl Value {
-    #[must_use]
     pub const fn secret(&self) -> &SecretSlice<u8> { &self.0 }
 }
 
@@ -209,7 +208,6 @@ impl Program {
     pub(crate) const FILES: &str = "files";
     const GPU: &str = "nvidia.com/gpu";
 
-    #[must_use]
     pub fn workload(&self, name: &str, labels: &BTreeMap<String, String>) -> Workload {
         let secret = |content: &str, kind: &str, data: BTreeMap<String, ByteString>| {
             let name = format!("{name}-{content}-{:.10}", hex::encode(Sha256::digest(json!(data).to_string())));
@@ -219,7 +217,7 @@ impl Program {
         let variables = secret("variables", "Opaque", self.variables.iter().map(|(variable, value)| (variable.clone(), bytes(value))).collect());
         let files = secret("files", "Opaque", self.files.values().enumerate().map(|(index, file)| (index.to_string(), bytes(&file.contents))).collect());
         let login = secret("login", "kubernetes.io/dockerconfigjson", self.login.iter().map(|login| (".dockerconfigjson".to_owned(), credentials(&self.image, login))).collect());
-        let spec = self.pod(labels, [&variables, &files, &login].map(|secret| secret.as_ref().and_then(|secret| secret.metadata.name.clone())));
+        let spec = self.pod([&variables, &files, &login].map(|secret| secret.as_ref().and_then(|secret| secret.metadata.name.clone())));
         let template = PodTemplateSpec { metadata: Some(ObjectMeta { labels: Some(labels.clone()), ..ObjectMeta::default() }), spec: Some(spec) };
         let min_ready = match (&self.readiness, self.listener) {
             (None, None) => self.min_ready,
@@ -228,7 +226,7 @@ impl Program {
         Workload { template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
     }
 
-    fn pod(&self, labels: &BTreeMap<String, String>, [variables, files, login]: [Option<String>; 3]) -> PodSpec {
+    fn pod(&self, [variables, files, login]: [Option<String>; 3]) -> PodSpec {
         let drain = self.listener.map(|listener| listener.drain).filter(|drain| !drain.is_zero());
         let claims = self.mounts.values().map(|mount| mount.claim.as_str()).sorted_unstable().dedup().collect::<Vec<_>>();
         let volume = |claim: &str| format!("claim-{}", claims.partition_point(|other| *other < claim));
@@ -302,7 +300,6 @@ impl Program {
                 ..PodSecurityContext::default()
             }),
             termination_grace_period_seconds: Some(seconds(drain.unwrap_or_default().saturating_add(self.stop.within)).into()),
-            topology_spread_constraints: Some(["topology.kubernetes.io/zone", "kubernetes.io/hostname"].map(|domain| spread(domain, labels)).into()),
             volumes: Some(storage.chain(files).collect()),
             ..PodSpec::default()
         }
@@ -338,16 +335,6 @@ fn among(architectures: Vec<String>) -> Affinity {
     let terms = vec![NodeSelectorTerm { match_expressions: Some(vec![requirement]), match_fields: None }];
     let nodes = NodeAffinity { required_during_scheduling_ignored_during_execution: Some(NodeSelector { node_selector_terms: terms }), ..NodeAffinity::default() };
     Affinity { node_affinity: Some(nodes), ..Affinity::default() }
-}
-
-fn spread(domain: &str, labels: &BTreeMap<String, String>) -> TopologySpreadConstraint {
-    TopologySpreadConstraint {
-        label_selector: Some(LabelSelector { match_expressions: None, match_labels: Some(labels.clone()) }),
-        max_skew: 1,
-        topology_key: domain.to_owned(),
-        when_unsatisfiable: "ScheduleAnyway".to_owned(),
-        ..TopologySpreadConstraint::default()
-    }
 }
 
 // --- [REQUIREMENTS]

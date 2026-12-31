@@ -2,40 +2,40 @@ use core::iter;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
-use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::{Asset, DiskSlot};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Location, ObjectReference, Observation, PollingBackoff, Provider, is_same};
-use zirbana_compute::addresses::{self, Former};
-use zirbana_compute::attachments::{self, Move, Placement, Position, Slot};
+use zirbana_accounts::{ObjectReference, Observation, PollingBackoff};
+use zirbana_compute::addresses;
+use zirbana_compute::attachments::{self, Change, Placement, Position};
 use zirbana_compute::disks::{self, Disk};
 use zirbana_compute::fencing::Halted;
 use zirbana_compute::machines::{self, Power};
+use zirbana_provisioning::desired::Desired;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::procedure::{Next, Undo, Until};
 use zirbana_provisioning::record::Record;
-use zirbana_volumes::mounts::{self, Mount};
+use zirbana_volumes::mounts;
 
-use super::{AssetWork, Observed, compared, observation};
+use super::{AssetWork, Observed};
 use crate::DeploymentError;
 use crate::accounts::AssetDetails;
 use crate::accounts::providers::Account;
+use crate::changes::comparison::Field;
 use crate::changes::observation::ResourceObservation;
-use crate::changes::{DesiredAction, DesiredChange};
 use crate::errors::refused;
 use crate::host::boxed;
 use crate::machines::aliases::Aliases;
-use crate::machines::connections::Connections;
+use crate::machines::filesystems::exports;
+use crate::operator::Operator;
 use crate::state::availability::Availability;
+use crate::state::work::Infrastructure;
 use crate::state::work::storage::{AttachedServer, Attachment, Detachment, DetachmentStage};
-use crate::state::work::{Infrastructure, Resource, Work};
 use crate::state::{Identities, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -85,7 +85,7 @@ impl<'definition> Place<'definition> {
 }
 
 impl AttachedServer {
-    fn slot(&self) -> Slot<'_> { Slot { interface: self.interface.as_deref(), ..server_slot(&self.object) } }
+    fn place(&self) -> attachments::Attachment { attachments::Attachment { interface: self.interface.clone(), ..(&self.object).into() } }
 
     fn at<'place>(&'place self, machine: &'place Observation<machines::Machine>) -> Placement<'place> { Placement { machine, interface: self.interface.as_deref() } }
 
@@ -126,34 +126,28 @@ fn interface(asset: Asset<'_>) -> Option<String> {
     }
 }
 
-fn server_slot(object: &ObjectReference) -> Slot<'_> { Slot { machine: &object.identity.id, location: object.scope.as_ref().map(|scope| &scope.location), .. } }
+fn servers<'place>(places: impl IntoIterator<Item = &'place attachments::Attachment>) -> BTreeSet<&'place str> { places.into_iter().map(|place| place.machine.as_str()).collect() }
 
-fn servers<'slot>(slots: impl IntoIterator<Item = Slot<'slot>>) -> BTreeSet<&'slot str> { slots.into_iter().map(|slot| slot.machine).collect() }
-
-fn described(Slot { machine, interface, .. }: Slot<'_>) -> String { interface.map_or_else(|| format!("server `{machine}`"), |interface| format!("server `{machine}` at `{interface}`")) }
-
-pub(super) fn accepts(disk: &Address, provider: Provider, found: &Observation<AssetDetails>, location: &Location, place: Placement<'_>) -> Result<(), DeploymentError> {
-    let AssetDetails::Disk(observed) = &found.observed else { return Err(refused(disk, "the supplier did not report a disk")) };
-    place.accepts(provider, observed, &found.identity, location).map_err(|reason| refused(disk, reason.to_string()))
+fn described(attachments::Attachment { machine, interface, .. }: &attachments::Attachment) -> String {
+    interface.as_ref().map_or_else(|| format!("server `{machine}`"), |interface| format!("server `{machine}` at `{interface}`"))
 }
 
 // --- [PLANS]
 
-pub(super) fn changes(place: &Place<'_>, state: &Snapshot) -> impl Iterator<Item = DesiredChange> {
+pub(super) fn changes(place: &Place<'_>, state: &Snapshot) -> impl Iterator<Item = Desired<Infrastructure>> {
     let attachment = place.address.child(Segment::Attachment);
     let release = attachment.child(Segment::Release);
-    let open = || Detachment::work(&state.record(&release).and_then(Record::open)?.work).cloned();
+    let open = || state.record(&release).and_then(Record::open)?.work_of::<Detachment>().cloned();
     let detachment = place.detachment(state).or_else(open);
     let needed = iter::once(place.address.clone()).chain(detachment.is_some().then(|| release.clone())).collect_vec();
     let attached = match place.asset.attachment() {
         Some(machine) => {
-            let work = Attachment { machine: machine.clone(), interface: place.interface.clone() };
-            Some(DesiredChange::new(attachment, DesiredAction::Supplied(Action::Update), work.into()).needing(needed).needing([machine.into()]))
+            let work = Attachment { on: machine.clone(), interface: place.interface.clone() };
+            Some(Desired::supplied(attachment, Action::Update, work.into()).needing(needed).needing([machine.into()]))
         }
-        None if state.record(&attachment).is_some_and(|record| !record.is_vacant()) => Some(DesiredChange::new(attachment, DesiredAction::Withdrawn, Work::None).needing(needed)),
-        None => None,
+        None => state.record(&attachment).filter(|record| !record.is_vacant()).map(|_| Desired::withdrawn(attachment).needing(needed)),
     };
-    let detachment = detachment.map(|detachment| DesiredChange::new(release, DesiredAction::Recorded, detachment.into()).needing([place.address.clone()]));
+    let detachment = detachment.map(|detachment| Desired::recorded(release, detachment.into()).needing([place.address.clone()]));
     attached.into_iter().chain(detachment)
 }
 
@@ -162,120 +156,93 @@ pub(super) fn changes(place: &Place<'_>, state: &Snapshot) -> impl Iterator<Item
 impl AssetWork<'_> {
     fn refuse_attachment(&self, reason: impl Into<String>) -> DeploymentError { refused(&self.place.address.child(Segment::Attachment), reason) }
 
-    fn target(&self) -> Option<Slot<'_>> {
-        let declared = self.place.asset.attachment().and(self.site.origin.id()).map(|machine| Slot { machine, .. });
-        let server = self.place.asset.attachment().and(self.place.server.as_ref()).map(server_slot).or(declared)?;
-        Some(Slot { interface: self.place.interface.as_deref(), ..server })
+    fn target(&self) -> Option<attachments::Attachment> {
+        let declared = self.place.asset.attachment().and(self.site.origin.id()).map(|machine| attachments::Attachment { machine: machine.to_owned(), .. });
+        let server = self.place.asset.attachment().and(self.place.server.as_ref()).map(attachments::Attachment::from).or(declared)?;
+        Some(attachments::Attachment { interface: self.place.interface.clone(), ..server })
     }
 
-    fn position(&self, observed: &AssetDetails) -> Position {
-        let change = Move { source: self.place.departing().map(AttachedServer::slot), target: self.target() };
-        match observed {
-            AssetDetails::Disk(disk) => disk.position(self.provider(), change),
-            AssetDetails::Address(address) => address.position(self.provider(), change),
-            AssetDetails::Snapshot(_) | AssetDetails::Image(_) => Position::Free,
-        }
-    }
+    fn position(&self, observed: &AssetDetails) -> Position { Position::of(observed.attachments(), self.place.departing().map(AttachedServer::place).as_ref(), self.target().as_ref()) }
 
-    fn occupied_interface(&self, observed: &AssetDetails) -> Option<String> {
-        match observed {
-            AssetDetails::Disk(disk) => disk.attached.first()?.interface.clone(),
-            AssetDetails::Address(_) | AssetDetails::Snapshot(_) | AssetDetails::Image(_) => self.place.interface.clone(),
-        }
-    }
+    fn is_attached(&self, found: &Observation<AssetDetails>) -> bool { found.is_ready() && self.position(&found.observed) == Position::Target }
 
     pub(super) fn attachment(&self, found: &Observation<AssetDetails>) -> Option<(Address, ResourceObservation)> {
-        let (attached, recorded, target) = (found.observed.attachments(), self.place.recorded.as_ref(), self.target());
-        let is_attachable = matches!(self.place.asset, Asset::Disk(_) | Asset::Address(_));
-        let is_concerned = self.place.asset.attachment().is_some() || recorded.is_some() || !attached.is_empty();
-        let is_known = target.is_some() || self.place.asset.attachment().is_none();
-        let attached_to =
-            compared("attachedTo", [is_known.then(|| servers(target)), Some(servers(recorded.map(AttachedServer::slot))), Some(servers(attached.iter().map(attachments::Attachment::slot)))]);
+        let Place { asset, address, interface, server, recorded } = &self.place;
+        let (attached, target, declared) = (found.observed.attachments(), self.target(), asset.attachment());
+        let is_concerned = declared.is_some() || recorded.is_some() || !attached.is_empty() && !matches!(asset.origin(), Origin::Existing(_));
+        let (is_attached, is_known) = (self.is_attached(found), target.is_some() || declared.is_none());
+        let is_recorded = recorded.as_ref().is_some_and(|recorded| declared.is_none() || declared == Some(&recorded.machine) && server.as_ref() == Some(&recorded.object));
+        let former = recorded.as_ref().map(AttachedServer::place);
+        let current = if is_attached { servers(&target) } else { servers(attached) };
         let occupied = attached.iter().at_most_one().ok().flatten().and_then(|attachment| attachment.interface.as_deref());
-        let slot = compared("slot", [self.place.interface.as_deref(), recorded.and_then(|recorded| recorded.interface.as_deref()), occupied]);
-        let fields = attached_to.into_iter().chain(slot.filter(|_| matches!(self.place.asset, Asset::Disk(_))));
-        (is_attachable && is_concerned).then(|| (self.place.address.child(Segment::Attachment), observation(self.review_attachment(found), fields)))
+        let slot = Field::of("slot", interface.as_ref().filter(|_| !is_attached), recorded.as_ref().and_then(|recorded| recorded.interface.as_deref()), occupied);
+        let fields = [
+            Field::of("attached", declared.is_some(), is_recorded, is_attached || declared.is_none() && !attached.is_empty()),
+            Field::of("attachedTo", is_known.then(|| servers(&target)), servers(&former), current),
+            slot.filter(|_| matches!(asset, Asset::Disk(_))),
+        ];
+        is_concerned.then(|| (address.child(Segment::Attachment), ResourceObservation::compared(fields.into_iter().flatten()).refused(self.refusal(found))))
     }
 
-    fn review_attachment(&self, found: &Observation<AssetDetails>) -> Result<BTreeSet<String>, String> {
-        let Place { asset, server, recorded, .. } = &self.place;
-        let (position, is_existing, is_disk) = (self.position(&found.observed), matches!(asset.origin(), Origin::Existing(_)), matches!(asset, Asset::Disk(_)));
+    fn refusal(&self, found: &Observation<AssetDetails>) -> Option<String> {
+        let Place { asset, recorded, .. } = &self.place;
+        let (is_existing, is_disk, is_declared) = (matches!(asset.origin(), Origin::Existing(_)), matches!(asset, Asset::Disk(_)), asset.attachment().is_some());
         let zones = found.location.zone.as_deref().zip(self.site.capacity.provider_scope().and_then(|scope| scope.location.zone()));
-        let apart = zones.filter(|(zone, declared)| is_disk && asset.attachment().is_some() && !is_same(self.provider(), zone, declared));
-        apart.map_or(Ok(()), |(zone, declared)| {
-            Err(format!("is in zone `{zone}`, and {} is declared in `{declared}`. Set `on` to a machine in the zone of the disk, or declare another disk from a snapshot", self.site.id))
-        })?;
-        let servers = || found.observed.attachments().iter().map(|attachment| described(attachment.slot())).join(" and to ");
-        let is_attached = found.ready && position == Position::Target;
-        match position {
-            Position::Elsewhere if is_existing && asset.attachment().is_none() && self.place.departing().is_none() => return Ok(BTreeSet::new()),
-            Position::Elsewhere | Position::Several if is_disk => {
+        let servers = || found.observed.attachments().iter().map(described).join(" and to ");
+        match self.position(&found.observed) {
+            _ if let Some((zone, declared)) = zones.filter(|(zone, declared)| is_disk && is_declared && zone != declared) =>
+                Some(format!("is in zone `{zone}`, and {} is declared in `{declared}`. Set `on` to a machine in the zone of the disk, or declare another disk from a snapshot", self.site.id)),
+            Position::Elsewhere if is_disk => {
                 let advice = recorded.as_ref().map_or_else(
                     || "no earlier `apply` found it there. Set `on` to that machine, or detach it first".to_owned(),
-                    |recorded| format!("the last `apply` recorded it on {} of {}. Attach it there alone, or detach it first", described(recorded.slot()), recorded.machine),
+                    |recorded| format!("the last `apply` recorded it on {} of {}. Attach it there alone, or detach it first", described(&recorded.place()), recorded.machine),
                 );
-                Err(format!("is attached to {}, and {advice}", servers()))
+                Some(format!("is attached to {}, and {advice}", servers()))
             }
-            Position::Source if is_existing => Err(format!("is attached to {}, and `existing` leaves it there. Use `adopt` to move it", servers())),
-            _ if is_existing && asset.attachment().is_some() && !is_attached => Err("is not attached to its declared machine, and `existing` never changes it. `adopt` takes it over".to_owned()),
-            Position::Free | Position::Source | Position::Target | Position::Elsewhere | Position::Several => Ok(()),
-        }?;
-        let is_recorded = recorded.as_ref().is_some_and(|recorded| asset.attachment() == Some(&recorded.machine) && server.as_ref() == Some(&recorded.object));
-        let is_in_slot = recorded.as_ref().is_none_or(|recorded| recorded.interface == self.occupied_interface(&found.observed));
-        let differing = [("attachedTo", is_attached && is_recorded), ("slot", !is_attached || is_in_slot)];
-        Ok(differing.into_iter().filter(|(_, is_current)| !is_current).map(|(field, _)| field.to_owned()).collect())
+            Position::Source if is_existing => Some(format!("is attached to {}, and `existing` leaves it there. Use `adopt` to move it", servers())),
+            _ if is_existing && is_declared && !self.is_attached(found) => Some("is not attached to its declared machine, and `existing` never changes it. `adopt` takes it over".to_owned()),
+            Position::Free | Position::Source | Position::Target | Position::Elsewhere => None,
+        }
     }
 
     // --- [SOURCES]
 
     async fn source_server<'known>(&'known self, attachment: &AttachedServer, state: &'known Snapshot) -> Result<Source<'known>, DeploymentError> {
         let AttachedServer { machine: id, object, .. } = attachment;
-        let mut machines = self.environment.machines.iter().chain(state.declared.iter().flat_map(|applied| &applied.machines));
-        let machine = machines.find(|machine| machine.id == *id).ok_or_else(|| {
+        let machine = self.operator.declared_machine(id, state).ok_or_else(|| {
             let server = &object.identity.id;
             self.refuse_attachment(format!(
                 "is still attached to server `{server}` of {id}, which is no longer declared. Stop the server if it still runs, detach the disk at the supplier, then repeat `apply`"
             ))
         })?;
-        let account = self.accounts.compute(&machine.capacity, Some(&object.identity.id)).await?;
-        let read_at = Timestamp::now();
-        let server = account.machines().recorded(object).await?;
-        let halted = match &server {
-            Some(server) => Halted::of(server, read_at),
-            None => Halted::read(account.machines(), object).await?,
-        };
+        let account = self.operator.accounts.compute(&machine.capacity, Some(&object.identity.id)).await?;
+        let (server, halted) = Halted::read(account.machines(), object).await?;
         Ok(Source { machine, account, server, halted })
     }
 
-    async fn require_stoppable(&self, source: &Source<'_>, detachment: &Detachment, connections: &Connections<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
-        let (id, environment) = (&source.machine.id, self.environment.id.name());
+    async fn require_stoppable(&self, source: &Source<'_>, detachment: &Detachment, state: &Snapshot) -> Result<(), DeploymentError> {
+        let (id, environment) = (&source.machine.id, self.operator.name());
         let reason = match (state.availability(source.machine), &detachment.mount) {
             (Availability::Lost { since, .. }, _) =>
                 format!("stays with {id}, lost since {since}, until its supplier shows the server off. `zirbana machine fence {environment} {id}` switches it off"),
             (_, None) => format!("stop {id} before detaching its disk"),
             (_, Some(_)) if source.server.as_ref().is_some_and(|server| server.observed.lifecycle.loses_data_when_stopped()) =>
                 format!("stopping {id} can discard its local storage. Stop it after preserving that data"),
-            (_, Some(_)) => return Aliases::read(connections, state).await?.exclusive(id.name(), &source.machine.capacity, &detachment.attachment.object),
+            (_, Some(_)) => return Aliases::read(&self.operator, state).await?.exclusive(id.name(), &source.machine.capacity, &detachment.attachment.object),
         };
         Err(self.refuse_attachment(reason))
     }
 
     fn progress(&self, disk: &Observation<Disk>, attachment: &AttachedServer, halted: Option<Halted>, read_at: Timestamp) -> disks::Detachment {
-        let [source, target] = [Some(attachment.slot()), self.target()].map(|slot| slot.map(|slot| Slot { interface: None, ..slot }));
-        disks::Detachment::of(self.provider(), disk, Move { source, target }, halted, read_at)
+        disks::Detachment::of(disk, &attachment.place(), self.target().as_ref(), halted, read_at)
     }
 }
 
 impl Observed<'_> {
-    pub(crate) async fn restarted<'seen>(
-        &self,
-        connections: &Connections<'_>,
-        state: &Snapshot,
-        server: impl Fn(&Name) -> Option<&'seen Observation<machines::Machine>>,
-    ) -> Result<Option<Name>, DeploymentError> {
+    pub(crate) async fn restarted<'seen>(&self, state: &Snapshot, server: impl Fn(&Name) -> Option<&'seen Observation<machines::Machine>>) -> Result<Option<Name>, DeploymentError> {
         let Self { found: Some(found), work, .. } = self else { return Ok(None) };
         let (Asset::Disk(_), AssetDetails::Disk(disk)) = (work.place.asset, &found.observed) else { return Ok(None) };
-        let review = |place: Placement<'_>| accepts(&work.place.address.child(Segment::Attachment), work.provider(), found, &place.machine.location, place);
+        let review = |place: Placement<'_>| place.accepts(disk, &found.identity, &place.machine.location).map_err(|reason| work.refuse_attachment(reason.to_string()));
         let target = work.place.asset.attachment().and_then(|machine| server(machine.name()));
         target.map_or(Ok(()), |target| review(work.place.at(target)))?;
         let Some(detachment) = work.place.detachment(state).filter(|_| work.position(&found.observed) == Position::Source) else { return Ok(None) };
@@ -284,7 +251,7 @@ impl Observed<'_> {
         source.server.as_ref().map_or(Ok(()), |server| review(detachment.attachment.at(server)))?;
         match work.progress(&found.clone().map(|_| disk.clone()), &detachment.attachment, source.halted.clone(), read_at) {
             disks::Detachment::Blocked => {
-                work.require_stoppable(&source, &detachment, connections, state).await?;
+                work.require_stoppable(&source, &detachment, state).await?;
                 let current = server(source.machine.id.name()).filter(|server| server.identity == detachment.attachment.object.identity);
                 Ok(current.map(|_| source.machine.id.name().clone()))
             }
@@ -298,54 +265,48 @@ impl Observed<'_> {
 impl AssetWork<'_> {
     pub(super) async fn attach(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (object, server) = (self.object()?, self.server()?);
-        let interface = match self.place.asset {
-            _ if object.owner.is_none() => {
+        let attached = match object.owner {
+            None => {
                 let found = self.current().await?;
-                self.review_attachment(&found).map_err(|reason| self.refuse_attachment(reason))?;
-                self.occupied_interface(&found.observed)
+                self.refusal(&found).map_or(Ok(()), |reason| Err(self.refuse_attachment(reason)))?;
+                found.observed
             }
-            Asset::Address(_) => {
+            Some(_) => {
                 let machine = boxed(|| self.machine()).await?;
-                boxed(|| self.reassign(step, Some(&machine))).await?;
-                self.place.interface.clone()
+                let from = self.place.recorded.as_ref().filter(|_| matches!(self.place.asset, Asset::Address(_))).map(AttachedServer::place);
+                self.change_attachment(object, Change::Attach { to: self.place.at(&machine), from: from.as_ref() }, step).await?
             }
-            Asset::Disk(_) => {
-                let machine = boxed(|| self.machine()).await?;
-                let attached = step.change(self.account.storage::<Disk>()?, object, disks::Change::Attach(self.place.at(&machine)), None).await?;
-                attached.observed.attached.into_iter().next().and_then(|attachment| attachment.interface)
-            }
-            Asset::Snapshot(_) | Asset::Image(_) => return Err(self.refuse_attachment("the asset cannot attach to a machine")),
         };
-        Ok(Attachment::complete(AttachedServer { machine: self.site.id.clone(), object: server.clone(), interface }, ()))
+        let interface = match attached {
+            AssetDetails::Disk(disk) => disk.attached.into_iter().next().and_then(|attachment| attachment.interface),
+            AssetDetails::Address(_) | AssetDetails::Snapshot(_) | AssetDetails::Image(_) => self.place.interface.clone(),
+        };
+        Ok(Outputs::of::<Attachment>(AttachedServer { machine: self.site.id.clone(), object: server.clone(), interface }))
+    }
+
+    async fn change_attachment(&self, object: &ObjectReference, change: Change<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AssetDetails, DeploymentError> {
+        Ok(match self.place.asset {
+            Asset::Disk(_) => step.change(self.account.storage::<Disk>()?, object, disks::Change::Attachment(change), None).await?.observed.into(),
+            Asset::Address(_) | Asset::Snapshot(_) | Asset::Image(_) => step.change(self.account.storage::<addresses::Address>()?, object, change, None).await?.observed.into(),
+        })
     }
 
     pub(super) async fn detach(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        if let (Asset::Address(_), Some(ObjectReference { owner: Some(_), .. })) = (self.place.asset, &self.object) {
-            boxed(|| self.reassign(step, None)).await?;
+        let object = self.object.as_ref().filter(|object| object.owner.is_some() && matches!(self.place.asset, Asset::Address(_)));
+        let Some((object, former)) = object.zip(self.place.recorded.as_ref()) else { return Ok(Outputs::default()) };
+        let declared = self.operator.require(&former.machine).unwrap_or(self.site);
+        let account = boxed(|| self.operator.accounts.compute(&declared.capacity, Some(&former.object.identity.id))).await?;
+        if let Some(server) = boxed(|| account.machines().recorded(&former.object)).await? {
+            self.change_attachment(object, Change::Detach(former.at(&server)), step).await?;
         }
         Ok(Outputs::default())
     }
 
-    async fn reassign(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, target: Option<&Observation<machines::Machine>>) -> Result<(), DeploymentError> {
-        let (addresses, object) = (self.account.storage::<addresses::Address>()?, self.object()?);
-        let reading = self.place.recorded.as_ref().map(async |former| {
-            let declared = self.environment.machines.iter().find(|declared| declared.id == former.machine).unwrap_or(self.site);
-            let account = self.accounts.compute(&declared.capacity, Some(&former.object.identity.id)).await?;
-            Ok::<_, DeploymentError>((former, account.machines().recorded(&former.object).await?))
-        });
-        let former = OptionFuture::from(reading).await.transpose()?;
-        let former = former.as_ref().map(|(former, server)| server.as_ref().map_or(Former::Gone(&former.object.identity.id), |server| Former::Machine(former.at(server))));
-        for change in addresses::Change::between(self.provider(), addresses.capabilities(), former, target.map(|machine| self.place.at(machine))) {
-            step.change(addresses, object, change, None).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn leave(&self, connections: &Connections<'_>, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let detachment = Detachment::work(&step.change.work).ok_or_else(|| self.refuse_attachment("has no recorded server to leave"))?;
+    pub(super) async fn leave(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let detachment = step.change.work_of::<Detachment>().ok_or_else(|| self.refuse_attachment("has no recorded server to leave"))?;
         let leaving = step.proceed(
             DetachmentStage::Stopping,
-            async |step, stage| boxed(|| self.advance(connections, state, detachment, step, stage)).await,
+            async |step, stage| boxed(|| self.advance(state, detachment, step, stage)).await,
             |stage, _| match stage {
                 DetachmentStage::Stopping => Undo::Nothing,
                 DetachmentStage::Detaching => Undo::Irreversible,
@@ -356,7 +317,6 @@ impl AssetWork<'_> {
 
     async fn advance(
         &self,
-        connections: &Connections<'_>,
         state: &Snapshot,
         detachment: &Detachment,
         step: &mut Step<'_, Infrastructure, DeploymentError>,
@@ -380,7 +340,7 @@ impl AssetWork<'_> {
             (disks::Detachment::Ready(_), DetachmentStage::Stopping) => Ok(Next::Stage(DetachmentStage::Detaching)),
             (disks::Detachment::Blocked, DetachmentStage::Detaching) => Ok(Next::Stage(DetachmentStage::Stopping)),
             (disks::Detachment::Blocked, DetachmentStage::Stopping) => {
-                step.bounded(boxed(|| self.require_stoppable(&source, detachment, connections, state))).await??;
+                step.bounded(boxed(|| self.require_stoppable(&source, detachment, state))).await??;
                 let read_at = Timestamp::now();
                 let stopped = step.change(source.account.machines(), &attachment.object, machines::Change::Power(Power::Off), None).await?;
                 Ok(match Halted::of(&stopped, read_at) {
@@ -392,8 +352,8 @@ impl AssetWork<'_> {
                 })
             }
             (disks::Detachment::Ready(halted), DetachmentStage::Detaching) => {
-                let forced = disks::Change::ForceDetach(&halted);
-                let change = source.server.as_ref().map_or(forced, |server| disks::Change::Detach(attachment.at(server)));
+                let forced = Change::Release(&halted);
+                let [change, forced] = [source.server.as_ref().map_or(forced, |server| Change::Detach(attachment.at(server))), forced].map(disks::Change::Attachment);
                 let read_at = Timestamp::now();
                 let detached = step.change(disks, self.object()?, change, Some(forced)).await?;
                 Ok(if let disks::Detachment::Complete(_) = self.progress(&detached, attachment, None, read_at) { Next::Complete(()) } else { settling() })
@@ -404,18 +364,15 @@ impl AssetWork<'_> {
 
 // --- [HOSTS]
 
-pub(crate) async fn unmount_departed(
-    environment: &Environment,
-    state: &Snapshot,
-    host: &Id<{ Kind::Machine }>,
-    connection: &zirbana_machine::Machine,
-    within: Duration,
-) -> Result<(), DeploymentError> {
-    let server = state.object(&host.into());
-    let departed = environment.disks.iter().filter(|disk| Asset::Disk(disk).attachment() != Some(host)).filter_map(|disk| {
-        let release = Address::from(&disk.id).child(Segment::Attachment).child(Segment::Release);
-        let Detachment { attachment, mount } = Detachment::work(state.work(&release)?)?;
-        mount.clone().filter(|_| Some(&attachment.object) == server).map(Mount::from)
-    });
-    Ok(mounts::release(connection, &departed.collect_vec(), within).await?)
+impl Operator<'_> {
+    pub(crate) async fn release_departed(&self, state: &Snapshot, host: &Id<{ Kind::Machine }>, connection: &zirbana_machine::Machine, within: Duration) -> Result<(), DeploymentError> {
+        exports::withdraw(connection, state.exports().filter(|export| export.work.on != *host), within).await?;
+        let server = state.object(&host.into());
+        let departed = self.environment.disks.iter().filter(|disk| Asset::Disk(disk).attachment() != Some(host)).filter_map(|disk| {
+            let release = Address::from(&disk.id).child(Segment::Attachment).child(Segment::Release);
+            let Detachment { attachment, mount } = state.work_of::<Detachment>(&release)?;
+            mount.as_ref().filter(|_| Some(&attachment.object) == server)
+        });
+        Ok(mounts::release(connection, departed.collect_vec(), within).await?)
+    }
 }

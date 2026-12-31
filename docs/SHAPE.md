@@ -356,7 +356,7 @@ zirbana workload run app:api/process:sign production --id "$request" --json
 zirbana workload runs app:api/process:sign production --json
 ```
 
-After a lost reply, repeat only the `workload run` command with the same workload, environment and UUID. Omitting `--id` starts a new request. With `--json`, read `run.status.state` on the receipt or inspect `runs` in the history. For an exited command, read its code or signal, timeout and available output. With an unknown outcome, the command may already have taken effect.
+After a lost reply, repeat only the `workload run` command with the same workload, environment and UUID. Omitting `--id` starts a new request. With `--json`, read `status.state` of the run or inspect `runs` in the history. For an exited command, read its code or signal, timeout and available output. With an unknown outcome, the command may already have taken effect.
 
 For a daily entry at 02:00 UTC, replace `run: 'manual'` with `run: { schedule: { cron: '0 2 * * *' } }`. [Schedules](design/processes.md#041-scheduled_and_requested_runs) control missed times and overlap. Use `schedule` directly on a daemon. Locally, `up` runs app schedules and a user service handles scheduled daemons. `workload run` also accepts manual containers and extra runs of scheduled app processes.
 

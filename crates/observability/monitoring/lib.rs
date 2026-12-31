@@ -1,5 +1,5 @@
 #![feature(array_try_map, default_field_values, float_gamma)]
-#![cfg_attr(feature = "probes", feature(error_reporter))]
+#![cfg_attr(feature = "probes", feature(error_reporter, nonpoison_mutex, sync_nonpoison))]
 #![cfg_attr(feature = "storage", feature(cmp_minmax))]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -7,7 +7,6 @@
 pub mod alerts;
 pub mod comparison;
 pub mod contact;
-pub mod loss;
 pub mod schedules;
 pub mod thresholds;
 

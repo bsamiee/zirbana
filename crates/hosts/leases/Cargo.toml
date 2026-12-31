@@ -20,17 +20,17 @@ path = "../../../tests/crates/hosts/leases/main.rs"
 
 [dependencies]
 backon.workspace = true
-derive_more = { workspace = true, features = ["debug", "display"] }
+derive_more = { workspace = true, features = ["debug", "deref", "from", "into"] }
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc", "async-await"] }
+futures = { workspace = true, features = ["async-await"] }
 jsonrpsee-types.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["unstable"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "sync", "time"] }
-tokio-stream = { workspace = true, features = ["net"] }
+tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
 zirbana-filesystem = { workspace = true, features = ["tokio"] }

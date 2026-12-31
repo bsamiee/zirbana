@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future::pending;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::pin::pin;
@@ -9,46 +10,43 @@ use std::{env, io};
 
 use bytesize::ByteSize;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::future::{LocalBoxFuture, OptionFuture};
+use futures::{FutureExt, StreamExt};
 use http::{Method, StatusCode};
-use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::fmt::friendly::SpanPrinter;
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{DeserializeFromStr, DisplayFromStr, serde_as, skip_serializing_none};
+use serde_with::{As, DeserializeFromStr, DisplayFromStr, serde_as, skip_serializing_none};
 use strum::VariantArray;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::quantities::{Duration, Size};
-use zirbana::reference::LOCAL;
-use zirbana_monitoring::alerts::{self, Alert, Coverage, Rule};
+use zirbana_monitoring::alerts::{self, Rule};
 use zirbana_monitoring::objectives::{BurnRate, ObjectiveReport};
-use zirbana_monitoring::probes::{Check, CheckResult, HttpRequest, ProbeIdentity, Target};
-use zirbana_monitoring::thresholds::ThresholdState;
+use zirbana_monitoring::probes::{Check, HttpRequest, ProbeIdentity, Target};
+use zirbana_monitoring::storage::RetentionSubject;
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::export::Destinations;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::{Forwarding, TelemetryServer};
 use zirbana_telemetry::signals::Severity;
-use zirbana_telemetry::storage::{self, BatchFilter, CopyFilter, ErrorFilter, Filter, QueryKind, QueueQuery, ReleaseFilter, RouteFilter, SeriesFilter, ServiceFilter, StoreError, TraceFilter};
+use zirbana_telemetry::storage::{self, Filter, FilterVisitor, QueryKind, QueryReport, StoreError};
 use zirbana_telemetry::{OtlpExporter, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_terminal::process::ExitStatus;
 
-use super::{Answered, Followed, Moment, Operation, Project, Reply, Single, Watch, Watched, declared, operations, report_variants};
-use crate::DeploymentError;
-use crate::accounts::Secrets;
+use super::{Arguments, Assignment, At, Folder, Kind, Moment, Operation, Partial, Project, Reply, Unary, operations, request};
+use crate::definition::Definition;
 use crate::errors::class::FailureClass;
 use crate::host::progress::Progress;
 use crate::host::{Host, Run};
-use crate::observation::monitoring::notifications::ReceiverSettings;
-use crate::observation::{self, history_path, metrics};
+use crate::observation::alerts::Dispatch;
+use crate::observation::{cost, metrics, release};
+use crate::{Cancel, DeploymentError, Operator};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,7 +80,6 @@ pub struct ProbeArguments {
 }
 
 impl ProbeArguments {
-    #[must_use]
     pub fn identity(&self) -> ProbeIdentity<'_> { ProbeIdentity { namespace: &self.namespace, environment: &self.environment, name: &self.name, location: &self.location } }
 }
 
@@ -93,8 +90,7 @@ pub struct History {
 }
 
 impl History {
-    #[must_use]
-    pub fn path(self, host: &Host) -> PathBuf { history_path(host, self.history) }
+    pub fn path(self, host: &Host) -> PathBuf { host.history(self.history) }
 }
 
 #[serde_as]
@@ -116,24 +112,8 @@ impl Receiver {
     }
 }
 
-#[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = "An attribute of a series as name=value")]
-pub struct Attribute(pub String, pub String);
-
-impl FromStr for Attribute {
-    type Err = &'static str;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.split_once('=').map(|(name, value)| Self(name.to_owned(), value.to_owned())).ok_or("expected the name of an attribute, `=` and its value")
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(target)]
 pub struct Metrics {
-    #[arg(default_value = LOCAL, help = "The environment")]
-    #[serde(default)]
-    pub environment: crate::definition::target::Target,
     #[arg(long, help = "Send this sample, after any a collector has yet to accept, using its OTLP environment settings")]
     #[serde(default)]
     pub otlp: bool,
@@ -145,47 +125,25 @@ pub struct Metrics {
     pub history: History,
 }
 
-impl Operation for Metrics {
-    type Answer<'answer> = Single<metrics::Collection>;
+impl Unary for Metrics {
+    type Answer = Partial<metrics::Collection>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, otlp, retain, history } = self;
-        declared(lifetime, host, environment.name(), async |run, document| {
-            let sampled = metrics::collect(run, document, &environment, host).await?;
-            let published = OptionFuture::from((retain || otlp).then(|| observation::publish(run, &sampled, document, &environment, host, history.path(host), otlp))).await;
-            let sent = reply.send(&sampled);
-            let unresolved = sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"));
-            Answered::with(sent, published.and_then(Result::err).into_iter().chain(unresolved))
-        })
-        .await
+    async fn answer(self, context: At<'_, Self>) -> Result<Partial<metrics::Collection>, DeploymentError> {
+        let sampled = context.sample().await?;
+        let store = TelemetryStore::new(&self.history.path(context.host));
+        let unpublished = if self.retain || self.otlp { context.publish(&sampled, &store, self.otlp).await.err() } else { None };
+        let unresolved = sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"));
+        Ok(Partial::new(sampled, unpublished.into_iter().chain(unresolved)))
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct Cost {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[command(flatten)]
     pub billed: Option<BillingPeriod>,
 }
 
-impl Operation for Cost {
-    type Answer<'answer> = Single<observation::cost::Report<'answer>>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, billed } = self;
-        let dates = billed.map(|BillingPeriod { from, until }| from..until);
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let costs = run.observing(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
-            reply.send_partial(costs, |costs| costs.is_partial().then_some(DeploymentError::Unresolved("cost observations")))
-        })
-        .await
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request]
 pub struct BillingPeriod {
     #[arg(long = "billed-from", required = false, requires = "until", help = "Read account billing for a date range starting on this UTC date")]
     #[schemars(with = "String", extend("format" = "date"))]
@@ -195,30 +153,14 @@ pub struct BillingPeriod {
     pub until: Date,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct ReleaseImport {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
     #[arg(long, help = "Also export release signals using OpenTelemetry collector settings")]
     #[serde(default)]
     pub otlp: bool,
-}
-
-impl Operation for ReleaseImport {
-    type Answer<'answer> = Single<observation::release::Import<'answer>>;
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, history, otlp } = self;
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let imported = observation::import_releases(run, &TelemetryStore::new(&history.path(host)), otlp, document, &environment, host).await?;
-            reply.send_partial(imported, |imported| imported.exported.values().any(|export| !export.is_complete()).then_some(DeploymentError::Unresolved("telemetry exports")))
-        })
-        .await
-    }
 }
 
 #[skip_serializing_none]
@@ -266,8 +208,8 @@ pub struct QueryFilters {
     pub event: Option<String>,
     #[arg(long = "attribute", value_name = "NAME=VALUE", help = "Attribute a record has. Repeat it for each one that has to match")]
     #[serde(default, serialize_with = "attribute_map", skip_serializing_if = "Vec::is_empty")]
-    #[schemars(with = "Vec<Attribute>")]
-    pub attributes: Vec<Attribute>,
+    #[schemars(with = "Vec<Assignment<String, String>>")]
+    pub attributes: Vec<Assignment<String, String>>,
     #[arg(long, help = "Workload whose routes count for releases, such as app:api/process:web")]
     pub target: Option<String>,
     #[arg(long, help = "Period each sample of a series covers, by default the whole range, or each period of a release, by default a minute")]
@@ -280,8 +222,7 @@ pub struct QueryFilters {
     pub baseline: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request]
 pub struct Query {
     #[arg(value_parser = words::<QueryKind>(), help = "Kind of record. Defaults to batches, or to services with a baseline")]
     pub kind: Option<QueryKind>,
@@ -298,54 +239,65 @@ pub struct Query {
     pub filters: QueryFilters,
 }
 
+impl Arguments for Query {
+    type On = Project;
+
+    fn on(&self) -> Project { if self.shared.is_some() { Project::Required } else { Project::Directory } }
+}
+
 impl Operation for Query {
-    type Answer<'answer> = Followed<QueryReport<'answer>>;
+    type Report<'answer> = QueryReport;
+    type Output = QueryReport;
 
-    fn project(&self) -> Project {
-        match self.shared {
-            Some(_) => Project::Required,
-            None => Project::Directory,
-        }
-    }
-
-    async fn answer(self, lifetime: &Run, client: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+    async fn perform(self, Folder { run, host }: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         let kind = self.kind.unwrap_or_else(|| self.filters.baseline.as_ref().map_or_default(|_| QueryKind::Services));
-        reply
-            .send_each(async |send| match kind {
-                QueryKind::Batches => report::<BatchFilter>(self, lifetime, client, |page| send(&QueryReport::Batches(page))).await,
-                QueryKind::Copies => report::<CopyFilter>(self, lifetime, client, |page| send(&QueryReport::Copies(page))).await,
-                QueryKind::Errors => report::<ErrorFilter>(self, lifetime, client, |page| send(&QueryReport::Errors(page))).await,
-                QueryKind::Exports => {
-                    let Self { history, shared, follow, filters, .. } = self;
-                    (!follow).ok_or_else(|| InvalidSetting { setting: "follow", reason: "reports records that arrive, and an export queue has none".to_owned() })?;
-                    send(&QueryReport::Exports(&ask(filtered::<QueueQuery>(&filters)?, history, shared, lifetime, client, |queues, _, _| queues).await?))
-                }
-                QueryKind::Releases => report::<ReleaseFilter>(self, lifetime, client, |page| send(&QueryReport::Releases(page))).await,
-                QueryKind::Routes => report::<RouteFilter>(self, lifetime, client, |page| send(&QueryReport::Routes(page))).await,
-                QueryKind::Series => report::<SeriesFilter>(self, lifetime, client, |page| send(&QueryReport::Series(page))).await,
-                QueryKind::Services => report::<ServiceFilter>(self, lifetime, client, |page| send(&QueryReport::Services(page))).await,
-                QueryKind::Traces => report::<TraceFilter>(self, lifetime, client, |page| send(&QueryReport::Traces(page))).await,
-            })
-            .await
+        kind.visit(Reading { query: self, run, host, reply }).await.map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 
-report_variants!(QueryReport {
-    Batches(storage::Page<storage::StoredBatch>),
-    Copies(storage::Page<storage::CopyUsage>),
-    Errors(storage::Page<storage::ErrorGroup>),
-    Exports(storage::Queues),
-    Releases(storage::Page<storage::ReleaseStatistics>),
-    Routes(storage::Page<storage::RouteStatistics>),
-    Series(storage::Page<storage::StoredSeries>),
-    #[from(skip)]
-    Services(storage::Page<storage::RouteStatistics>),
-    Traces(storage::Page<storage::Trace>),
-});
+struct Reading<'run> {
+    query: Query,
+    run: &'run Run,
+    host: &'run Host,
+    reply: &'run mut dyn Reply<Query>,
+}
 
-#[serde_as]
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+impl<'run> FilterVisitor for Reading<'run> {
+    type Output = LocalBoxFuture<'run, Result<(), DeploymentError>>;
+
+    fn visit<F: Filter>(self) -> Self::Output {
+        let Self { query: Query { history, shared, follow, filters, .. }, run, host, reply } = self;
+        async move {
+            let query = zirbana::decoding::read::<storage::Query<F>>(&serde_json::to_vec(&filters)?).map_err(|error| StoreError::Query(format!("{}: {error}", F::KIND)))?;
+            let query = storage::Query { limit: query.limit.or(NonZero::new(100)), ..query };
+            let Some(shared) = shared else {
+                let store = TelemetryStore::new(&history.path(host));
+                if !follow {
+                    return reply.send(&F::report(run.bounded(async || store.read(&query, Timestamp::now()).await.map_err(DeploymentError::from)).await?));
+                }
+                let following = async || {
+                    let mut pages = pin!(store.follow(query));
+                    while let Some(page) = pages.next().await {
+                        reply.send(&F::report(page?))?;
+                    }
+                    Ok::<_, DeploymentError>(())
+                };
+                return run.serve(following).await;
+            };
+            let searching = async |operator: &Operator<'_>| {
+                let [backend, environment] = [operator.document.backend.to_string(), operator.name().to_string()];
+                let of_environment = |origin: ServiceIdentity| ServiceIdentity { namespace: origin.namespace.or(Some(backend)), environment: origin.environment.or(Some(environment)), ..origin };
+                let origin = if F::KIND == QueryKind::Exports { query.origin } else { of_environment(query.origin) };
+                let query = storage::Query { origin, ..query };
+                operator.run.bounded(async || operator.search(&query).await).await
+            };
+            reply.send(&F::report(Definition::load(run, host).await?.operate(run, host, &shared, searching).await?))
+        }
+        .boxed_local()
+    }
+}
+
+#[request(Project::Directory)]
 pub struct Probe {
     #[command(flatten)]
     #[serde(flatten)]
@@ -354,78 +306,81 @@ pub struct Probe {
     #[serde(flatten)]
     pub identity: ProbeArguments,
     #[arg(help = "Address to probe, as http://, https://, tcp://host:port or tls://host:port")]
-    #[serde_as(as = "DisplayFromStr")]
+    #[serde(deserialize_with = "As::<DisplayFromStr>::deserialize")]
     #[schemars(with = "Url")]
     pub endpoint: Url,
-    #[arg(long, help = "HTTP method. Defaults to GET")]
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>")]
-    pub method: Option<Method>,
-    #[arg(long = "header", value_name = "NAME:VALUE", help = "Send an HTTP request header. Repeat for multiple headers")]
-    #[serde(default)]
-    pub headers: Vec<HeaderArgument>,
+    #[command(flatten)]
+    #[schemars(description = "What is asked of an HTTP or HTTPS address, and which statuses are accepted")]
+    pub http: Option<HttpArguments>,
     #[arg(long = "check-timeout", help = "Maximum time for one check. Defaults to the cadence")]
     pub timeout: Option<Duration>,
-    #[arg(long, help = "First accepted status")]
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>")]
-    pub expect_from: Option<StatusCode>,
-    #[arg(long, help = "Last accepted status")]
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<String>")]
-    pub expect_to: Option<StatusCode>,
     #[arg(long, help = "Continue probing on the stated cadence")]
     #[serde(skip)]
     pub watch: bool,
 }
 
-impl Operation for Probe {
-    type Answer<'answer> = Followed<Check<'answer>>;
+#[request]
+pub struct HttpArguments {
+    #[arg(long, help = "HTTP method. Defaults to GET")]
+    #[serde(default, deserialize_with = "As::<Option<DisplayFromStr>>::deserialize")]
+    #[schemars(with = "Option<String>")]
+    pub method: Option<Method>,
+    #[arg(long = "header", value_name = "NAME:VALUE", help = "Send an HTTP request header. Repeat for multiple headers")]
+    #[serde(default)]
+    pub headers: Vec<HeaderArgument>,
+    #[arg(long, help = "First accepted status")]
+    #[serde(default, deserialize_with = "As::<Option<DisplayFromStr>>::deserialize")]
+    #[schemars(with = "Option<String>")]
+    pub expect_from: Option<StatusCode>,
+    #[arg(long, help = "Last accepted status")]
+    #[serde(default, deserialize_with = "As::<Option<DisplayFromStr>>::deserialize")]
+    #[schemars(with = "Option<String>")]
+    pub expect_to: Option<StatusCode>,
+}
 
-    fn project(&self) -> Project { Project::Directory }
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = self;
-        let is_http = method.is_some() || !headers.is_empty() || expect_from.is_some() || expect_to.is_some();
-        let target = match Target::try_from(endpoint)? {
-            Target::Http(stated) => Ok(Target::Http(HttpRequest {
-                method: method.unwrap_or(stated.method),
-                headers: headers.into_iter().map(|HeaderArgument(name, value)| (name, value)).collect(),
-                expected: expect_from.unwrap_or(*stated.expected.start())..=expect_to.unwrap_or(*stated.expected.end()),
-                ..stated
-            })),
-            Target::Tcp(_) | Target::Tls(_) if is_http => Err(InvalidSetting { setting: "endpoint", reason: "takes a method, headers and statuses over HTTP alone".to_owned() }),
-            target => Ok(target),
-        }?;
-        let probe = zirbana_monitoring::Probe::new(identity.identity(), target, &[], identity.every.into())?.timeout(timeout.unwrap_or(identity.every).into());
-        let store = MonitoringStore::new(&history.path(host));
-        reply
-            .send_each(async |send| {
-                let mut record = async |check: Check<'_>| {
-                    let sent = send(&check);
-                    store.record_checks(check.probe, &[CheckResult::from(&check)]).await?;
-                    sent.map(|()| check.failure.is_none())
-                };
-                if watch {
-                    let mut checks = pin!(probe.checks());
-                    return run
-                        .serve(async || {
-                            while let Some(check) = checks.next().await {
-                                record(check).await?;
-                            }
-                            Ok(())
-                        })
-                        .await;
-                }
-                run.bounded(async || record(probe.check().await).await?.ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, "the endpoint did not answer as the probe expects"))).await
-            })
-            .await
+impl HttpArguments {
+    fn request(self, endpoint: Url) -> HttpRequest {
+        let (Self { method, headers, expect_from, expect_to }, stated) = (self, HttpRequest::from(endpoint));
+        let expected = expect_from.unwrap_or(*stated.expected.start())..=expect_to.unwrap_or(*stated.expected.end());
+        HttpRequest { method: method.unwrap_or(stated.method), headers: headers.into_iter().map(|HeaderArgument(name, value)| (name, value)).collect(), expected, ..stated }
     }
 }
 
-#[serde_as]
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+impl Operation for Probe {
+    type Report<'answer> = Check<'answer>;
+    type Output = Check<'static>;
+
+    async fn perform(self, Folder { run, host }: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let Self { history, identity, endpoint, http, timeout, watch } = self;
+        let target = match http {
+            Some(http) => Target::Http(http.request(endpoint)),
+            None => Target::try_from(endpoint)?,
+        };
+        let probe = zirbana_monitoring::Probe::new(identity.identity(), target, &[], identity.every.into())?.timeout(timeout.unwrap_or(identity.every).into());
+        let store = MonitoringStore::new(&history.path(host));
+        let mut record = async |check: Check<'_>| {
+            let sent = reply.send(&check);
+            store.record_checks(check.probe, [&check]).await?;
+            sent.map(|()| check.failure.is_none())
+        };
+        if watch {
+            let watching = async || {
+                let mut checks = pin!(probe.checks());
+                while let Some(check) = checks.next().await {
+                    record(check).await?;
+                }
+                Ok::<_, DeploymentError>(())
+            };
+            run.serve(watching).await?;
+        } else {
+            let unanswered = || DeploymentError::reported(FailureClass::Unavailable, "the endpoint did not answer as the probe expects");
+            run.bounded(async || record(probe.check().await).await?.ok_or_else(unanswered)).await?;
+        }
+        Ok(Ok(ExitStatus::Exited(0)))
+    }
+}
+
+#[request(Project::Directory)]
 pub struct Evaluation {
     #[command(flatten)]
     #[serde(flatten)]
@@ -444,8 +399,7 @@ pub struct Evaluation {
     #[arg(long, help = "Report on a period ending at this RFC 3339 or Unix timestamp. Omit to evaluate live and send alerts")]
     pub until: Option<Moment>,
     #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. Both names identify the alert when its settings change")]
-    #[serde(default)]
-    #[serde_as(as = "Vec<DisplayFromStr>")]
+    #[serde(default, deserialize_with = "As::<Vec<DisplayFromStr>>::deserialize")]
     #[schemars(with = "Vec<String>")]
     pub alerts: Vec<Rule<BurnRate>>,
     #[command(flatten)]
@@ -454,31 +408,27 @@ pub struct Evaluation {
 }
 
 impl Operation for Evaluation {
-    type Answer<'answer> = Single<ObjectiveReport<'answer>>;
+    type Report<'answer> = ObjectiveReport<'answer>;
+    type Output = ObjectiveReport<'static>;
 
-    fn project(&self) -> Project { Project::Directory }
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+    async fn perform(self, Folder { run, host }: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         let Self { history, objective, identity, target, window, until, alerts, receiver } = self;
         let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
         let receiver = until.is_none().then(|| receiver.webhook()).transpose()?.flatten();
         let (store, probe) = (MonitoringStore::new(&history.path(host)), identity.identity());
-        run.bounded(async || {
+        let evaluating = async || {
             let now = Timestamp::now();
             let report = store.evaluate(probe, &objective, until.map_or(now, |moment| moment.0), now).await?;
             let sent = reply.send(&report);
-            let notified = receiver.map(async |receiver| notify(run, &store, &report.definition(), &report.evaluation(), report.through, &[receiver]).await);
-            Answered::with(sent, OptionFuture::from(notified).await.and_then(Result::err))
-        })
-        .await
+            let telling = receiver.map(async |receiver| run.tell(&store, &report.definition(), &report.evaluation(), report.through, &[receiver]).await);
+            DeploymentError::all(sent.err().into_iter().chain(OptionFuture::from(telling).await.and_then(Result::err)))
+        };
+        run.bounded(evaluating).await.map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[request(environment, "The named environment, whose `alert` rules are judged")]
 pub struct Thresholds {
-    #[arg(help = "The named environment, whose `alert` rules are judged")]
-    pub environment: Name,
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
@@ -486,121 +436,70 @@ pub struct Thresholds {
     pub until: Option<Moment>,
     #[arg(long, value_name = "NAME=VALUE", help = "End the alerts of every series with this attribute, such as host.name of a removed machine. Repeat it to name one subject by more attributes")]
     #[serde(default)]
-    pub end: Vec<Attribute>,
+    pub end: Vec<Assignment<String, String>>,
     #[command(flatten)]
     #[serde(flatten)]
     pub receiver: Receiver,
 }
 
-impl Operation for Thresholds {
-    type Answer<'answer> = Single<ThresholdReport>;
+impl Unary for Thresholds {
+    type Answer = Partial<ThresholdReport>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, history, until, end, receiver } = self;
-        let timeout = receiver.webhook_timeout.into();
-        let live = until.is_none();
-        let receiver = live.then(|| receiver.webhook()).transpose()?.flatten();
-        let subject = end.into_iter().map(|Attribute(name, value)| (name, value)).collect::<BTreeMap<_, _>>();
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let named = crate::definition::target::environment(document, &environment)?;
-            let definition = format!("{}/{environment}/manual/metrics", document.backend);
-            let path = history.path(host);
-            let (telemetry, monitoring) = (TelemetryStore::new(&path), MonitoringStore::new(&path));
-            run.bounded(async || {
-                let now = Timestamp::now();
-                let through = until.map_or(now, |moment| moment.0);
-                OptionFuture::from((live && !subject.is_empty()).then(|| monitoring.end_subject(&definition, &subject, through))).await.transpose()?;
-                let origin = ServiceIdentity { namespace: Some(document.backend.to_string()), environment: Some(environment.to_string()), ..ServiceIdentity::default() };
-                let judged = stream::iter(&named.alerts).then(async |alert| {
-                    let (metric, origin) = observation::monitoring::metric(alert, &origin);
-                    monitoring.evaluate_metric(&definition, &metric, &telemetry, &origin, through, now).await
-                });
-                let report = ThresholdReport(judged.try_collect::<Vec<_>>().await?.concat());
-                let sent = reply.send(&report);
-                let dispatch = live.then(async || {
-                    let rules = named.alerts.iter().map(|declared| declared.rule.name.clone()).collect();
-                    let evaluation = alerts::Evaluation { rules, alerts: report.0, coverage: Coverage::default() };
-                    let required = receiver.is_none() && named.alert_receivers().any(|held| held.variables().next().is_some());
-                    let (secrets, unread) = match Secrets::application_if(document, Some(named), host, required).await {
-                        Ok(held) => (held, None),
-                        Err(source) => (Secrets::default(), Some(DeploymentError::from(source))),
-                    };
-                    let (settings, missing): (Vec<_>, Vec<_>) = observation::monitoring::receivers(named, &secrets, timeout).filter(|_| receiver.is_none()).partition_result();
-                    let (receivers, invalid): (Vec<_>, Vec<_>) = settings.iter().map(ReceiverSettings::receiver).chain(receiver.map(Ok)).partition_result();
-                    let delivered = notify(run, &monitoring, &definition, &evaluation, through, &receivers).await;
-                    DeploymentError::all(unread.into_iter().chain(missing).chain(invalid).chain(delivered.err()))
-                });
-                Answered::with(sent, OptionFuture::from(dispatch).await.and_then(Result::err))
-            })
-            .await
-        })
-        .await
+    async fn answer(self, operator: At<'_, Self>) -> Result<Partial<ThresholdReport>, DeploymentError> {
+        let Self { history, until, end, receiver, .. } = self;
+        let live = || {
+            let (ended, timeout) = (end.into_iter().map(|Assignment(name, value)| (name, value)).collect(), receiver.webhook_timeout.into());
+            Ok::<_, DeploymentError>(Dispatch { ended, receiver: receiver.webhook()?, timeout })
+        };
+        let dispatch = until.is_none().then(live).transpose()?;
+        operator.judge_alerts(&history.path(operator.host), until.map_or_else(Timestamp::now, |moment| moment.0), dispatch).await.map(Into::into)
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(transparent)]
-pub struct ThresholdReport(pub Vec<Alert<ThresholdState>>);
-
-impl fmt::Display for ThresholdReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|Alert { rule, subject, state, evidence, .. }| {
-            write!(out, "{rule} · {} · {state}", subject.iter().format_with(" ", |(name, value), shown| shown(&format_args!("{name}={value}"))))?;
-            evidence.latest.iter().try_for_each(|(at, value)| write!(out, " · {value} at {at}"))?;
-            writeln!(out)
-        })
-    }
-}
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(Project::Directory)]
 pub struct Retention {
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
-    #[arg(value_parser = words::<Signal>(), help = "Signal whose limits change")]
-    pub signal: Option<Signal>,
-    #[arg(long, requires = "signal", help = "Keep batches received within this period, including batches waiting for export")]
-    pub age: Option<Duration>,
-    #[arg(long, help = "Keep probe checks started within this period, which bounds the window of an objective")]
-    pub checks: Option<Duration>,
+    #[arg(
+        long,
+        value_name = "SUBJECT=AGE",
+        help = "Keep a signal, `checks` or `alerts` this long, such as logs=30d. Repeat it for each. Batches that wait for export expire too, and the age of checks bounds the window of an objective"
+    )]
+    #[serde(default)]
+    pub keep: Vec<Assignment<RetentionSubject, Duration>>,
     #[arg(long, value_name = "DESTINATION", help = "Stop owing the batches that wait for this destination, such as backend/environment of a collector that is gone")]
     pub abandon: Option<String>,
 }
 
-impl Operation for Retention {
-    type Answer<'answer> = Single<RetentionReport>;
+impl Unary for Retention {
+    type Answer = RetentionReport;
 
-    fn project(&self) -> Project { Project::Directory }
-
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { history, signal, age, checks, abandon } = self;
-        (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
-        let path = history.path(host);
-        run.bounded(async || {
-            let (telemetry, monitoring) = (TelemetryStore::new(&path), MonitoringStore::new(&path));
-            let limits = telemetry.retention().await?;
-            let changed = signal.zip(age).and_then(|(signal, age)| Some((signal, storage::Retention { age: age.into(), ..*limits.get(&signal)? })));
-            OptionFuture::from(changed.map(|limit| telemetry.apply_retention([limit], Timestamp::now()))).await.transpose()?;
-            OptionFuture::from(checks.map(|period| monitoring.retain_checks(period.into()))).await.transpose()?;
-            OptionFuture::from(abandon.map(async |destination| telemetry.abandon(&destination, Timestamp::now()).await)).await.transpose()?;
-            let signals = telemetry.retention().await?.into_iter().map(|(signal, limits)| (signal.to_string(), limits.age));
-            reply.send(&RetentionReport(monitoring.retention().await?.into_iter().chain(signals).collect()))
-        })
-        .await
+    async fn answer(self, Folder { run, host }: At<'_, Self>) -> Result<RetentionReport, DeploymentError> {
+        let Self { history, keep, abandon } = self;
+        let (path, now) = (history.path(host), Timestamp::now());
+        let (telemetry, monitoring) = (TelemetryStore::new(&path), MonitoringStore::new(&path));
+        let retaining = async || {
+            if !keep.is_empty() {
+                monitoring.retain(keep.iter().map(|&Assignment(subject, age)| (subject, age.into())), now).await?;
+            }
+            OptionFuture::from(abandon.as_deref().map(|destination| telemetry.abandon(destination, now))).await.transpose()?;
+            let signals = telemetry.retention().await?.into_iter().map(|(signal, limits)| (RetentionSubject::Signal(signal), limits.age));
+            Ok::<_, DeploymentError>(RetentionReport(signals.chain(monitoring.retention().await?).collect()))
+        };
+        run.bounded(retaining).await
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
-pub struct RetentionReport(pub BTreeMap<String, core::time::Duration>);
+pub struct RetentionReport(pub BTreeMap<RetentionSubject, core::time::Duration>);
 
 impl fmt::Display for RetentionReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[request(Project::Directory)]
 pub struct Serve {
     #[command(flatten)]
     #[serde(flatten)]
@@ -608,7 +507,7 @@ pub struct Serve {
     #[arg(long, default_value_t = Serve::address(), help = "Address to listen at")]
     #[serde(default = "Serve::address")]
     pub bind: SocketAddr,
-    #[arg(long, help = format!("Maximum encoded and decoded OTLP body size. Defaults to {}", ByteSize(Limits::default().body_bytes.get().into())))]
+    #[arg(long, help = format!("Maximum encoded and decoded OTLP body size. Defaults to {}", ByteSize(Limits::default().body_bytes.get())))]
     pub request_bytes: Option<Size>,
     #[arg(long, help = format!("Maximum concurrent exports and, separately, maximum concurrent queries. Defaults to {}", Limits::default().requests))]
     pub in_flight: Option<NonZero<u16>>,
@@ -623,16 +522,16 @@ impl Serve {
 }
 
 impl Operation for Serve {
-    type Answer<'answer> = Watch<Dashboard>;
+    type Report<'answer> = Dashboard;
+    type Output = Dashboard;
 
-    fn project(&self) -> Project { Project::Directory }
+    const KIND: Kind = Kind::Watch { overlaps: false };
 
-    async fn answer(self, run: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
+    async fn perform(self, Folder { run, host }: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         let Self { history, bind, request_bytes, in_flight, request_timeout, otlp } = self;
         let defaults = Limits::default();
-        let body_bytes = request_bytes.map(|Size(bytes)| NonZero::<u32>::try_from(bytes)).transpose();
         let limits = Limits {
-            body_bytes: body_bytes.map_err(|_| InvalidSetting { setting: "request-bytes", reason: format!("is at most {}", ByteSize(u32::MAX.into())) })?.unwrap_or(defaults.body_bytes),
+            body_bytes: request_bytes.map_or(defaults.body_bytes, |Size(bytes)| bytes),
             requests: in_flight.unwrap_or(defaults.requests),
             timeout: request_timeout.map_or(defaults.timeout, Into::into),
         };
@@ -644,31 +543,28 @@ impl Operation for Serve {
         let store = TelemetryStore::new(&history.path(host));
         store.expire(Timestamp::now()).await?;
         run.progressed(Progress::Dashboard { url: url.clone() });
-        let answered = reply.send(&Dashboard { url })?;
+        reply.send(&Dashboard { url })?;
+        reply.settled();
         let (running, stop) = (run.unlimited(), CancellationToken::new());
         let server = TelemetryServer::new(store, limits, Forwarding { destinations: exporter.into_iter().collect(), .. });
-        let mut serving = pin!(server.serve(listener, stop.clone().cancelled_owned()));
+        let stopping = async {
+            running.interrupted().await;
+            stop.cancel();
+            pending().await
+        };
         let served = tokio::select! {
-            biased;
-            _ = running.interrupted() => {
-                stop.cancel();
-                serving.await
-            }
-            served = &mut serving => served,
+            served = server.serve(listener, stop.clone().cancelled_owned()) => served,
+            unending = stopping => unending,
         };
         served.map_err(|source| DeploymentError::from(source).during("serve the telemetry receiver"))?;
-        Ok(answered)
+        Ok(Ok(ExitStatus::Exited(0)))
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display("telemetry at {url}\n")]
 pub struct Dashboard {
     pub url: Url,
-}
-
-impl Watched for Dashboard {
-    const OVERLAPS: bool = false;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -679,79 +575,25 @@ fn words<Word: VariantArray + Copy + Send + Sync + Into<&'static str> + FromStr<
     ValueParser::new(PossibleValuesParser::new(Word::VARIANTS.iter().map(|&word| word.into())).try_map(|word| word.parse::<Word>()))
 }
 
-async fn report<F: Filter>(request: Query, lifetime: &Run, client: &Host, mut send: impl FnMut(&storage::Page<F::Record>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-    let Query { history, shared, follow, filters, .. } = request;
-    let query = filtered::<storage::Query<F>>(&filters)?;
-    if follow {
-        let store = TelemetryStore::new(&history.path(client));
-        return lifetime
-            .serve(async || {
-                let mut pages = pin!(store.follow(query));
-                while let Some(page) = pages.next().await {
-                    send(&page?)?;
-                }
-                Ok(())
-            })
-            .await;
-    }
-    let of_environment = |query: storage::Query<F>, document: &Document, environment: &Environment| {
-        let namespace = query.origin.namespace.or_else(|| Some(document.backend.to_string()));
-        let environment = query.origin.environment.or_else(|| Some(environment.id.name().to_string()));
-        storage::Query { origin: ServiceIdentity { namespace, environment, ..query.origin }, ..query }
-    };
-    send(&ask(query, history, shared, lifetime, client, of_environment).await?)
-}
-
-async fn ask<Q: storage::Request>(
-    request: Q,
-    history: History,
-    shared: Option<Name>,
-    lifetime: &Run,
-    client: &Host,
-    within: impl FnOnce(Q, &Document, &Environment) -> Q,
-) -> Result<Q::Response, DeploymentError> {
-    let Some(shared) = shared else {
-        let store = TelemetryStore::new(&history.path(client));
-        return lifetime.bounded(async || store.read(&request, Timestamp::now()).await.map_err(DeploymentError::from)).await;
-    };
-    declared(lifetime, client, Some(&shared), async |run, document| {
-        let environment = crate::definition::target::environment(document, &shared)?;
-        let request = within(request, document, environment);
-        run.bounded(async || observation::collection::search(environment, &request).await).await
-    })
-    .await
-}
-
-fn attribute_map<S: Serializer>(attributes: &[Attribute], serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_map(attributes.iter().map(|Attribute(name, value)| (name, value))) }
-
-fn filtered<Q: storage::Request>(filters: &QueryFilters) -> Result<Q, DeploymentError> {
-    Ok(zirbana::decoding::read(&serde_json::to_vec(filters)?).map_err(|error| StoreError::Query(format!("{}: {error}", Q::KIND)))?)
-}
-
-async fn notify<Evidence: Serialize>(
-    run: &Run,
-    store: &MonitoringStore,
-    definition: &str,
-    evaluation: &alerts::Evaluation<Evidence>,
-    through: Timestamp,
-    receivers: &[alerts::Receiver],
-) -> Result<(), DeploymentError> {
-    store.observe(definition, evaluation, through, receivers).await?;
-    let report = store.deliver_to(definition, receivers, Timestamp::now()).await?;
-    report.resent.into_iter().for_each(|resend| run.progressed(Progress::Resend(resend)));
-    DeploymentError::all(report.failures.into_iter().map(|failure| DeploymentError::foreign(failure.source.kind().into(), failure)))
+fn attribute_map<S: Serializer>(attributes: &[Assignment<String, String>], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(attributes.iter().map(|Assignment(name, value)| (name, value)))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
     metrics: Create Metrics, "Sample hosts, containers, daemons, databases, queues, routes, certificates and declared Prometheus endpoints";
-    cost: Read Cost, "Report provider catalog tariffs and optional account billing evidence";
+    cost: Read Cost(billed) = operator.costs(billed.map(|BillingPeriod { from, until }| from..until)) => Partial<cost::Report>, "Report provider catalog tariffs and optional account billing evidence";
     telemetry query: Read Query, "Read retained OpenTelemetry evidence or project a service or error report";
     telemetry probe: Create Probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
     telemetry serve: Change Serve, "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver";
     telemetry slo: Change Evaluation, "Evaluate a service level objective against stored independent probes";
     telemetry alert: Change Thresholds, "Judge the declared limits of an environment on its stored metrics, and end the alerts of a subject that is gone";
-    telemetry releases: Change ReleaseImport, "Import recorded release operations from a named environment into observation history";
+    telemetry releases: Change ReleaseImport(history, otlp) = operator.import_releases(&TelemetryStore::new(&history.path(operator.host)), otlp) => Partial<release::Import>,
+        "Import recorded release operations from a named environment into observation history";
     telemetry retention: Replace Retention, "Show or change how long the observation history keeps each signal and probe checks";
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use crate::observation::alerts::ThresholdReport;

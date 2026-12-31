@@ -1,20 +1,25 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use itertools::{Either, EitherOrBoth, Itertools};
+use itertools::{Either, Itertools};
 use sha2::{Digest, Sha256};
 use zirbana_machine::files::{Entry, assignments};
 
 use crate::collections::grouped;
 use crate::errors::ServiceError;
-use crate::files::{FileChange, decode};
+use crate::files::{self, FileChange};
 use crate::manager::ServiceManager;
 use crate::observation::Observation;
-use crate::service::{Activation, FileKind, Service, ServiceId};
-use crate::status::{ActiveState, ProcessState, ServiceStatus};
+use crate::service::{Activation, FileKind, Service};
+use crate::status::ServiceStatus;
 use crate::units::{Directive, UnitFile};
 use crate::{launchd, supervision::Manager};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LOGS: &str = "logs";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,12 +33,6 @@ pub enum Difference {
     Enablement,
     #[display("loaded unit")]
     Loaded,
-    #[display("logs")]
-    Logs,
-    #[display("ExecReload")]
-    Reload,
-    #[display("TimeoutStartSec")]
-    StartLimit,
     #[display("interrupted change")]
     Interrupted,
     #[display("{_0}")]
@@ -46,28 +45,12 @@ pub enum Difference {
     Unreadable(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Impact {
-    None,
-    Install,
-    Restart,
-}
-
 impl Difference {
-    fn from_directive(name: String) -> Self {
-        match name.as_str() {
-            "Environment" => Self::Variable("Environment=".to_owned()),
-            "ExecReload" => Self::Reload,
-            "TimeoutStartSec" => Self::StartLimit,
-            _ => Self::Setting(name),
-        }
-    }
-
-    pub(super) const fn impact(&self) -> Impact {
+    pub(super) fn is_read_at_start(&self) -> bool {
         match self {
-            Self::Program | Self::Loaded | Self::Setting(_) | Self::Variable(_) | Self::Unreadable(_) => Impact::Restart,
-            Self::Enablement | Self::Logs | Self::Reload | Self::StartLimit => Impact::Install,
-            Self::Process | Self::Interrupted | Self::File(_) => Impact::None,
+            Self::Program | Self::Loaded | Self::Variable(_) | Self::Unreadable(_) => true,
+            Self::Setting(name) => ![LOGS, "ExecReload", "TimeoutStartSec"].contains(&name.as_str()),
+            Self::Process | Self::Enablement | Self::Interrupted | Self::File(_) => false,
         }
     }
 }
@@ -78,55 +61,24 @@ pub struct Settings {
     pub variables: BTreeMap<String, [u8; 32]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Registration {
-    Unknown,
-    Absent,
-    Loaded(Box<ServiceStatus>),
-}
-
-impl Registration {
-    fn new(id: &ServiceId, observation: &Observation) -> Self {
-        match observation.services.get(id) {
-            _ if observation.offline.contains(&id.scope) => Self::Unknown,
-            Some(status) => Self::Loaded(Box::new(status.clone())),
-            None => Self::Absent,
-        }
-    }
-
-    #[must_use]
-    pub const fn status(&self) -> Option<&ServiceStatus> {
-        match self {
-            Self::Loaded(status) => Some(status),
-            Self::Unknown | Self::Absent => None,
-        }
-    }
-
-    pub(super) fn activity(&self, Service { start, trigger, .. }: &Service) -> Activity {
-        let status = match self {
-            Self::Unknown => return Activity::Unknown,
-            Self::Absent => return Activity::Idle,
-            Self::Loaded(status) => status,
-        };
-        let is_loaded = match status.active {
-            _ if trigger.schedule().is_some() => status.is_active(),
-            Some(ActiveState::Inactive | ActiveState::Failed | ActiveState::Deactivating) => status.finished && *start == Activation::Automatic,
-            Some(ActiveState::Active | ActiveState::Activating | ActiveState::Reloading | ActiveState::Other) | None => status.is_active() || status.process != ProcessState::NotLoaded,
-        };
-        match status.process {
-            _ if !is_loaded => Activity::Idle,
-            ProcessState::Running { .. } if trigger.schedule().is_none() => Activity::Running,
-            ProcessState::Running { .. } | ProcessState::NotLoaded | ProcessState::Ended(_) => Activity::Loaded,
-        }
+impl FromIterator<Decoded> for Settings {
+    fn from_iter<Files: IntoIterator<Item = Decoded>>(files: Files) -> Self {
+        let (fields, variables): (Vec<_>, Vec<_>) = files.into_iter().map(|Decoded { fields, variables }| (fields, variables)).unzip();
+        let listed = |settings: Vec<Vec<(String, String)>>| grouped::<_, _, Vec<_>>(settings.into_iter().flatten().map(|(name, value)| (name, [value])));
+        Self { fields: listed(fields), variables: listed(variables).into_iter().map(|(name, values)| (name, digest(values))).collect() }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Activity {
-    Unknown,
-    Idle,
-    Loaded,
-    Running,
+impl Settings {
+    fn differences<'units>(&'units self, other: &'units Self) -> impl Iterator<Item = Difference> {
+        iter::chain(unequal(&self.fields, &other.fields).map(Difference::Setting), unequal(&self.variables, &other.variables).map(Difference::Variable))
+    }
+}
+
+#[derive(Default)]
+struct Decoded {
+    fields: Vec<(String, String)>,
+    variables: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,69 +89,51 @@ pub struct ProgramDigests {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
-    pub registration: Registration,
+    pub status: Option<ServiceStatus>,
     pub enabled: Option<bool>,
     pub is_installed: bool,
     pub program: ProgramDigests,
-    pub settings: BTreeMap<String, EitherOrBoth<Vec<String>>>,
-    pub variables: BTreeMap<String, EitherOrBoth<[u8; 32]>>,
+    pub declared: Settings,
+    pub installed: Settings,
     pub differences: BTreeSet<Difference>,
 }
 
 impl Comparison {
     pub(super) fn new(manager: &ServiceManager, service: &Service, units: &BTreeMap<PathBuf, Entry>, files: &BTreeMap<PathBuf, FileChange>, observation: &Observation) -> Result<Self, ServiceError> {
         let Service { id, start, upload, .. } = service;
-        let (owned, registration) = (manager.owned_paths(id), Registration::new(id, observation));
-        let status = registration.status();
-        let digest_at = |path: &Path| observation.digests.get(path).copied();
-        let program = ProgramDigests { source: upload.as_deref().and_then(digest_at), installed: digest_at(Path::new(&manager.program_path(service)?)) };
-        let is_active = match (registration.activity(service), start) {
-            (_, Activation::Stopped) => !status.is_some_and(ServiceStatus::needs_stop),
-            (Activity::Unknown, _) | (_, Activation::OnRequest) | (Activity::Loaded | Activity::Running, Activation::Automatic) => true,
-            (Activity::Idle, Activation::Automatic) => false,
+        let (owned, status) = (manager.owned_paths(id), observation.status(id));
+        let (installed, source) = manager.upload_paths(service).unzip();
+        let program = ProgramDigests { source: source.and_then(|source| observation.sources.get(source).copied()), installed: installed.and_then(|copy| observation.programs.get(&copy).copied()) };
+        let is_as_declared = |status: &ServiceStatus| match start {
+            Activation::Automatic => service.is_loaded(status),
+            Activation::OnRequest => true,
+            Activation::Stopped => !status.needs_stop(),
         };
-        let enabled = enablement(manager, service, &owned, status, &observation.files);
+        let enabled = enablement(manager, service, &owned, status.as_ref(), &observation.files);
         let conditions = [
             (upload.is_none() || program.source.is_some() && program.source == program.installed, Difference::Program),
-            (is_active, Difference::Process),
+            (status.as_ref().is_none_or(is_as_declared), Difference::Process),
             (enabled.is_none_or(|enabled| enabled == (*start == Activation::Automatic)), Difference::Enablement),
-            (!status.is_some_and(|status| status.needs_reload), Difference::Loaded),
-            (!observation.files.contains_key(&manager.state_path(id, "journal")), Difference::Interrupted),
+            (!status.as_ref().is_some_and(|status| status.needs_reload), Difference::Loaded),
+            (!observation.files.contains_key(&manager.journal_path(id)), Difference::Interrupted),
         ];
 
-        let is_unreadable = |path: &PathBuf, kind: FileKind| matches!(observation.files.get(path), Some(Entry::File(bytes)) if decoded(kind, bytes).is_err());
-        let (unreadable, readable) = owned.iter().map(|(path, kind)| (path.clone(), *kind)).partition::<BTreeMap<_, _>, _>(|(path, kind)| is_unreadable(path, *kind));
-        let installed = readings(&readable, &observation.files)?;
-        let compared = readings(&readable, units)?.into_iter().merge_join_by(installed, |(name, _), (other, _)| name.cmp(other)).map(|pair| match pair {
-            EitherOrBoth::Both((name, declared), (_, installed)) => (name, EitherOrBoth::Both(declared, installed)),
-            EitherOrBoth::Left((name, declared)) => (name, EitherOrBoth::Left(declared)),
-            EitherOrBoth::Right((name, installed)) => (name, EitherOrBoth::Right(installed)),
-        });
-        let compared = compared.collect::<BTreeMap<_, _>>();
+        let (installed, unreadable): (Vec<_>, BTreeSet<_>) = read(&owned, &observation.files).partition_map(|(path, settings)| settings.map_or(Either::Right(path), Either::Left));
+        let declared = read(&owned, units).filter(|(path, _)| !unreadable.contains(path)).map(|(_, settings)| settings).collect::<Result<Settings, _>>()?;
+        let installed = installed.into_iter().collect::<Settings>();
 
         let unmet = conditions.into_iter().filter(|(is_met, _)| !is_met).map(|(_, difference)| difference);
-        let differing = compared.iter().filter(|(_, pair)| !matches!(pair, EitherOrBoth::Both(declared, installed) if declared == installed)).map(|(name, _)| name.clone());
-        let changing = files.iter().filter(|(_, change)| change.needs().is_some()).map(|(path, _)| Difference::File(path.clone()));
-        let differences = unmet.chain(differing).chain(changing).chain(unreadable.into_keys().map(Difference::Unreadable)).collect();
-        let (settings, variables) = compared.into_iter().partition_map(|(name, pair)| match name {
-            Difference::Variable(variable) => Either::Right((variable, pair.map_any(digest, digest))),
-            field => Either::Left((field.to_string(), pair)),
-        });
+        let changing = files.iter().filter(|(_, change)| change.needs.is_some()).map(|(path, _)| Difference::File(path.clone()));
+        let differences = unmet.chain(declared.differences(&installed)).chain(changing).chain(unreadable.into_iter().cloned().map(Difference::Unreadable)).collect();
         let is_installed = observation.files.contains_key(&manager.unit_path(id, *start));
-        Ok(Self { registration, enabled, is_installed, program, settings, variables, differences })
+        Ok(Self { status, enabled, is_installed, program, declared, installed, differences })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub fn settings(&self, service: &Service) -> Result<Settings, ServiceError> {
-        let (fields, variables) = readings(&self.owned_paths(&service.id), &self.files(service)?)?.into_iter().partition_map(|(name, values)| match name {
-            Difference::Variable(variable) => Either::Right((variable, digest(values))),
-            field => Either::Left((field.to_string(), values)),
-        });
-        Ok(Settings { fields, variables })
-    }
+    pub fn settings(&self, service: &Service) -> Result<Settings, ServiceError> { read(&self.owned_paths(&service.id), &self.files(service)?).map(|(_, settings)| settings).collect() }
 }
 
 fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, owned: &BTreeMap<PathBuf, FileKind>, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Entry>) -> Option<bool> {
@@ -220,30 +154,34 @@ fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, own
 
 // --- [READING]
 
-fn readings(owned: &BTreeMap<PathBuf, FileKind>, files: &BTreeMap<PathBuf, Entry>) -> Result<BTreeMap<Difference, Vec<String>>, ServiceError> {
-    let decoding = owned.iter().filter_map(|(path, kind)| match files.get(path)? {
-        Entry::File(bytes) => Some(decoded(*kind, bytes)),
-        Entry::Link(_) => None,
-    });
-    decoding.process_results(|settings| grouped(settings.flatten()))
+fn read<'units>(owned: &'units BTreeMap<PathBuf, FileKind>, files: &'units BTreeMap<PathBuf, Entry>) -> impl Iterator<Item = (&'units PathBuf, Result<Decoded, ServiceError>)> {
+    owned.iter().filter_map(|(path, kind)| if let Entry::File(bytes) = files.get(path)? { Some((path, decode(*kind, bytes))) } else { None })
 }
 
-fn decoded(kind: FileKind, bytes: &[u8]) -> Result<Vec<(Difference, [String; 1])>, ServiceError> {
+fn decode(kind: FileKind, bytes: &[u8]) -> Result<Decoded, ServiceError> {
     Ok(match kind {
-        FileKind::Env => assignments(bytes)?.into_iter().map(|(name, value)| (Difference::Variable(name), [value])).collect(),
-        FileKind::Logs => vec![(Difference::Logs, [String::from_utf8_lossy(bytes).into_owned()])],
+        FileKind::Env => Decoded { variables: assignments(bytes)?.into_iter().collect(), ..Decoded::default() },
+        FileKind::Logs => Decoded { fields: vec![(LOGS.to_owned(), String::from_utf8_lossy(bytes).into_owned())], ..Decoded::default() },
         FileKind::Plist => {
             let (variables, keys) = launchd::decode(bytes)?;
-            let variables = variables.into_iter().map(|(name, value)| (Difference::Variable(name), [value]));
-            variables.chain(keys.into_iter().map(|(key, value)| (Difference::Setting(key), [value.to_string()]))).collect()
+            Decoded { fields: keys.into_iter().map(|(key, value)| (key, value.to_string())).collect(), variables: variables.into_iter().collect() }
         }
-        FileKind::Record => decode(bytes).map(|_| Vec::new()).map_err(io::Error::from)?,
-        FileKind::Link | FileKind::Journal | FileKind::Programs => Vec::new(),
+        FileKind::Record => files::decode(bytes).map(|_| Decoded::default()).map_err(io::Error::from)?,
+        FileKind::Link | FileKind::Journal | FileKind::Programs => Decoded::default(),
         FileKind::Service | FileKind::Timer => {
             let UnitFile(directives) = UnitFile::from(&*String::from_utf8_lossy(bytes));
-            directives.into_iter().map(|Directive { section, name, value }| (Difference::from_directive(name), [format!("[{section}] {value}")])).collect()
+            let (variables, fields) = directives.into_iter().partition_map(|Directive { section, name, value }| {
+                let value = format!("[{section}] {value}");
+                if name == "Environment" { Either::Left((format!("{name}="), value)) } else { Either::Right((name, value)) }
+            });
+            Decoded { fields, variables }
         }
     })
+}
+
+fn unequal<'units, Value: PartialEq>(one: &'units BTreeMap<String, Value>, other: &'units BTreeMap<String, Value>) -> impl Iterator<Item = String> {
+    let names = iter::chain(one.keys(), other.keys()).collect::<BTreeSet<_>>();
+    names.into_iter().filter(move |name| one.get(*name) != other.get(*name)).cloned()
 }
 
 fn digest(values: Vec<String>) -> [u8; 32] {

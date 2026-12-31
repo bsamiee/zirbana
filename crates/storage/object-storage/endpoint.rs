@@ -9,12 +9,6 @@ pub const REGION: &str = "us-east-1";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddressingStyle {
-    Path,
-    VirtualHosted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::enum_variant_names, reason = "The clients of AWS read `WHEN_SUPPORTED` and `WHEN_REQUIRED`")]
 pub enum ChecksumMode {
     WhenSupported,
@@ -34,7 +28,7 @@ impl fmt::Display for ChecksumMode {
 pub struct Endpoint {
     pub url: String,
     pub region: String,
-    pub addressing: AddressingStyle,
+    pub virtual_hosted: bool,
     pub checksums: ChecksumMode,
     pub authority: Option<String>,
 }
@@ -42,14 +36,7 @@ pub struct Endpoint {
 impl Endpoint {
     pub const AUTOMATIC_REGION: &str = "auto";
 
-    #[must_use]
-    pub fn cloudflare(url: &str) -> Self { Self::compatible(url, Self::AUTOMATIC_REGION) }
+    pub fn new(url: &str, region: &str) -> Self { Self { url: url.to_owned(), region: region.to_owned(), virtual_hosted: false, checksums: ChecksumMode::WhenRequired, authority: None } }
 
-    #[must_use]
-    pub fn digitalocean(region: &str) -> Self { Self { addressing: AddressingStyle::VirtualHosted, ..Self::compatible(&format!("https://{region}.digitaloceanspaces.com"), region) } }
-
-    #[must_use]
-    pub fn compatible(url: &str, region: &str) -> Self {
-        Self { url: url.to_owned(), region: region.to_owned(), addressing: AddressingStyle::Path, checksums: ChecksumMode::WhenRequired, authority: None }
-    }
+    pub fn digitalocean(region: &str) -> Self { Self::new(&format!("https://{region}.digitaloceanspaces.com"), region) }
 }

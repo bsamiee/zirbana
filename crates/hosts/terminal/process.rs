@@ -1,38 +1,37 @@
+use core::fmt::Display;
+use core::mem::DropGuard;
 use core::pin::{Pin, pin};
-use core::{fmt, future::ready, time::Duration};
+use core::{future::ready, time::Duration};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::process::ExitStatusExt;
+use std::{os::unix::process::ExitStatusExt, process::Stdio};
 
-use rustix::process::{Pid, getpgid, getpgrp};
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
+use rustix::process::{Signal, getpgrp, getpid, getsid};
+use rustix::termios::tcgetpgrp;
 use shlex::bytes::Quoter;
-use tokio::io::AsyncWrite;
+use tokio::io::sink;
 use tokio::process::{Child, Command};
+use tokio::signal::unix::SignalKind;
 use tokio::time::timeout;
 
+use self::pipes::{receive, relay_input_until};
+use self::supervisor::{Reach, Supervisor};
 use crate::capture::Capture;
-use crate::errors::{TerminalError, during};
+use crate::console::Console;
+use crate::raw_mode::{Terminal, log_restore_failure};
+use crate::signals::{Signals, disposition};
+use crate::{TerminalError, during};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod foreground;
 mod pipes;
-
-cfg_select! {
-    target_os = "linux" => {
-        mod supervisor;
-        use self::supervisor::Supervisor;
-    }
-    _ => {
-        mod watchdog;
-        use self::watchdog::Supervisor;
-    }
-}
+mod supervisor;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [RESULTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -66,13 +65,13 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
-    pub fn success(self, command: impl FnOnce() -> String) -> Result<Vec<u8>, CommandError> {
+    pub fn success(self, command: impl Display) -> Result<Vec<u8>, CommandError> {
         match self.status {
             ExitStatus::Exited(0) => Ok(self.stdout),
             status => {
                 let mut diagnostic = Capture::default();
                 [self.stderr, self.stdout].iter().map(|stream| stream.trim_ascii_end()).find(|text| !text.is_empty()).into_iter().for_each(|text| diagnostic.push(text));
-                Err(CommandError { command: command(), status, diagnostic: String::from_utf8_lossy_owned(diagnostic.finish().into()) })
+                Err(CommandError { command: command.to_string(), status, diagnostic: String::from_utf8_lossy_owned(diagnostic.finish().into()) })
             }
         }
     }
@@ -86,8 +85,11 @@ pub struct CommandError {
     pub diagnostic: String,
 }
 
+impl From<CommandError> for io::Error {
+    fn from(refused: CommandError) -> Self { Self::new(refused.kind(), refused) }
+}
+
 impl CommandError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self.status {
             ExitStatus::Exited(126) => ErrorKind::PermissionDenied,
@@ -97,43 +99,54 @@ impl CommandError {
     }
 }
 
-// --- [LAUNCHES]
-
-#[derive(derive_more::Debug)]
-pub enum Streams<'caller> {
-    Inherited,
-    #[debug("Copied")]
-    Copied {
-        input: Option<&'caller [u8]>,
-        stdout: &'caller mut (dyn AsyncWrite + Unpin),
-        stderr: &'caller mut (dyn AsyncWrite + Unpin),
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sender {
-    Terminal,
-    Process,
-}
-
-impl Sender {
-    fn has_reached(self, program: Pid) -> bool { self == Self::Terminal && getpgid(Some(program)) == Ok(getpgrp()) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [COMMANDS]
 
-pub async fn run<Stop>(command: Command, streams: Streams<'_>, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+pub async fn run<Stop>(mut command: Command, console: Option<Console<'_>>, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let mut stopped = pin!(stopped);
     tokio::select! {
         biased;
         reason = &mut stopped => return Ok(Err(reason)),
         () = ready(()) => (),
     }
-    match streams {
-        Streams::Inherited => foreground::run(command, grace, stopped).await,
-        Streams::Copied { input, stdout, stderr } => pipes::run(command, input, (stdout, stderr), grace, stopped).await.map_err(during("run the command")),
+    let Some(Console { input, stdout, stderr, .. }) = console else { return run_in_foreground(command, grace, stopped).await };
+    let [stdout, stderr] = [stdout, stderr].map(|stream| stream.unwrap_or_else(|| Box::new(sink())));
+    command.process_group(0).stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let attend = async |program: &mut Child, supervisor: &Supervisor| {
+        let sent = input.zip(program.stdin.take());
+        relay_input_until(sent, receive(program, supervisor, stdout, stderr)).await
+    };
+    supervise(command, grace, stopped, attend).await.map_err(during("run the command"))
+}
+
+async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin<&mut impl Future<Output = Stop>>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+    let hangup = (disposition(SignalKind::hangup(), None).map_err(during("read the hangup signal disposition"))? != libc::SIG_IGN).then(SignalKind::hangup);
+    let mut signals = Signals::listen([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].into_iter().chain(hangup))?;
+    let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
+    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
+    let recovering = DropGuard::new(terminal, |terminal| terminal.iter().for_each(|terminal| terminal.reset().unwrap_or_else(log_restore_failure)));
+    let attend = async |program: &mut Child, supervisor: &Supervisor| loop {
+        tokio::select! {
+            biased;
+            status = supervisor.wait(program) => break status,
+            kind = &mut signals => Signal::from_named_raw(kind.as_raw_value()).into_iter().for_each(|signal| supervisor.forward(signal, is_typed(kind, controlling.as_ref()))),
+        }
+    };
+    let ended = supervise(command, grace, stopped, attend).await.map_err(during("run the command"))?;
+    match ended {
+        Ok(ExitStatus::Exited(_)) => drop(DropGuard::dismiss(recovering)),
+        Ok(ExitStatus::Signalled(_)) | Err(_) => drop(recovering),
+    }
+    Ok(ended)
+}
+
+fn is_typed(kind: SignalKind, controlling: Option<&OwnedFd>) -> bool {
+    match controlling.map(tcgetpgrp) {
+        Some(Ok(foreground)) => foreground == getpgrp() && [SignalKind::interrupt(), SignalKind::quit()].contains(&kind),
+        Some(Err(Errno::IO)) => kind == SignalKind::hangup() && getsid(None) != Ok(getpid()),
+        Some(Err(_)) | None => false,
     }
 }
 
@@ -143,24 +156,23 @@ async fn supervise<Stop>(
     stopped: Pin<&mut impl Future<Output = Stop>>,
     attend: impl AsyncFnOnce(&mut Child, &Supervisor) -> io::Result<ExitStatus>,
 ) -> io::Result<Result<ExitStatus, Stop>> {
-    let (mut program, supervisor) = Supervisor::spawn(command, grace)?;
+    let (mut program, supervisor) = Supervisor::spawn(command, Reach::Descendants { grace })?;
     let ended = {
         let mut running = pin!(attend(&mut program, &supervisor));
         tokio::select! {
             biased;
             reason = stopped => {
-                supervisor.terminate();
+                supervisor.stop();
                 timeout(grace, running).await.map_or(Ok(()), |ended| ended.map(drop)).map(|()| Err(reason))
             }
             ended = &mut running => ended.map(Ok),
         }
     };
-    let ended = ended.inspect_err(|_| supervisor.kill());
-    let finished = supervisor.finish(program).await;
-    ended.and_then(|outcome| finished.map(|()| outcome))
+    drop(supervisor);
+    let finished = program.wait().await;
+    ended.and_then(|outcome| finished.map(|_| outcome))
 }
 
-#[must_use]
 pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
     let words = words.into_iter().collect::<Vec<_>>();
     let quoted = Quoter::new().allow_nul(true).join(words.iter().map(|word| word.as_ref().as_encoded_bytes()));
@@ -180,19 +192,8 @@ pub fn with_group(group: &str, path: Option<&OsStr>, invocation: impl IntoIterat
     Ok(command)
 }
 
-fn spawn(command: &mut Command) -> io::Result<Child> {
-    command.spawn().map_err(|source| {
-        let (program, folder) = (command.as_std().get_program().display(), command.as_std().get_current_dir());
-        let within = fmt::from_fn(|out| folder.map_or(Ok(()), |folder| write!(out, " in `{}`", folder.display())));
-        io::Error::new(source.kind(), format!("could not start `{program}`{within}: {source}"))
-    })
-}
-
-fn pid(child: &Child) -> Option<Pid> { child.id().and_then(|id| Pid::from_raw(id.cast_signed())) }
-
 // --- [PIPES]
 
-#[must_use]
 pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
 
 pub fn ignore_closed(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| is_closed(&source).ok_or(source)) }

@@ -1,8 +1,8 @@
-use core::num::NonZero;
-use core::time::Duration;
-use core::{fmt, iter};
+use core::hash::Hash;
+use core::{fmt, iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -23,19 +23,6 @@ pub enum Attempt {
 
 // --- [OBSERVATIONS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Round<Subject: Ord> {
-    pub subjects: BTreeSet<Subject>,
-    pub attempts: BTreeMap<Subject, Attempt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Observations<Subject: Ord> {
-    attempts: BTreeMap<Subject, Attempt>,
-    history: BTreeMap<Subject, History>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct History {
@@ -44,37 +31,43 @@ struct History {
 }
 
 impl History {
-    fn following(former: Option<Self>, received: StoreTime, attempt: Attempt) -> Self {
-        let Self { first, answered } = former.unwrap_or(Self { first: received, answered: None });
-        match attempt {
-            Attempt::Answered { boot } => Self { first, answered: Some((received, boot)) },
-            Attempt::Failed => Self { first, answered },
-        }
+    const fn new(received: StoreTime, attempt: Attempt) -> Self {
+        let answered = if let Attempt::Answered { boot } = attempt { Some((received, boot)) } else { None };
+        Self { first: received, answered }
     }
+
+    fn merged(self, other: Self) -> Self { Self { first: self.first.min(other.first), answered: self.answered.max(other.answered) } }
 }
 
-impl<Subject: Ord> Default for Observations<Subject> {
-    fn default() -> Self { Self { attempts: BTreeMap::new(), history: BTreeMap::new() } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    attempt: Option<Attempt>,
+    history: Option<History>,
 }
 
-impl<Subject: Ord + Clone> Observations<Subject> {
-    #[must_use]
-    pub fn following(previous: Option<(StoreTime, Self)>, round: Option<Round<Subject>>) -> Self {
-        let history = previous.map_or_else(BTreeMap::new, |(received, Self { attempts, history })| {
-            let latest = attempts.into_iter().map(|(subject, attempt)| (subject.clone(), History::following(history.get(&subject).copied(), received, attempt))).collect::<Vec<_>>();
-            history.into_iter().chain(latest).collect()
+impl Observation {
+    fn seen(self, received: StoreTime) -> Option<History> { self.history.into_iter().chain(self.attempt.map(|attempt| History::new(received, attempt))).reduce(History::merged) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Observations<Subject: Ord>(BTreeMap<Subject, Observation>);
+
+impl<Subject: Ord> Observations<Subject> {
+    pub fn following(previous: Option<(StoreTime, Self)>, round: Option<BTreeMap<Subject, Option<Attempt>>>) -> Self {
+        let seen = previous.into_iter().flat_map(|(received, Self(observations))| observations.into_iter().filter_map(move |(subject, observation)| Some((subject, observation.seen(received)?))));
+        let seen = seen.collect::<BTreeMap<_, _>>();
+        let Some(round) = round else { return Self(seen.into_iter().map(|(subject, history)| (subject, Observation { attempt: None, history: Some(history) })).collect()) };
+        let observations = round.into_iter().map(|(subject, attempt)| {
+            let history = seen.get(&subject).copied();
+            (subject, Observation { attempt, history })
         });
-        match round {
-            None => Self { attempts: BTreeMap::new(), history },
-            Some(Round { subjects, attempts }) => Self { attempts, history: history.into_iter().filter(|(subject, _)| subjects.contains(subject)).collect() },
-        }
+        Self(observations.collect())
     }
 
     pub fn narrowed<Narrow: Ord>(&self, read: impl Fn(&Subject) -> Option<Narrow>) -> Observations<Narrow> {
-        Observations {
-            attempts: self.attempts.iter().filter_map(|(subject, attempt)| Some((read(subject)?, *attempt))).collect(),
-            history: self.history.iter().filter_map(|(subject, history)| Some((read(subject)?, *history))).collect(),
-        }
+        Observations(self.0.iter().filter_map(|(subject, observation)| Some((read(subject)?, *observation))).collect())
     }
 }
 
@@ -85,8 +78,17 @@ impl<Subject: Ord + Clone> Observations<Subject> {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Contact<Location: Ord, Subject> {
     Reachable { boot: Option<Uuid>, at: StoreTime, missed_by: BTreeSet<Location> },
-    Silent { since: StoreTime, observers: NonZero<usize>, of: NonZero<usize> },
+    Silent(Silence),
     Unknown { reason: Unobserved<Subject> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ContactSilence"))]
+#[display("silent since {since}, seen from {observers} of {of} locations")]
+pub struct Silence {
+    pub since: StoreTime,
+    pub observers: NonZero<usize>,
+    pub of: NonZero<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -108,10 +110,24 @@ impl<Location: Ord + fmt::Display, Subject: fmt::Display> fmt::Display for Conta
                 write!(out, "reachable at {at}")?;
                 missed_by.iter().try_for_each(|location| write!(out, ", missed by {location}"))
             }
-            Self::Silent { since, observers, of } => write!(out, "silent since {since}, seen from {observers} of {of} locations"),
+            Self::Silent(silence) => write!(out, "{silence}"),
             Self::Unknown { reason } => write!(out, "unknown, as {reason}"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Doubt<Subject> {
+    #[display("{_0}")]
+    Unobserved(Unobserved<Subject>),
+    #[display("{observers} of {of} locations miss it, and a loss needs most of them, at least two")]
+    Outvoted { observers: NonZero<usize>, of: NonZero<usize> },
+    #[display("it is silent since {_0}, which is too short for a verdict")]
+    Recent(StoreTime),
+    #[display("it is one of {_0} that are silent at once, as after a failure of the network")]
+    Joint(usize),
+    #[display("it still serves requests, so only the way its locations look at it has failed")]
+    Serving,
 }
 
 // --- [LOCATIONS]
@@ -125,40 +141,64 @@ pub struct Locations<Location, Subject> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<Location: Ord + Clone, Subject: Ord + Clone> Locations<Location, Subject> {
-    #[must_use]
+impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Subject> {
     pub fn contacts(&self, records: &BTreeMap<Location, (StoreTime, Observations<Subject>)>, now: StoreTime) -> BTreeMap<Subject, Contact<Location, Subject>> {
-        let records = records.iter().filter_map(|(location, (received, observations))| Some((location, self.enrolled.get(location)?.as_ref(), *received, observations))).collect::<Vec<_>>();
-        let subjects = records.iter().flat_map(|(_, own, _, observations)| observations.attempts.keys().chain(observations.history.keys()).chain(*own)).collect::<BTreeSet<_>>();
-        let observed = subjects.into_iter().map(|subject| (subject, self.observe(subject, &records, now))).collect::<BTreeMap<_, _>>();
-        let is_reachable = |subject: &Subject| matches!(observed.get(subject), Some(Contact::Reachable { .. }));
-        let judged = observed.iter().map(|(&subject, contact)| {
-            let gateways = iter::successors(self.gateways.get(subject), |gateway| self.gateways.get(*gateway)).take(self.gateways.len());
-            let closed = gateways.filter(|_| !is_reachable(subject)).find(|gateway| !is_reachable(gateway));
+        let is_fresh = |at: StoreTime| now.0.duration_since(at.0).unsigned_abs() <= self.fresh_for;
+        let enrolled = records.iter().filter_map(|(location, record)| Some((location, self.enrolled.get(location)?.as_ref(), record)));
+        let evidence = enrolled.flat_map(|(location, own, (received, Observations(observations)))| {
+            let has_contact = observations.iter().any(|(subject, observation)| own != Some(subject) && matches!(observation.attempt, Some(Attempt::Answered { .. })));
+            let is_unasked = |own: &&Subject| observations.get(*own).is_none_or(|observation| observation.attempt.is_none());
+            let arrival = own.filter(is_unasked).map(|own| (own, (History::new(*received, Attempt::Answered { boot: None }), BTreeMap::new())));
+            let looked = observations.iter().filter_map(move |(subject, observation)| {
+                let missing = (observation.attempt == Some(Attempt::Failed) && is_fresh(*received)).then(|| (location.clone(), has_contact));
+                Some((subject, (observation.seen(*received)?, missing.into_iter().collect::<BTreeMap<_, _>>())))
+            });
+            looked.chain(arrival)
+        });
+        let evidence = evidence.into_grouping_map().reduce(|(history, missing), _, (more, others)| (history.merged(more), missing.into_iter().chain(others).collect()));
+        let contacts = evidence.into_iter().map(|(subject, (History { first, answered }, missing))| {
+            let is_unwatched = missing.is_empty();
+            let missed_by = missing.into_iter().filter_map(|(location, has_contact)| has_contact.then_some(location)).collect::<BTreeSet<_>>();
+            let silence = NonZero::new(missed_by.len()).zip(NonZero::new(self.enrolled.len())).map(|(observers, of)| Silence { since: answered.map_or(first, |(at, _)| at), observers, of });
+            let contact = match (answered.filter(|(at, _)| is_fresh(*at)), silence) {
+                (Some((at, boot)), _) => Contact::Reachable { boot, at, missed_by },
+                (None, Some(silence)) => Contact::Silent(silence),
+                (None, None) => Contact::Unknown { reason: if is_unwatched { Unobserved::Unwatched } else { Unobserved::Isolated } },
+            };
+            (subject, contact)
+        });
+        let contacts = contacts.collect::<BTreeMap<_, _>>();
+        let is_reachable = |subject: &Subject| matches!(contacts.get(subject), Some(Contact::Reachable { .. }));
+        let judged = contacts.iter().map(|(&subject, contact)| {
+            let mut gateways = iter::successors(self.gateways.get(subject), |gateway| self.gateways.get(*gateway)).take(self.gateways.len());
+            let closed = gateways.find(|gateway| !is_reachable(gateway)).filter(|_| !is_reachable(subject));
             (subject.clone(), closed.map_or_else(|| contact.clone(), |gateway| Contact::Unknown { reason: Unobserved::Behind(gateway.clone()) }))
         });
         judged.collect()
     }
+}
 
-    fn observe(&self, subject: &Subject, records: &[(&Location, Option<&Subject>, StoreTime, &Observations<Subject>)], now: StoreTime) -> Contact<Location, Subject> {
-        let is_fresh = |at: StoreTime| now.0.duration_since(at.0).unsigned_abs() <= self.fresh_for;
-        let attempt = |own: Option<&Subject>, observations: &Observations<Subject>| {
-            let stated = observations.attempts.get(subject).copied();
-            stated.or_else(|| (own == Some(subject)).then_some(Attempt::Answered { boot: None }))
+pub fn losses<'contact, Location: Ord + 'contact, Subject: Clone + 'contact>(
+    contacts: impl IntoIterator<Item = (&'contact Subject, &'contact Contact<Location, Subject>)>,
+    is_serving: impl Fn(&Subject) -> bool,
+    after: Duration,
+    now: StoreTime,
+) -> impl Iterator<Item = (&'contact Subject, Result<Silence, Doubt<Subject>>)> {
+    let missed = contacts.into_iter().filter_map(|(subject, contact)| {
+        let missed = match contact {
+            Contact::Reachable { .. } => return None,
+            Contact::Unknown { reason } => Err(Doubt::Unobserved(reason.clone())),
+            Contact::Silent(_) if is_serving(subject) => Err(Doubt::Serving),
+            Contact::Silent(silence) if silence.observers.get() > (silence.of.get() / 2).max(1) => Ok(*silence),
+            &Contact::Silent(Silence { observers, of, .. }) => Err(Doubt::Outvoted { observers, of }),
         };
-        let histories = records.iter().filter_map(|&(_, own, received, observations)| {
-            let former = observations.history.get(subject).copied();
-            attempt(own, observations).map(|attempt| History::following(former, received, attempt)).or(former)
-        });
-        let (first, answered) = (histories.clone().map(|history| history.first).min(), histories.filter_map(|history| history.answered).max());
-        let missing = records.iter().filter(|(_, own, received, observations)| is_fresh(*received) && attempt(*own, observations) == Some(Attempt::Failed)).collect::<Vec<_>>();
-        let has_contact = |own: Option<&Subject>, observations: &Observations<Subject>| observations.attempts.iter().any(|(other, attempt)| own != Some(other) && *attempt != Attempt::Failed);
-        let observers = missing.iter().filter(|(_, own, _, observations)| has_contact(*own, observations)).map(|(location, ..)| Location::clone(location)).collect::<BTreeSet<_>>();
-        let since = answered.map(|(at, _)| at).or(first);
-        match (answered.filter(|(at, _)| is_fresh(*at)), since, NonZero::new(observers.len()), NonZero::new(self.enrolled.len())) {
-            (Some((at, boot)), ..) => Contact::Reachable { boot, at, missed_by: observers },
-            (None, Some(since), Some(observers), Some(of)) => Contact::Silent { since, observers, of },
-            (None, ..) => Contact::Unknown { reason: if missing.is_empty() { Unobserved::Unwatched } else { Unobserved::Isolated } },
-        }
-    }
+        Some((subject, missed))
+    });
+    let missed = missed.collect::<Vec<_>>();
+    let joint = missed.iter().filter(|(_, missed)| missed.is_ok()).count();
+    let has_lasted = move |since: StoreTime| Duration::try_from(now.0.duration_since(since.0)).is_ok_and(|silence| silence >= after);
+    missed.into_iter().map(move |(subject, missed)| {
+        let lasting = missed.and_then(|silence| has_lasted(silence.since).then_some(silence).ok_or(Doubt::Recent(silence.since)));
+        (subject, lasting.and_then(|silence| (joint == 1).then_some(silence).ok_or(Doubt::Joint(joint))))
+    })
 }

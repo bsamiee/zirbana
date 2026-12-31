@@ -239,7 +239,7 @@ async fn install(root: &Machine, identities: &Identities, within: Duration) -> R
         exit 1"#;
     let Configuration { settings, files } = Configuration::new(root, identities).await?;
     let (daemon, units) = (UnitName::new(DAEMON, UnitType::Service), Units::connect(root, Scope::System).await?);
-    if !are_placed(root, [&settings]).await? {
+    if !root.are_placed([&settings]).await? {
         units.stop([&daemon]).await?;
     }
     let command = nev![DAEMON.to_owned(), "--config".to_owned(), SETTINGS.to_owned()];
@@ -271,13 +271,7 @@ pub(crate) async fn is_current(root: &Machine, role: Role, owner: Uuid) -> Resul
         Some(_) => {
             let Configuration { settings, files } = Configuration::new(root, &identities).await?;
             let units = Units::connect(root, Scope::System).await?;
-            Ok(units.status(&UnitName::new(DAEMON, UnitType::Service)).await?.is_active() && are_placed(root, iter::chain([&settings], &files)).await?)
+            Ok(units.status(&UnitName::new(DAEMON, UnitType::Service)).await?.is_active() && root.are_placed(iter::chain([&settings], &files)).await?)
         }
     }
-}
-
-pub(crate) async fn are_placed(root: &Machine, files: impl IntoIterator<Item = &(PathBuf, Content)>) -> Result<bool, MachineError> {
-    let files = files.into_iter().collect::<Vec<_>>();
-    let nodes = root.observe::<[u8; 32]>(files.iter().map(|(path, _)| path.as_path())).await?;
-    Ok(files.iter().all(|(path, content)| nodes.get(path).map_or(matches!(content, Content::Absent), |node| node.matches(content))))
 }

@@ -3,29 +3,32 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::Ipv4Net;
 use itertools::Itertools;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use zirbana::backups::Backups;
 use zirbana::errors::grouped;
 use zirbana::names::{Hostname, Name};
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedAddress};
 use zirbana_managed_databases::servers::Source;
 
-use crate::continuity::{Exclusion, Selector};
+use crate::continuity::{Coverage, Exclusion};
 use crate::grants::imports::ImportReport;
 use crate::network::certificates::Alias;
 use crate::network::certificates::renewals::RenewalWindow;
 use crate::network::connectivity::callers::CallerPath;
-use crate::state::work::continuity::Database;
+use crate::state::work::continuity::{Database, Selector};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [NOTES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Note {
     // --- [MACHINES]
     #[display("SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then")]
     ClosedSsh,
+    #[display("Docker has not answered. Volumes, networks and containers are planned once it does")]
+    SilentDocker,
     #[display("{machine} is stopped, which empties its temporary disk")]
     EmptiedDisk { machine: Address },
     #[display("on {machine}, {restart}")]
@@ -40,8 +43,6 @@ pub enum Note {
     // --- [ORDERS]
     #[display("{pool} has no server, so `apply` orders one that builds {} and gives it back after them", apps.iter().format(", "))]
     OrderedBuilder { pool: Address, apps: BTreeSet<Address> },
-    #[display("the price of {disk} could not be read: {reason}")]
-    UnreadPrice { disk: Address, reason: String },
     #[display("a quota for {order} could not be read: {reason}")]
     UnreadQuota { order: Address, reason: String },
     #[display("no quota was read for {order}, so its supplier can still refuse the order")]
@@ -201,6 +202,17 @@ pub enum Note {
 }
 
 impl Note {
+    pub(crate) fn unarchived(backup: Option<&Backups>, Coverage { archived, excluded }: &Coverage) -> impl Iterator<Item = Self> {
+        let missing = match backup {
+            None => Some(MissingArchive::Destination),
+            Some(policy) if policy.schedule.is_none() => Some(MissingArchive::Schedule),
+            Some(_) => None,
+        };
+        let unarchived = missing.into_iter().flat_map(move |archive| archived.iter().cloned().map(move |data| Self::Unarchived { data, archive }));
+        let keeps_all = backup.is_some_and(|backup| backup.schedule.is_some() && backup.deletion.is_none());
+        unarchived.chain(excluded.iter().cloned().map(|data| Self::ExcludedData { data })).chain(keeps_all.then_some(Self::WithoutRetention))
+    }
+
     pub(crate) fn unencrypted(paths: &[CallerPath], mesh: Option<&str>) -> impl Iterator<Item = Self> {
         let open = paths.iter().filter(|path| path.needs_mesh()).filter_map(|path| Some(((&path.from, path.to.as_ref()?), [path.server.clone()])));
         grouped::<_, _, BTreeSet<_>>(open).into_iter().map(move |((from, to), servers)| {
@@ -222,7 +234,7 @@ impl Note {
 
 // --- [MEMBERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display("{machine} ({}) {role}", failure_domain.as_deref().unwrap_or("nobody states where"))]
 pub struct DatabaseMember {
@@ -232,7 +244,7 @@ pub struct DatabaseMember {
     pub failure_domain: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DatabaseRole {
     #[display("writes")]
@@ -245,7 +257,7 @@ pub enum DatabaseRole {
 
 // --- [CLUSTERS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Guarantee {
     #[display("copies share a node when the scheduler finds no room on others")]
@@ -264,7 +276,7 @@ pub enum Guarantee {
 
 // --- [REASONS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Remedy {
     #[display("State a `mesh` for this environment, which both machines then join")]
@@ -281,7 +293,7 @@ impl Remedy {
     fn of(from: &Address, joining: Self) -> Self { if from.kind() == Kind::Cluster { Self::Relocation { cluster: from.clone() } } else { joining } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Unattended {
     #[display("scheduled and on-demand workloads")]
@@ -300,7 +312,7 @@ pub enum Unattended {
     Alerts,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum MissingArchive {
     #[display("has no archive destination")]
@@ -309,7 +321,7 @@ pub enum MissingArchive {
     Schedule,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[schemars(rename = "ServerAdmission")]
 pub enum Admission {

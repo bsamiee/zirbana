@@ -1,104 +1,96 @@
 use core::{error, time::Duration};
-#[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]
 use std::sync::Arc;
 
 use async_trait::async_trait;
-#[cfg(feature = "aws-sdk")]
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
-#[cfg(feature = "aws-sdk")]
-use jiff::{SignedDuration, Timestamp};
-#[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]
-use object_store::CredentialProvider;
-#[cfg(feature = "aws")]
-use object_store::aws::resolve_bucket_region;
-#[cfg(feature = "aws-sdk")]
-use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential};
-#[cfg(feature = "azure")]
-use object_store::azure::{AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
+use aws_credential_types::Credentials;
+use aws_types::SdkConfig;
+use jiff::Timestamp;
+use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
-#[cfg(feature = "google")]
-use object_store::gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder};
-use object_store::{BackoffConfig, ClientOptions, Error, Result, RetryConfig, RetryError};
+use object_store::{BackoffConfig, ClientOptions, CredentialProvider, Error, ObjectStore, Result, RetryConfig, RetryError};
 use reqwest::StatusCode;
-#[cfg(feature = "aws-sdk")]
-use tokio::sync::Mutex;
 
-#[cfg(feature = "aws-sdk")]
-use crate::aws_sdk::AccessKey;
+use crate::aws_sdk::{self, AccessKey};
+use crate::errors::{Answer, ProviderError, Refusal};
+use crate::http::Cache;
+use crate::provider::{Login, Provider};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
 #[cfg(feature = "azure")]
-use crate::azure;
-use crate::errors::{Answer, ProviderError};
-#[cfg(feature = "google")]
-use crate::google;
-#[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]
-use crate::provider::Provider;
-#[cfg(feature = "aws")]
-use crate::{aws, supplier::Scope};
+const STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    Interactive,
-    Transfer,
+#[derive(Debug, Clone)]
+pub struct Bucket {
+    pub name: String,
+    pub provider: Provider,
+    pub endpoint: String,
+    pub service: Service,
+    pub login: Result<Login, Refusal>,
 }
 
-impl Profile {
-    #[must_use]
-    pub fn limits(self) -> (ClientOptions, RetryConfig) {
-        match self {
-            Self::Interactive => (ClientOptions::new(), RetryConfig::default()),
-            Self::Transfer => {
-                let backoff = BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() };
-                (ClientOptions::new().with_timeout_disabled().with_read_timeout(Duration::from_mins(10)), RetryConfig { retry_timeout: Duration::MAX, backoff, ..RetryConfig::default() })
-            }
+impl Bucket {
+    pub fn s3(provider: Provider, endpoint: &str, region: &str, key: AccessKey<'_>, name: &str) -> Self {
+        let service = Service::S3 { region: region.to_owned(), config: key.config(endpoint, region).build().into() };
+        Self { name: name.to_owned(), provider, endpoint: endpoint.to_owned(), service, login: key.login() }
+    }
+
+    pub async fn sign_in(&self) -> Result<(), ProviderError> {
+        match &self.service {
+            Service::S3 { config, .. } => aws_sdk::credentials(self.provider, config).await.map(drop),
+            #[cfg(feature = "azure")]
+            Service::Azure { client, .. } => client.token(STORAGE_SCOPE).await.map(drop),
+            #[cfg(feature = "google")]
+            Service::Google(client) => client.token().await.map(drop),
         }
+    }
+
+    pub fn object_store(&self, silence: Option<Duration>) -> Result<Arc<dyn ObjectStore>, ProviderError> {
+        let unopened = ProviderError::sdk(self.provider, "open the bucket");
+        let backoff = BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() };
+        let (options, retries) = silence
+            .map_or_default(|silence| (ClientOptions::new().with_timeout_disabled().with_read_timeout(silence), RetryConfig { retry_timeout: Duration::MAX, backoff, ..RetryConfig::default() }));
+        Ok(match &self.service {
+            Service::S3 { region, config } => {
+                let credentials = SdkCredentials { provider: self.provider, config: SdkConfig::clone(config), issued: Cache::default() };
+                let builder = AmazonS3Builder::new().with_bucket_name(&self.name).with_endpoint(&self.endpoint).with_region(region).with_credentials(Arc::new(credentials));
+                let builder = builder.with_client_options(options).with_retry(retries).with_allow_http(true).with_http_connector(RedactingConnector);
+                Arc::new(builder.build().map_err(unopened)?)
+            }
+            #[cfg(feature = "azure")]
+            Service::Azure { account, client } => {
+                let builder = object_store::azure::MicrosoftAzureBuilder::new().with_account(account).with_container_name(&self.name).with_endpoint(self.endpoint.clone());
+                let builder = builder.with_credentials(Arc::new(crate::azure::Client::clone(client))).with_client_options(options).with_retry(retries);
+                Arc::new(builder.build().map_err(unopened)?)
+            }
+            #[cfg(feature = "google")]
+            Service::Google(client) => {
+                let builder = object_store::gcp::GoogleCloudStorageBuilder::new().with_bucket_name(&self.name).with_credentials(Arc::new(client.clone()));
+                Arc::new(builder.with_client_options(options).with_retry(retries).build().map_err(unopened)?)
+            }
+        })
     }
 }
 
-// --- [CREDENTIALS]
-
-#[cfg(feature = "aws-sdk")]
-#[derive(derive_more::Debug)]
-struct SdkCredentials {
-    provider: SharedCredentialsProvider,
-    #[debug(skip)]
-    issued: Mutex<Option<(Option<Timestamp>, Arc<AwsCredential>)>>,
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Service {
+    S3 {
+        region: String,
+        config: Box<SdkConfig>,
+    },
+    #[cfg(feature = "azure")]
+    Azure {
+        account: String,
+        client: Box<crate::azure::Client>,
+    },
+    #[cfg(feature = "google")]
+    Google(crate::google::Client),
 }
 
-#[cfg(feature = "aws-sdk")]
-impl From<SharedCredentialsProvider> for SdkCredentials {
-    fn from(provider: SharedCredentialsProvider) -> Self { Self { provider, issued: Mutex::default() } }
-}
-
-#[cfg(feature = "aws-sdk")]
-impl SdkCredentials {
-    async fn issue(&self) -> Result<Arc<AwsCredential>, ProviderError> {
-        const MARGIN: SignedDuration = SignedDuration::from_mins(5);
-        let mut issued = self.issued.lock().await;
-        let lasts = |expiry: Timestamp| expiry.duration_since(Timestamp::now()) > MARGIN;
-        let current = issued.as_ref().filter(|(expiry, _)| expiry.is_none_or(lasts)).map(|(_, credential)| Arc::clone(credential));
-        match current {
-            Some(credential) => Ok(credential),
-            None => {
-                let renewed = self.provider.provide_credentials().await.map_err(ProviderError::sdk(Provider::Aws, "issue credentials"))?;
-                let credential = AwsCredential { key_id: renewed.access_key_id().to_owned(), secret_key: renewed.secret_access_key().to_owned(), token: renewed.session_token().map(str::to_owned) };
-                let expiry = renewed.expiry().map(Timestamp::try_from).transpose().map_err(ProviderError::sdk(Provider::Aws, "read when the credentials expire"))?;
-                Ok(Arc::clone(&issued.insert((expiry, Arc::new(credential))).1))
-            }
-        }
-    }
-}
-
-#[cfg(feature = "aws-sdk")]
-#[async_trait]
-impl CredentialProvider for SdkCredentials {
-    type Credential = AwsCredential;
-
-    async fn get_credential(&self) -> Result<Arc<AwsCredential>> { Ok(self.issue().await?) }
-}
-
-// --- [CONNECTORS]
+// --- [TRANSPORT]
 
 #[derive(Debug, Clone, Copy)]
 pub struct RedactingConnector;
@@ -122,94 +114,49 @@ impl HttpService for Redacting {
     }
 }
 
+// --- [CREDENTIALS]
+
+#[derive(Debug)]
+struct SdkCredentials {
+    provider: Provider,
+    config: SdkConfig,
+    issued: Cache,
+}
+
+#[async_trait]
+impl CredentialProvider for SdkCredentials {
+    type Credential = AwsCredential;
+
+    async fn get_credential(&self) -> Result<Arc<AwsCredential>> {
+        let lasts = |held: &Credentials| held.expiry().is_none_or(|expiry| Timestamp::try_from(expiry).is_ok_and(|expiry| expiry > Timestamp::now() + Duration::from_mins(5)));
+        let held = self.issued.renewed("credentials", lasts, async || aws_sdk::credentials(self.provider, &self.config).await).await?;
+        Ok(Arc::new(AwsCredential { key_id: held.access_key_id().to_owned(), secret_key: held.secret_access_key().to_owned(), token: held.session_token().map(str::to_owned) }))
+    }
+}
+
+#[cfg(feature = "azure")]
+#[async_trait]
+impl CredentialProvider for crate::azure::Client {
+    type Credential = object_store::azure::AzureCredential;
+
+    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::azure::AzureCredential::BearerToken(self.token(STORAGE_SCOPE).await?))) }
+}
+
+#[cfg(feature = "google")]
+#[async_trait]
+impl CredentialProvider for crate::google::Client {
+    type Credential = object_store::gcp::GcpCredential;
+
+    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::gcp::GcpCredential { bearer: self.token().await? })) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [BUCKETS]
-
-#[cfg(feature = "aws-sdk")]
-impl AccessKey<'_> {
-    pub fn object_store(self, endpoint: &str, region: &str, bucket: &str, profile: Profile) -> Result<AmazonS3, ProviderError> {
-        s3(Provider::S3Compatible, SharedCredentialsProvider::new(self.credentials()).into(), endpoint, region, bucket, profile)
-    }
-}
-
-#[cfg(feature = "aws")]
-impl aws::Account {
-    pub async fn bucket_region(&self, bucket: &str) -> Result<String, ProviderError> {
-        let config = self.config();
-        let configured = config.region().map(ToString::to_string).filter(|region| !region.is_empty());
-        let is_elsewhere = |region: &String| config.endpoint_url().is_some() || aws::home_region(region) != "us-east-1";
-        match configured {
-            Some(region) if is_elsewhere(&region) => Ok(region),
-            configured => {
-                let resolved = resolve_bucket_region(bucket, &ClientOptions::new()).await;
-                resolved.or_else(|refused| configured.ok_or(refused)).map_err(ProviderError::sdk(Provider::Aws, "find the region of the bucket"))
-            }
-        }
-    }
-
-    pub async fn object_store(&self, bucket: &str, profile: Profile) -> Result<AmazonS3, ProviderError> {
-        let region = self.region()?;
-        let endpoint = match self.config().endpoint_url() {
-            Some(endpoint) => endpoint.to_owned(),
-            None => format!("https://s3.{}", aws::regional_domain(region)?),
-        };
-        let credentials = SdkCredentials::from(self.credentials_provider()?);
-        credentials.issue().await?;
-        s3(Provider::Aws, credentials, &endpoint, region, bucket, profile)
-    }
-}
-
-#[cfg(feature = "aws-sdk")]
-fn s3(provider: Provider, credentials: SdkCredentials, endpoint: &str, region: &str, bucket: &str, profile: Profile) -> Result<AmazonS3, ProviderError> {
-    let (options, retries) = profile.limits();
-    let builder = AmazonS3Builder::new().with_bucket_name(bucket).with_endpoint(endpoint).with_region(region).with_credentials(Arc::new(credentials));
-    let builder = builder.with_client_options(options).with_retry(retries).with_allow_http(true).with_http_connector(RedactingConnector);
-    builder.build().map_err(ProviderError::sdk(provider, "open the bucket"))
-}
-
-#[cfg(feature = "azure")]
-impl azure::Client {
-    pub async fn object_store(&self, account: &str, container: &str, profile: Profile) -> Result<MicrosoftAzure, ProviderError> {
-        self.token(azure::STORAGE_SCOPE).await?;
-        let (options, retries) = profile.limits();
-        let builder = MicrosoftAzureBuilder::new().with_account(account).with_container_name(container).with_endpoint(self.blob_endpoint(account));
-        let builder = builder.with_credentials(Arc::new(self.clone())).with_client_options(options).with_retry(retries);
-        builder.build().map_err(ProviderError::sdk(Provider::Azure, "open the container"))
-    }
-}
-
-#[cfg(feature = "azure")]
-#[async_trait]
-impl CredentialProvider for azure::Client {
-    type Credential = AzureCredential;
-
-    async fn get_credential(&self) -> Result<Arc<AzureCredential>> { Ok(Arc::new(AzureCredential::BearerToken(self.token(azure::STORAGE_SCOPE).await?))) }
-}
-
-#[cfg(feature = "google")]
-impl google::Client {
-    pub async fn object_store(&self, bucket: &str, profile: Profile) -> Result<GoogleCloudStorage, ProviderError> {
-        self.token().await?;
-        let (options, retries) = profile.limits();
-        let builder = GoogleCloudStorageBuilder::new().with_bucket_name(bucket).with_credentials(Arc::new(self.clone()));
-        builder.with_client_options(options).with_retry(retries).build().map_err(ProviderError::sdk(Provider::Google, "open the bucket"))
-    }
-}
-
-#[cfg(feature = "google")]
-#[async_trait]
-impl CredentialProvider for google::Client {
-    type Credential = GcpCredential;
-
-    async fn get_credential(&self) -> Result<Arc<GcpCredential>> { Ok(Arc::new(GcpCredential { bearer: self.token().await? })) }
-}
+// --- [ERRORS]
 
 impl From<ProviderError> for Error {
     fn from(source: ProviderError) -> Self { Self::Generic { store: "account", source: source.into() } }
 }
-
-// --- [ANSWERS]
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let status = match cause.downcast_ref() {
@@ -221,4 +168,50 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
         _ => cause.downcast_ref().and_then(RetryError::status),
     };
     status.map(|_| Answer { status, .. })
+}
+
+// --- [ACCOUNTS]
+
+#[cfg(feature = "aws")]
+impl crate::aws::Account {
+    pub async fn bucket(&self, name: &str) -> Result<Bucket, ProviderError> {
+        let region = match crate::Scope::location(self).region.clone() {
+            Some(region) => region,
+            None => self.bucket_region(name).await?,
+        };
+        let config = self.at(&crate::Location { region: Some(region.clone()), zone: None });
+        let endpoint = match config.endpoint_url() {
+            Some(endpoint) => endpoint.to_owned(),
+            None => format!("https://s3.{}", crate::aws::regional_domain(&region)?),
+        };
+        Ok(Bucket { name: name.to_owned(), provider: Provider::Aws, endpoint, service: Service::S3 { region, config: config.into() }, login: self.login.clone() })
+    }
+
+    async fn bucket_region(&self, bucket: &str) -> Result<String, ProviderError> {
+        let config = self.config();
+        let configured = config.region().map(ToString::to_string).filter(|region| !region.is_empty());
+        let is_elsewhere = |region: &String| config.endpoint_url().is_some() || crate::aws::home_region(region) != "us-east-1";
+        match configured {
+            Some(region) if is_elsewhere(&region) => Ok(region),
+            configured => {
+                let resolved = object_store::aws::resolve_bucket_region(bucket, &ClientOptions::new()).await;
+                resolved.or_else(|refused| configured.ok_or(refused)).map_err(ProviderError::sdk(Provider::Aws, "find the region of the bucket"))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "azure")]
+impl crate::azure::Client {
+    pub fn bucket(&self, account: &str, container: &str) -> Bucket {
+        let service = Service::Azure { account: account.to_owned(), client: Box::new(self.clone()) };
+        Bucket { name: container.to_owned(), provider: Provider::Azure, endpoint: self.blob_endpoint(account), service, login: self.login.clone() }
+    }
+}
+
+#[cfg(feature = "google")]
+impl crate::google::Client {
+    pub fn bucket(&self, name: &str) -> Bucket {
+        Bucket { name: name.to_owned(), provider: Provider::Google, endpoint: "https://storage.googleapis.com".to_owned(), service: Service::Google(self.clone()), login: self.login.clone() }
+    }
 }

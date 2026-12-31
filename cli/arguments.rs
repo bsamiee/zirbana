@@ -13,9 +13,9 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use zirbana::quantities::Duration;
 use zirbana_deployment::definition::Language;
-use zirbana_deployment::requests::{Answer, Kind, Operation, OperationResult, Surface, Visitor, each};
-use zirbana_deployment::{Cancel, DeploymentError, Failure, FailureClass};
-use zirbana_terminal::process::{ExitStatus, ignore_closed};
+use zirbana_deployment::requests::{Invocation, Kind, Operation, OperationResult, Surface, Visitor, each};
+use zirbana_deployment::{DeploymentError, FailureClass};
+use zirbana_terminal::process::ignore_closed;
 
 use crate::errors::CliError;
 use crate::output::Output;
@@ -96,10 +96,11 @@ impl RegisteredCommand {
     pub(crate) fn execute(self, project: &ProjectOptions, output: &Output) -> Result<ExitCode, CliError> { (self.0)(project, output) }
 
     pub(crate) async fn invoke(project: &ProjectOptions, id: &str) -> OperationResult<Value> {
-        match REGISTRATIONS.0.iter().find(|registration| registration.id == id) {
+        let invoked = match REGISTRATIONS.0.iter().find(|registration| registration.id == id) {
             Some(registration) => (registration.invoke)(project).await,
-            None => OperationResult::Failed { failure: Box::new(Failure::diagnostic(FailureClass::Refused, format!("no operation `{id}`"))) },
-        }
+            None => Err(DeploymentError::reported(FailureClass::Refused, format!("no operation `{id}`")).into()),
+        };
+        invoked.unwrap_or_else(|error| Invocation::from(DeploymentError::from(error)).result)
     }
 }
 
@@ -130,7 +131,7 @@ struct Registration {
     about: &'static str,
     arguments: fn(clap::Command) -> clap::Command,
     parse: fn(&ArgMatches) -> Result<RegisteredCommand, clap::Error>,
-    invoke: fn(&ProjectOptions) -> LocalBoxFuture<'_, OperationResult<Value>>,
+    invoke: fn(&ProjectOptions) -> LocalBoxFuture<'_, Result<OperationResult<Value>, CliError>>,
 }
 
 struct Registrations(Vec<Registration>);
@@ -141,12 +142,12 @@ impl Visitor for Registrations {
             name: O::NAME,
             id: O::ID,
             about: O::ABOUT,
-            arguments: |command| match <O::Answer<'static> as Answer>::KIND {
+            arguments: |command| match O::KIND {
                 Kind::Process => O::augment_args(command),
                 Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::augment_args(O::augment_args(command)),
             },
             parse: |matches| {
-                let format = match <O::Answer<'static> as Answer>::KIND {
+                let format = match O::KIND {
                     Kind::Process => OutputFormat::default(),
                     Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::from_arg_matches(matches)?,
                 };
@@ -176,8 +177,6 @@ impl Surface for OutputFormat {
     fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
         if self.json { print_result(format_args!("{}\n", serde_json::to_string(report)?)) } else { print_result(format_args!("{report}")) }
     }
-
-    fn ended(&mut self, _: Result<ExitStatus, Cancel>) {}
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

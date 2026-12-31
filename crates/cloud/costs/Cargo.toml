@@ -22,26 +22,27 @@ required-features = ["aws", "aws-prices", "azure", "digitalocean", "google", "ho
 [features]
 accounts = ["dep:async-trait", "dep:futures", "dep:jiff", "dep:zirbana-accounts"]
 aws = ["accounts", "dep:aws-sdk-costexplorer", "zirbana-accounts/aws"]
-aws-prices = ["accounts", "dep:serde_json", "zirbana-accounts/aws-pricing"]
+aws-prices = ["accounts", "dep:aws-sdk-pricing", "dep:serde_json", "zirbana-accounts/aws"]
 azure = ["accounts", "dep:reqwest", "dep:serde_json", "dep:serde_path_to_error", "zirbana-accounts/azure"]
-digitalocean = ["accounts", "dep:serde_json", "dep:serde_path_to_error", "zirbana-accounts/digitalocean"]
+digitalocean = ["accounts"]
 google = ["accounts", "dep:google-cloud-bigquery-v2", "dep:google-cloud-billing-v1", "dep:google-cloud-wkt", "zirbana-accounts/google"]
-hostinger = ["accounts", "zirbana-accounts/hostinger"]
+hostinger = ["accounts"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
 aws-sdk-costexplorer = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"], optional = true }
+aws-sdk-pricing = { workspace = true, optional = true }
+derive_more.workspace = true
+futures = { workspace = true, optional = true }
 google-cloud-bigquery-v2 = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 iso_currency.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"], optional = true }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"], optional = true }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["serde-with-float", "std"] }
-schemars = { workspace = true, features = ["derive", "std"] }
+schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 serde_path_to_error = { workspace = true, optional = true }
@@ -51,7 +52,6 @@ zirbana-accounts = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
-serde_json.workspace = true
 zirbana-accounts-tests.workspace = true
 
 [lints]

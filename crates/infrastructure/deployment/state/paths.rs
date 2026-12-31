@@ -54,11 +54,10 @@ impl Snapshot {
 
     pub(crate) fn settle_paths(&mut self) {
         let runs_on = |caller: &Address, host: &Address| match self.work(caller) {
-            Some(Work::Container(container)) => container.on.as_ref().is_some_and(|on| Address::from(on) == *host),
-            Some(Work::Daemon(daemon)) => daemon.on.as_ref().is_some_and(|on| Address::from(on) == *host),
             Some(Work::Duty(_)) => caller.root() == host.root(),
-            Some(Work::Process(process)) if process.run.is_task() => process.on.keys().any(|on| Address::from(on) == *host),
-            Some(_) | None => false,
+            Some(Work::Process(process)) => process.run.trigger.is_task() && process.run.on.0.keys().any(|on| Address::from(on) == *host),
+            Some(work) => work.machines().any(|on| Address::from(on) == *host),
+            None => false,
         };
         let settled = self.paths.iter().map(|(caller, paths)| (caller.clone(), paths.settled(|host| runs_on(caller, host))));
         self.paths = settled.filter(|(_, paths)| !paths.0.is_empty()).collect();

@@ -5,7 +5,7 @@ use futures::future::join;
 use itertools::Itertools;
 use sqlx::{FromRow, PgConnection};
 use tokio::io::AsyncRead;
-use zirbana_docker::{Docker, Namespace};
+use zirbana_docker::ProjectClient;
 use zirbana_registry::PinnedImage;
 
 use super::manifest::ArchivedDatabase;
@@ -81,7 +81,7 @@ impl Instance<'_> {
             PostgresError::unless(format_args!("database `{target}`"), refusals.into_iter().flatten())?;
             self.load(connection, (archive, None), recovery, naming).await
         };
-        self.with_cluster(self.administrator.database, None, recovering).await
+        self.with_cluster(self.administrator.database, recovering).await
     }
 
     pub(super) async fn load<T>(
@@ -139,13 +139,13 @@ impl Instance<'_> {
 
 // --- [ISOLATED_SERVERS]
 
-pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, mut archive: impl AsyncRead + Unpin + Send + 'static) -> Result<VerifiedRestore, PostgresError> {
+pub async fn rehearse(docker: &ProjectClient, image: &str, mut archive: impl AsyncRead + Unpin + Send + 'static) -> Result<VerifiedRestore, PostgresError> {
     let manifest = ArchivedDatabase::read(&mut archive).await?;
     let rehearsing = async |administrator: Session<'_>| {
         let (_, restored) = administrator.restore(&manifest, archive).await?;
         administrator.check_relations(&manifest.snapshot.database).await.map(|()| restored)
     };
-    TemporaryServer { image, settings: &manifest.snapshot.settings, storage: Storage::Unsynced }.with_server(docker, namespace, rehearsing).await
+    TemporaryServer { image, settings: &manifest.snapshot.settings, storage: Storage::Unsynced }.with_server(docker, rehearsing).await
 }
 
 impl<'run> Session<'run> {
@@ -176,7 +176,7 @@ impl<'run> Session<'run> {
 impl Connection<'_> {
     pub async fn load(
         &self,
-        (docker, namespace, image): (&Docker, &Namespace, &PinnedImage),
+        (docker, image): (&ProjectClient, &PinnedImage),
         mut archive: impl AsyncRead + Unpin + Send + 'static,
         (target, owner): (&str, &str),
     ) -> Result<VerifiedRestore, PostgresError> {
@@ -194,7 +194,7 @@ impl Connection<'_> {
             let verified = manifest.restore(database, JOBS, &excluded, None).await?;
             administrator.psql(OwnershipComment::new(owner).statement("DATABASE", target).as_bytes(), &[]).await.map(|_| verified)
         };
-        self.with_client(docker, namespace, id, loading).await
+        self.with_client(docker, id, loading).await
     }
 }
 
@@ -203,7 +203,7 @@ impl Connection<'_> {
 impl ArchivedDatabase {
     pub async fn admission(&self, server: &Instance<'_>, target: &str) -> Result<Admission, PostgresError> {
         let admitting = async |connection: &mut PgConnection| self.admit(connection, target, (server.container, server.owner)).await;
-        server.with_cluster(server.administrator.database, None, admitting).await
+        server.with_cluster(server.administrator.database, admitting).await
     }
 
     fn required_name(&self, excluded: &BTreeSet<ExcludedExtension>) -> Option<&'static str> {

@@ -1,5 +1,4 @@
 use core::assert_matches;
-use core::error::Error;
 use core::future::ready;
 use core::net::SocketAddr;
 use core::{mem, slice};
@@ -18,8 +17,8 @@ use rstest::rstest;
 use secrecy::SecretSlice;
 use tempfile::TempDir;
 use zirbana_build::{
-    Application, Artifact, Build, BuildError, Builder, Cache, Capture, Content, Destination, Dockerfile, Ecosystem, Evaluation, Identity, Image, Pin, Sources, Tls, VariableError, VariableName,
-    WorkingTree,
+    Application, Artifact, Build, BuildError, Builder, Cache, Capture, Content, Destination, Dockerfile, Ecosystem, Evaluation, Evaluator, Identity, Image, Pin, Sources, Tls, VariableError,
+    VariableName, WorkingTree,
 };
 use zirbana_docker::progress::{Event, Observer, Progress};
 use zirbana_docker::{Docker, Host, containers::temporary::IMAGES};
@@ -27,7 +26,7 @@ use zirbana_docker_tests::{Launch, Network, Object, Service, SystemContainer, bu
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 use zirbana_registry::{AuthConfig, Client, PinnedImage, ResolvedImage, platforms, tagged};
 
-use super::{Outcome, application, captured, checkout, engine, evaluating, repository, run, unique};
+use super::{NAMESPACE, Outcome, application, captured, checkout, engine, evaluating, repository, run, unique};
 use crate::shell;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -59,14 +58,12 @@ async fn declared(dockerfile: &str) -> Outcome<Capture> {
     Ok(WorkingTree::read(checkout.path(), None).await?.capture(&image, unasked).await?)
 }
 
-async fn published(docker: &Docker, capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>) -> Result<PinnedImage, NEVec<BuildError>> {
+async fn published(docker: &Docker, capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>) -> Result<PinnedImage, BuildError> {
     let (registry, builders) = (client(), [Builder::docker(docker).await?]);
     capture.build(Destination::Registry(repository, platforms), &Build { builders: &builders, registry: &registry, .. }).await
 }
 
 fn architectures(image: &ResolvedImage) -> BTreeSet<String> { image.variants.iter().map(|variant| variant.platform.architecture().to_string()).collect() }
-
-fn shown(failures: impl Into<Vec<BuildError>>) -> Box<dyn Error> { format!("{:?}", failures.into()).into() }
 
 async fn builder() -> Outcome<Builder> {
     let name = buildkit(&["--network=host"], &[])?;
@@ -87,8 +84,8 @@ async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_
     let (docker, repository) = (engine()?, named(&Service::registry(None)?.address, "apps"));
     own(None, &[Object::Image(&format!("{}/apps", repository.registry()))])?;
     let (image, other) = Box::pin(async { tokio::join!(published(&docker, &capture, &repository, &platforms), published(&docker, &capture, &repository, &platforms)) }).await;
-    let image = &image.map_err(shown)?;
-    assert_eq!(&other.map_err(shown)?, image);
+    let image = &image?;
+    assert_eq!(&other?, image);
     let registry = client();
     let resolved = registry.resolve(&capture.reference(&repository, &platforms, None)).await?;
     assert_eq!((&resolved.image.digest, architectures(&resolved)), (&image.digest, [Arch::Amd64, Arch::ARM64].map(|architecture| architecture.to_string()).into()));
@@ -110,7 +107,7 @@ async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_
     let version = run(image, &["--version"])?;
     assert!(version.status.success(), "{image} runs: {version:?}");
 
-    let alone = capture.build(Destination::Registry(&repository, &on(nev![Arch::Amd64])), &Build { builders: &[], registry: &registry, .. }).await.map_err(shown)?;
+    let alone = capture.build(Destination::Registry(&repository, &on(nev![Arch::Amd64])), &Build { builders: &[], registry: &registry, .. }).await?;
     assert_eq!(architectures(&registry.resolve(&alone.reference).await?), [Arch::Amd64.to_string()].into(), "another environment takes one platform without a build");
     let both = registry.find(&capture.reference(&repository, &platforms, None)).await?;
     assert_eq!(both.map(|both| both.digest), Some(resolved.image.digest), "and leaves the image for both where it was");
@@ -130,14 +127,14 @@ async fn a_publication_for_two_platforms_cut_at_any_write_is_finished_by_a_runne
             let (relay, _wire) = wire::http_over_tcp(server, point, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
             let relayed = named(&relay.to_string(), &apps);
             let attempt = point.run(Box::pin(published(&docker, &capture, &relayed, &platforms))).await;
-            (capture.digest(), capture.reference(&repository, &platforms, None), relayed, attempt.transpose().map_err(shown)?)
+            (capture.digest(), capture.reference(&repository, &platforms, None), relayed, attempt.transpose()?)
         };
         let registry = client();
         let (reported, origin) = match completed {
             Some(image) => (image, &relayed),
             None => {
                 let image = match Capture::find(&registry, &repository, &digest, &platforms, None).await?.ok_or_else(|| format!("lost capture {digest} after {point}"))? {
-                    Artifact::Capture(left) => published(&docker, &left, &repository, &platforms).await.map_err(shown)?,
+                    Artifact::Capture(left) => published(&docker, &left, &repository, &platforms).await?,
                     Artifact::Image(image) => image,
                 };
                 (image, &repository)
@@ -198,16 +195,16 @@ mkdir dist && echo "$VISIBLE" > dist/server.js"#,
         capture.build(Destination::Registry(&repository, &platforms), &build).await
     };
     let refused = build(&unset).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Variable(VariableError::Unset { name })) if name == &source);
+    assert_matches!(refused, Err(BuildError::Variable(VariableError::Unset { name })) if name == source);
     assert_matches!(Capture::find(&registry, &repository, &capture.digest(), &platforms, None).await?, None, "nothing is written before the secrets are there");
     let failed = build(&rejected).await;
-    let Err(BuildError::Command { code: exited, output, .. }) = failed.as_ref().map_err(NEVec::first) else { return Err(format!("{failed:?}").into()) };
+    let Err(BuildError::Command { code: exited, output, .. }) = &failed else { return Err(format!("{failed:?}").into()) };
     assert_eq!(i32::try_from(*exited)?, code);
     let progress = logs.lock().join("\n");
     assert_eq!(output.split_once(':').map(|(visible, _)| visible), Some(argument.as_str()));
     assert!(progress.contains(output.as_ref()));
     assert!(!progress.contains(&user) && !progress.contains(&part));
-    build(&supplied).await.map_err(shown)?;
+    build(&supplied).await?;
     let stored = Command::new("docker").args(["cp", &format!("{container}:/var/lib/registry"), "-"]).output()?.stdout;
     let mut found = BTreeSet::new();
     for entry in tar::Archive::new(stored.as_slice()).entries()? {
@@ -248,7 +245,7 @@ async fn a_new_builder_compiles_the_crates_of_an_edited_rust_app_and_takes_the_o
         };
         let cache = Cache { export: Some(cache.clone()), imports: vec![cache.clone()] };
         let build = Build { builders: &builders, registry: &registry, cache, observer: Some(observer), .. };
-        let image = capture.build(Destination::Registry(&repository, &nev![platform.clone()]), &build).await.map_err(shown)?;
+        let image = capture.build(Destination::Registry(&repository, &nev![platform.clone()]), &build).await?;
         let compiled = mem::take(&mut *compiled.lock());
         Outcome::Ok((image, compiled))
     };
@@ -268,11 +265,11 @@ async fn an_engine_receives_the_image_another_builder_made_and_gives_it_to_the_n
     let [system] = SystemContainer::launch(&Network::create()?, [Launch { hostname: "next", authorized_key: "none", .. }])?;
     let (docker, next, repository, registry, builders) = (engine()?, Docker::connect(Host::socket(&system.engine_socket()))?, repository()?, client(), [builder().await?]);
     let (capture, machine) = (page().await?, docker.daemon().await?.platform);
-    let build = async |engines: &NEVec<(&Docker, &Platform)>, builders| capture.build(Destination::Engines(&repository, engines), &Build { builders, registry: &registry, .. }).await.map_err(shown);
-    let image = build(&nev![(&docker, &machine)], &builders).await?;
+    let build = async |engines: &NEVec<&Docker>, builders| capture.build(Destination::Engines(&repository, engines), &Build { builders, registry: &registry, .. }).await;
+    let image = build(&nev![&docker], &builders).await?;
     let version = run(&image, &["--version"])?;
     assert!(version.status.success(), "{image} runs: {version:?}");
-    let shared = build(&nev![(&docker, &machine), (&next, &machine)], &[]).await?;
+    let shared = build(&nev![&docker, &next], &[]).await?;
     assert_eq!(shared, image, "without a builder, as one of the engines has it");
     assert!(next.image(&image.reference.whole(), Some(&machine)).await?.is_some_and(|held| held.has_digest(&image.digest)), "{image} on the engine that had nothing");
     Ok(())
@@ -315,7 +312,7 @@ async fn a_platform_no_builder_offers_is_refused_before_the_first_write() -> Out
     let windows = platforms::new(Os::Windows, Arch::Amd64, None);
     let (capture, platforms) = (declared("FROM scratch\nCOPY . /\n").await?, nev![docker.daemon().await?.platform, windows.clone()]);
     let refused = published(&docker, &capture, &repository, &platforms).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Unoffered { platform }) if **platform == windows);
+    assert_matches!(refused, Err(BuildError::Unoffered { platform }) if *platform == windows);
     assert_matches!(Capture::find(&registry, &repository, &capture.digest(), &platforms, None).await?, None);
     Ok(())
 }
@@ -325,21 +322,21 @@ async fn a_promoted_image_is_found_by_its_capture_and_a_cleanup_keeps_both() -> 
     let (docker, registry, platforms) = (engine()?, client(), on(nev![Arch::Amd64, Arch::ARM64]));
     let [staging, production] = [Service::registry(None)?.address, Service::registry(None)?.address].map(|host| named(&host, "apps"));
     let capture = page().await?;
-    let image = published(&docker, &capture, &staging, &platforms).await.map_err(shown)?;
-    let promoted = Capture::promote(&registry, &image, &production).await.map_err(shown)?;
+    let image = published(&docker, &capture, &staging, &platforms).await?;
+    let promoted = Capture::promote(&registry, &image, &production).await?;
     assert_eq!(promoted.digest, image.digest, "what was tested");
     assert_matches!(Capture::find(&registry, &production, &capture.digest(), &platforms, None).await?, Some(Artifact::Image(found)) if found.digest == image.digest);
     assert_eq!(Capture::fetch(&registry, &promoted).await?.map(|held| held.digest()), Some(capture.digest()));
 
     let build = Build { builders: &[], registry: &registry, .. };
-    let alone = capture.build(Destination::Registry(&production, &on(nev![Arch::Amd64])), &build).await.map_err(shown)?;
+    let alone = capture.build(Destination::Registry(&production, &on(nev![Arch::Amd64])), &build).await?;
     let tested = registry.resolve(&image.reference).await?.variants;
     assert_eq!(registry.resolve(&alone.reference).await?.variants, tested.into_iter().filter(|variant| *variant.platform.architecture() == Arch::Amd64).collect::<Vec<_>>(), "for one platform alone");
 
     let beside = [capture.publish(&registry, &production).await?.digest, alone.digest];
     let is_leaving = async |keep: &[Digest]| Outcome::Ok(registry.removal(&production, keep, |_| true).await?.manifests.iter().any(|manifest| beside.contains(&manifest.digest)));
     assert!(is_leaving(slice::from_ref(&promoted.digest)).await?, "no index names the capture or the image for one platform");
-    assert!(!is_leaving(&Capture::retained(&registry, slice::from_ref(&promoted)).await.map_err(shown)?).await?, "a cleanup that asks for them too");
+    assert!(!is_leaving(&Capture::retained(&registry, slice::from_ref(&promoted)).await?).await?, "a cleanup that asks for them too");
     Ok(())
 }
 
@@ -353,7 +350,7 @@ async fn a_recorded_base_image_is_built_on_after_its_tag_moved() -> Outcome<()> 
     let current = tagged(&bases, "current");
     let base = async |word: &str| {
         let capture = declared(&format!("FROM {}\nUSER 0\nRUN echo {word} > /word\nENTRYPOINT [\"cat\"]\n", IMAGES.curl)).await?;
-        Outcome::Ok(registry.copy(&published(&docker, &capture, &bases, &platforms).await.map_err(shown)?, &current).await?)
+        Outcome::Ok(registry.copy(&published(&docker, &capture, &bases, &platforms).await?, &current).await?)
     };
     let first = base("first").await?;
     let capture = declared(&format!("FROM {current}\n")).await?;
@@ -364,8 +361,8 @@ async fn a_recorded_base_image_is_built_on_after_its_tag_moved() -> Outcome<()> 
 
     base("second").await?;
     let destination = Destination::Registry(&apps, &platforms);
-    let floating = capture.build(destination, &build(&builders)).await.map_err(shown)?;
-    let recorded = capture.build(destination, &Build { sources: Some(&sources), ..build(&builders) }).await.map_err(shown)?;
+    let floating = capture.build(destination, &build(&builders)).await?;
+    let recorded = capture.build(destination, &Build { sources: Some(&sources), ..build(&builders) }).await?;
     let word = |image| Outcome::Ok(String::from_utf8(run(image, &["/word"])?.stdout)?);
     assert_eq!([word(&floating)?, word(&recorded)?], ["second\n", "first\n"]);
     assert_eq!(Sources::recorded(&registry, &recorded).await?, sources);
@@ -374,16 +371,37 @@ async fn a_recorded_base_image_is_built_on_after_its_tag_moved() -> Outcome<()> 
     Ok(())
 }
 
-#[rstest]
-#[case::a_file_that_is_not_there("COPY absent /", ErrorKind::InvalidInput)]
-#[case::a_server_that_does_not_answer("ADD http://127.0.0.1:9/absent /", ErrorKind::Other)]
 #[tokio::test]
-async fn a_build_tells_a_mistake_in_its_dockerfile_from_a_failure_outside_it(#[case] instruction: &str, #[case] expected: ErrorKind) -> Outcome<()> {
+async fn what_buildkit_said_of_a_dockerfile_holds_in_each_worktree_while_the_registry_is_away() -> Outcome<()> {
+    let (engine, Service { container, address, .. }, registry, readings) = (engine()?, Service::registry(None)?, client(), TempDir::new()?);
+    let (platform, bases) = (engine.daemon().await?.platform, named(&address, "bases"));
+    let (base, current) = (declared("FROM scratch\nCOPY Dockerfile /\nENV FOLDER=src\nONBUILD COPY trigger /x\n").await?, tagged(&bases, "current"));
+    registry.copy(&published(&engine, &base, &bases, &NEVec::new(platform.clone())).await?, &current).await?;
+    let read = async |worktree: &str, capture: &Capture| {
+        let cache = zirbana_filesystem::Cache::new(readings.path().join("answers"), readings.path().join(worktree));
+        Evaluator { cache, namespace: NAMESPACE, .. }.paths(&engine, &platform, &registry, "web", capture).await
+    };
+    let (capture, expected) = (declared(&format!("FROM {current}\nCOPY $FOLDER/word /x\n")).await?, BTreeSet::from(["/src/word", "/trigger"].map(str::to_owned)));
+    assert_eq!(read("first", &capture).await?, expected, "with the variable and the trigger of the base image");
+    docker(&["rm", "--force", &container], "")?;
+    assert_eq!(read("second", &capture).await?, expected, "nobody is asked again");
+    let edited = declared(&format!("FROM {current}\nCOPY $FOLDER/other /x\n")).await?;
+    assert_matches!(read("second", &edited).await, Err(BuildError::Dockerfile { line: Some(1), image: Some(image), .. }) if *image == current);
+    Ok(())
+}
+
+#[rstest]
+#[case::a_file_that_is_not_there("COPY absent /", (ErrorKind::InvalidInput, Some(2)))]
+#[case::an_instruction_nobody_knows("ABSENT /", (ErrorKind::InvalidInput, Some(2)))]
+#[case::a_server_that_does_not_answer("ADD http://127.0.0.1:9/absent /", (ErrorKind::Other, None))]
+#[tokio::test]
+async fn a_build_tells_a_mistake_in_its_dockerfile_from_a_failure_outside_it(#[case] instruction: &str, #[case] expected: (ErrorKind, Option<usize>)) -> Outcome<()> {
     let (docker, registry) = (engine()?, client());
     let (builders, native) = ([Builder::docker(&docker).await?], NEVec::new(docker.daemon().await?.platform));
     let (capture, repository) = (declared(&format!("FROM scratch\n{instruction}\n")).await?, named(&Service::registry(None)?.address, "apps"));
     let failed = capture.build(Destination::Registry(&repository, &native), &Build { builders: &builders, registry: &registry, .. }).await;
-    assert_eq!(failed.as_ref().map(drop).map_err(|failures| failures.first().kind()), Err(expected), "{failed:?}");
+    let line = |failure: &BuildError| if let BuildError::Dockerfile { line, .. } = failure { *line } else { None };
+    assert_eq!(failed.as_ref().map(drop).map_err(|failure| (failure.kind(), line(failure))), Err(expected), "{failed:?}");
     Ok(())
 }
 
@@ -394,11 +412,11 @@ async fn a_base_image_that_was_not_recorded_or_does_not_exist_ends_the_build() -
     let (capture, native) = (declared(&format!("ARG TAG=absent\nFROM {host}/bases:$TAG\n")).await?, NEVec::new(docker.daemon().await?.platform));
     let build = async |sources| capture.build(Destination::Registry(&repository, &native), &Build { builders: &builders, registry: &registry, sources, .. }).await;
     let missing = build(None).await;
-    assert_matches!(missing.as_ref().map_err(NEVec::first), Err(BuildError::Registry(refused)) if refused.kind() == ErrorKind::NotFound);
+    assert_matches!(missing, Err(BuildError::Registry(refused)) if refused.kind() == ErrorKind::NotFound);
 
-    let existing = published(&docker, &page().await?, &named(&host, "bases"), &platforms).await.map_err(shown)?;
+    let existing = published(&docker, &page().await?, &named(&host, "bases"), &platforms).await?;
     registry.copy(&existing, &tagged(&named(&host, "bases"), "absent")).await?;
     let unrecorded = build(Some(&Sources::default())).await;
-    assert_matches!(unrecorded.as_ref().map_err(NEVec::first), Err(BuildError::Dockerfile { line: Some(2), .. }));
+    assert_matches!(unrecorded, Err(BuildError::Dockerfile { line: Some(2), .. }));
     Ok(())
 }

@@ -1,22 +1,16 @@
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::names::Name;
 use zirbana::reference::Address;
 
-use super::{Answered, Operation, Reply, Single, declared, operations, report_variants};
+use super::{At, Partial, Unary, operations, request};
 use crate::DeploymentError;
-use crate::errors::refused;
-use crate::host::{Host, Run};
-use crate::state::work::rotation::Direction;
+use crate::rotation::{Plan, Requested, Rotated};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(environment)]
 pub struct Rotate {
-    #[arg(help = "The named environment")]
-    pub environment: Name,
     #[arg(value_name = "ADDRESS", help = "The installed services, apps or machines to rotate. Defaults to every supported credential")]
     #[serde(default)]
     pub addresses: Vec<Address>,
@@ -33,35 +27,32 @@ pub struct Rotate {
     pub withdraw: bool,
 }
 
-impl Operation for Rotate {
-    type Answer<'answer> = Single<RotateReport<'answer>>;
+impl Unary for Rotate {
+    type Answer = Partial<RotateReport>;
 
-    async fn answer(self, lifetime: &Run, host: &Host, reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { environment, addresses, id, apply, interrupt, withdraw } = self;
-        declared(lifetime, host, Some(&environment), async |run, document| {
-            let requested = Requested { addresses: addresses.into_iter().collect(), id, interrupt, withdraw };
-            if !apply {
-                let plan = Box::pin(crate::rotation::plan(run, document, host, &environment, requested)).await?;
-                let sent = reply.send(&RotateReport::Plan(&plan));
-                return Answered::with(sent, plan.failures());
-            }
-            let (rotation, failure) = Box::pin(crate::rotation::rotate(run, document, host, &environment, requested)).await?;
-            let sent = reply.send(&RotateReport::Rotated(&rotation));
-            let unsupported = rotation.unsupported.iter().filter(|_| rotation.phase.direction() == Direction::Forward).map(|(address, reason)| refused(address, reason.as_str()));
-            Answered::with(sent, failure.into_iter().chain(unsupported))
-        })
-        .await
+    async fn answer(self, operator: At<'_, Self>) -> Result<Partial<RotateReport>, DeploymentError> {
+        let Self { addresses, id, apply, interrupt, withdraw, .. } = self;
+        let requested = Requested { addresses: addresses.into_iter().collect(), id, interrupt, withdraw };
+        if !apply {
+            let plan = Box::pin(operator.rotation(requested)).await?;
+            let failures = plan.failures().collect::<Vec<_>>();
+            return Ok(Partial::new(plan.into(), failures));
+        }
+        let (rotated, failure) = Box::pin(operator.rotate(requested)).await?;
+        let failures = failure.into_iter().chain(rotated.failures()).collect::<Vec<_>>();
+        Ok(Partial::new(rotated.into(), failures))
     }
 }
 
-report_variants!(RotateReport { Plan(Plan), Rotated(Rotated) });
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum RotateReport {
+    Plan(Plan),
+    Rotated(Rotated),
+}
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
     rotate: Change Rotate, "Show which programs new credentials replace, or issue them and retire the former ones";
 }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use crate::rotation::{Plan, Requested, Rotated};

@@ -1,6 +1,6 @@
 use core::future;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::stream::{self, Stream, StreamExt};
@@ -8,15 +8,15 @@ use jiff::Timestamp;
 use reqwest::Client;
 use tokio::sync::watch;
 use zirbana::names::Name;
-use zirbana::telemetry::ObservationStore;
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::Peers;
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::fetch;
-use zirbana_telemetry::storage::{QueueQuery, Queues};
+use zirbana_telemetry::storage::{Query, QueueFilter};
 
 use super::Monitor;
+use super::roles::Turn;
 use crate::DeploymentError;
 use crate::errors::both;
 
@@ -27,92 +27,71 @@ const PEER_TIMEOUT: Duration = Duration::from_mins(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(super) enum Turn {
-    Judging,
-    Probing,
-    Always,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Standing {
+enum Peer {
     Returned(Timestamp),
     Current,
 }
 
 #[derive(Clone, Default)]
-struct Held {
-    peers: BTreeMap<Name, Standing>,
-    judging: bool,
-    probing: bool,
-    heard: Option<i64>,
+struct Renewal {
+    peers: BTreeMap<Name, Peer>,
+    turns: BTreeSet<Turn>,
+    heeded: Option<i64>,
 }
 
 #[derive(Default)]
-pub(super) struct Turns(watch::Sender<Held>);
+pub(super) struct Turns(watch::Sender<Renewal>);
 
 impl Turns {
-    fn has(&self, turn: Turn) -> bool {
-        let held = self.0.borrow();
-        match turn {
-            Turn::Judging => held.judging,
-            Turn::Probing => held.probing,
-            Turn::Always => true,
-        }
-    }
-
-    async fn reached(&self, turn: Turn) {
-        let mut changes = self.0.subscribe();
-        while !self.has(turn) && changes.changed().await.is_ok() {}
-    }
-
     pub(super) fn during<Work: Stream>(&self, turn: Turn, begin: impl Fn() -> Work) -> impl Stream<Item = Work::Item> {
-        let on_turn = move |()| begin().take_while(move |_| future::ready(self.has(turn)));
+        let on_turn = move |()| begin().take_while(move |_| future::ready(self.0.borrow().turns.contains(&turn)));
         stream::repeat(()).then(move |()| self.reached(turn)).flat_map(on_turn)
     }
+
+    async fn reached(&self, turn: Turn) { drop(self.0.subscribe().wait_for(|renewal| renewal.turns.contains(&turn)).await); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Monitor<'_> {
     pub(super) async fn renew(&self, turns: &Turns, client: &Client) -> Result<(), DeploymentError> {
-        let Held { peers: former, heard, .. } = turns.0.borrow().clone();
-        let is_store = |machine: &Name| self.settings.stores.iter().any(|store| store.on.name() == machine);
-        let peers = OptionFuture::from(is_store(&self.settings.host).then(|| self.answering(client, &former))).await.unwrap_or_default();
+        let Renewal { peers: former, heeded: latest, .. } = turns.0.borrow().clone();
+        let (settings, order) = (self.settings, &self.alerting.turns);
+        let peers = OptionFuture::from(settings.is_store(&settings.host).then(|| self.answering(client, &former))).await.unwrap_or_default();
         let exchanged = self.exchange().await;
-        let follows_others = self.alerting.probing.iter().flatten().any(|machine| !is_store(machine));
+        let follows_others = order.get(&Turn::Probing).into_iter().flatten().any(|machine| !settings.is_store(machine));
         let absent = OptionFuture::from(follows_others.then(|| self.absent(Timestamp::now()))).await.transpose().map(Option::unwrap_or_default);
-        let is_away = |machine: &Name| if is_store(machine) { !peers.contains_key(machine) } else { absent.as_ref().is_ok_and(|absent| absent.contains_key::<str>(machine.as_ref())) };
-        let is_caught_up = peers.values().all(|standing| *standing == Standing::Current);
-        let is_next = |ahead: Option<&Vec<Name>>| is_caught_up && ahead.is_some_and(|ahead| ahead.iter().all(is_away));
-        let (judging, probing) = (is_next(self.alerting.judging.as_ref()), is_next(self.alerting.probing.as_ref()));
-        let heeded = OptionFuture::from((judging && !self.settings.stores.is_empty()).then(|| self.heed(heard))).await.transpose();
-        turns.0.send_replace(Held { peers, judging, probing, heard: *heeded.as_ref().unwrap_or(&heard) });
+        let is_away = |machine: &Name| {
+            if settings.is_store(machine) { !peers.contains_key(machine) } else { absent.as_ref().is_ok_and(|absent| absent.contains_key::<str>(machine.as_ref())) }
+        };
+        let is_caught_up = peers.values().all(|peer| *peer == Peer::Current);
+        let reached = order.iter().filter(|(_, ahead)| is_caught_up && ahead.iter().all(is_away)).map(|(turn, _)| *turn).collect::<BTreeSet<_>>();
+        let heeded = OptionFuture::from((reached.contains(&Turn::Judging) && !settings.stores.is_empty()).then(|| self.heed(latest))).await.transpose();
+        turns.0.send_replace(Renewal { peers, turns: reached, heeded: *heeded.as_ref().unwrap_or(&latest) });
         both(both(exchanged, heeded), absent).map(drop)
     }
 
-    async fn answering(&self, client: &Client, former: &BTreeMap<Name, Standing>) -> BTreeMap<Name, Standing> {
-        let (own, query, now) = (format!("{}/{}", self.settings.project().name, self.settings.host), QueueQuery::default(), Timestamp::now());
-        let asked = self.settings.stores.iter().filter(|store| store.on.name() != &self.settings.host).map(async |store| {
-            let Queues(queues) = fetch(client, store.endpoint.as_ref(), &query, Limits::default()).await.ok()?;
-            let standing = match former.get(store.on.name()) {
-                Some(Standing::Current) => Standing::Current,
+    async fn answering(&self, client: &Client, former: &BTreeMap<Name, Peer>) -> BTreeMap<Name, Peer> {
+        let (own, query, now) = (self.settings.destination(&self.settings.host), Query::from(QueueFilter::default()), Timestamp::now());
+        let asked = self.settings.peers().into_values().map(async |(_, store)| {
+            let queues = fetch(client, store.endpoint.as_ref(), &query, Limits::default()).await.ok()?.records;
+            let peer = match former.get(store.on.name()) {
+                Some(Peer::Current) => Peer::Current,
                 returned => {
-                    let since = if let Some(Standing::Returned(since)) = returned { *since } else { now };
+                    let since = if let Some(Peer::Returned(since)) = returned { *since } else { now };
                     let mut owed = queues.iter().filter(|queue| queue.destination == own).filter_map(|queue| queue.oldest);
                     let is_awaited = since.saturating_add(PEER_TIMEOUT).is_ok_and(|end| now < end) && owed.any(|oldest| oldest <= since);
-                    if is_awaited { Standing::Returned(since) } else { Standing::Current }
+                    if is_awaited { Peer::Returned(since) } else { Peer::Current }
                 }
             };
-            Some((store.on.name().clone(), standing))
+            Some((store.on.name().clone(), peer))
         });
         join_all(asked).await.into_iter().flatten().collect()
     }
 
-    pub(super) fn merging(&self) -> MonitoringStore {
-        let is_other = |store: &&ObservationStore| store.on.name() != &self.settings.host;
-        let ahead = self.settings.stores.iter().take_while(is_other).count();
-        let position = ahead + usize::from(self.settings.stores.iter().any(|store| is_other(&store)));
+    fn merging(&self) -> MonitoringStore {
+        let position = self.settings.ahead().count() + self.settings.peers().len().min(1);
         self.alerts.clone().with_peer_position(u32::try_from(position).unwrap_or(u32::MAX), PEER_TIMEOUT)
     }
 

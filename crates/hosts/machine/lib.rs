@@ -1,5 +1,4 @@
 #![feature(array_try_map, default_field_values, error_reporter, impl_restriction, io_error_more, iter_next_chunk)]
-#![cfg_attr(not(feature = "ssh"), expect(clippy::missing_const_for_fn, clippy::unused_async, reason = "The `ssh` feature reads and awaits a connection in these operations"))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -12,10 +11,12 @@ pub mod files;
 mod locks;
 mod machine;
 pub mod packages;
+#[cfg(feature = "ssh")]
+mod ssh;
 pub mod sysctl;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::MachineError;
+pub use errors::{ConnectionError, MachineError};
 pub use locks::ShellSession;
-pub use machine::{Machine, Privilege};
+pub use machine::{Connection, Duplex, Endpoint, Forward, Machine, Privilege};

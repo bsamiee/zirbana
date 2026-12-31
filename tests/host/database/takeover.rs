@@ -6,7 +6,6 @@ use zirbana_postgres::installation::PORT;
 use zirbana_postgres_tests::{login, sqlstate};
 
 use crate::support::checkout::Checkout;
-use crate::support::endpoint::local_docker;
 use crate::support::services::{database_server, recorded_port};
 use crate::support::stores::{Answer, Tenant};
 
@@ -30,7 +29,7 @@ fn first() -> Answer { Answer::Holds("first".to_owned()) }
 #[case::redis_and_rustfs(json!(["redis", "rustfs"]))]
 #[tokio::test]
 async fn an_app_keeps_its_logins_under_a_new_name_and_loses_them_to_the_app_that_takes_its_data(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "takeover")?;
+    let backend = Checkout::new("takeover").await?;
     let declare = |declared: Value| backend.define(&json!({ "apps": [declared], "local": local(&self_hosted, &json!([])) }));
     declare(app("shop", &[], &Tenant::resources(&json!({}))))?;
     backend.converge().await?;
@@ -56,7 +55,7 @@ async fn an_app_keeps_its_logins_under_a_new_name_and_loses_them_to_the_app_that
 
 #[tokio::test]
 async fn data_adopted_beside_its_former_app_answers_no_login_that_app_had_as_its_owner() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "adoption")?;
+    let backend = Checkout::new("adoption").await?;
     let bound = |name: &str, origin: &str| json!({ "app": format!("app:{name}"), "resources": { "db": { origin: "shop_db" }, "files": { origin: "shop-files" } } });
     let declare = |others: &[Value], overrides: Value| {
         let apps = others.iter().cloned().chain([app("shop", &[], &Tenant::resources(&json!({})))]).collect::<Vec<_>>();

@@ -1,16 +1,16 @@
 use core::net::{IpAddr, SocketAddr};
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::hosting::ServiceKind;
 use zirbana::quantities::{Cpus, Size};
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::{errors::grouped, names::Name};
 use zirbana_costs::rates::Rate;
 use zirbana_postgres::installation::Installation;
-use zirbana_reachability::networks::{Attachment, Host, Links, Topology};
+use zirbana_reachability::networks::{Attachment, Host, Topology};
 
 use crate::candidates::Assignment;
 use crate::catalog::ServiceEngine;
@@ -21,8 +21,7 @@ use crate::catalog::ServiceEngine;
 pub struct Evidence {
     pub machines: BTreeMap<Name, Limits>,
     pub hosts: Vec<Host<Address>>,
-    pub running: BTreeMap<Address, BTreeMap<Name, usize>>,
-    pub clustered: BTreeMap<Address, (Id<{ Kind::Cluster }>, usize)>,
+    pub running: BTreeMap<Address, Assignment>,
     pub compute: BTreeMap<Address, BTreeMap<Name, Compute>>,
     pub desired: BTreeMap<Address, usize>,
     pub assigned: BTreeMap<Address, Assignment>,
@@ -36,21 +35,24 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub(super) fn availability(&self, machine: &Id<{ Kind::Machine }>) -> Availability { self.machines.get(machine.name()).map_or_default(|limits| limits.availability) }
+    pub(super) fn limits(&self, target: &ComputeTarget) -> Option<&Limits> { self.machines.get(target.try_as_machine_ref()?.name()) }
 
-    pub(super) fn copies(&self, workload: &Address, machine: &Id<{ Kind::Machine }>) -> usize { self.running.get(workload).and_then(|hosts| hosts.get(machine.name())).copied().unwrap_or_default() }
+    pub(super) fn availability(&self, target: &ComputeTarget) -> Availability {
+        match target {
+            ComputeTarget::Machine(machine) => self.machines.get(machine.name()).map_or_default(|limits| limits.availability),
+            ComputeTarget::Cluster(_) => Availability::Active,
+        }
+    }
+
+    pub(super) fn copies(&self, workload: &Address, target: &ComputeTarget) -> usize { self.running.get(workload).and_then(|on| on.on(target)).map_or(0, NonZero::get) }
 
     pub(super) fn desired(&self, workload: &Address) -> Option<usize> { self.assigned.get(workload).map(Assignment::copies).or_else(|| self.desired.get(workload).copied()) }
 
-    pub(super) fn served<'on>(&self, assignment: &'on Assignment) -> impl Iterator<Item = &'on Id<{ Kind::Machine }>> {
-        assignment.hosts().filter(move |machine| assignment.on(machine).is_some() || self.availability(machine).is_in_service())
-    }
-
-    pub(super) fn links(&self, is_usable: impl Fn(&Attachment) -> bool) -> Links<Address> {
+    pub(super) fn joined(&self, is_usable: impl Fn(&Attachment) -> bool) -> BTreeSet<(Address, Address)> {
         let is_reached = |host: &&Host<Address>| host.id.root().try_as_machine_ref().and_then(|name| self.machines.get(name)).is_none_or(|limits| limits.availability.is_usable());
         let hosts = self.hosts.iter().filter(is_reached);
         let hosts = hosts.map(|host| Host { interfaces: host.interfaces.iter().filter(|interface| is_usable(&interface.attachment)).cloned().collect(), ..host.clone() });
-        Topology::new(hosts).links()
+        Topology::new(hosts).joined()
     }
 
     pub(crate) fn lists(&self, address: &Address) -> bool {
@@ -60,37 +62,32 @@ impl Evidence {
         }
     }
 
-    pub(super) fn runs(&self, workload: &Address) -> bool {
-        let is_running = |copies: &usize| *copies > 0;
-        self.running.get(workload).is_some_and(|hosts| hosts.values().any(is_running)) || self.clustered.get(workload).is_some_and(|(_, copies)| is_running(copies))
-    }
+    pub(super) fn runs(&self, workload: &Address) -> bool { self.running.get(workload).is_some_and(|on| on.copies() > 0) }
 
-    #[must_use]
     pub fn assignments(&self) -> BTreeMap<Address, Assignment> {
-        let on_machines = self.locations().into_iter().map(|(workload, hosts)| (workload, Assignment::Machines(hosts)));
-        let in_clusters = self.clustered.iter().map(|(workload, (cluster, copies))| (workload.clone(), Assignment::Cluster { cluster: cluster.clone(), copies: *copies }));
-        on_machines.chain(in_clusters).collect()
-    }
-
-    pub(super) fn locations(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
-        let stored = self.retained.iter().flat_map(|(workload, machines)| machines.iter().map(move |machine| (workload, machine, 1)));
-        let running = self.running.iter().filter(|(workload, _)| !self.retained.contains_key(*workload));
-        let running = running.flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &copies)| (workload, machine, copies)));
-        let hosts = stored.chain(running).filter(|(.., copies)| *copies > 0);
-        grouped(hosts.filter_map(|(workload, machine, copies)| Some((workload.clone(), [(Id::try_from(machine.clone()).ok()?, copies)]))))
+        let stored = self.retained.iter().flat_map(|(workload, machines)| machines.iter().filter_map(move |machine| Some((workload, Id::<{ Kind::Machine }>::try_from(machine.clone()).ok()?))));
+        let stored = stored.map(|(workload, machine)| (workload.clone(), [(ComputeTarget::from(machine), 1)]));
+        let running = places(&self.running).filter(|(workload, _, copies)| *copies > 0 && !self.retained.contains_key(workload));
+        grouped(stored.chain(running.map(|(workload, target, copies)| (workload, [(target, copies)]))))
     }
 
     pub(super) fn refreshed(&self, current: &Self) -> Self {
         let is_unread = |machine: &Name| current.machines.get(machine).is_none_or(|limits| !limits.availability.is_usable());
-        let is_lasting = |workload: &Address| !matches!(workload.kind(), Kind::Process | Kind::Container) && !current.running.contains_key(workload);
-        let running = per_machine(&self.running).filter(|(workload, machine, _)| is_lasting(workload) || is_unread(machine)).chain(per_machine(&current.running));
-        let compute = per_machine(&self.compute).filter(|(_, machine, _)| is_unread(machine)).chain(per_machine(&current.compute));
+        let is_unseen = |target: &ComputeTarget| target.try_as_machine_ref().is_none_or(|machine| is_unread(machine.name()));
+        let running = iter::chain(self.running.keys(), current.running.keys()).unique().filter_map(|workload| {
+            let seen = current.running.get(workload);
+            let is_lasting = seen.is_none() && !matches!(workload.kind(), Kind::Process | Kind::Container);
+            let planned = self.running.get(workload).into_iter().flat_map(|on| &on.0).filter(|(target, _)| is_lasting || is_unseen(target));
+            let on = seen.cloned().unwrap_or_default().or(planned.map(|(target, &copies)| (target.clone(), copies)).collect());
+            (!on.0.is_empty()).then(|| (workload.clone(), on))
+        });
+        let compute = self.compute.iter().map(|(workload, held)| (workload, held.iter().filter(|(machine, _)| is_unread(machine)).collect_vec()));
+        let compute = compute.chain(current.compute.iter().map(|(workload, held)| (workload, held.iter().collect_vec())));
         Self {
             machines: current.machines.clone(),
             hosts: current.hosts.clone(),
-            running: grouped(running.map(|(workload, machine, copies)| (workload, [(machine, copies)]))),
-            clustered: self.clustered.iter().chain(&current.clustered).map(|(workload, held)| (workload.clone(), held.clone())).collect(),
-            compute: grouped(compute.map(|(workload, machine, limits)| (workload, [(machine, limits)]))),
+            running: running.collect(),
+            compute: grouped(compute.map(|(workload, held)| (workload.clone(), held.into_iter().map(|(machine, &limits)| (machine.clone(), limits))))),
             assigned: self.assigned.iter().chain(&current.assigned).map(|(workload, assigned)| (workload.clone(), assigned.clone())).collect(),
             retained: self.retained.iter().chain(&current.retained).map(|(workload, machines)| (workload.clone(), machines.clone())).collect(),
             servers: self.servers.iter().chain(&current.servers).map(|(server, &engine)| (server.clone(), engine)).collect(),
@@ -101,16 +98,9 @@ impl Evidence {
     }
 
     pub(super) fn settled(self) -> Self {
-        let assigned = self.assigned.iter().flat_map(|(workload, on)| on.machines().map(move |(machine, copies)| (workload.clone(), machine.name().clone(), copies.get())));
-        let copies = per_machine(&self.running).chain(assigned).map(|(workload, machine, copies)| ((workload, machine), copies)).into_grouping_map().max();
-        let running = grouped(copies.into_iter().map(|((workload, machine), copies)| (workload, [(machine, copies)])));
-        let entering = self.assigned.iter().filter_map(|(workload, on)| {
-            let Assignment::Cluster { cluster, copies } = on else { return None };
-            let present = self.clustered.get(workload).map_or(0, |(_, copies)| *copies);
-            Some((workload.clone(), (cluster.clone(), present.max(*copies))))
-        });
-        let clustered = self.clustered.iter().map(|(workload, held)| (workload.clone(), held.clone())).chain(entering).collect();
-        Self { running, clustered, assigned: BTreeMap::new(), ..self }
+        let copies = places(&self.running).chain(places(&self.assigned)).map(|(workload, target, copies)| ((workload, target), copies)).into_grouping_map().max();
+        let running = grouped(copies.into_iter().map(|((workload, target), copies)| (workload, [(target, copies)])));
+        Self { running, assigned: BTreeMap::new(), ..self }
     }
 }
 
@@ -132,9 +122,6 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub(super) fn service_capacity(&self) -> Option<Size> { self.memory_bytes?.checked_sub(self.reserved_bytes).and_then(NonZero::new).map(Size) }
-
-    #[must_use]
     pub const fn occupied_bytes(&self) -> u64 { self.reserved_bytes.saturating_add(self.unreserved_bytes) }
 
     pub(super) fn capacity(&self, resource: Resource) -> Option<u64> {
@@ -205,7 +192,6 @@ pub struct Compute {
 }
 
 impl Compute {
-    #[must_use]
     pub fn reserve(self, other: Self) -> Self {
         Self { cpus: self.cpus.max(other.cpus), memory: self.memory.max(other.memory), gpus: self.gpus.max(other.gpus), disk_bytes: self.disk_bytes.max(other.disk_bytes) }
     }
@@ -250,6 +236,6 @@ pub struct Reservation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn per_machine<T: Copy>(workloads: &BTreeMap<Address, BTreeMap<Name, T>>) -> impl Iterator<Item = (Address, Name, T)> {
-    workloads.iter().flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &value)| (workload.clone(), machine.clone(), value)))
+fn places(workloads: &BTreeMap<Address, Assignment>) -> impl Iterator<Item = (Address, ComputeTarget, usize)> {
+    workloads.iter().flat_map(|(workload, on)| on.0.iter().map(move |(target, &copies)| (workload.clone(), target.clone(), copies)))
 }

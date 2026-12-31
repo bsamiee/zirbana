@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 
 use itertools::Either;
 
-use crate::hosting::{ResourceKind, ServiceKind};
+use crate::hosting::ServiceKind;
 use crate::names::{Key, RoutePath, text};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
+use crate::resource::connection::{Client, Interface};
 use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received, Role};
@@ -53,7 +54,6 @@ pub struct Copies {
 }
 
 impl Copies {
-    #[must_use]
     pub fn omits(&self, name: &[u8]) -> bool { self.omit.iter().any(|KeyPattern(pattern)| matches(pattern.as_bytes(), name)) }
 }
 
@@ -116,7 +116,6 @@ macro_rules! options {
 }
 
 impl Request {
-    #[must_use]
     pub fn segment(&self, key: &Key) -> Option<Segment> {
         match self {
             Self::Postgres(_) => Some(Segment::Database(key.clone())),
@@ -130,7 +129,6 @@ impl Request {
         }
     }
 
-    #[must_use]
     pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
         match self {
             Self::Bucket(Bucket { name: Some(name), .. }) => Segment::Bucket(name.into()).into(),
@@ -140,10 +138,8 @@ impl Request {
         }
     }
 
-    #[must_use]
     pub const fn options(&self) -> Option<&ResourceOptions> { options!(self) }
 
-    #[must_use]
     pub fn managed(mut self, stated: ResourceOptions) -> Self {
         if let Some(options) = options!(&mut self) {
             *options = stated;
@@ -151,7 +147,6 @@ impl Request {
         self
     }
 
-    #[must_use]
     pub const fn queue_role(&self) -> Option<Role> {
         match self {
             Self::Queue(Queue { name: None, .. }) => Some(Role::Private),
@@ -161,7 +156,6 @@ impl Request {
         }
     }
 
-    #[must_use]
     pub const fn message(&self) -> Option<&Message> {
         match self {
             Self::Queue(Queue { message, .. }) | Self::Receive(Receive { queue: Received { message, .. }, .. }) | Self::Stream(Stream { message, .. }) => message.as_ref(),
@@ -169,7 +163,6 @@ impl Request {
         }
     }
 
-    #[must_use]
     pub const fn is_copied(&self) -> bool {
         match self {
             Self::Postgres(Postgres { copies, .. }) => copies.is_some(),
@@ -189,16 +182,5 @@ impl Request {
 }
 
 impl From<&Request> for ServiceKind {
-    fn from(value: &Request) -> Self {
-        match value {
-            Request::Postgres(_) => Self::Resource(ResourceKind::Postgres),
-            Request::Bucket(_) => Self::Resource(ResourceKind::Bucket),
-            Request::Cache(_) => Self::Resource(ResourceKind::Cache),
-            Request::Kv(_) => Self::Resource(ResourceKind::Kv),
-            Request::Stream(_) => Self::Resource(ResourceKind::Stream),
-            Request::Queue(_) | Request::Receive(_) => Self::Queue,
-            Request::Identity(_) => Self::Resource(ResourceKind::Identity),
-            Request::Process(_) => Self::Process,
-        }
-    }
+    fn from(value: &Request) -> Self { Interface::new(value, Client::Confidential).kind() }
 }

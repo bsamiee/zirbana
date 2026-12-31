@@ -1,11 +1,12 @@
 use core::fmt::Debug;
-use std::{error::Report, io::ErrorKind, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use zirbana_accounts::{Cache, ProviderError};
 
 use super::{Estimate, Product};
+use crate::Gap;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,26 +30,17 @@ pub struct Query<'query> {
 }
 
 impl Query<'_> {
-    #[must_use]
     pub fn selects(&self, product: &Product) -> bool { self.region.is_none_or(|region| product.is_sold_in(region)) && self.terms.iter().all(|(attribute, value)| product.has(attribute, value)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Estimate {
-    #[must_use]
     pub fn new(subject: &str, list: &Result<Arc<[Product]>, ProviderError>, sells: impl Fn(&Product) -> bool) -> Self {
         list.as_ref().map_or_else(Self::unknown, |products| Self::of(subject, products.iter().filter(|product| sells(product))))
     }
 
-    #[must_use]
-    pub fn unknown(reason: &ProviderError) -> Self {
-        let gap = vec![Report::new(reason).to_string()];
-        match reason.kind() {
-            ErrorKind::Unsupported => Self { omissions: gap, .. },
-            _ => Self { failures: gap, .. },
-        }
-    }
+    pub fn unknown(reason: &ProviderError) -> Self { Gap::from(reason).into() }
 }
 
 pub(super) fn day(at: Timestamp) -> Date { TimeZone::UTC.to_datetime(at).date() }

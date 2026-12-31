@@ -16,10 +16,8 @@ use serde::{Deserialize, Serialize};
 pub struct Namespace(Cow<'static, str>);
 
 impl Namespace {
-    #[must_use]
     pub const fn new(name: &'static str) -> Self { Self(Cow::Borrowed(name)) }
 
-    #[must_use]
     pub fn key(&self, label: impl Into<&'static str>) -> String { format!("{self}.{}", label.into()) }
 
     pub fn value<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>
@@ -36,28 +34,19 @@ impl Namespace {
         (!drawn.is_empty()).then(|| (self.key(Label::DrawnPorts), drawn))
     }
 
-    pub(crate) fn owner<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>) -> [Option<&'held str>; 3]
-    where S: BuildHasher {
-        Owner::LABELS.map(|label| self.value(labels, label))
-    }
-
     pub(crate) fn durable_project<'held>(&self, labels: Option<&'held HashMap<String, String>>) -> Option<&'held str> {
-        self.value(labels, Label::Project).filter(|_| self.owner(labels) == [None; 3] && self.value(labels, Label::Invocation).is_none())
+        self.value(labels, Label::Project).filter(|_| Owner::read(self, labels).is_none() && self.value(labels, Label::Invocation).is_none())
     }
 
     pub(crate) fn is_helper(&self, labels: Option<&HashMap<String, String>>) -> bool { self.durable_project(labels) == Some(Project::HELPER) }
 
-    pub(crate) fn conflict(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> Option<ConflictOwner> {
-        let ([asking, holding], owner) = ([requested, held].map(|labels| self.owner(labels)), Owner::LABELS.map(|label| self.key(label)));
-        let is_ours = self.value(held, Label::Project) == self.value(requested, Label::Project);
-        let agrees = requested.into_iter().flatten().filter(|(key, _)| !owner.contains(key)).all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value));
-        match holding {
-            [Some(home), Some(session), Some(engine)] if is_ours && holding != asking => {
-                let [home, session, engine] = [home, session, engine].map(str::to_owned);
-                Some(ConflictOwner::Session(Owner { home, session, engine }))
-            }
-            _ if is_ours && agrees && (holding == [None; 3] || holding == asking) => None,
-            _ => Some(foreign),
+    pub(crate) fn conflict(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>, id: Option<&str>) -> Option<ConflictReason> {
+        let (is_ours, of_owner) = (self.value(held, Label::Project) == self.value(requested, Label::Project), Owner::LABELS.map(|label| self.key(label)));
+        let agrees = || requested.into_iter().flatten().filter(|(key, _)| !of_owner.contains(key)).all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value));
+        match Owner::read(self, held) {
+            Some(owner) if is_ours && Owner::read(self, requested).as_ref() != Some(&owner) => Some(ConflictReason::Session(owner)),
+            _ if is_ours && agrees() => None,
+            _ => Some(ConflictReason::Outside(id.map(str::to_owned))),
         }
     }
 }
@@ -71,6 +60,7 @@ pub enum Label {
     Inherited,
     Invocation,
     Readiness,
+    Liveness,
     Contents,
     Revision,
     Manager,
@@ -101,10 +91,13 @@ pub struct Owner {
 impl Owner {
     const LABELS: [Label; 3] = [Label::Home, Label::Session, Label::Engine];
 
-    fn values(&self) -> [&str; 3] { [&self.home, &self.session, &self.engine] }
+    pub(crate) fn read<S>(namespace: &Namespace, labels: Option<&HashMap<String, String, S>>) -> Option<Self>
+    where S: BuildHasher {
+        let [home, session, engine] = Self::LABELS.map(|label| namespace.value(labels, label).map(str::to_owned));
+        Some(Self { home: home?, session: session?, engine: engine? })
+    }
 
-    #[must_use]
-    pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> { namespace.keyed(Self::LABELS.into_iter().zip(self.values())).collect() }
+    pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> { namespace.keyed(Self::LABELS.into_iter().zip([&self.home, &self.session, &self.engine])).collect() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
@@ -122,21 +115,16 @@ pub struct Project {
 impl Project {
     const HELPER: &str = "helper";
 
-    #[must_use]
     pub fn new(namespace: Namespace, name: impl Into<String>) -> Self {
         Self { namespace, name: name.into(), owner: None, folder: None, journal: None, network_peers: BTreeSet::new(), external_network: None }
     }
 
-    #[must_use]
     pub fn owned_by(self, owner: Owner) -> Self { Self { owner: Some(owner), ..self } }
 
-    #[must_use]
     pub fn helper(namespace: Namespace) -> Self { Self::new(namespace, Self::HELPER) }
 
-    #[must_use]
     pub fn container_name(&self, name: impl fmt::Display) -> String { format!("{}.{self}.{name}", self.namespace) }
 
-    #[must_use]
     pub fn labels(&self) -> HashMap<String, String> {
         let own = self.folder.iter().map(|folder| (Label::Folder, folder)).chain([(Label::Project, &self.name)]);
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
@@ -144,7 +132,6 @@ impl Project {
 
     pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
 
-    #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
         NetworkCreateRequest {
@@ -157,13 +144,11 @@ impl Project {
         }
     }
 
-    #[must_use]
     pub fn owns<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
         self.namespace.value(labels, Label::Project) == Some(&self.name)
     }
 
-    #[must_use]
     pub fn owns_invocation<S>(&self, labels: Option<&HashMap<String, String, S>>, name: &str) -> bool
     where S: BuildHasher {
         self.namespace.value(labels, Label::Invocation) == Some(name) && self.matches(labels)
@@ -172,18 +157,18 @@ impl Project {
     pub(crate) fn manages(&self, labels: Option<&HashMap<String, String>>) -> bool { self.owns(labels) && self.namespace.value(labels, Label::Invocation).is_none() }
 
     pub(crate) fn is_network_peer(&self, labels: Option<&HashMap<String, String>>) -> bool {
-        match (self.namespace.owner(labels), &self.owner) {
-            ([Some(home), Some(_), Some(engine)], Some(owner)) => owner.home == home && owner.engine == engine,
-            _ => self.namespace.durable_project(labels).is_some_and(|name| self.network_peers.contains(name)),
+        match (Owner::read(&self.namespace, labels), &self.owner) {
+            (Some(held), Some(owner)) => owner.home == held.home && owner.engine == held.engine,
+            (Some(_) | None, _) => self.namespace.durable_project(labels).is_some_and(|name| self.network_peers.contains(name)),
         }
     }
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
-        self.owns(labels) && self.namespace.owner(labels) == self.owner.as_ref().map_or([None; 3], |owner| owner.values().map(Some))
+        self.owns(labels) && Owner::read(&self.namespace, labels) == self.owner
     }
 
-    pub(crate) fn conflict(&self, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> Option<ConflictOwner> { self.namespace.conflict(Some(&self.labels()), held, foreign) }
+    pub(crate) fn conflict(&self, held: Option<&HashMap<String, String>>, id: Option<&str>) -> Option<ConflictReason> { self.namespace.conflict(Some(&self.labels()), held, id) }
 
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { HashMap::from([("label".to_owned(), vec![format!("{}={self}", self.namespace.key(Label::Project))])]) }
 }
@@ -195,13 +180,12 @@ pub struct SharedNetwork {
 }
 
 impl SharedNetwork {
-    #[must_use]
     pub fn name(&self, namespace: &Namespace) -> String { format!("{namespace}.{}.{}", self.owner, self.peer) }
 }
 
 // --- [CONFLICTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
 pub enum Resource {
     #[display("container `{_0}`")]
     Container(String),
@@ -216,7 +200,6 @@ pub enum Resource {
 }
 
 impl Resource {
-    #[must_use]
     pub fn name(&self) -> &str {
         let (Self::Container(name) | Self::Image(name) | Self::Network(name) | Self::Replacement(name) | Self::Volume(name)) = self;
         name
@@ -225,48 +208,46 @@ impl Resource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
-    pub name: String,
-    pub owner: ConflictOwner,
+    pub resource: Resource,
+    pub reason: ConflictReason,
+}
+
+impl Conflict {
+    pub(crate) fn over(resource: Resource, reason: Option<ConflictReason>) -> Result<(), Self> { reason.map_or(Ok(()), |reason| Err(Self { resource, reason })) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConflictOwner {
-    Container(Option<String>),
-    Network(Option<String>),
-    NetworkSettings(NEVec<String>),
+pub enum ConflictReason {
+    Outside(Option<String>),
     Session(Owner),
-    ForeignEndpoint(String),
-    ForeignNetwork { container: String },
-    Volume,
-    VolumeSettings(NEVec<String>),
+    Settings(NEVec<String>),
+    User(String),
+    Attached { network: String },
     Replacement,
     Serving,
     Unselected(Resource),
-    VolumeUser(String),
 }
 
 impl fmt::Display for Conflict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, owner } = self;
-        let mut outside = |kind: &str, id: Option<&String>| {
-            write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{}`", id.get(..12).unwrap_or(id))))
-        };
-        match owner {
-            ConflictOwner::Container(id) => outside("container", id.as_ref()),
-            ConflictOwner::Network(id) => outside("network", id.as_ref()),
-            ConflictOwner::Volume => outside("volume", None),
-            ConflictOwner::Session(Owner { session, engine, .. }) => write!(out, "`{name}` belongs to the session `{session}` in scope `{engine}`. End that session, then repeat this"),
-            ConflictOwner::NetworkSettings(settings) => {
-                write!(out, "network `{name}` differs in {}. Stop its containers and remove it with `docker network rm {name}`, and the next plan creates it again", settings.iter().format(", "))
+        let Self { resource, reason } = self;
+        let name = resource.name();
+        match reason {
+            ConflictReason::Outside(id) => {
+                let id = id.as_deref().map_or_default(|id| format!(" with the ID `{}`", id.get(..12).unwrap_or(id)));
+                write!(out, "{resource}{id} belongs to somebody outside this project: remove or rename it")
             }
-            ConflictOwner::VolumeSettings(settings) =>
-                write!(out, "volume `{name}` differs in {}, which Docker cannot change. Name another volume, or remove this one with its data", settings.iter().format(", ")),
-            ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
-            ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),
-            ConflictOwner::Replacement => write!(out, "an unfinished replacement of `{name}` holds containers this change cannot settle"),
-            ConflictOwner::Serving => write!(out, "clients still use both `{name}` and its predecessor"),
-            ConflictOwner::VolumeUser(container) => write!(out, "volume `{name}` cannot be removed, as container `{container}` keeps using it"),
-            ConflictOwner::Unselected(resource) => write!(out, "`{name}` needs a change of {resource}, which is not part of this selection"),
+            ConflictReason::Session(Owner { session, engine, .. }) => write!(out, "{resource} belongs to the session `{session}` in scope `{engine}`. End that session, then repeat this"),
+            ConflictReason::Settings(settings) if matches!(resource, Resource::Volume(_)) =>
+                write!(out, "{resource} differs in {}, which Docker cannot change. Name another volume, or remove this one with its data", settings.iter().format(", ")),
+            ConflictReason::Settings(settings) => {
+                write!(out, "{resource} differs in {}. Stop its containers and remove it with `docker network rm {name}`, and the next plan creates it again", settings.iter().format(", "))
+            }
+            ConflictReason::User(container) => write!(out, "{resource} is in use by container `{container}`, which this change leaves alone"),
+            ConflictReason::Attached { network } => write!(out, "{resource} is attached to network `{network}`, which this project does not own"),
+            ConflictReason::Replacement => write!(out, "an unfinished replacement of `{name}` holds containers this change cannot settle"),
+            ConflictReason::Serving => write!(out, "clients still use both `{name}` and its predecessor"),
+            ConflictReason::Unselected(needed) => write!(out, "{resource} needs a change of {needed}, which is not part of this selection"),
         }
     }
 }

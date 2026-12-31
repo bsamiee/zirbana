@@ -65,7 +65,6 @@ impl RegistryError {
         }
     }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Io(source) => source.kind(),

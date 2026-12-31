@@ -39,9 +39,17 @@ fn config(endpoint: &str, id: &str, secret: &str, point: &Arc<Failpoint>) -> Bui
         .retry_config(RetryConfig::disabled())
 }
 
-async fn bucket_on(engine: Engine, start: fn(&str, &str) -> io::Result<Service>) -> Result<(Server, String), Failure> {
+fn start(engine: Engine, id: &str, secret: &str) -> io::Result<String> {
+    let service = match engine {
+        Engine::Seaweedfs => Service::seaweedfs(id, secret),
+        Engine::Rustfs => Service::rustfs(id, secret),
+    };
+    service.map(|service| service.url())
+}
+
+async fn bucket_on(engine: Engine) -> Result<(Server, String), Failure> {
     let [id, secret, bucket] = core::array::from_fn(|_| Uuid::new_v4().simple().to_string());
-    let endpoint = start(&id, &secret)?.url();
+    let endpoint = start(engine, &id, &secret)?;
     let settings = config(&endpoint, &id, &secret, &intact())
         .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
         .response_checksum_validation(ResponseChecksumValidation::WhenRequired)

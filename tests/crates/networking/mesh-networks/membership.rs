@@ -9,7 +9,7 @@ use zirbana_accounts::{Owner, ProviderError};
 use zirbana_accounts_tests::{Cloud, Loss, Outcome, online, swept};
 use zirbana_faults::Fault;
 use zirbana_machine::Machine;
-use zirbana_mesh_networks::{Enrollment, Membership, Mesh, MeshError};
+use zirbana_mesh_networks::{Detachment, Enrollment, Membership, Mesh, MeshError};
 use zirbana_ssh_tests::with_host;
 
 use crate::netbird::{ManagementApi, network_in};
@@ -129,7 +129,7 @@ fn a_machine_in_another_network_is_refused_before_a_key_exists<Mocked: Site>(#[c
     online(site.clone(), async |internet| {
         let test = async |machine: Machine| {
             site.occupy("other");
-            assert_matches!(site.network()?.join(&machine, &enrollment()).await, Err(MeshError::Elsewhere { .. }));
+            assert_matches!(site.network()?.join(&machine, &enrollment()).await, Err(MeshError::Detached { reason: Detachment::Elsewhere(_), .. }));
             assert_eq!(internet.written(), 0, "the control plane received no key request");
             Ok(())
         };
@@ -144,7 +144,7 @@ fn a_netbird_client_that_somebody_paused_in_another_network_keeps_its_settings()
         let test = async |machine: Machine| {
             site.occupy("other");
             site.state.lock().client.iter_mut().for_each(|client| client.login = "down".to_owned());
-            assert_matches!(site.network()?.join(&machine, &enrollment()).await, Err(MeshError::Elsewhere { .. }));
+            assert_matches!(site.network()?.join(&machine, &enrollment()).await, Err(MeshError::Detached { reason: Detachment::Elsewhere(_), .. }));
             assert_eq!(site.commands().iter().find(|command| command.contains("netbird up")), None, "the client is pointed at another server");
             Ok(())
         };

@@ -17,18 +17,15 @@ bench = false
 [dependencies]
 base64 = { workspace = true, features = ["std"] }
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["alloc"] }
+derive_more = { workspace = true, features = ["from"] }
+futures.workspace = true
 hex = { workspace = true, features = ["std"] }
 http.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["client", "http1"] }
-hyper-util = { workspace = true, features = ["tokio"] }
 ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
-k8s-openapi = { workspace = true, features = ["latest"] }
-kube = { workspace = true, features = ["client"] }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
+k8s-openapi.workspace = true
+kube.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 secrecy.workspace = true
 serde.workspace = true
@@ -41,7 +38,7 @@ zirbana-accounts = { workspace = true, features = ["aws-sdk"] }
 zirbana-filesystem = { workspace = true, features = ["downloads"] }
 zirbana-firewall.workspace = true
 zirbana-kubernetes.workspace = true
-zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-machine.workspace = true
 zirbana-object-storage = { workspace = true, features = ["client"] }
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 

@@ -59,12 +59,7 @@ fn declared(version: &str, servers: &NEVec<Node>, token: &Token) -> Result<Topol
     Ok(Topology::new(cluster, Release { version: version.parse()?, .. }, servers.clone(), Vec::new())?)
 }
 
-async fn converge(members: Members<'_>) -> Result<(), Box<dyn Error>> {
-    match members.converge(Duration::from_mins(30), |step| println!("{step}")).await? {
-        Step::Settled => Ok(()),
-        step => Err(step.to_string().into()),
-    }
-}
+async fn converge(members: Members<'_>) -> Result<(), Box<dyn Error>> { Ok(members.converge(Duration::from_mins(30), async |step| println!("{step}")).await??) }
 
 async fn replace(members: Members<'_>, lost: NodeName) -> Result<(), Box<dyn Error>> {
     let fenced = BTreeSet::from([lost]);
@@ -76,7 +71,11 @@ async fn recover(members: Members<'_>, stage: Stage, token: &Token) -> Result<()
         fs_err::tokio::write("recovery.json", serde_json::to_vec(&stage)?).await?;
         Ok::<_, Box<dyn Error>>(())
     };
-    let outcome = members.recover(stage, token, Duration::from_hours(1), save).await?;
+    let before = async |step: &Step| {
+        println!("{step}");
+        Ok::<Option<String>, Box<dyn Error>>(None)
+    };
+    let outcome = members.recover(stage, token, Duration::from_hours(1), save, before).await?;
     println!("{outcome}");
     match outcome {
         Outcome::Recovered { .. } => Ok(()),
@@ -107,7 +106,7 @@ Hosts need systemd, control groups of version 2, and a login as `root` or `sudo`
 - `Unsuitable::Firewall` has the command that turns that firewall off
 - K3s that somebody else installed stays as it is, and ends in `K3sError::Foreign`
 
-Open the firewall yourself before the first member starts. `Cluster::admissions` says which ports a member needs from the others, and `Cluster::forwarded` which connections of pods it passes on, both as rules of [`zirbana-firewall`](../../hosts/firewall/README.md).
+Open the firewall yourself before the first member starts. `Topology::admissions` says which ports a member needs from the others, and `Cluster::forwarded` which connections of pods it passes on, both as rules of [`zirbana-firewall`](../../hosts/firewall/README.md).
 
 Traffic between nodes is encrypted by WireGuard. Take `Traffic::Vxlan` where all members reach each other over a network that encrypts already, such as a mesh.
 
@@ -125,24 +124,19 @@ Traffic between nodes is encrypted by WireGuard. Take `Traffic::Vxlan` where all
 
 `converge` looks at all hosts, etcd and nodes, runs a command and looks again. Nothing is recorded, so after an interruption you call it again. The same call installs, adds and removes members, upgrades, and gives the cluster another token.
 
-It returns `Step::Settled`, or the step that is left when the time is over or only you can go on. For a `Step::Wait`, `Reason::is_transient` says whether waiting helps.
+`converge` fails with a `K3sError` when a command fails. Its inner result is `Ok` once every member is as declared, and otherwise the `Reason` for which it waits. Reasons that `is_transient` names pass by themselves, and it waits for them as long as you allow. Commands keep the limits of their `Policy`.
 
-To show the next step without a change, read an `Observation` and ask the topology:
+Your closure sees each step first. Without an answer it only reports. With a `Result`, it can stop the call with an error of yours, or withhold a step with `Ok(Some(reason))`, such as a member that your database does not admit yet. The call then waits and ends in `Reason::Withheld` when that lasts.
 
-```rust
-use zirbana_k3s::membership::Step;
-use zirbana_k3s::{K3sError, Members};
-
-async fn preview(members: &Members<'_>) -> Result<Step, K3sError> { Ok(members.topology.next(&members.observe().await?, members.fenced)) }
-```
-
-`Members::run` carries out the `Command` of a `Step::Run`. Nobody else can make one, so no server leaves without the check of the quorum before it. Run it right away, as it holds for that observation.
+`Members::next` looks once and answers the next step without a change. `Members::run` carries out the `Command` of a `Step::Run`. Nobody else can make one, so no server leaves without the check of the quorum before it. Run it right away, as it holds for that observation.
 
 - Servers come before agents, and one joins at a time. K3s lets a server vote once it has copied the database
 - Healthy servers that leave are drained first, and go after the new ones vote. Lost ones go before, as they count for the quorum
 - While a server is away, no other one is restarted or removed if the rest would lose the quorum. `Reason::Margin` names them
+- When no host has a state, `converge` starts a new cluster. Pass `Topology::founded` for one that exists, and it ends in `Reason::Stateless` then
 - `Reason::NoQuorum` also names servers that lost their disk. When too many did, only a [recovery](#07-recovery) helps
 - Clusters of fewer than `3` servers have no API while one of them restarts. Pods run on
+- After an interruption, the next call restarts a server before others join, as the setting that founded or joined it could found a second cluster
 - After a restart of a server, `converge` waits until one leads the controllers of Kubernetes. Services send visitors to pods that ended until then
 - Keep the clocks of the servers in step, as that wait compares the last start of a server with the time in the leases
 - `converge` never removes the last server. `uninstall` takes K3s from all hosts
@@ -192,12 +186,12 @@ Silent hosts can still run their pods and write to volumes, and K3s cannot tell.
 
 `converge` then marks the node `out-of-service`, so the cluster gives up its pods and volumes and starts them elsewhere. Nodes that hold nothing any more are deleted.
 
-To replace the host, put the new one into `machines` under the same name, as `replace` in the example expects. Under another name, take the lost node out of the topology and declare the new one. Take the name out of `fenced` once the replacement has joined, or the proof counts for that host too.
+To replace the host, put the new one into `machines` under the same name, as `replace` in the example expects. Under another name, take the lost node out of the topology and declare the new one. `converge` drops the proof once the node is gone, and at the latest right before the new host becomes a member. End your own record of it at that step, which `Action::new_member` names, or it counts for that host in the next call.
 
 - Stopping the service `k3s` proves nothing, as containers outlive it
 - `Reason::Reporting` says that the cluster still hears from a host you named as stopped
 - Hosts that come back with a former database are cleared and join again
-- Servers that leave take what they joined with out of their configuration first, or K3s would join again by itself
+- `converge` removes the address a server joined through right before that server leaves etcd, or K3s would join again by itself
 
 ## [05]-[MAINTENANCE]
 
@@ -211,7 +205,7 @@ use zirbana_k3s::configuration::NodeName;
 use zirbana_k3s::membership::{Absence, Cordon, Departure};
 
 async fn vacate(members: &Members<'_>, node: &NodeName) -> Result<Absence, Box<dyn Error>> {
-    let absence = members.observe().await?.absence(node, Departure::Temporary).map_err(|reason| reason.to_string())?;
+    let absence = members.observe().await?.absence(node, Departure::Temporary)?;
     members.drain(node, Cordon::Maintenance).await?;
     Ok(absence)
 }
@@ -237,7 +231,7 @@ Store the list elsewhere, as `Snapshot` can be written with serde. After the los
 
 `Stage::from` makes the first stage of a recovery from a `Snapshot`. `Snapshot::opens_with` says beforehand whether you have its token.
 
-`recover` takes that token and hands you each stage before it runs. Save the stage, and give the last one to `recover` with the same token after an interruption. Stages hold no secret.
+`recover` takes that token and hands you each stage before it runs. Save the stage, and give the last one to `recover` with the same token after an interruption. Stages hold no secret. The second closure sees each step of `Rejoining` first, as the one of `converge` does.
 
 | [INDEX] | [STAGE]     | [WORK]                                                                             | [ON_FAILURE]                |
 | :-----: | :---------- | :--------------------------------------------------------------------------------- | :-------------------------- |
@@ -252,6 +246,7 @@ Store the list elsewhere, as `Snapshot` can be written with serde. After the los
 - K3s stops only after the token was compared and the whole snapshot was read, also one from the bucket
 - When a host falls silent during `Stopping`, K3s starts again on the others at once, and on that host when it answers
 - New hosts stand in `machines` under the declared names, and their former ones in `fenced`
+- For the first server, the proof ends with the stage `Restoring`. End your own record of it when you save that stage
 - Declare the release that took the snapshot, or a newer one up to the next minor release
 - `Outcome::Recovered` names the persistent volumes the snapshot knows. Restore their data yourself
 - `Outcome::Waiting` says what only you can do. Call `recover` again with the saved stage afterwards

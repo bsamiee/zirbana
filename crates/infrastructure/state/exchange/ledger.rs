@@ -110,10 +110,8 @@ pub struct Lease<E: Exchange> {
 impl<E: Exchange> Lease<E> {
     fn new(terms: &E::Terms) -> Self { Self { terms: terms.clone(), permit: Permit::Offered, uses: BTreeMap::new(), hosts: BTreeMap::new(), logins: Vec::new(), unused: None } }
 
-    #[must_use]
     pub fn demand(&self) -> E::Demand { self.uses.values().map(|used| used.demand.clone()).sum() }
 
-    #[must_use]
     pub fn holds_former(&self) -> bool {
         let current = self.current().map(|login| login.generation);
         self.uses.values().flat_map(|used| used.holding.generations()).any(|generation| Some(generation) != current)
@@ -287,13 +285,11 @@ impl<E: Exchange> Default for Ledger<E> {
 }
 
 impl<E: Exchange> Ledger<E> {
-    #[must_use]
     pub fn consumers(&self, Lending { scope, offers, .. }: &Lending<E>) -> BTreeSet<E::Environment> {
         let leased = self.grants.iter().filter(|(object, _)| scope.writes(*object)).flat_map(|(_, grant)| grant.leases()).map(|(consumer, ..)| consumer);
         leased.chain(offers.iter().filter(|offer| scope.writes(&offer.object)).flat_map(|offer| &offer.consumers)).cloned().collect()
     }
 
-    #[must_use]
     pub fn offers(&self) -> Vec<Offer<E>> {
         let leases = self.grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)));
         let standing = leases.filter(|(.., lease)| lease.permit != Permit::Withdrawn);
@@ -313,17 +309,14 @@ impl<E: Exchange> Ledger<E> {
         Ok(Self { grants: others.into_iter().chain(observed).collect() })
     }
 
-    #[must_use]
     pub fn rotate(mut self, object: &E::Address, rotation: Uuid) -> Self {
         let rotated = self.grants.remove_entry(object).map(|(object, grant)| (object, grant.rotate(rotation)));
         self.grants.extend(rotated);
         self
     }
 
-    #[must_use]
     pub fn revoke(self, object: &E::Address, consumer: &E::Environment) -> Option<Self> { self.change(object, |of, _| of == consumer, Lease::revoke) }
 
-    #[must_use]
     pub fn restore(self, object: &E::Address, consumer: &E::Environment, is_offered: impl Fn(&E::Terms) -> bool) -> Option<Self> {
         self.change(
             object,
@@ -341,7 +334,6 @@ impl<E: Exchange> Ledger<E> {
         Some(self)
     }
 
-    #[must_use]
     pub fn vacate(self, is_gone: impl Fn(&E::Server) -> bool) -> Self { self.retain(|login| (!is_gone(&login.server)).then_some(login)) }
 
     pub(super) fn settle(self, performed: Vec<Task<E>>) -> Self {

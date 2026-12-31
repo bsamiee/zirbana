@@ -30,4 +30,4 @@ cfg_select! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use endpoint::{AddressingStyle, ChecksumMode, Endpoint, PORT, REGION};
+pub use endpoint::{ChecksumMode, Endpoint, PORT, REGION};

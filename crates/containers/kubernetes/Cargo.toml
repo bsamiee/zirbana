@@ -15,18 +15,18 @@ doctest = false
 bench = false
 
 [dependencies]
-derive_more = { workspace = true, features = ["add", "debug", "display", "from", "from_str"] }
+derive_more = { workspace = true, features = ["add", "debug", "from", "from_str"] }
 futures = { workspace = true, features = ["std"] }
 gateway-api.workspace = true
 hex.workspace = true
 http.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
-k8s-openapi = { workspace = true, features = ["latest"] }
-kube = { workspace = true, features = ["aws-lc-rs", "client", "runtime", "rustls-tls", "ws"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+itertools.workspace = true
+jiff.workspace = true
+k8s-openapi.workspace = true
+kube = { workspace = true, features = ["aws-lc-rs", "runtime", "rustls-tls", "ws"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-oci-spec = { workspace = true, features = ["image"] }
+oci-spec.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,7 +35,7 @@ serde_with = { workspace = true, features = ["base64"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tower = { workspace = true, features = ["retry"] }
 tracing.workspace = true

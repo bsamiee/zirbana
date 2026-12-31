@@ -106,13 +106,13 @@ use zirbana_valkey::{ADMINISTRATOR, Access, Engine, Login, PORT, Scope, Snapshot
 
 async fn run_carts(image: &str, administrator: &SecretString, password: &SecretString) -> Result<Dataset, Box<dyn Error>> {
     let administrator = Login { user: ADMINISTRATOR, password: administrator };
-    let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
     let project = Project::new(Namespace::new("example"), "shop");
+    let shop = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?.project(&project, NonZero::new(4).unwrap());
     let config = ServerConfig { engine: Engine::Valkey, storage: Storage::Durable { volume: Some(project.container_name("carts")) }, max_memory: NonZero::new(1 << 30), administrator, .. };
     let container = config.container(&project, "carts", image.parse()?, Some(PORT))?;
-    let id = docker.converge(&container).await.map_err(|failures| failures.first().to_string())?;
+    let id = shop.install(&container).await?;
 
-    let carts = Container { docker: &docker, namespace: &project.namespace, name: &id, engine: config.engine };
+    let carts = Container { docker: &shop, name: &id, engine: config.engine };
     let scope = Scope::Namespace { name: "cart", access: Access::Write };
     carts.issue(administrator, Login { user: "cart", password }, scope, Duration::from_secs(5)).await.map_err(|failures| failures.first().to_string())?;
 
@@ -139,9 +139,9 @@ async fn run_carts(image: &str, administrator: &SecretString, password: &SecretS
 - Switching engines starts a new container with administrator entries alone. Reconcile app users after the switch
 - During rollback, the previous container can still read its own logins
 
-With a `certificate`, chain and key in PEM, the server also listens with TLS on `TLS_PORT`, beside the plain port for programs of its machine. The spec publishes that port on loopback, so publish it at the address your clients dial. To renew the certificate, converge the container with the next one. The server takes it for new connections and ends none. When it refuses the file, such as a key of another certificate, `converge` fails and the server goes on with the former one. A stopped server gets a new container with the next certificate, on the same volume.
+With a `certificate`, chain and key in PEM, the server also listens with TLS on `TLS_PORT`, beside the plain port for programs of its machine. The spec publishes that port on loopback, so publish it at the address your clients dial. To renew the certificate, pass the container with the next one to `ProjectClient::install`. The server takes it for new connections and ends none. When it refuses the file, such as a key of another certificate, `install` fails and the server goes on with the former one. A stopped server gets a new container with the next certificate, on the same volume.
 
-Administrators start as `default`. `Container::issue_administrator` creates another, signs in with it and stores both logins for the next start. Once clients moved, `Container::retire_administrator` leaves the new login alone. Repeat either after an interruption. Once `retire_administrator` has stored the new login alone, no restart brings the former one back, also when the call fails later. For a password change under one name, call both with that name. `Container::administrator` reads the login a container holds.
+Administrators start as `default`. `Container::issue_administrator` creates another, signs in with it and stores both logins for the next start. Once clients moved, `Container::retire_administrator` ends the former login, and `default` unless that is the new one. Repeat either after an interruption. Once `retire_administrator` has stored the new login alone, no restart brings the former one back, also when the call fails later. For a password change under one name, call both with that name. `Container::administrator` reads the login a container holds.
 
 ## [04]-[COPIES]
 
@@ -225,7 +225,7 @@ use zirbana_valkey::Server;
 async fn move_carts(server: Container<'_>, dataset: &Dataset, copy: &Path, target: &Server) -> Result<u64, Box<dyn Error>> {
     let mut exported = Vec::new();
     let exporting = async |source: Server| source.export_keys("cart", |name| name.starts_with(b"session:"), &mut exported).await;
-    dataset.with_server(server.docker, server.namespace, &dataset.image, File::open(copy).await?, exporting).await?;
+    dataset.with_server(server.docker, &dataset.image, File::open(copy).await?, exporting).await?;
     Ok(target.import_keys("cart", &mut exported.as_slice()).await?)
 }
 ```

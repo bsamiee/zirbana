@@ -20,7 +20,16 @@ pub enum Reading {
 }
 
 impl Reading {
+    pub(crate) fn present(value: Option<impl Serialize>) -> Self { value.map(|value| json!(value)).into() }
+
     pub(crate) fn known(value: Option<impl Serialize>) -> Self { value.map_or(Self::Unknown, |value| json!(value).into()) }
+
+    fn member(&self, name: &str) -> Self {
+        match self {
+            Self::Unknown | Self::Absent => self.clone(),
+            Self::Value(value) => value.get(name).cloned().map_or(Self::Absent, Self::Value),
+        }
+    }
 
     pub(crate) fn differs(&self, other: &Self) -> bool { *self != Self::Unknown && *other != Self::Unknown && self != other }
 }
@@ -54,11 +63,14 @@ pub struct Field {
 }
 
 impl Field {
+    pub(crate) fn of(field: impl Into<String>, declared: impl Serialize, recorded: impl Serialize, observed: impl Serialize) -> Option<Self> {
+        Self::compared(field, [json!(declared), json!(recorded), json!(observed)].map(|value| Reading::known(Some(value).filter(|value| !value.is_null()))))
+    }
+
     pub(crate) fn compared(field: impl Into<String>, [declared, recorded, observed]: [Reading; 3]) -> Option<Self> {
         (declared.differs(&recorded) || recorded.differs(&observed) || declared.differs(&observed)).then(|| Self { name: field.into(), declared, recorded, observed })
     }
 
-    #[must_use]
     pub fn is_drifted(&self) -> bool { self.recorded.differs(&self.observed) }
 }
 
@@ -105,17 +117,12 @@ pub(crate) fn private_readings<T: PartialEq>(declared: Option<&T>, recorded: Opt
     [declared.map(label).into(), recorded.map_or(missing, |value| label(value).into()), observed.map_or(absent, |value| label(value).into())]
 }
 
-pub(crate) fn fields(field: &str, values: [Option<&Value>; 3]) -> Vec<Field> {
-    let nested = values.into_iter().flatten().all(Value::is_object);
-    let keys = values.into_iter().flatten().filter_map(Value::as_object).flat_map(serde_json::Map::keys).collect::<BTreeSet<_>>();
-    match keys.first() {
-        Some(_) if nested => keys
-            .into_iter()
-            .flat_map(|key| {
-                let field = if field.is_empty() { key.clone() } else { format!("{field}.{key}") };
-                fields(&field, values.map(|value| value.and_then(|value| value.get(key))))
-            })
-            .collect(),
-        _ => Field::compared(field, values.map(|value| Reading::from(value.cloned()))).into_iter().collect(),
+pub(crate) fn fields(field: &str, readings: [Reading; 3]) -> Vec<Field> {
+    let values = readings.iter().filter_map(|reading| if let Reading::Value(value) = reading { Some(value.as_object()) } else { None });
+    let members = values.collect::<Option<Vec<_>>>().into_iter().flatten().flat_map(serde_json::Map::keys).cloned().collect::<BTreeSet<_>>();
+    if members.is_empty() {
+        return Field::compared(field, readings).into_iter().collect();
     }
+    let nested = members.iter().flat_map(|member| fields(&format!("{field}.{member}"), readings.each_ref().map(|reading| reading.member(member))));
+    nested.collect()
 }

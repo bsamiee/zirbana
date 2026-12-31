@@ -49,7 +49,6 @@ pub enum DeviceError {
 }
 
 impl DeviceError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(source) => source.kind(),
@@ -123,8 +122,8 @@ impl Accelerators {
         }
         let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES])).await;
         let (containers, [specification, processes]) = (containers?, reports?);
-        let gpus = parse_cdi_devices(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
-        let processes = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
+        let gpus = parse_cdi_devices(machine, &machine.require_success(specification, SPECIFICATION)?)?;
+        let processes = machine.require_success(processes, "nvidia-smi --query-compute-apps")?;
         let devices = individual_devices(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
         let assigned = containers.iter().map(|(id, container)| {
@@ -217,7 +216,6 @@ fn parse_cdi_devices(machine: &Machine, report: &[u8]) -> Result<BTreeMap<String
 // --- [ASSIGNMENT]
 
 impl Accelerators {
-    #[must_use]
     pub fn available(&self, requests: &BTreeMap<String, NonZero<u16>>) -> u32 {
         let kept = requests.iter().map(|(workload, &requested)| self.kept(workload, requested).count()).sum::<usize>();
         u32::try_from(self.free().count() + kept).unwrap_or(u32::MAX)

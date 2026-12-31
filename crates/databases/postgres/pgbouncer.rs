@@ -1,6 +1,7 @@
 use core::{fmt, net::SocketAddr, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -9,7 +10,12 @@ use sqlx::{AssertSqlSafe, PgConnection, Row, SqlSafeStr, postgres::PgRow};
 use crate::connection::{Access, Connection};
 use crate::errors::{Cause, PostgresError};
 use crate::installation::{MAX_IDENTIFIER_LENGTH, POOLER};
+use crate::roles::{PooledLogin, PoolerChanges};
+#[cfg(not(feature = "docker"))]
+use crate::server::with_connection;
 use crate::server::{Server, bounded, identifier, poll};
+#[cfg(feature = "docker")]
+use crate::{docker::Container, server::with_container_connection};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -60,13 +66,11 @@ impl PoolerLimits {
         self
     }
 
-    pub(crate) async fn observe(connection: &mut PgConnection) -> Result<(Self, BTreeSet<String>), PostgresError> {
+    pub(crate) async fn observe(connection: &mut PgConnection) -> Result<Self, PostgresError> {
         let settings = listed(connection, "SHOW CONFIG", |row| Ok((row.try_get::<String, _>("key")?, row.try_get::<Option<String>, _>("value")?))).await?;
         let clients = settings.into_iter().find(|(key, _)| key == "max_client_conn").and_then(|(_, value)| value?.parse().ok());
         let clients = clients.ok_or_else(|| PostgresError::refused("pooler", "reports no `max_client_conn`"))?;
-        let users = users(connection).await?;
-        let connected = users.iter().filter(|(_, user)| user.clients > 0).map(|(role, _)| role.clone()).collect();
-        Ok((Self { clients, users: users.into_iter().filter_map(|(role, user)| Some((role, user.limits?))).collect() }, connected))
+        Ok(Self { clients, users: users(connection).await? })
     }
 }
 
@@ -114,7 +118,7 @@ impl PoolerSample {
             let total = |columns: &[&str]| columns.iter().map(|column| count(row, column)).sum::<Result<u64, _>>();
             let (name, user) = (row.try_get::<&str, _>("database")?, row.try_get::<String, _>("user")?);
             let (database, access) = Access::parse(name);
-            let limit = limits.get(&user).and_then(|user| Some(user.limits?.pool_size));
+            let limit = limits.get(&user).map(|limits| limits.pool_size);
             Ok((name != POOLER).then_some(Pool {
                 database: database.to_owned(),
                 access,
@@ -147,9 +151,18 @@ impl fmt::Display for PoolerSample {
     }
 }
 
-struct User {
-    limits: Option<UserLimits>,
-    clients: u64,
+#[derive(Debug, Clone, Copy)]
+pub struct Pooler<'pooler> {
+    pub console: Connection<'pooler>,
+    #[cfg(feature = "docker")]
+    pub container: Option<Container<'pooler>> = None,
+}
+
+struct PooledClient {
+    id: u32,
+    user: String,
+    database: String,
+    is_signing_in: bool,
 }
 
 pub(crate) struct PooledConnection {
@@ -160,76 +173,34 @@ pub(crate) struct PooledConnection {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Server<'_> {
-    pub async fn with_pooler<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
-        let Some(port) = self.hosting.pooler() else { return Ok(None) };
+impl<'server> Server<'server> {
+    pub fn pooler(&self) -> Option<Pooler<'server>> {
+        let port = self.hosting.pooler()?;
         let address = self.administrator.address.map(|address| SocketAddr::new(address.ip(), port.get()));
-        let console = Connection { address, port, database: POOLER, ..self.administrator }.options()?.extra_float_digits(None);
-        self.with_options(console, run).await.map(Some)
+        let console = Connection { address, port, database: POOLER, ..self.administrator };
+        Some(Pooler {
+            console,
+            #[cfg(feature = "docker")]
+            container: self.container,
+        })
     }
+}
 
-    // --- [LIMITS]
-
-    pub(crate) async fn limit_pooler(&self, change: impl FnOnce(PoolerLimits) -> PoolerLimits) -> Result<(), PostgresError> {
-        let changing = self.with_pooler(async |console| {
-            let (live, _) = PoolerLimits::observe(console).await?;
-            let desired = change(live.clone());
-            if desired != live {
-                self.write_limits(desired.file(&live)).await?;
-                answer(console, "RELOAD").await?;
-            }
-            let unlimited = desired.users.keys().filter(|user| user.contains('\''));
-            PostgresError::unless("pooler", unlimited.map(|user| format!("cannot limit `{user}`, as its files hold no name with a quote")))
-        });
-        Box::pin(changing).await.map(drop)
-    }
-
-    async fn write_limits(&self, contents: String) -> Result<(), PostgresError> {
+impl Pooler<'_> {
+    pub async fn with_console<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let options = self.console.options()?.extra_float_digits(None);
         cfg_select! {
-            feature = "docker" => self.container()?.write_limits(contents).await,
-            _ => Err(PostgresError::refused("pooler", format_args!("reads these limits from a file, which the feature `docker` alone writes:\n{contents}"))),
+            feature = "docker" => with_container_connection(self.container, &options, run).await,
+            _ => with_connection(&options, run).await,
         }
     }
 
-    // --- [SESSIONS]
+    pub async fn sample(&self) -> Result<PoolerSample, PostgresError> { self.with_console(PoolerSample::observe).await }
 
-    pub async fn reconnect_pooler(&self, database: Option<&str>, within: Duration) -> Result<bool, PostgresError> {
-        let is_word = |name: &str| name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        let argument = database.map(|name| if is_word(name) { name.to_owned() } else { identifier(name) });
-        let argument = argument.filter(|argument| argument.len() <= MAX_IDENTIFIER_LENGTH).unwrap_or_default();
-        self.with_pooler(async |console| Ok(unless_absent(console, format!("RECONNECT {argument}"), "no such database").await?)).await?;
-        let is_former = |server: &PooledConnection| server.is_retired && database.is_none_or(|name| name == server.database);
-        self.await_pooler(within, async |console| Ok(!servers(console).await?.iter().any(is_former))).await
-    }
-
-    pub async fn retire_sessions(&self, processes: &[i32], within: Duration) -> Result<bool, PostgresError> {
-        let retiring = self.with_pooler(async |console| {
-            if servers(console).await?.iter().any(|server| processes.contains(&server.process) && !server.is_retired) {
-                answer(console, "RECONNECT").await?;
-            }
-            Ok(())
-        });
-        retiring.await?;
-        self.await_pooler(within, async |console| Ok(!servers(console).await?.iter().any(|server| processes.contains(&server.process)))).await
-    }
-
-    pub(crate) async fn disconnect_clients(&self, role: &str, within: Duration) -> Result<(), PostgresError> {
-        let mut disconnect = async |console: &mut PgConnection| {
-            let clients = listed(console, "SHOW CLIENTS", |row| Ok((row.try_get::<String, _>("user")?, row.try_get::<i32, _>("id")?))).await?;
-            let sessions = clients.into_iter().filter(|(user, _)| user == role).map(|(_, client)| client).collect::<Vec<_>>();
-            for client in &sessions {
-                unless_absent(console, format!("KILL_CLIENT {client}"), "client not found").await?;
-            }
-            Ok::<_, PostgresError>(sessions.is_empty())
-        };
-        let is_clear = self.with_pooler(&mut disconnect).await?.unwrap_or(true) || self.await_pooler(within, disconnect).await?;
-        is_clear.ok_or_else(|| PostgresError::refused("pooler", format_args!("still accepts clients of `{role}` after disconnecting them for {within:?}")))
-    }
-
-    async fn await_pooler(&self, within: Duration, mut is_settled: impl AsyncFnMut(&mut PgConnection) -> Result<bool, PostgresError>) -> Result<bool, PostgresError> {
-        let polling = poll(within, async || match self.with_pooler(&mut is_settled).await {
+    pub(crate) async fn settles(&self, within: Duration, is_settled: impl AsyncFn(&mut PgConnection) -> Result<bool, PostgresError>) -> Result<bool, PostgresError> {
+        let polling = poll(within, async || match self.with_console(&is_settled).await {
             Err(lost) if lost.query().map(Cause::from) == Some(Cause::Unreachable) => Ok(Err(Some(lost))),
-            observed => Ok(observed?.unwrap_or(true).ok_or(None)),
+            observed => Ok(observed?.ok_or(None)),
         });
         match polling.await? {
             Ok(()) => Ok(true),
@@ -237,13 +208,115 @@ impl Server<'_> {
             Err(Some(None) | None) => Ok(false),
         }
     }
+
+    // --- [CHANGES]
+
+    pub(crate) async fn change_limits(&self, logins: &BTreeMap<String, PooledLogin>, change: impl Fn(PoolerLimits) -> PoolerLimits) -> Result<PoolerLimits, PostgresError> {
+        let is_due = |limits: &PoolerLimits, live: &PoolerLimits| limits != live || !logins.is_empty() || self.console.user == POOLER;
+        let changing = async |console: &mut PgConnection| {
+            let live = PoolerLimits::observe(console).await?;
+            let limits = change(live.clone());
+            if is_due(&limits, &live) {
+                self.write(console, limits.file(&live), logins, &limits).await?;
+            }
+            Ok::<_, PostgresError>(limits)
+        };
+        let live = self.with_console(PoolerLimits::observe).await?;
+        let limits = match Some(change(live.clone())).filter(|limits| !is_due(limits, &live)) {
+            Some(limits) => limits,
+            None => cfg_select! {
+                feature = "docker" => self.exclusively(async || self.with_console(changing).await).await?,
+                _ => self.with_console(changing).await?,
+            },
+        };
+        let unlimited = limits.users.keys().filter(|user| user.contains('\''));
+        PostgresError::unless("pooler", unlimited.map(|user| format!("cannot limit `{user}`, as its files hold no name with a quote")))?;
+        Ok(limits)
+    }
+
+    #[cfg(not(feature = "docker"))]
+    async fn write(&self, _: &mut PgConnection, limits: String, _: &BTreeMap<String, PooledLogin>, _: &PoolerLimits) -> Result<(), PostgresError> {
+        Err(PostgresError::refused("pooler", format_args!("reads these limits from a file, which the feature `docker` alone writes:\n{limits}")))
+    }
+
+    pub async fn follow(&self, changes: &PoolerChanges, within: Duration) -> Result<BTreeSet<String>, PostgresError> {
+        self.change_limits(&changes.logins, |live| changes.limits(live)).await?;
+        let ended = changes.logins.iter().filter(|(_, login)| login.ends_sessions()).map(|(user, _)| user.clone());
+        self.disconnect(&ended.collect(), within).await?;
+        self.renew(&changes.databases, within).await
+    }
+
+    pub async fn follow_all(poolers: &[Self], server: &Server<'_>, changes: PoolerChanges, within: Duration) -> Result<BTreeSet<String>, PostgresError> {
+        let following = join_all(poolers.iter().map(|pooler| pooler.follow(&changes, within))).await;
+        let (delayed, refused): (Vec<_>, Vec<_>) = following.into_iter().partition_result();
+        PostgresError::all(refused)?;
+        let delayed = itertools::concat(delayed);
+        let logins = if delayed.is_empty() { changes.logins } else { BTreeMap::new() };
+        server.confirm_renewal(PoolerChanges { databases: &changes.databases - &delayed, logins }).await?;
+        Ok(delayed)
+    }
+
+    // --- [SESSIONS]
+
+    pub(crate) async fn disconnect(&self, logins: &BTreeSet<String>, within: Duration) -> Result<(), PostgresError> {
+        if logins.is_empty() {
+            return Ok(());
+        }
+        let latest = self.with_console(async |console| Ok(clients(console).await?.into_iter().filter(|client| client.database == POOLER).map(|client| client.id).max().unwrap_or(u32::MAX))).await?;
+        let is_former = |client: &PooledClient| client.id < latest && client.database != "(nodb)" && (logins.contains(&client.user) || client.is_signing_in && client.user == "(nouser)");
+        let is_clear = self.settles(within, async |console| {
+            let leaving = clients(console).await?.into_iter().filter(is_former).collect::<Vec<_>>();
+            for client in leaving.iter().filter(|client| !client.is_signing_in) {
+                unless_absent(console, format!("KILL_CLIENT {}", client.id), "client not found").await?;
+            }
+            Ok(leaving.is_empty())
+        });
+        is_clear.await?.ok_or_else(|| PostgresError::refused("pooler", format_args!("still has clients of {} after disconnecting them for {within:?}", logins.iter().format(", "))))
+    }
+
+    async fn renew(&self, databases: &BTreeSet<String>, within: Duration) -> Result<BTreeSet<String>, PostgresError> {
+        if databases.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let names = databases.iter().flat_map(|database| Access::ALL.map(|access| access.name(database))).collect::<BTreeSet<_>>();
+        let renewing = self.with_console(async |console| {
+            let present = listed(console, "SHOW DATABASES", |row| row.try_get::<String, _>("name")).await?;
+            Ok(reconnect(console, present.iter().filter(|name| names.contains(*name))).await?)
+        });
+        renewing.await?;
+        let delayed = async |console: &mut PgConnection| {
+            let former = servers(console).await?.into_iter().filter(|server| server.is_retired && names.contains(&server.database));
+            Ok::<_, PostgresError>(former.map(|server| Access::parse(&server.database).0.to_owned()).collect::<BTreeSet<_>>())
+        };
+        self.settles(within, async |console| Ok(delayed(console).await?.is_empty())).await?;
+        self.with_console(delayed).await
+    }
+
+    pub async fn retire_sessions(&self, processes: &[i32], within: Duration) -> Result<bool, PostgresError> {
+        let retiring = self.with_console(async |console| {
+            if servers(console).await?.iter().any(|server| processes.contains(&server.process) && !server.is_retired) {
+                answer(console, "RECONNECT").await?;
+            }
+            Ok(())
+        });
+        retiring.await?;
+        self.settles(within, async |console| Ok(!servers(console).await?.iter().any(|server| processes.contains(&server.process)))).await
+    }
 }
 
 // --- [CONSOLE]
 
 pub(crate) async fn answer(console: &mut PgConnection, command: impl SqlSafeStr) -> Result<Vec<PgRow>, sqlx::Error> { bounded(sqlx::raw_sql(command).fetch_all(console)).await }
 
-pub(crate) async fn unless_absent(console: &mut PgConnection, command: String, absent: &str) -> Result<(), sqlx::Error> {
+pub(crate) async fn reconnect(console: &mut PgConnection, names: impl IntoIterator<Item: AsRef<str>>) -> Result<(), sqlx::Error> {
+    for name in names {
+        let argument = Some(identifier(name.as_ref())).filter(|argument| argument.len() <= MAX_IDENTIFIER_LENGTH).unwrap_or_default();
+        answer(console, AssertSqlSafe(format!("RECONNECT {argument}"))).await?;
+    }
+    Ok(())
+}
+
+async fn unless_absent(console: &mut PgConnection, command: String, absent: &str) -> Result<(), sqlx::Error> {
     match answer(console, AssertSqlSafe(command)).await {
         Err(sqlx::Error::Database(refusal)) if refusal.message().starts_with(absent) => Ok(()),
         answered => answered.map(drop),
@@ -254,13 +327,20 @@ pub(crate) async fn listed<T>(console: &mut PgConnection, command: &'static str,
     answer(console, command).await?.iter().map(read).collect()
 }
 
-async fn users(console: &mut PgConnection) -> Result<BTreeMap<String, User>, sqlx::Error> {
-    let users = listed(console, "SHOW USERS", |row| {
-        let pool_size = row.try_get::<Option<&str>, _>("pool_size")?.and_then(|size| size.trim().parse().ok());
-        let limits = pool_size.map(|pool_size| Ok::<_, sqlx::Error>(UserLimits { pool_size, connections: count(row, "max_user_connections")?, clients: count(row, "max_user_client_connections")? }));
-        Ok((row.try_get("name")?, User { limits: limits.transpose()?, clients: count(row, "current_client_connections")? }))
+async fn clients(console: &mut PgConnection) -> Result<Vec<PooledClient>, sqlx::Error> {
+    let clients = listed(console, "SHOW SOCKETS", |row| {
+        let (id, is_signing_in) = (row.try_get::<i32, _>("id")?.cast_unsigned(), row.try_get::<&str, _>("state")? == "cl_login");
+        Ok((row.try_get::<&str, _>("type")? == "C").then_some(PooledClient { id, user: row.try_get("user")?, database: row.try_get("database")?, is_signing_in }))
     });
-    Ok(users.await?.into_iter().collect())
+    Ok(clients.await?.into_iter().flatten().collect())
+}
+
+async fn users(console: &mut PgConnection) -> Result<BTreeMap<String, UserLimits>, sqlx::Error> {
+    let users = listed(console, "SHOW USERS", |row| {
+        let Some(pool_size) = row.try_get::<Option<&str>, _>("pool_size")?.and_then(|size| size.trim().parse().ok()) else { return Ok(None) };
+        Ok(Some((row.try_get("name")?, UserLimits { pool_size, connections: count(row, "max_user_connections")?, clients: count(row, "max_user_client_connections")? })))
+    });
+    Ok(users.await?.into_iter().flatten().collect())
 }
 
 pub(crate) async fn servers(console: &mut PgConnection) -> Result<Vec<PooledConnection>, sqlx::Error> {
@@ -275,6 +355,6 @@ pub(crate) fn count(row: &PgRow, column: &str) -> Result<u64, sqlx::Error> {
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 #[cfg(feature = "docker")]
-pub use self::routes::{DatabaseRoutes, Route, Routes, Timeline, Traffic};
+pub(crate) use self::routes::{Entry, entries};
 #[cfg(feature = "docker")]
-pub(crate) use self::routes::{Entry, Step, entries};
+pub use self::routes::{Route, Routes, Timeline, Traffic};

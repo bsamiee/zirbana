@@ -10,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::Reload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::{exec::Limits, files::FileOwner, files::FileUpdate, files::Upload, files::UploadChange};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Namespace, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Project, ProjectClient};
 use zirbana_registry::PinnedImage;
 
 use crate::acl::{CommandOverrides, DISABLED};
@@ -35,7 +35,6 @@ const USERS: &str = "/tmp/users.acl";
 // --- [CONFIGURATION]
 
 impl Engine {
-    #[must_use]
     pub fn ready(self) -> NEVec<String> { self.administrative(&["-e", "ping"]) }
 
     fn reload(self) -> NEVec<String> { self.administrative(&["-e", "CONFIG", "SET", "tls-cert-file", CERTIFICATE, "tls-key-file", CERTIFICATE]) }
@@ -161,8 +160,7 @@ impl ServerConfig<'_> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Container<'server> {
-    pub docker: &'server Docker,
-    pub namespace: &'server Namespace,
+    pub docker: &'server ProjectClient,
     pub name: &'server str,
     pub engine: Engine,
 }
@@ -215,13 +213,13 @@ impl Container<'_> {
 
     async fn execute(&self, command: NEVec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
         let output = self.docker.capture(self.name, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }, None, limits).await?;
-        output.success(|| format!("{}-cli", self.engine)).map_err(DockerError::exited(self.name))
+        output.success(format_args!("{}-cli", self.engine)).map_err(DockerError::exited(self.name))
     }
 
     // --- [ADMINISTRATORS]
 
     pub async fn administrator(&self) -> Result<Option<(String, SecretString)>, ValkeyError> {
-        let login = self.docker.read_file(self.namespace, self.name, LOGIN, Limits { .. }).await?;
+        let login = self.docker.read_file(self.name, LOGIN, Limits { .. }).await?;
         Ok(login.as_deref().and_then(|file| {
             let mut lines = str::from_utf8(file).ok()?.lines();
             Some((lines.next()?.to_owned(), lines.next()?.into()))
@@ -238,13 +236,13 @@ impl Container<'_> {
     pub async fn retire_administrator(&self, active: Login<'_>, former: &str, timeout: Duration) -> Result<(), NEVec<ValkeyError>> {
         self.replace_files(self.engine.administration(active, Some((former, None)))).await?;
         let grant = Grant { scope: Scope::Server, passwords: nev![active.password] };
-        let revoked = Some((former, None)).filter(|(former, _)| *former != active.user);
-        self.reconcile(active, timeout, &Changes { users: revoked.into_iter().chain([(active.user, Some(grant))]).collect(), .. }).await
+        let ended = [former, ADMINISTRATOR].into_iter().filter(|user| *user != active.user).map(|user| (user, None));
+        self.reconcile(active, timeout, &Changes { users: ended.chain([(active.user, Some(grant))]).collect(), .. }).await
     }
 
     async fn replace_files(&self, uploads: [Upload; 2]) -> Result<(), NEVec<ValkeyError>> {
         let update = FileUpdate { uploads: uploads.into(), .. };
-        self.docker.update_files(self.namespace, self.name, &update).await.map_err(|failure| NEVec::new(failure.into()))
+        self.docker.update_files(self.name, &update).await.map_err(|failure| NEVec::new(failure.into()))
     }
 }
 

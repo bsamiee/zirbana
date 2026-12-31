@@ -96,12 +96,16 @@ impl Delegation {
     pub async fn read(resolver: &TokioResolver, domain: &str) -> Result<Self, DnsError> {
         let apex = PresentationFormat::ZONE.absolute(domain)?;
         let referrals = Referrals::read(resolver, &apex).await?;
-        let (servers, options, signers) = (referrals.locate(resolver).await, resolver.options(), Query::query(apex.clone(), RecordType::DS));
-        let apex_answers = servers.ask(options.max_active_requests, |ip| Answer::ask(options.timeout, ip, &apex, &apex, RecordType::NS));
-        let signer_answers = ask_each(resolver, referrals.by_server.keys().cloned().collect(), &signers, |reply| signer_ttl(&apex, reply));
+        let (servers, signers) = (referrals.locate(resolver).await, Query::query(apex.clone(), RecordType::DS));
+        let apex_answers = servers.ask(resolver, |ip| Answer::ask(resolver, ip, &apex, &apex, RecordType::NS));
+        let signer_answers = ask_each(resolver, referrals.by_server.keys().cloned().collect(), &signers, |reply| match Answer::of(&signers, reply) {
+            Answer::Served { ttl, values } => Ok(values.iter().any(|value| value.record_type() == RecordType::DS).then_some(ttl)),
+            Answer::Absent(_) => Ok(None),
+            answer @ (Answer::Flattened { .. } | Answer::Unusable(_) | Answer::Silent(_)) => Err(answer.to_string()),
+        });
         let (apex_answers, signer_answers) = join(apex_answers, signer_answers).await;
-        let apex_ttls = apex_answers.0.iter().map(|(server, answers)| {
-            let served = answers.iter().flatten().find_map(|(_, answer)| if let Answer::Served { ttl, .. } = answer { Some(*ttl) } else { None });
+        let apex_ttls = servers.0.iter().map(|(server, addresses)| {
+            let served = addresses.iter().flatten().find_map(|ip| if let Answer::Served { ttl, .. } = apex_answers.get(ip)? { Some(*ttl) } else { None });
             served.ok_or_else(|| format!("{server} does not state it"))
         });
         let apex_ttl = apex_ttls.process_results(|ttls| ttls.max());
@@ -124,13 +128,14 @@ impl Delegation {
         Ok(Duration::from_secs(ttl.unwrap_or_default().into()))
     }
 
-    pub async fn share(&self, resolver: &TokioResolver, zone: &Zone) -> Result<Share, DnsError> { self.compared(resolver, zone, |_| true).await }
+    pub(crate) fn referring(self) -> Self {
+        let referrals = self.referrals.into_iter().filter(|(_, referral)| !referral.as_ref().is_ok_and(|referral| referral.serves_zone)).collect();
+        Self { referrals, ..self }
+    }
 
-    pub(crate) async fn referred_share(&self, resolver: &TokioResolver, zone: &Zone) -> Result<Share, DnsError> { self.compared(resolver, zone, |referral| !referral.serves_zone).await }
-
-    async fn compared(&self, resolver: &TokioResolver, zone: &Zone, is_compared: fn(&Referral) -> bool) -> Result<Share, DnsError> {
+    pub async fn share(&self, resolver: &TokioResolver, zone: &Zone) -> Result<Share, DnsError> {
         let own = NameServers::locate(resolver, zone.servers()?, &BTreeMap::new()).await;
-        let named = self.referrals.values().flatten().filter(|referral| is_compared(referral)).flat_map(|referral| &referral.servers).collect::<BTreeSet<_>>();
+        let named = self.referrals.values().flatten().flat_map(|referral| &referral.servers).collect::<BTreeSet<_>>();
         let comparisons = self.servers.0.iter().filter(|(server, _)| named.contains(server)).map(|(server, addresses)| own.includes(server, addresses)).collect_vec();
         let is_everywhere = self.referrals.values().all(|referral| referral.as_ref().is_ok_and(|referral| !referral.servers.is_empty()));
         match (comparisons.contains(&Ok(true)), is_everywhere && comparisons.iter().all(|comparison| *comparison == Ok(true))) {
@@ -200,21 +205,13 @@ async fn ask_each<T>(resolver: &TokioResolver, servers: BTreeSet<Name>, query: &
 }
 
 async fn ask_server<T>(resolver: &TokioResolver, server: &Name, query: &Query, read: impl Fn(&DnsResponse) -> Result<T, String>) -> Result<T, String> {
-    let replies = stream::iter(addresses(resolver, server).await?).then(|ip| exchange(resolver.options().timeout, SocketAddr::new(ip, 53), query.clone(), false));
+    let replies = stream::iter(addresses(resolver, server).await?).then(|ip| exchange(resolver, SocketAddr::new(ip, 53), query.clone(), false));
     let answers = replies.map(|reply| reply.map_err(|error| error.to_string()).and_then(|reply| read(&reply)));
     let silence = answers.map(|answer| answer.map_or_else(Ok, Err)).try_fold("it has no address".to_owned(), |_, reason| ready(Ok(reason))).await;
     silence.map_or_else(Ok, Err)
 }
 
 fn grouped(addresses: impl Iterator<Item = (Name, IpAddr)>) -> BTreeMap<Name, BTreeSet<IpAddr>> { addresses.into_grouping_map().collect::<BTreeSet<_>>().into_iter().collect() }
-
-fn signer_ttl(apex: &Name, reply: &DnsResponse) -> Result<Option<u32>, String> {
-    match reply.metadata.response_code {
-        _ if reply.metadata.truncation => Err("its answer about DS records is cut short, and TCP gives no other".to_owned()),
-        ResponseCode::NoError | ResponseCode::NXDomain => Ok(reply.answers.iter().filter(|record| record.name == *apex && record.record_type() == RecordType::DS).map(|record| record.ttl).max()),
-        code => Err(format!("{code} about DS records")),
-    }
-}
 
 fn unanswered<T>(apex: &Name, by_server: &BTreeMap<Name, Result<T, String>>) -> DnsError {
     let silent = by_server.iter().filter_map(|(server, answer)| Some(format!("{server}: {}", answer.as_ref().err()?)));

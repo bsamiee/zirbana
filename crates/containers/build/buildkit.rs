@@ -13,7 +13,7 @@ mod sources;
 use core::num::NonZero;
 use core::pin::pin;
 use core::{fmt, iter, slice};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
@@ -50,7 +50,6 @@ use crate::definition::ImageDefinition;
 use crate::dockerfile::{BUILD_CONTEXT, Files};
 use crate::errors::BuildError;
 use crate::secrets::Secrets;
-use crate::stages::ExternalInputs;
 use crate::variables::{VariableError, VariableName};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -164,10 +163,8 @@ impl Builder {
         Ok(Self { offers: offers.collect(), engine: None, channel, slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) })
     }
 
-    #[must_use]
     pub fn with_slots(self, slots: NonZero<usize>) -> Self { Self { slots: Arc::new(Semaphore::new(slots.get().min(Semaphore::MAX_PERMITS))), ..self } }
 
-    #[must_use]
     pub fn offers(&self) -> &[Offer] { &self.offers }
 
     pub(crate) fn belongs_to(&self, engine: &str) -> bool { self.engine.as_deref() == Some(engine) }
@@ -258,12 +255,8 @@ impl<'build> Request<'build> {
     }
 
     async fn explained(&self, failure: BuildError) -> BuildError {
-        let BuildError::Dockerfile { line: Some(line), .. } = failure else { return failure };
-        let definition = &self.definition.build;
-        let inputs = definition.declared().and_then(|declared| ExternalInputs::read(definition, declared).ok());
-        let image = inputs.and_then(|inputs| inputs.images.into_iter().find(|(at, _)| *at == line)?.1.known()?.parse::<Reference>().ok());
-        let Some(image) = image else { return failure };
-        match self.build.registry.resolve(&image).await {
+        let BuildError::Dockerfile { image: Some(image), .. } = &failure else { return failure };
+        match self.build.registry.resolve(image).await {
             Err(refused) if matches!(refused.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ResourceBusy) => refused.into(),
             Ok(_) | Err(_) => failure,
         }
@@ -323,11 +316,19 @@ impl Builder {
     }
 
     pub(crate) async fn sources(&self, request: &Request<'_>, platforms: &[Platform]) -> Result<Sources, BuildError> {
+        self.ask(request, async |gateway: Gateway| gateway.sources(&request.definition.build, platforms).await).await
+    }
+
+    pub(crate) async fn paths(&self, request: &Request<'_>, platform: &Platform) -> Result<BTreeSet<String>, BuildError> {
+        self.ask(request, async |gateway: Gateway| gateway.paths(&request.definition.build, platform).await).await
+    }
+
+    async fn ask<T>(&self, request: &Request<'_>, question: impl AsyncFnOnce(Gateway) -> Result<T, Status>) -> Result<T, BuildError> {
         let solve = request.solve(SolveRequest { internal: true, ..SolveRequest::default() }, None, None);
         let gateway = Gateway { epoch: Some(EPOCH), ..self.gateway(&solve)? };
-        let resolving = async |gateway: &Gateway| Ok::<_, Status>((v1::frontend::Result::default(), gateway.clone().sources(&request.definition.build, platforms).await?));
-        match self.run(solve, &gateway, resolving).await {
-            Ok((_, sources)) => Ok(sources),
+        let asking = async |gateway: &Gateway| Ok::<_, Status>((v1::frontend::Result::default(), question(gateway.clone()).await?));
+        match self.run(solve, &gateway, asking).await {
+            Ok((_, answer)) => Ok(answer),
             Err(failure) => Err(request.explained(failure).await),
         }
     }

@@ -4,8 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
-lazy from typing import NotRequired, TypedDict
+from zirbana import _values
+lazy import zirbana
+lazy from zirbana._lists import ListOf
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Order", "Vps", "vps"]
 
@@ -20,7 +24,7 @@ class Order(TypedDict, closed=True):
     postInstallScript: NotRequired[int]
 
 
-class Vps(Declaration):
+class Vps(_values.Declaration):
     """A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
@@ -40,7 +44,7 @@ def vps(
         credential: Credential variable prefix for Hostinger.
         data_center: The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with `order`.
     """
-    return build(
+    return _values.build(
         Vps,
         {"plan": plan, "credential": credential, "dataCenter": data_center, "order": order},
         tag="hostinger.vps",

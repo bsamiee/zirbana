@@ -33,7 +33,12 @@ pub(super) enum Group {
 #[serde(untagged)]
 enum Reference {
     Text(String),
-    Resolved { specifier: Option<String>, version: Option<String> },
+    Resolved {
+        specifier: Option<String>,
+        version: Option<String>,
+        #[serde(default, with = "As::<MapSkipError<Same, Same>>")]
+        with: BTreeMap<String, String>,
+    },
 }
 
 impl Reference {
@@ -47,6 +52,8 @@ impl Reference {
     fn version(&self) -> Option<&str> { if let Self::Resolved { version, .. } = self { version.as_deref() } else { None } }
 
     fn resolved(&self) -> Option<&str> { self.version().or(self.specifier()) }
+
+    fn bindings(&self) -> impl Iterator<Item = (&String, &String)> { if let Self::Resolved { with, .. } = self { Some(with) } else { None }.into_iter().flatten() }
 }
 
 #[serde_with::apply(BTreeMap<String, Reference> => #[serde(with = "As::<MapSkipError<Same, Same>>")])]

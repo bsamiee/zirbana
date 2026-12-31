@@ -4,19 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use url::Host;
-use zirbana::environment::Environment;
 use zirbana::names::Hostname;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Segment};
 use zirbana::route::{Addressed, Issuance, Visibility};
 use zirbana_placement::connection::shared_authority;
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::placement::Placement;
-use zirbana_reachability::paths::{Admission, Audience, Encryption, Endpoint, Path, Route, Server, Socket, Transport, Trust};
+use zirbana_reachability::networks::{Carrier, Route};
+use zirbana_reachability::paths::{Admission, Encryption, Endpoint, Path, Server, Socket, Transport, Trust, Unreachable};
 
+use super::Connectivity;
 use super::callers::CallerPath;
-use super::{Connectivity, PathError};
-use crate::network::certificates::issuances;
 use crate::network::ingress::{Entry, entrances};
+use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::{DeploymentError, FailureClass};
 
@@ -43,15 +43,16 @@ pub(crate) fn private_only(routes: &[Addressed]) -> impl Iterator<Item = &Addres
     routes.iter().filter(move |routed| !public.contains(&routed.hostname) && routed.hostname.wildcard_domain().is_none())
 }
 
-pub(crate) fn read_by<'placement>(environment: &'placement Environment, placement: &'placement Placement, program: &Address) -> impl Iterator<Item = &'placement Addressed> + use<'placement> {
-    let stated = placement.dependencies.links().iter().filter(|link| link.from == *program && link.relation == Relation::References).filter_map(|link| link.to.root().try_as_route_ref());
-    let read = stated.map(|hostname| environment.preview_routes.get(hostname).unwrap_or(hostname)).collect::<BTreeSet<_>>();
-    private_only(&placement.routes).filter(move |routed| read.contains(&routed.hostname))
-}
+impl Operator<'_> {
+    pub(crate) fn read_routes<'run>(&'run self, placement: &'run Placement, program: &Address) -> impl Iterator<Item = &'run Addressed> + use<'run> {
+        let stated = placement.dependencies.links().iter().filter(|link| link.from == *program && link.relation == Relation::References).filter_map(|link| link.to.root().try_as_route_ref());
+        let read = stated.map(|hostname| self.environment.preview_routes.get(hostname).unwrap_or(hostname)).collect::<BTreeSet<_>>();
+        private_only(&placement.routes).filter(move |routed| read.contains(&routed.hostname))
+    }
 
-pub(crate) fn resolving(environment: &Environment, placement: &Placement, state: &Snapshot, program: &Address) -> BTreeSet<Id<{ Kind::Machine }>> {
-    let unresolved = read_by(environment, placement, program).find(|routed| !routed.is_published());
-    unresolved.map_or_default(|_| serving(placement, state))
+    pub(crate) fn resolving_entrances(&self, placement: &Placement, state: &Snapshot, program: &Address) -> BTreeSet<Id<{ Kind::Machine }>> {
+        self.read_routes(placement, program).find(|routed| !routed.is_published()).map_or_default(|_| serving(placement, state))
+    }
 }
 
 fn serving(placement: &Placement, state: &Snapshot) -> BTreeSet<Id<{ Kind::Machine }>> {
@@ -62,9 +63,9 @@ fn serving(placement: &Placement, state: &Snapshot) -> BTreeSet<Id<{ Kind::Machi
 
 impl Connectivity<'_> {
     pub(crate) fn private_routes(&self, program: &Address, on: &ComputeTarget, authorities: &str) -> Result<PrivateRoutes, DeploymentError> {
-        let read = read_by(self.environment, self.placement, program).collect_vec();
-        let Some((first, port)) = read.first().zip(NonZero::new(Entry::PrivateTls.port())) else { return Ok(PrivateRoutes::default()) };
-        let issuances = issuances(self.environment, &self.placement.routes);
+        let read = self.read_routes(self.placement, program).collect_vec();
+        let Some(first) = read.first() else { return Ok(PrivateRoutes::default()) };
+        let issuances = self.issuances(&self.placement.routes);
         let trust = self.state.trust.as_ref().filter(|_| read.iter().any(|routed| matches!(issuances.get(&routed.hostname), Some(Issuance::Private))));
         let transport = Transport::Tls(trust.map_or(Trust::Public, |trust| Trust::Authority(trust.bundle())));
 
@@ -73,14 +74,15 @@ impl Connectivity<'_> {
         let (serving, position) = (serving(self.placement, self.state), self.position(on));
         let beside = on.try_as_machine_ref().filter(|machine| serving.contains(*machine));
         let bridged = beside.map(|_| {
-            let socket = Socket { host: Host::Domain(first.hostname.to_string()), port };
-            let endpoint = Endpoint { transport: transport.clone(), server_name: None, socket: Some(socket) };
-            Path { route: Route::Bridge, admission: Admission::Open, endpoints: BTreeMap::from([(Entry::PrivateTls.into_str().to_owned(), endpoint)]) }
+            let socket = NonZero::new(Entry::PrivateTls.port()).map(|port| Socket { host: Host::Domain(first.hostname.to_string()), port });
+            let endpoint = Endpoint { transport: transport.clone(), server_name: None, socket };
+            Path { route: Route::new(Carrier::Bridge), admission: Admission::Open, endpoints: BTreeMap::from([(Entry::PrivateTls.into_str().to_owned(), endpoint)]) }
         });
-        let linked = serving.iter().filter(|_| beside.is_none()).map(|entrance| {
-            let path = self.common_paths(&position, &self.private_entrance(entrance, port))?.first().first().clone();
+        let entrances = serving.iter().filter(|_| beside.is_none()).filter_map(|entrance| Some((entrance, self.private_entrance(entrance)?)));
+        let linked = entrances.map(|(entrance, server)| {
+            let path = self.common_paths(&position, &server)?.first().first().clone();
             let endpoints = path.endpoints.into_iter().map(|(name, endpoint)| (name, Endpoint { transport: transport.clone(), ..endpoint })).collect();
-            Ok::<_, PathError>((entrance_address(entrance), Path { endpoints, ..path }))
+            Ok::<_, Unreachable>((entrance_address(entrance), Path { endpoints, ..path }))
         });
         let (linked, apart): (BTreeMap<_, _>, Vec<_>) = linked.partition_result();
         apart.into_iter().next().filter(|_| linked.is_empty()).map_or(Ok(()), Err)?;
@@ -110,17 +112,16 @@ impl Connectivity<'_> {
         let programs = self.placement.dependencies.links().iter().map(|link| &link.from).collect::<BTreeSet<_>>();
         let read = programs.into_iter().flat_map(move |program| {
             let places = self.declared_targets(program).into_iter().collect_vec();
-            let routes = read_by(self.environment, self.placement, program).map(|routed| Address::from(Segment::Route(routed.hostname.clone()))).collect::<BTreeSet<_>>();
+            let routes = self.read_routes(self.placement, program).map(|routed| Address::from(Segment::Route(routed.hostname.clone()))).collect::<BTreeSet<_>>();
             routes.into_iter().cartesian_product(places).map(move |(route, place)| (program, place, route))
         });
         let crossing = read.cartesian_product(&self.placement.entrances).filter(|((_, place, _), entrance)| place.try_as_machine_ref() != Some(*entrance));
-        let port = NonZero::new(Entry::PrivateTls.port());
-        let answering = crossing.filter_map(move |(read, entrance)| Some((read, self.private_entrance(entrance, port?))));
-        answering.flat_map(move |((program, place, route), entrance)| self.paths_from((program, &place), (&route, &entrance), Encryption::Tls))
+        let answering = crossing.filter_map(move |(read, entrance)| Some((read, self.private_entrance(entrance)?)));
+        answering.flat_map(move |((program, place, route), entrance)| self.paths_from(program, &place, &route, &entrance, Encryption::Tls))
     }
 
-    pub(super) fn private_entrance(&self, entrance: &Id<{ Kind::Machine }>, port: NonZero<u16>) -> Server<Address, EnvironmentAddress> {
-        self.reachable(entrance, Entry::PrivateTls.into_str(), port, Audience::Callers)
+    pub(super) fn private_entrance(&self, entrance: &Id<{ Kind::Machine }>) -> Option<Server<Address, EnvironmentAddress>> {
+        Some(self.listening(entrance, Entry::PrivateTls.into_str(), NonZero::new(Entry::PrivateTls.port())?, None))
     }
 }
 

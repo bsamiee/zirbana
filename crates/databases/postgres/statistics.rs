@@ -229,7 +229,6 @@ pub struct Standby {
 }
 
 impl Standby {
-    #[must_use]
     pub const fn is_replaying(&self) -> bool { !self.is_disconnected && !self.is_paused }
 }
 
@@ -430,10 +429,8 @@ impl ServerSample {
         self.backends.iter().filter_map(|backend| backend.status.as_ref().filter(|status| status.backend_type == BackendType::Client).map(|status| (backend, status)))
     }
 
-    #[must_use]
     pub fn connections(&self, matches: impl Fn(&BackendStatus) -> bool) -> u64 { self.clients().filter(|(_, status)| matches(status)).map(|(client, _)| client.count).sum() }
 
-    #[must_use]
     pub const fn available_connections(&self) -> u64 { self.max_connections.saturating_sub(self.reserved_connections) }
 
     pub fn problems(&self) -> impl Iterator<Item = Problem<'_>> {

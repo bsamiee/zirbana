@@ -22,7 +22,7 @@ use tokio_util::bytes::Bytes;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::console::{Console, OutputStreams};
+use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 use zirbana_terminal::raw_mode::Terminal;
 
@@ -290,14 +290,8 @@ impl Namespace {
         timeout(limits.within, Box::pin(capturing)).await.map_err(|source| KubernetesError::TimedOut { subject: format!("a command in pod `{pod}`"), source })?
     }
 
-    pub async fn interact(
-        &self,
-        pod: &str,
-        container: Option<&str>,
-        command: &[String],
-        console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    ) -> Result<Option<ExitStatus>, KubernetesError> {
-        let size = console.terminal().map(Terminal::size).transpose()?;
+    pub async fn interact(&self, pod: &str, container: Option<&str>, command: &[String], console: Console<'_>) -> Result<Option<ExitStatus>, KubernetesError> {
+        let size = console.terminal.as_ref().map(Terminal::size).transpose()?;
         let is_terminal = size.is_some();
         let mut attached = self.exec(pod, container, command, AttachParams::default().stdin(true).tty(is_terminal).stderr(!is_terminal)).await?;
         let (input, output, mut sizes) = (attached.stdin(), frames(&mut attached), attached.terminal_size());
@@ -311,7 +305,7 @@ impl Namespace {
         let input = input.ok_or_else(|| KubernetesError::Disconnected { pod: pod.to_owned(), source: None })?;
         let relaying = console.interact(
             input,
-            async |streams| relay(output, streams, is_terminal).await,
+            async |console| console.relay(output).await,
             async |window| {
                 resize(window.ws_col, window.ws_row).await;
                 Ok(())
@@ -397,24 +391,6 @@ fn frames(attached: &mut AttachedProcess) -> impl Stream<Item = Result<Either<By
     let output = stream::iter(attached.stdout()).flat_map(ReaderStream::new).map_ok(Either::Left);
     let errors = stream::iter(attached.stderr()).flat_map(ReaderStream::new).map_ok(Either::Right);
     stream::select(output, errors).map_err(|failure| kube::Error::ReadEvents(failure).into())
-}
-
-async fn relay(
-    frames: impl Stream<Item = Result<Either<Bytes, Bytes>, KubernetesError>>,
-    streams: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    is_terminal: bool,
-) -> Result<ControlFlow<()>, KubernetesError> {
-    let mut frames = pin!(frames);
-    while let Some(frame) = frames.try_next().await? {
-        match frame {
-            Either::Left(bytes) => streams.stdout.write(&bytes).await,
-            Either::Right(bytes) => streams.stderr.write(&bytes).await,
-        }?;
-        if !is_terminal && streams.has_closed_stream() {
-            return Ok(ControlFlow::Break(()));
-        }
-    }
-    Ok(ControlFlow::Continue(()))
 }
 
 async fn exit_status(pod: &str, mut attached: AttachedProcess) -> Result<ExitStatus, KubernetesError> {

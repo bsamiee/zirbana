@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gix::object::tree::EntryKind;
@@ -7,10 +7,8 @@ use gix::{ObjectId, Repository};
 use globset::{GlobBuilder, GlobMatcher};
 
 use super::Contents;
-use crate::definition::{BuildDefinition, DeclaredDockerfile};
 use crate::ecosystems::{EcosystemError, Role, join_within};
 use crate::source::{File, Snapshot, SourceError, edit_tree, find, select};
-use crate::stages::{ExternalInputs, Word};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,30 +18,13 @@ pub(super) struct Synchronization {
 }
 
 impl Synchronization {
-    pub(super) fn new(definition: &BuildDefinition, declared: &DeclaredDockerfile, sync: &BTreeMap<PathBuf, String>) -> Result<Self, EcosystemError> {
-        let DeclaredDockerfile { filename, context, .. } = declared;
-        let placed = |(source, place): (&PathBuf, &String)| {
-            let source = join_within("", source)?;
-            match Path::new(&source).strip_prefix(context) {
-                Ok(below) => Ok((below.display().to_string(), place.clone())),
-                Err(_) => Err(EcosystemError::OutsideContext { path: source.into(), context: context.clone() }),
-            }
-        };
-        let matched = |file: Word| {
-            let known = file.known();
-            let named = known.map_or_else(|| file.pattern().replace("*/", "*"), str::to_owned);
-            let source = Path::new(&named).components().fold(PathBuf::new(), |folder, component| match component {
-                Component::Normal(name) => folder.join(name),
-                Component::ParentDir => folder.parent().map_or_default(Path::to_owned),
-                Component::CurDir | Component::Prefix(_) | Component::RootDir => folder,
-            });
-            let pattern = source.display().to_string().replace(['{', '}'], "?");
-            let glob = GlobBuilder::new(&pattern).literal_separator(known.is_some()).backslash_escape(true).build();
-            glob.map(|glob| (source, glob.compile_matcher())).map_err(EcosystemError::malformed(format!("`{filename}`")))
-        };
-        let places = sync.iter().map(placed).collect::<Result<_, _>>()?;
-        let named = ExternalInputs::read(definition, declared)?.files.into_iter().map(matched).collect::<Result<_, _>>()?;
-        Ok(Self { places, named })
+    pub(super) fn new(places: BTreeMap<String, String>, paths: BTreeSet<String>) -> Result<Self, EcosystemError> {
+        let named = paths.into_iter().map(|path| {
+            let pattern = path.trim_start_matches('/');
+            let glob = GlobBuilder::new(&pattern.replace(['{', '}'], "?")).literal_separator(true).backslash_escape(true).build();
+            glob.map(|glob| (PathBuf::from(pattern), glob.compile_matcher())).map_err(EcosystemError::malformed(format!("the pattern `{path}`")))
+        });
+        Ok(Self { places, named: named.collect::<Result<_, _>>()? })
     }
 
     pub(super) async fn divide(self, context: &Snapshot) -> Result<(Snapshot, Contents), SourceError> {
@@ -77,4 +58,17 @@ impl Synchronization {
     }
 
     fn root(&self, path: &Path) -> Option<&str> { self.places.keys().rev().find(|root| path.starts_with(root)).map(String::as_str) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn places(context: &Path, sync: &BTreeMap<PathBuf, String>) -> Result<BTreeMap<String, String>, EcosystemError> {
+    let placed = sync.iter().map(|(source, place)| {
+        let source = join_within("", source)?;
+        match Path::new(&source).strip_prefix(context) {
+            Ok(below) => Ok((below.display().to_string(), place.clone())),
+            Err(_) => Err(EcosystemError::OutsideContext { path: source.into(), context: context.to_owned() }),
+        }
+    });
+    placed.collect()
 }

@@ -1,9 +1,13 @@
+use core::{pin::pin, time::Duration};
 use std::collections::BTreeMap;
 
+use futures::{Stream, StreamExt};
+use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_semantic_conventions::attribute::LOG_IOSTREAM;
 use sqlx::types::Json;
+use tokio::time::sleep;
 
 use super::records::body;
 use super::{Receipt, StoreError, TelemetryStore, encoding};
@@ -28,6 +32,25 @@ impl TelemetryStore {
     pub async fn forget_journals(&self, journals: &[String]) -> Result<(), StoreError> {
         let forget = sqlx::query("DELETE FROM telemetry_checkpoint WHERE source IN (SELECT value FROM json_each(?))");
         forget.bind(Json(journals)).execute(self.database.writer().await?).await?;
+        Ok(())
+    }
+
+    pub async fn follow_journal<E: From<StoreError>>(
+        &self,
+        journal: &str,
+        entries: impl Stream<Item = Result<JournalEntry, E>>,
+        destinations: &[&str],
+        oversized: impl Fn(Timestamp, &StoreError) -> (ServiceIdentity, LogRecord),
+    ) -> Result<(), E> {
+        let mut entries = pin!(entries.peekable());
+        while entries.as_mut().peek().await.is_some() {
+            let written_together = sleep(Duration::from_millis(100));
+            let read = entries.as_mut().take(1024).take_until(written_together).collect::<Vec<_>>().await;
+            let (read, failures): (Vec<_>, Vec<_>) = read.into_iter().partition_result();
+            let received = Timestamp::now();
+            self.record_journal(journal, &read, received, destinations, |error| oversized(received, error)).await?;
+            failures.into_iter().next().map_or(Ok(()), Err)?;
+        }
         Ok(())
     }
 

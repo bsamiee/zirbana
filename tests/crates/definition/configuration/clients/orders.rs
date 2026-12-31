@@ -50,9 +50,11 @@ async fn call(orders: &Client, token: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(queued.await??, CreateOrderAnswer::Accepted(Job { job: "j1".to_owned() }));
 
     let files = vec![Part::bytes(b"one".as_slice()).file_name("one.png"), Part::bytes(b"two".as_slice())];
-    let form = AddPhotosForm { caption: Some("Désert"), files, size: Some(&AddPhotosBodySize { width: Some(3) }) };
+    let form = AddPhotosForm { caption: Some("Désert"), files, size: Some(&AddPhotosBodySize { width: Some(3_u32) }) };
     let arrived = orders.add_photos("a/b", form).await?;
     assert_eq!(arrived.lines().collect::<Vec<_>>(), ["a%2Fb", "caption:DÃ©sert", "files:one.png:image/png:one", "files:image/png:two", r#"size:application/json:{"width":3}"#]);
+    assert_eq!(orders.write_note(7, "Désert").await?, "text/plain; charset=utf-8 DÃ©sert");
+    assert_eq!(orders.change_note(7, None).await?, "application/json null");
     for id in ["", "..", "."] {
         let refused = orders.add_photos(id, AddPhotosForm { caption: None, files: Vec::new(), size: None }).await;
         assert!(matches!(refused, Err(CallError::Request(_))), "{refused:?}");

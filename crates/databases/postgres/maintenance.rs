@@ -106,7 +106,6 @@ pub enum Remainder {
 }
 
 impl Remainder {
-    #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Locked | Self::Standby | Self::Postponed { .. } | Self::OpenBackfill { .. } | Self::PendingReplication { .. } => true,
@@ -392,7 +391,7 @@ impl<'turn, Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'turn, Proceed> {
 
 // --- [INDEXES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OutdatedIndex {
     pub name: String,
@@ -425,7 +424,7 @@ impl Server<'_> {
         proceed: Proceed,
         run: impl AsyncFnOnce(&mut Turn<'_, Proceed>, &mut PgConnection) -> Result<(), Halt>,
     ) -> Result<Report, PostgresError> {
-        let maintaining = self.with_cluster(database, None, async |connection| {
+        let maintaining = self.with_cluster(database, async |connection| {
             execute(&mut *connection, format!("SET lock_timeout = {}", milliseconds(policy.lock_timeout))).await?;
             let (backend, is_standby) = sqlx::query_as::<_, (i32, bool)>("SELECT pg_backend_pid(), pg_is_in_recovery()").fetch_one(&mut *connection).await?;
             let mut turn = Turn { server: self, database, backend, policy, proceed, report: Report::default() };
@@ -466,11 +465,11 @@ impl Server<'_> {
     // --- [REQUESTS]
 
     pub async fn vacuum_priorities(&self, database: &str) -> Result<Vec<VacuumPriority>, PostgresError> {
-        self.with_cluster(database, None, async |connection| Ok(vacuum_priorities(connection, 0).await?)).await
+        self.with_cluster(database, async |connection| Ok(vacuum_priorities(connection, 0).await?)).await
     }
 
     pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let repacking = self.with_cluster(database, None, async |connection| {
+        let repacking = self.with_cluster(database, async |connection| {
             execute(&mut *connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
             for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/repack.sql")).bind(table).bind(index).fetch_all(&mut *connection).await? {
                 change(connection, database, &statement).await?;
@@ -487,7 +486,7 @@ impl Server<'_> {
              group by index, bytes having bool_or(is_outdated or name = any($2)) order by bytes desc, name"
         );
         let updated = updates.iter().filter(|update| update.installed.is_some()).map(|update| update.name.as_str()).collect_vec();
-        let listing = self.with_cluster(database, None, async |connection| {
+        let listing = self.with_cluster(database, async |connection| {
             let (_, mark) = OwnershipComment::read(&mut *connection, database, self.owner).await?;
             Ok(sqlx::query_as(INDEXES).bind(Json(mark.extensions)).bind(updated).fetch_all(connection).await?)
         });
@@ -495,7 +494,7 @@ impl Server<'_> {
     }
 
     pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-        let rebuilding = self.with_cluster(database, None, async |connection| {
+        let rebuilding = self.with_cluster(database, async |connection| {
             match OwnershipComment::read(&mut *connection, database, self.owner).await? {
                 (Claim::Own, _) => record_builds(&mut *connection, (database, self.owner)).await?,
                 (Claim::Nobody | Claim::Another, _) => (),

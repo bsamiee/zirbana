@@ -15,31 +15,22 @@ use serde_json::Value;
 pub struct Expression(String);
 
 impl Expression {
-    #[must_use]
     pub fn literal(text: &str) -> Self { Self(format!("'{}'", text.replace('\'', "''"))) }
 
-    #[must_use]
     pub fn context(property: &str) -> Self { Self(property.to_owned()) }
 
-    #[must_use]
     pub fn variable(name: &str) -> Self { Self(format!("vars.{name}")) }
 
-    #[must_use]
     pub fn secret(name: &str) -> Self { Self(format!("secrets.{name}")) }
 
-    #[must_use]
     pub fn call(function: &str, arguments: impl IntoIterator<Item = Self>) -> Self { Self(format!("{function}({})", arguments.into_iter().format(", "))) }
 
-    #[must_use]
     pub fn equals(&self, value: &Self) -> Self { Self(format!("{self} == {value}")) }
 
-    #[must_use]
     pub fn differs(&self, value: &Self) -> Self { Self(format!("{self} != {value}")) }
 
-    #[must_use]
     pub fn is_set(&self) -> Self { self.differs(&Self::literal("")) }
 
-    #[must_use]
     pub fn embedded(&self) -> String { format!("${{{{ {self} }}}}") }
 }
 
@@ -261,10 +252,8 @@ pub enum Work {
 }
 
 impl Step {
-    #[must_use]
     pub fn run(script: String) -> Self { Self { work: Work::Run { run: script, shell: "bash".to_owned() }, .. } }
 
-    #[must_use]
     pub fn uses<'input>(action: &str, inputs: impl IntoIterator<Item = (&'input str, String)>) -> Self {
         Self { work: Work::Uses { uses: action.to_owned(), with: inputs.into_iter().map(|(name, value)| (name.to_owned(), value)).collect() }, .. }
     }
@@ -272,5 +261,4 @@ impl Step {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn escape_pattern(name: &str) -> String { name.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '+' | '[' | ']' | '!').then_some('\\'), [letter])).collect() }

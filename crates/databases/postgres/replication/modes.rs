@@ -65,7 +65,6 @@ pub enum Doubt {
 }
 
 impl DataDirectory {
-    #[must_use]
     pub fn judge<E: Display>(&self, answers: &BTreeMap<MemberName, Result<Member, E>>) -> Verdict {
         let others = answers.iter().filter_map(|(name, answer)| Some((name, answer.as_ref().ok()?)));
         let ahead = others.filter(|(_, member)| self.is_passed_by(member)).max_by_key(|(_, member)| (member.position.timeline, member.is_writer(), member.position.lsn));
@@ -79,7 +78,6 @@ impl DataDirectory {
         }
     }
 
-    #[must_use]
     pub const fn next(&self, verdict: &Verdict) -> Mode {
         match (self.mode, verdict) {
             (_, Verdict::Behind { .. }) | (Mode::Following, Verdict::Latest | Verdict::Undecided { .. }) => Mode::Following,
@@ -139,7 +137,6 @@ impl DataDirectory {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Member {
-    #[must_use]
     pub const fn is_writer(&self) -> bool { matches!(self.role, Role::Writer { .. }) }
 }
 

@@ -15,6 +15,7 @@ use zirbana::app::process::Process;
 use zirbana::app::source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
+use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::file::{FileMode, FileOwner, ProgramFile};
@@ -174,7 +175,6 @@ impl<'held> LocalValues<'held> {
         Self { values, reader, connected, servers: Servers { services, workloads, .. }, endpoints }
     }
 
-    #[must_use]
     pub(crate) fn trusting(self, authorities: String) -> Self { Self { servers: Servers { authorities: authorities.into(), ..self.servers }, ..self } }
 
     pub(crate) fn app(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
@@ -361,13 +361,11 @@ impl<'held> Program<'held> {
 
     pub(crate) fn pending(&self) -> impl Iterator<Item = Destination<'held>> { self.inputs.iter().filter(|input| self.is_pending(input)).map(|input| input.destination) }
 
-    #[must_use]
     pub(crate) fn without<Value>(mut self, supplied: &BTreeMap<String, Value>) -> Self {
         self.inputs.retain(|input| !supplied.contains_key(&input.name()));
         self
     }
 
-    #[must_use]
     pub(crate) fn settled(self) -> Self {
         let inputs = self.inputs.iter().filter(|input| !self.is_pending(input)).cloned().collect();
         Self { inputs, ..self }
@@ -433,7 +431,7 @@ impl<'held> Program<'held> {
 
     fn supply<'value>(&'value self, source: &'value Source<'held>) -> Result<Supply<'value>, String> {
         let (owner, Values { document, environment, .. }) = (&self.owner, self.values);
-        let addressed = || self.routes.get_or_init(|| environment.map_or_default(|named| named.addressed_routes(&document.apps).0.into_iter().map(|(_, route)| route).collect()));
+        let addressed = || self.routes.get_or_init(|| self.values.view().addressed_routes().0.into_iter().map(|(_, route)| route).collect());
         let field = match source {
             Source::Authority(app, key) if owner.kind() == Kind::Artifacts =>
                 return Err(format!("needs the certificate authority of `{key}` of `{}` in a file, which no image build has. Mount a `secret` that holds what the build needs", app.id)),
@@ -460,7 +458,7 @@ impl<'held> Program<'held> {
             }
             (Supplier::Process(address), _) => {
                 let reference = ProcessReference::try_from(address).map_err(|invalid| invalid.to_string())?;
-                let has_port = || document.app(reference.app.name()).and_then(|app| app.process(&reference.process)).is_some_and(|process| process.port.is_some());
+                let has_port = || document.apps.find(reference.app.name()).and_then(|app| app.process(&reference.process)).is_some_and(|process| process.port.is_some());
                 let is_routed = || addressed().iter().any(|route| route.route.target.declared() == Some(address));
                 let is_reached = |named: &Environment| owner.kind() != Kind::Daemon || !named.preview && has_port() && !is_routed();
                 environment.is_none_or(is_reached).then_some(Supply::Workload(address)).ok_or_else(|| format!("needs `{address}` on a fixed host port, which it does not publish"))

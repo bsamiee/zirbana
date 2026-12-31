@@ -6,14 +6,13 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
     AttributeBooleanValue, Filter, InternetGateway, IpPermission, IpRange, Ipv6Range, NetworkAcl, NetworkAclEntry, ResourceType, RuleAction, SecurityGroup, SecurityGroupRule, Subnet,
 };
-use futures::future::{OptionFuture, join4};
-use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::join4, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, filter, owner_tags};
 use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, MutationBatch, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier, present};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier, gone};
 
 use super::{PROVIDER, held_ranges, missing};
 use crate::resources::{Firewall, FirewallRequest, IngressRule, NativeRule, Ports, Protocol, Verdict};
@@ -52,7 +51,7 @@ impl VpcFirewall {
         let denied = guards.unique_by(|(acl, is_ipv4)| (acl.network_acl_id(), *is_ipv4)).flat_map(|(acl, is_ipv4)| denials(acl, is_ipv4));
         let internet_gateway = self.attached().and_then(|gateway| gateway.internet_gateway_id.clone());
         let firewall = Firewall { internet_gateway, subnets: Some(subnets), ..Firewall::read(owner, rules.into_iter().chain(denied), stated, |_| Some(0)) };
-        Observation { failure: firewall.obstacle(stated), ..Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, firewall) }
+        Observation::new(&self.network, &self.id, owner.map(Owner::Request), Condition::Ready, firewall)
     }
 }
 
@@ -73,36 +72,35 @@ impl Supplier<Firewall> for Account {
         Ok(vpc_firewalls(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some((owner, wanted)))))
     }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let (owner, client) = (wanted.owner, &self.writer(&found.location));
         let boundary = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
         let held = boundary.observe(Some((owner, wanted))).observed;
         let (opens, closes) = (held.opens(wanted), held.closes(wanted));
-        let opened = (!opens.is_empty()).then(async || {
+        let opened = (!opens.is_empty()).then(|| {
             let request = client.authorize_security_group_ingress().group_id(&boundary.id).set_ip_permissions(Some(opens.iter().map(permission).collect()));
             let request = request.tag_specifications(owner_tags(ResourceType::SecurityGroupRule, owner));
-            request.send().await.map(|_| None).map_err(write_error("authorize the ingress rules"))
+            request.send().map_ok(drop).map_err(write_error)
         });
         let declared = boundary.subnets.iter().filter(|subnet| wanted.subnets.values().any(|id| subnet.subnet_id() == Some(*id)));
         let changed = declared.filter_map(|subnet| {
             let assigned = AttributeBooleanValue::builder().value(public_ip_assignment_change(subnet, &wanted.private)?).build();
             let request = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id.clone()).map_public_ip_on_launch(assigned);
-            Some(async { request.send().await.map(|_| None).map_err(write_error("assign public addresses in the subnet")) }.boxed())
+            Some(request.send().map_ok(drop).map_err(write_error).boxed())
         });
         let gateway = (wanted.internet && boundary.attached().is_none()).then(|| attach(client, &boundary, owner).boxed());
-        let sent = MutationBatch::default().then(opened).await?.then(changed.chain(gateway)).await?;
-        sent.then([revoke(client, &boundary, owner, |rule| rule.traffic.iter().flatten().any(|traffic| closes.contains(traffic)))]).await.map(|sent| sent.operation)
+        let revoked = revoke(client, &boundary, owner, &|rule| rule.traffic.iter().flatten().any(|traffic| closes.contains(traffic)));
+        Mutations::new().then(opened).then(changed.chain(gateway)).then(revoked).await
     }
 
-    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Operation, ProviderError> {
         let client = &self.writer(&found.location);
         let firewalls = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
-        let Some(boundary) = firewalls.first() else { return Ok(None) };
+        let Some(boundary) = firewalls.first() else { return Ok(Operation::default()) };
         (boundary.id == found.identity.immutable).ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::Replaced))?;
         let owner = PROVIDER.owner(found)?;
         let gateways = boundary.gateways.iter().filter(|gateway| marked(gateway) == Some(owner));
-        let sent = MutationBatch::default().then(gateways.map(|gateway| detach(client, boundary, gateway)).collect_vec()).await?;
-        sent.then([revoke(client, boundary, owner, |_| true)]).await.map(|sent| sent.operation)
+        Mutations::new().then(gateways.map(|gateway| detach(client, boundary, gateway))).then(revoke(client, boundary, owner, &|_| true)).await
     }
 }
 
@@ -137,26 +135,22 @@ async fn vpc_firewalls(client: &Client, network: Option<&str>) -> Result<Vec<Vpc
 
 // --- [INTERNET_GATEWAYS]
 
-async fn attach(client: &Client, boundary: &VpcFirewall, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-    let held = boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner));
-    let gateway = match held {
-        Some(gateway) => Some(gateway.clone()),
-        None => {
-            let creation = client.create_internet_gateway().tag_specifications(owner_tags(ResourceType::InternetGateway, owner));
-            creation.send().await.map_err(write_error("create the internet gateway"))?.internet_gateway
-        }
+async fn attach(client: &Client, boundary: &VpcFirewall, owner: Uuid) -> Result<(), ProviderError> {
+    let held = boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner)).cloned();
+    let (gateway, is_new) = match held {
+        Some(gateway) => (Some(gateway), false),
+        None => (client.create_internet_gateway().tag_specifications(owner_tags(ResourceType::InternetGateway, owner)).send().await.map_err(write_error)?.internet_gateway, true),
     };
     let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(&boundary.network).unconfirmed())?;
-    let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("attach the internet gateway")) };
-    MutationBatch { is_begun: held.is_none(), operation: None }.then([attachment]).await.map(|sent| sent.operation)
+    let attached = client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error);
+    attached.map_err(|error| if is_new { error.unconfirmed() } else { error })
 }
 
-async fn detach(client: &Client, boundary: &VpcFirewall, gateway: &InternetGateway) -> Result<Option<Operation>, ProviderError> {
+async fn detach(client: &Client, boundary: &VpcFirewall, gateway: &InternetGateway) -> Result<Operation, ProviderError> {
     let id = gateway.internet_gateway_id().ok_or_else(|| missing(&boundary.network))?;
-    let detachment = async { client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("detach the internet gateway")) };
-    let sent = MutationBatch::default().then((!gateway.attachments().is_empty()).then_some(detachment)).await?;
-    let deletion = async { present(client.delete_internet_gateway().internet_gateway_id(id).send().await.map_err(write_error("delete the internet gateway"))).map(|_| None) };
-    sent.then([deletion]).await.map(|sent| sent.operation)
+    let detachment = client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().map_ok(drop).map_err(write_error);
+    let deletion = client.delete_internet_gateway().internet_gateway_id(id).send().map_ok(|_| Operation::default()).map_err(write_error);
+    Mutations::new().then((!gateway.attachments().is_empty()).then_some(detachment)).then([deletion.map(gone)]).await
 }
 
 fn marked(gateway: &InternetGateway) -> Option<Uuid> { ec2::owner(gateway.tags())?.request() }
@@ -168,11 +162,10 @@ fn public_ip_assignment_change(subnet: &Subnet, private: &BTreeSet<IpNet>) -> Op
 
 // --- [RULES]
 
-async fn revoke(client: &Client, boundary: &VpcFirewall, owner: Uuid, is_closed: impl Fn(&NativeRule) -> bool) -> Result<Option<Operation>, ProviderError> {
+fn revoke(client: &Client, boundary: &VpcFirewall, owner: Uuid, is_closed: &dyn Fn(&NativeRule) -> bool) -> Option<impl Future<Output = Result<(), ProviderError>> + Send + use<>> {
     let own = boundary.rules.iter().filter_map(|native| Some((native.security_group_rule_id()?, rule(native)))).filter(|(_, rule)| rule.mark == Some(owner) && is_closed(rule));
     let closed = own.map(|(id, _)| id.to_owned()).collect_vec();
-    let sent = (!closed.is_empty()).then(|| client.revoke_security_group_ingress().group_id(&boundary.id).set_security_group_rule_ids(Some(closed)).send());
-    OptionFuture::from(sent).await.transpose().map(|_| None).map_err(write_error("revoke the ingress rules"))
+    (!closed.is_empty()).then(|| client.revoke_security_group_ingress().group_id(&boundary.id).set_security_group_rule_ids(Some(closed)).send().map_ok(drop).map_err(write_error))
 }
 
 fn rule(native: &SecurityGroupRule) -> NativeRule {
@@ -188,12 +181,9 @@ fn rule(native: &SecurityGroupRule) -> NativeRule {
 }
 
 fn permission(rule: &IngressRule) -> IpPermission {
-    let (name, first, last) = match rule.protocol {
-        Protocol::Any => ("-1", -1, -1),
-        Protocol::Icmp => (icmp(rule.source), -1, -1),
-        Protocol::Tcp(ports) => ("tcp", ports.first().into(), ports.last().into()),
-        Protocol::Udp(ports) => ("udp", ports.first().into(), ports.last().into()),
-    };
+    let (name, ports) = rule.protocol.wire();
+    let name = if rule.protocol == Protocol::Icmp { icmp(rule.source) } else { name.unwrap_or("-1") };
+    let (first, last) = ports.map_or((-1, -1), |ports| (ports.first().into(), ports.last().into()));
     let permission = IpPermission::builder().ip_protocol(name).from_port(first).to_port(last);
     match rule.source {
         IpNet::V4(range) => permission.ip_ranges(IpRange::builder().cidr_ip(range.to_string()).build()),

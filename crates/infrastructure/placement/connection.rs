@@ -29,7 +29,6 @@ pub const CONTAINER_AUTHORITIES: &str = "/etc/ssl/authorities/";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'record> {
-    Password(&'record SecretString),
     Login { user: &'record str, password: &'record SecretString },
     Key { id: &'record SecretString, secret: &'record SecretString },
 }
@@ -55,7 +54,6 @@ impl Serving<'_> {
         properties.into_iter().filter_map(|property| connection.value(property).transpose().map(|value| Ok((property, value?)))).collect()
     }
 
-    #[must_use]
     pub fn certificate(&self, server: &Name, authorities: &str) -> Option<(String, String)> { Some((authority(authorities, server), self.endpoint.as_ref()?.authority()?.to_owned())) }
 }
 
@@ -68,7 +66,6 @@ pub struct Servers<'record> {
 }
 
 impl Servers<'_> {
-    #[must_use]
     pub fn certificates(&self) -> BTreeMap<String, String> {
         let services = self.services.iter().filter_map(|(server, serving)| Some((self.file(server), serving.endpoint.as_ref()?.authority()?.to_owned())));
         let workloads = self.workloads.values().filter_map(|endpoint| Some((shared_authority(&self.authorities), certificate(&endpoint.transport)?.to_owned())));
@@ -117,13 +114,10 @@ impl Servers<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn unbracketed(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
 
-#[must_use]
 pub fn authority(folder: &str, server: &Name) -> String { format!("{folder}{server}.pem") }
 
-#[must_use]
 pub fn shared_authority(folder: &str) -> String { format!("{folder}environment.crt") }
 
 fn certificate(transport: &Transport) -> Option<&str> {

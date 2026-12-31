@@ -49,6 +49,8 @@ Registries offer no condition on a write. `claim` therefore waits 2 seconds afte
 
 Where a registry has no referrers API, the library keeps the list of artifacts under the tag `sha256-<digest>`, as the distribution specification says. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
 
+Signatures, attestations and SBOMs of cosign 2 stand under the tags `sha256-<digest>.sig`, `.att` and `.sbom`. `copy` takes them along for each manifest of the image. A tag of that name in the target stays as it is.
+
 ## [03]-[SIGN_IN]
 
 `AuthConfig::user` reads `DOCKER_AUTH_CONFIG` and the file that `docker login` writes. Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State one that differs by the host its images name:

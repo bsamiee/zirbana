@@ -11,7 +11,6 @@ use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_accounts::{Location, Provider};
-use zirbana_compute::offers::{self, LocationKind};
 use zirbana_k3s::membership::Exposure;
 use zirbana_placement::catalog::interface;
 use zirbana_placement::inventory::FailureDomain;
@@ -31,7 +30,7 @@ pub(crate) fn failure_domain(machine: &Machine, location: Option<&Location>) -> 
     let supplied = || {
         let (provider, location) = provider(&machine.capacity).zip(location)?;
         let is_exact = location.zone.is_some() || !matches!(provider, Provider::Aws | Provider::Azure | Provider::Google);
-        let place = [location.region(provider), location.zone.as_deref()].into_iter().flatten().join("/");
+        let place = [&location.region, &location.zone].into_iter().flatten().join("/");
         (is_exact && !place.is_empty()).then(|| FailureDomain::Supplied { provider: provider.to_string(), location: place })
     };
     machine.site.clone().map(FailureDomain::Site).or_else(supplied)
@@ -39,16 +38,7 @@ pub(crate) fn failure_domain(machine: &Machine, location: Option<&Location>) -> 
 
 impl Snapshot {
     pub(crate) fn failure_domain(&self, machine: &Machine) -> Option<FailureDomain> {
-        let object = self.object(&(&machine.id).into());
-        failure_domain(machine, object.and_then(|object| object.scope.as_ref()).map(|scope| &scope.location))
-    }
-}
-
-pub(crate) fn offered(offers::Location { kind, id, .. }: &offers::Location) -> Location {
-    match kind {
-        LocationKind::Zone { region } => Location { region: region.clone(), zone: Some(id.clone()) },
-        LocationKind::Region | LocationKind::DataCenter { .. } => Location { region: Some(id.clone()), zone: None },
-        LocationKind::Project => Location::default(),
+        failure_domain(machine, self.server(&machine.id).and_then(|object| object.scope.as_ref()).map(|scope| &scope.location))
     }
 }
 
@@ -88,7 +78,7 @@ pub(crate) async fn shared_archives(named: &Environment, placement: &Placement, 
     let domain = domains.get(machine.id.name());
     let is_lost = |on: &Id<{ Kind::Machine }>| *on == machine.id || domain.is_some() && domains.get(on.name()) == domain;
     let holding = placement.resources.instances.iter().filter(|instance| interface(instance.category).keeps_data).map(|instance| (instance.address(), instance.hosting.machines().collect_vec()));
-    let mounted = placement.resources.volumes.iter().map(|volume| (Address::from(&volume.id), volume.on.iter().filter_map(ComputeTarget::try_as_machine_ref).collect_vec()));
+    let mounted = placement.resources.volumes.iter().map(|volume| (Address::from(&volume.id), volume.on.machines().collect_vec()));
     let data = holding.chain(mounted).filter(|(_, machines)| !machines.is_empty() && machines.iter().all(|on| is_lost(on))).map(|(data, _)| data).collect::<BTreeSet<_>>();
     (!data.is_empty()).then(|| Note::SharedArchives { machine: Address::from(&machine.id), domain: domain.map_or_else(|| machine.id.to_string(), ToString::to_string), data })
 }

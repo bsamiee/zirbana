@@ -1,112 +1,113 @@
-use itertools::Itertools;
+use core::{convert, iter, ops::RangeInclusive};
 
-use crate::declarations::{Admitted, Body, Case, Catalog, Declaration, Field, Form, Type, Usage, quoted, split_qualified};
-use crate::schema::Width;
+use itertools::Itertools;
+use serde_json::Value;
+use zirbana::resource::message::Scalar;
+
+use crate::names::is_identifier;
+use crate::types::{Body, Declaration, Field, Others, Shape, Type, Types, Union};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ANY_TEXT: &str = "(string & Record<never, never>)";
+
+const SAFE_INTEGERS: RangeInclusive<i128> = 1 - (1 << f64::MANTISSA_DIGITS)..=(1 << f64::MANTISSA_DIGITS) - 1;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(crate) struct Spelling<'catalog, 'schema> {
-    pub(crate) catalog: &'catalog Catalog<'schema>,
-    pub(crate) module: Option<&'schema str>,
-    pub(crate) usage: Usage,
+#[derive(Debug, Clone, Copy)]
+pub struct Spelling {
+    pub json: &'static str,
 }
 
-impl Spelling<'_, '_> {
-    pub(crate) fn annotation(&self, value: &Type) -> String { value.render(&|form| self.spell(form)) }
+impl Spelling {
+    pub fn annotation(self, annotation: &Type) -> String { annotation.render(&|shape| self.spell(shape, convert::identity)) }
 
-    pub(crate) fn named(&self, name: &str) -> String {
-        match split_qualified(name) {
-            (own, local) if own == self.module => local.to_owned(),
-            (own, local) => format!("{}.{local}", own.unwrap_or("definition")),
+    pub fn declarations(self, types: &Types) -> String { types.declarations.iter().map(|(name, declaration)| self.declared(types, name, declaration)).join("\n") }
+
+    pub(crate) fn spell(self, shape: Shape<String>, named: impl Fn(String) -> String) -> String {
+        match shape {
+            Shape::Any => self.json.to_owned(),
+            Shape::Scalar(Scalar::Integer(integer)) if !integer.is_within(&SAFE_INTEGERS) => "number | bigint".to_owned(),
+            Shape::Scalar(Scalar::Number | Scalar::Integer(_)) => "number".to_owned(),
+            Shape::Scalar(Scalar::Boolean) => "boolean".to_owned(),
+            Shape::Scalar(Scalar::Null) => "null".to_owned(),
+            Shape::Scalar(Scalar::String) | Shape::Formatted(_) => "string".to_owned(),
+            Shape::Constants(values) => values.iter().map(literal).join(" | "),
+            Shape::Word { word, .. } => text(&word),
+            Shape::List { item, is_filled: false } => format!("ReadonlyArray<{item}>"),
+            Shape::List { item, is_filled: true } => format!("readonly [{item}, ...ReadonlyArray<{item}>]"),
+            Shape::Tuple { items, .. } => format!("readonly [{}]", items.join(", ")),
+            Shape::Map { names: Some(names), values } => format!("{{ readonly [key in {}]?: {values} }}", named(names)),
+            Shape::Map { names: None, values } => format!("{{ readonly [key: string]: {values} }}"),
+            Shape::Nullable(value) => format!("{value} | null"),
+            Shape::Named(name) => named(name),
+            Shape::Applied { name, argument } => format!("{}<{argument}>", named(name)),
+            Shape::Parameter => "T".to_owned(),
         }
     }
 
-    pub(crate) fn body(&self, body: &Body<'_>) -> String {
-        match body {
-            Body::Alias(value) | Body::Tree(value) => self.annotation(value),
-            Body::Words(words) => words.iter().map(|word| quoted(&word.text)).join(" | "),
-            Body::Record(fields) => object(&self.members(fields)),
-            Body::Union(cases) => self.union(cases),
-            Body::Expression(values) => values.iter().map(|value| self.annotation(value)).join(" | "),
-        }
+    // --- [DECLARATIONS]
+
+    fn declared(self, types: &Types, name: &str, Declaration { description, is_generic, body }: &Declaration) -> String {
+        let target = if *is_generic { format!("{name}<T>") } else { name.to_owned() };
+        let declaration = match body {
+            Body::Record { fields, others } => format!("interface {target} {{\n{}}}", fields.iter().map(|field| self.member(field)).chain(self.index_signature(fields, others)).join("")),
+            Body::Words { words, is_open } => {
+                let other = is_open.then(|| ANY_TEXT.to_owned());
+                format!("type {target} = {};", words.iter().map(|word| text(&word.text)).chain(other).join(" | "))
+            }
+            Body::Union(Union { cases, .. }) => {
+                let has_words = cases.iter().filter_map(|case| types.declarations.get(case.annotation.declared()?)).any(|own| matches!(own.body, Body::Words { .. }));
+                let members = cases.iter().map(|case| match &case.annotation.0 {
+                    Shape::Scalar(Scalar::String) | Shape::Formatted(_) if has_words => ANY_TEXT.to_owned(),
+                    _ => self.annotation(&case.annotation),
+                });
+                format!("type {target} = {};", members.unique().join(" | "))
+            }
+            Body::Alias(aliased) => format!("type {target} = {};", self.annotation(aliased)),
+        };
+        format!("{}export {declaration}\n", documentation("", description.as_deref()))
     }
 
-    pub(crate) fn members(&self, fields: &[Field<'_>]) -> Vec<String> {
-        fields.iter().map(|field| member(field.name, field.description, field.is_required(), &self.annotation(&field.value))).collect()
+    fn member(self, Field { key, description, is_required, is_deprecated, annotation, .. }: &Field) -> String {
+        let documented = iter::chain(description.as_deref(), is_deprecated.then_some("@deprecated")).join(" ");
+        let documented = documentation("    ", Some(documented.as_str()).filter(|text| !text.is_empty()));
+        format!("{documented}    readonly {}{}: {};\n", literal_key(key), if *is_required { "" } else { "?" }, self.annotation(annotation))
     }
 
-    fn union(&self, cases: &[Case<'_>]) -> String {
-        let has_words = cases.iter().any(|case| self.catalog.is_words(&case.value));
-        let members = cases.iter().map(|case| {
-            let own = self.annotation(&case.value);
-            if has_words && self.catalog.is_text(&case.value) { format!("({own} & Record<never, never>)") } else { own }
-        });
-        members.unique().join(" | ")
-    }
-
-    fn spell(&self, form: Form<String>) -> String {
-        match form {
-            Form::Json => if self.usage == Usage::Definition { "object | boolean" } else { "JsonValue" }.to_owned(),
-            Form::Null => "null".to_owned(),
-            Form::Boolean => "boolean".to_owned(),
-            Form::Integer(Width { wide: true, .. }) => "number | bigint".to_owned(),
-            Form::Integer(Width { wide: false, .. }) | Form::Number => "number".to_owned(),
-            Form::Text | Form::Uuid | Form::Microseconds => "string".to_owned(),
-            Form::Literal(value) => value.to_string(),
-            Form::List { item, non_empty: false } => format!("ReadonlyArray<{item}>"),
-            Form::List { item, non_empty: true } => format!("readonly [{item}, ...ReadonlyArray<{item}>]"),
-            Form::OneOrMany { item, non_empty } => format!("{item} | {}", self.spell(Form::List { item: item.clone(), non_empty })),
-            Form::Tuple(items) => format!("readonly [{}]", items.join(", ")),
-            Form::Map(item) => format!("{{ readonly [key: string]: {item} }}"),
-            Form::Nullable(item) => format!("{item} | null"),
-            Form::Declared(name) => match self.catalog.declarations.get(&name) {
-                Some(Declaration { is_anonymous: true, body, .. }) => self.body(body),
-                Some(Declaration { body: Body::Words(_), .. }) if self.usage == Usage::Report => format!("LiteralUnion<{name}>"),
-                _ if self.catalog.is_parameterized(&name) => format!("{name}<T>"),
-                _ => self.named(&name),
-            },
-            Form::Applied { name, argument } => format!("{name}<{argument}>"),
-            Form::Parameter => "T".to_owned(),
-            Form::Handle(name) | Form::Tree(name) | Form::Expression { name, admitted: Admitted::Named } => self.named(&name),
-            Form::Key(name) => format!("string | {}", self.named(&name)),
-            Form::Expression { name, admitted: Admitted::Public } => format!("{}<Public>", self.named(&name)),
-            Form::Expression { name, admitted: Admitted::Unnamed } => format!("{} | Entry<Encoding>", self.named(&name)),
-        }
+    fn index_signature(self, fields: &[Field], others: &Others) -> Option<String> {
+        let value = match (others, fields) {
+            (Others::Typed(value), _) => self.annotation(value),
+            (Others::Refused, []) => "never".to_owned(),
+            (Others::Allowed, []) => "unknown".to_owned(),
+            (Others::Refused | Others::Allowed, _) => return None,
+        };
+        let absent = fields.iter().any(|field| !field.is_required).then(|| "undefined".to_owned());
+        let types = iter::once(value).chain(fields.iter().map(|field| self.annotation(&field.annotation))).chain(absent);
+        Some(format!("    readonly [key: string]: {};\n", types.unique().join(" | ")))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn member(name: &str, description: Option<&str>, is_required: bool, value: &str) -> String {
-    format!("{}readonly {}{}: {value}", comment(description.unwrap_or_default()), property(name), if is_required { "" } else { "?" })
-}
+pub fn documentation(indentation: &str, text: Option<&str>) -> String { text.map_or_default(|text| format!("{indentation}/** {} */\n", text.replace("*/", r"*\/"))) }
 
-pub(crate) fn object(members: &[String]) -> String {
-    const LONGEST_LINE: usize = 100;
-    let line = members.join("; ");
-    match members {
-        [] => "Record<string, never>".to_owned(),
-        _ if line.len() <= LONGEST_LINE && !line.contains('\n') => format!("{{ {line} }}"),
-        members => block(members),
+pub fn text(value: &str) -> String { Value::from(value).to_string() }
+
+pub fn literal_key(key: &str) -> String {
+    match key {
+        "__proto__" => format!("[{}]", text(key)),
+        _ if is_identifier(key) => key.to_owned(),
+        _ => text(key),
     }
 }
 
-pub(crate) fn block(members: &[String]) -> String { format!("{{\n{}\n}}", indented(&members.iter().map(|member| format!("{member};")).join("\n"))) }
-
-pub(crate) fn comment(text: &str) -> String {
-    let lines = text.lines().map(|line| line.replace("*/", "*\\/")).collect::<Vec<_>>();
-    match lines.as_slice() {
-        [] => String::new(),
-        [line] => format!("/** {line} */\n"),
-        lines => format!("/**\n{} */\n", lines.iter().map(|line| [" *", if line.is_empty() { "" } else { " " }, line, "\n"].concat()).collect::<String>()),
+pub fn literal(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => format!("{{ {} }}", fields.iter().map(|(key, value)| format!("{}: {}", literal_key(key), literal(value))).join(", ")),
+        Value::Array(items) => format!("[{}]", items.iter().map(literal).join(", ")),
+        Value::Number(number) if number.as_i64().map_or_else(|| number.is_u64(), |integer| integer.unsigned_abs() >= 1 << f64::MANTISSA_DIGITS) => format!("{number}n"),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.to_string(),
     }
 }
-
-pub(crate) fn property(key: &str) -> String {
-    let is_identifier =
-        key.starts_with(|first: char| first.is_ascii_alphabetic() || matches!(first, '_' | '$')) && key.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '$'));
-    if is_identifier { key.to_owned() } else { quoted(key) }
-}
-
-pub(crate) fn indented(text: &str) -> String { text.lines().map(|line| if line.is_empty() { String::new() } else { format!("    {line}") }).join("\n") }

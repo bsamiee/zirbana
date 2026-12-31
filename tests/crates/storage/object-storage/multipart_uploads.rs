@@ -1,56 +1,60 @@
-use core::num::NonZero;
-use std::{sync::Arc, sync::nonpoison::Mutex};
+use core::{assert_matches, num::NonZero, time::Duration};
+use std::collections::BTreeSet;
+use std::sync::{Arc, nonpoison::Mutex};
 
-use aws_sdk_s3::primitives::{DateTime, SdkBody};
-use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
-use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
-use aws_smithy_runtime_api::{client::result::ConnectorError, http::StatusCode};
-use rstest::rstest;
-use zirbana_accounts::{ProviderError, aws_sdk::AccessKey};
-use zirbana_object_storage::{Endpoint, ObjectStorage};
+use http::{Method, StatusCode};
+use itertools::Itertools;
+use jiff::Timestamp;
+use zirbana_accounts::ProviderError;
+use zirbana_accounts_tests::reply;
+
+use crate::{BUCKET, STORE, asked, storage};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const UPLOADS: &str = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>\
-    <Upload><Key>video</Key><UploadId>idle</UploadId><Initiated>1970-01-01T00:00:10Z</Initiated></Upload>\
-    <Upload><Key>video</Key><UploadId>late</UploadId><Initiated>1970-01-01T00:01:00Z</Initiated></Upload>\
-    <Upload><Key>video</Key><UploadId>receiving</UploadId><Initiated>1970-01-01T00:00:10Z</Initiated></Upload></ListMultipartUploadsResult>";
-
-#[derive(Debug, Clone, Default)]
-struct UploadRequests(Arc<Mutex<Vec<String>>>);
-
-impl HttpConnector for UploadRequests {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let upload = request.uri().split_once("uploadId=").map(|(_, rest)| rest.split('&').next().unwrap_or_default().to_owned());
-        let (status, body) = match (request.method(), upload.as_deref()) {
-            (_, None) => (200, UPLOADS.to_owned()),
-            ("GET", Some(id)) => {
-                let second = if id == "receiving" { 50 } else { 20 };
-                (200, format!("<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><LastModified>1970-01-01T00:00:{second}Z</LastModified></Part></ListPartsResult>"))
-            }
-            _ => (204, String::new()),
-        };
-        self.0.lock().extend(upload.map(|id| format!("{} {id}", request.method())));
-        let answer = StatusCode::try_from(status).map(|status| HttpResponse::new(status, SdkBody::from(body)));
-        HttpConnectorFuture::ready(answer.map_err(|source| ConnectorError::user(source.into())))
-    }
+#[derive(Clone, Copy)]
+struct Upload {
+    key: &'static str,
+    id: &'static str,
+    begun: u64,
+    received: u64,
 }
+
+fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + Duration::from_secs(second) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::another_key("audio", 40, &[])]
-#[case::begun_after_the_time("video", 5, &[])]
-#[case::received_before_the_time("video", 40, &["GET idle", "DELETE idle", "GET receiving"])]
 #[tokio::test]
-async fn only_selected_uploads_are_probed_and_aborted(#[case] key: &str, #[case] until: i64, #[case] want: &[&str]) -> Result<(), ProviderError> {
-    let requests = UploadRequests::default();
-    let shared = requests.clone();
-    let client = http_client_fn(move |_, _| SharedHttpConnector::new(shared.clone()));
-    let login = AccessKey { id: "current", secret: "secret", session_token: None };
-    let storage = ObjectStorage::compatible(&Endpoint::compatible("http://store.example", "us-east-1"), login).configured(|config| config.http_client(client));
-    let failed = storage.abort_uploads("files", "", |selected, received| selected == key && received <= DateTime::from_secs(until), NonZero::<usize>::MIN).await?;
-    assert_eq!(failed.len(), 0, "{failed:?}");
-    assert_eq!(*requests.0.lock(), want, "uploads of {key} until second {until}");
+async fn an_upload_is_aborted_once_it_is_selected_and_receives_nothing_more() -> Result<(), ProviderError> {
+    let uploads = [
+        Upload { key: "video", id: "idle", begun: 10, received: 20 },
+        Upload { key: "video", id: "receiving", begun: 10, received: 50 },
+        Upload { key: "video", id: "late", begun: 60, received: 60 },
+        Upload { key: "audio", id: "another", begun: 10, received: 20 },
+    ];
+    let open = Arc::new(Mutex::new(uploads.iter().map(|upload| upload.id).collect::<BTreeSet<_>>()));
+    let left = Arc::clone(&open);
+    let storage = storage(STORE, move |request| {
+        let selected = asked(request, "uploadId").and_then(|id| uploads.iter().find(|upload| upload.id == id));
+        Some(match (request.method(), selected) {
+            (&Method::DELETE, Some(upload)) => {
+                open.lock().remove(upload.id);
+                reply(StatusCode::NO_CONTENT, "")
+            }
+            (_, Some(upload)) => {
+                let part = format!("<Part><PartNumber>1</PartNumber><LastModified>{}</LastModified></Part>", at(upload.received));
+                reply(StatusCode::OK, format!("<ListPartsResult><IsTruncated>false</IsTruncated>{part}</ListPartsResult>"))
+            }
+            (_, None) => {
+                let listed = uploads
+                    .iter()
+                    .format_with("", |Upload { key, id, begun, .. }, write| write(&format_args!("<Upload><Key>{key}</Key><UploadId>{id}</UploadId><Initiated>{}</Initiated></Upload>", at(*begun))));
+                reply(StatusCode::OK, format!("<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>{listed}</ListMultipartUploadsResult>"))
+            }
+        })
+    });
+    let failed = storage.abort_uploads(BUCKET, "", |key, received| key == "video" && received <= at(40), NonZero::<usize>::MIN).await?;
+    assert_matches!(failed.as_slice(), []);
+    assert_eq!(*left.lock(), BTreeSet::from(["another", "late", "receiving"]));
     Ok(())
 }

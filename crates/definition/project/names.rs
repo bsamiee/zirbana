@@ -77,10 +77,11 @@ pub(crate) use text;
 
 text! {
     Name(named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
-    Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens between its dots, at most 63 characters each, with no port, path or final dot", &domain(), 253);
+    Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens, at most 63 between two dots, with no port, path or final dot, and no number last", &domain(), 253)
+        where |domain: &str| !domain.rsplit('.').next().is_some_and(is_number);
     Hostname(named "a hostname such as `shop.example.com`, or `*.example.com` for every name one level below `example.com`", &format!(r"(?:\*\.)?{}", domain()), 253);
     Host(withheld "a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
-        where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok() && !host.rsplit('.').next().is_some_and(is_number);
+        where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok();
     UserName(withheld "a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
         where |name: &str| !matches!(name, "." | "..") && name.trim_matches(' ') == name && !is_number(name.strip_prefix('-').unwrap_or(name));
     Key(named "a key such as `mainDb` or `main_db`: an ASCII letter, then ASCII letters, digits and single underscores between them", KEY);
@@ -109,7 +110,6 @@ impl Name {
 }
 
 impl Hostname {
-    #[must_use]
     pub fn wildcard_domain(&self) -> Option<&str> { self.0.strip_prefix("*.") }
 }
 
@@ -144,10 +144,8 @@ impl From<&Key> for Label {
 impl VariableName {
     pub const APP_PREFIX: &str = "ZIRBANA_APP_";
 
-    #[must_use]
     pub(crate) fn scoped(app: &Name, key: &Key) -> Self { Self(format!("{}{}__{}", Self::APP_PREFIX, AsShoutySnakeCase(&app.0), AsShoutySnakeCase(&key.0))) }
 
-    #[must_use]
     pub(crate) fn suffixed(&self, suffix: impl fmt::Display) -> Self { Self(format!("{self}_{suffix}")) }
 }
 
@@ -158,10 +156,8 @@ impl From<&Key> for VariableName {
 impl Folder {
     pub(crate) fn normalized_path(&self) -> PathBuf { self.components().filter(|&component| component != Component::CurDir).collect() }
 
-    #[must_use]
     pub fn join(&self, inner: &Self) -> Self { Self([self, inner].into_iter().flat_map(|folder| folder.0.split('/')).filter(|name| !matches!(*name, "" | ".")).join("/")) }
 
-    #[must_use]
     pub fn parent(&self) -> Option<Self> { Path::parent(self)?.to_str().map(|parent| Self(parent.to_owned())) }
 }
 
@@ -214,20 +210,17 @@ endpoint! {
 }
 
 impl BuildkitEndpoint {
-    #[must_use]
     pub fn is_socket(&self) -> bool { self.0.scheme() == "unix" }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn python_identifier(word: &str) -> String {
     const RESERVED: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with \
         yield";
     identifier(AsSnakeCase(word).to_string(), RESERVED)
 }
 
-#[must_use]
 pub fn csharp_identifier(name: String) -> String {
     const KEYWORDS: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float \
         for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short \
@@ -239,7 +232,6 @@ pub fn csharp_identifier(name: String) -> String {
     }
 }
 
-#[must_use]
 pub fn javascript_identifier(name: String) -> String {
     const RESERVED: &str = "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in \
         instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
@@ -254,7 +246,6 @@ fn identifier(name: String, reserved: &str) -> String {
     }
 }
 
-#[must_use]
 #[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
 pub fn redacted_url(url: &Url) -> Url {
     let stated = format!("{}{}", &url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]);
@@ -285,6 +276,9 @@ fn is_number(text: &str) -> bool { text.bytes().all(|byte| byte.is_ascii_digit()
 
 #[macro_export]
 macro_rules! literal {
+    (Id < $kind:ident > , $name:expr) => {
+        $crate::reference::Id::<{ $crate::reference::Kind::$kind }>::parse_name($name).expect("a literal its kind's rule holds")
+    };
     ($type:ident, $text:expr) => {
         $text.parse::<$crate::names::$type>().expect("a literal its type's rule holds")
     };

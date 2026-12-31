@@ -1,40 +1,38 @@
-use core::iter;
-
 use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
-use serde::{Deserialize, Serialize};
-use zirbana::names::{Email, Name};
+use zirbana::names::Email;
 use zirbana::provider::{DnsZone, ProviderName};
 use zirbana::route::{Acme, Authority, ExternalAccount};
 use zirbana_certificates::acme::{LetsEncrypt, Order};
 use zirbana_certificates::{Certificate, PrivateKey, SubjectName};
 use zirbana_dns::{Publication, Stage};
 
-use super::{Rewrite, Staged};
+use super::{Infrastructure, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CERTIFICATES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(PartialOrd, Ord)]
 pub enum Issuer {
     Environment,
     Public { directory: String, profile: Option<ProviderName> },
+}
+
+impl Issuer {
+    pub(crate) const fn is_public(&self) -> bool { matches!(self, Self::Public { .. }) }
 }
 
 impl From<&Acme> for Issuer {
     fn from(Acme { authority, profile, .. }: &Acme) -> Self { Self::Public { directory: directory(authority.as_ref()), profile: profile.clone() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct CertificateRequest {
     pub issuer: Issuer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct IssuedCertificate {
     pub names: NEBTreeSet<SubjectName>,
     pub fingerprint: String,
@@ -45,16 +43,14 @@ impl IssuedCertificate {
     pub(crate) fn new(names: NEBTreeSet<SubjectName>, certificate: &Certificate) -> Self { Self { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct RenewalSchedule {
     pub fingerprint: String,
     pub at: Timestamp,
     pub ask_again: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase")]
+#[stored]
 pub enum KeyMaterial {
     Ordered(PrivateKey),
     Issued(Certificate),
@@ -66,12 +62,11 @@ impl KeyMaterial {
 
 // --- [ACCOUNTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct AuthorityAccount {
     pub directory: String,
     pub contact: Email,
-    pub external: Option<ExternalAccount>,
+    pub external: Option<ExternalAccount> = None,
 }
 
 impl AuthorityAccount {
@@ -87,86 +82,56 @@ impl From<&Acme> for AuthorityAccount {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct RegisteredAccount {
     pub id: String,
 }
 
 // --- [ORDERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Proof {
     pub declared: DnsZone,
     pub publication: Publication,
-    pub mirror: Option<Publication>,
 }
 
-impl Proof {
-    pub(crate) fn is_written(&self) -> bool { iter::chain([&self.publication], &self.mirror).all(|copy| matches!(copy.stage, Stage::Accepted { .. } | Stage::Served)) }
-
-    fn withdrawn(self) -> Self { Self { publication: self.publication.revised([]), mirror: self.mirror.map(|mirror| mirror.revised([])), ..self } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub enum OrderOutcome {
     Issued,
-    Renamed,
+    Obsolete,
     Refused(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum OrderStage {
-    Ordering(Order),
-    Proving { order: Order, proofs: Vec<Proof> },
-    Validating { order: Order, proofs: Vec<Proof> },
-    Withdrawing { proofs: Vec<Proof>, outcome: OrderOutcome },
-}
-
-impl OrderStage {
-    pub(crate) const fn order(&self) -> Option<&Order> {
-        match self {
-            Self::Ordering(order) | Self::Proving { order, .. } | Self::Validating { order, .. } => Some(order),
-            Self::Withdrawing { .. } => None,
-        }
-    }
-
-    pub(crate) fn ended(self, outcome: OrderOutcome) -> Self {
-        let proofs = match self {
-            Self::Ordering(_) => Vec::new(),
-            Self::Proving { proofs, .. } | Self::Validating { proofs, .. } => proofs.into_iter().map(Proof::withdrawn).collect(),
-            Self::Withdrawing { proofs, .. } => proofs,
-        };
-        Self::Withdrawing { proofs, outcome }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default)]
 pub struct OrderProgress {
-    pub stage: OrderStage,
-    pub not_before: Option<Timestamp>,
+    pub order: Option<Order> = None,
+    pub proofs: Vec<Proof> = Vec::new(),
+    pub outcome: Option<OrderOutcome> = None,
+    pub not_before: Option<Timestamp> = None,
 }
 
-impl From<OrderStage> for OrderProgress {
-    fn from(stage: OrderStage) -> Self { Self { stage, not_before: None } }
-}
-
-impl Staged for OrderProgress {
-    fn stage(&self) -> &'static str {
-        match &self.stage {
-            OrderStage::Ordering(_) => "ordering",
-            OrderStage::Proving { .. } => "publishing the proofs",
-            OrderStage::Validating { .. } => "waiting for the authority",
-            OrderStage::Withdrawing { .. } => "taking the proofs back",
-        }
+impl OrderProgress {
+    pub(crate) fn ended(self, outcome: OrderOutcome) -> Self {
+        let proofs = self.proofs.into_iter().map(|proof| Proof { publication: proof.publication.revised([]), ..proof });
+        Self { proofs: proofs.collect(), outcome: Some(outcome), .. }
     }
 
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
+    pub(crate) fn is_published(&self) -> bool {
+        let mut copies = self.proofs.iter().flat_map(|proof| proof.publication.copies());
+        copies.all(|copy| copy.stage == Stage::Served || self.outcome.is_some() && matches!(copy.stage, Stage::Accepted { .. }))
+    }
+
+    pub(super) fn stage(&self) -> &'static str {
+        match &self.outcome {
+            Some(_) => "taking the proofs back",
+            None if !self.is_published() => "publishing the proofs",
+            None if self.proofs.is_empty() => "ordering",
+            None => "waiting for the authority",
+        }
+    }
 }
+
+zirbana::Rewrite! { Infrastructure: Certificate, NEBTreeSet<SubjectName>, Order, PrivateKey, Publication }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -6,7 +6,7 @@ Programs need nightly Rust and Tokio. The server runs on Linux and macOS.
 
 ## [01]-[CALLER_AND_SERVER]
 
-Implement `Broker` for what your server lends. In this program, each lease is a folder of its own. `work` is a caller. `serve` is what the same program does for its argument `serve`.
+Implement `Broker` for what your server lends. Each request is answered through its `Offer`, with a resource and the values its caller gets. In this program, each lease is a folder of its own, and the closure removes it at the end. `work` is a caller. `serve` is what the same program does for its argument `serve`.
 
 ```rust
 use core::future::pending;
@@ -18,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Broker, Unreleased};
+use zirbana_leases::server::{Broker, Lent, Offer};
 
 struct Folders {
     root: PathBuf,
@@ -28,22 +27,16 @@ struct Folders {
 
 impl Broker for Folders {
     type Request = String;
-    type Resource = PathBuf;
-    type Values = PathBuf;
-    type Action = ();
     type Status = ();
     type Error = io::Error;
 
-    async fn acquire(&self, name: String, _: CancellationToken) -> io::Result<(PathBuf, PathBuf)> {
+    async fn lend(&self, name: String, offer: Offer<io::Error>) -> Lent<io::Error> {
         let folder = self.root.join(name);
-        tokio::fs::create_dir(&folder).await?;
-        Ok((folder.clone(), folder))
-    }
-
-    async fn perform(&self, _: &mut PathBuf, (): ()) -> io::Result<()> { Ok(()) }
-
-    async fn release(&self, folder: PathBuf) -> Result<(), Unreleased<PathBuf, io::Error>> {
-        tokio::fs::remove_dir_all(&folder).await.map_err(|error| Unreleased { left: Some(folder), error })
+        let creating = async {
+            tokio::fs::create_dir(&folder).await?;
+            Ok::<_, io::Error>((async || tokio::fs::remove_dir_all(&folder).await, &folder))
+        };
+        offer.lend(creating).await
     }
 
     fn status(&self) {}
@@ -75,13 +68,17 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
 - `Client::lease` turns a connection into one lease, and `Held::release` or a drop ends both. `Held::closed` returns once the server is gone
 - `Client::acquire` takes any number of leases over one connection, each with a `Handle`. Dropping the client ends them all
 - To stop waiting for `acquire`, drop its future. When the lease arrives later, the next call or `closed` gives it back
+- `Endpoint::status` asks a server that runs for your `Status`, and is `None` where none does. It starts none
 - `connect_or_start` starts the command with its standard output as the pipe on which the server reports
 - `Claim::bind` writes to that pipe that callers can connect, and `server::report_failure` why the server ends before that
 - Servers that something else starts take `io::sink()` for the report, or a pipe on which `server::wait_ready` waits
-- When a caller leaves before `acquire` answers, the server lets it finish and then releases the resource
-- To end long work early, watch the token that `acquire` gets
-- Failed releases are answered. What `release` returns in `Unreleased::left` stays leased, and the server tries again when the connection closes
-- `Action` is what a holder can ask of a resource it has, such as a restart
+- To lend more than one kind of thing, make `Request` an enum and call `offer.lend` in each arm, with the resource and the values of that kind
+- When a caller leaves before its request is answered, the server lets it finish and then releases the resource
+- To end long work early, watch the token of `Offer::departed`
+- Implement `Resource` for what its holder can act on. `Action` is what the holder can ask, such as a restart
+- Callers get the error of a release that failed
+- What `Resource::release` returns in `Unreleased::left` stays leased, and the server tries again when the connection closes
+- When the resource is a closure that failed, nothing is left, and its lease ends
 - Calls for one lease run in the order they came. After its release, each further one is refused
 - Give the server a process group of its own, as here, or Ctrl+C ends it together with its callers
 
@@ -89,7 +86,7 @@ Choose one `Endpoint` per set of resources. Its lock files stand beside the sock
 
 ## [02]-[SHARED_RESOURCES]
 
-Use a `Pool` in the server for what leases need at the same time, such as one database server for many databases. `join` opens the resource for its first member and returns the same value to each later one. Keep the `Member` in the `Resource` of a lease.
+Use a `Pool` in the server for what leases need at the same time, such as one database server for many databases. `join` opens the resource for its first member and returns the same value to each later one. A `Member` is a `Resource` that ends when it is dropped, so lend it as it is or keep it in one of yours.
 
 | [INDEX] | [MOMENT]                         | [POOL]                                                                               |
 | :-----: | :------------------------------- | :----------------------------------------------------------------------------------- |
@@ -103,7 +100,7 @@ Use a `Pool` in the server for what leases need at the same time, such as one da
 |  [08]   | `recycle` answers `None`         | Closes the resource and opens another for whoever joins                              |
 |  [09]   | `recycle` fails                  | Refuses the join and leaves the resource with its members                            |
 
-Your implementation of `Shared` closes a resource by its key alone, so derive names from the key and accept that part of it is absent. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Name each pool in `Broker::pools`, which is empty by default. `serve` closes what their grace periods end and stays until all of them are settled. A close that keeps failing does not keep the server alive. `drain` of the `Stopped` that `serve` returns tries what is left once more, pool by pool in your order, and returns the failures. Until you drop it, no other server of the endpoint starts.
+Your implementation of `Shared` closes a resource by its key alone, so derive names from the key and accept that part of it is absent. Leave `close` out when dropping the value closes it. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Name each pool in `Broker::pools`, which is empty by default. `serve` closes what their grace periods end and stays until all of them are settled. A close that keeps failing does not keep the server alive. `drain` of the `Stopped` that `serve` returns tries what is left once more, pool by pool in your order, and returns the failures. Until you drop it, no other server of the endpoint starts.
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 

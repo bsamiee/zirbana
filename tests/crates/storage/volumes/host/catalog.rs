@@ -309,7 +309,7 @@ async fn versions_and_restores_work_with_the_tools_of_each_system(#[values("ubun
     let entry = disk.write(&volume, "before").await?;
     let Volume::Data(data) = volume else { return Err("the volume holds no data".into()) };
     let files = data.path();
-    let fill = r#"cd -- "$1" && truncate -s 1M sparse && printf end >>sparse && ln entry linked && ln -s entry link && mkdir .hidden"#;
+    let fill = r#"cd -- "$1" && truncate -s 1M sparse && printf end >>sparse && ln entry linked && ln -s entry link && mkdir -m 750 .hidden && chmod g+s ../.."#;
     disk.exec(&["sh", "-c", fill, "sh", files.to_str().ok_or("the files are no UTF-8")?]).await?;
     let archive = captured(&data).await?;
     let summary = Summary::read(archive.as_slice())?;
@@ -323,6 +323,11 @@ async fn versions_and_restores_work_with_the_tools_of_each_system(#[values("ubun
     let restoration = empty.restoration(Uuid::from_u128(2));
     restoration.stage(archive.as_slice()).await?;
     let restored = restoration.install().await?;
-    assert_eq!(disk.machine.read(&restored.path().join("entry")).await?.as_deref(), Some(b"before".as_slice()));
+    let hidden = disk.machine.exec([Path::new("stat"), Path::new("-c"), Path::new("%a"), &restored.path().join(".hidden")]).await?;
+    assert_eq!(
+        (disk.machine.read(&restored.path().join("entry")).await?.as_deref(), hidden.trim_ascii()),
+        (Some(b"before".as_slice()), b"750".as_slice()),
+        "a folder keeps its mode in a volume of a group"
+    );
     Ok(())
 }

@@ -16,7 +16,6 @@ pub struct Image {
 }
 
 impl Image {
-    #[must_use]
     pub const fn reloads(&self) -> bool {
         match &self.content {
             Content::Application(_) => true,

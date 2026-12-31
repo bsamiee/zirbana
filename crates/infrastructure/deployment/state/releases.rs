@@ -1,3 +1,4 @@
+use core::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use super::release::Contents;
-use super::work::{Infrastructure, Resource, Rewrite};
+use super::work::{Infrastructure, Rewrite, stored};
 use super::{Basis, Snapshot, covers, environment_address};
 use crate::definition::disclosure::Disclose;
 
@@ -22,9 +23,7 @@ use crate::definition::disclosure::Disclose;
 
 // --- [IDENTITY]
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct DeploymentIdentity {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
@@ -39,8 +38,7 @@ impl DeploymentIdentity {
     pub(super) fn approval(&self, address: &Address) -> Option<Fingerprint> { self.reviewed.as_ref().filter(|reviewed| reviewed.scope.writes(address)).map(|reviewed| reviewed.fingerprint) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct ReviewedRelease {
     pub fingerprint: Fingerprint,
     pub scope: Scope,
@@ -48,8 +46,7 @@ pub struct ReviewedRelease {
 
 // --- [REPORTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[stored(derive_more::Display, schemars::JsonSchema)]
 #[display("{}, covering {}", release.revision, covers.iter().format(", "))]
 pub struct Committed {
     pub release: DeploymentIdentity,
@@ -74,19 +71,15 @@ pub(crate) enum Progress<'state> {
 
 // --- [HISTORY]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub(crate) struct Completion {
     pub(crate) release: DeploymentIdentity,
     #[schemars(with = "String")]
     pub(crate) at: Timestamp,
     apps: BTreeMap<Id<{ Kind::App }>, Uuid>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    returned: BTreeMap<Id<{ Kind::App }>, String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    replaces: BTreeSet<Uuid>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) basis: BTreeMap<Address, Fingerprint>,
+    returned: BTreeMap<Id<{ Kind::App }>, String> = BTreeMap::new(),
+    replaces: BTreeSet<Uuid> = BTreeSet::new(),
+    pub(crate) basis: BTreeMap<Address, Fingerprint> = BTreeMap::new(),
 }
 
 impl Completion {
@@ -97,14 +90,11 @@ impl Disclose for Completion {
     fn disclosed(self) -> Self { Self { basis: BTreeMap::new(), ..self } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub(super) struct Begun {
     release: DeploymentIdentity,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    awaits_rollouts: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    replaces: BTreeSet<Uuid>,
+    awaits_rollouts: bool = false,
+    replaces: BTreeSet<Uuid> = BTreeSet::new(),
 }
 
 #[skip_serializing_none]
@@ -127,7 +117,6 @@ struct Completed<'history> {
 pub struct Releases(pub(super) BTreeMap<Address, Deployments>);
 
 impl Releases {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     // --- [IDENTITIES]
@@ -148,7 +137,6 @@ impl Releases {
 
     // --- [PENDING]
 
-    #[must_use]
     pub fn pending(&self) -> Option<&DeploymentIdentity> { self.unfinished().map(|(_, release)| release).max_by_key(|release| release.revision) }
 
     pub(crate) fn unfinished(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
@@ -178,14 +166,12 @@ impl Releases {
 
     // --- [COMPLETED]
 
-    #[must_use]
     pub fn applied(&self) -> Option<&DeploymentIdentity> { self.newest().map(|completion| &completion.release) }
 
     pub(crate) fn newest(&self) -> Option<&Completion> { self.latest().max_by_key(|completion| completion.at) }
 
     pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.0.get(&environment_address())?.completed.last().map(|completion| &completion.release) }
 
-    #[must_use]
     pub fn has_tested(&self, source: Commit, release: Option<Uuid>) -> bool {
         let whole = self.0.get(&environment_address()).and_then(|deployments| deployments.completed.last());
         let is_asked = |tested: &&Completion| tested.returned.is_empty() && tested.release.source == Some(source) && release.is_none_or(|release| tested.release.revision.id == release);
@@ -303,6 +289,8 @@ impl Disclose for Releases {
     }
 }
 
+zirbana::Rewrite! { Infrastructure: Commit }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Snapshot {
@@ -314,14 +302,13 @@ impl Snapshot {
 
     pub(crate) fn running(&self) -> BTreeMap<Id<{ Kind::App }>, Uuid> { self.apps().filter_map(|(app, record)| Some((app, record.basis()?))).collect() }
 
-    pub(crate) fn archived(&self) -> impl Iterator<Item = (&Address, &Request<Infrastructure>)> {
-        self.archived.iter().flat_map(|(app, parts)| {
-            let requests = parts.iter().filter_map(|(id, part)| part.records.values().flat_map(Record::requests).find(|request| request.id == *id));
-            requests.map(move |request| (app, request))
-        })
+    pub(super) fn former_releases(&self) -> impl Iterator<Item = (&Segment, &Request<Infrastructure>)> {
+        self.former.iter().map(|(address, request)| (address.root(), &**request)).sorted_by_key(|&(app, request)| (app, Reverse(request.at)))
     }
 
-    pub(crate) fn released(&self) -> impl Iterator<Item = (&Address, &Request<Infrastructure>)> { self.archived().filter(|(_, request)| request.outputs().is_some()) }
+    pub(crate) fn archived(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.former_releases().map(|(app, request)| (app.clone().into(), request)) }
+
+    pub(crate) fn released(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.archived().filter(|(_, request)| request.outputs().is_some()) }
 
     pub(crate) fn runs_of(&self, owner: &Address) -> BTreeMap<Address, String> {
         self.last_runs.iter().filter(|(task, _)| owner.contains(task)).map(|(task, run)| (task.clone(), run.id.clone())).collect()
@@ -329,14 +316,13 @@ impl Snapshot {
 
     // --- [RELEASES]
 
-    #[must_use]
     pub fn is_operated(&self) -> bool { !self.is_stopped() && self.releases.whole().is_some() }
 
     pub(crate) const fn is_stopped(&self) -> bool { self.stopped.is_some() }
 
     pub(crate) fn earlier(&self) -> Option<Committed> {
         let recorded = self.apps().filter_map(|(_, record)| record.current.as_ref()).chain(self.released().map(|(_, request)| request));
-        let identities = recorded.filter_map(|request| Some((request.id, Contents::work(&request.work)?.identity))).collect::<BTreeMap<_, _>>();
+        let identities = recorded.filter_map(|request| Some((request.id, request.work_of::<Contents>()?.identity))).collect::<BTreeMap<_, _>>();
         let versions = |apps: BTreeMap<Id<{ Kind::App }>, Uuid>| apps.into_iter().map(|(app, id)| (app, identities.get(&id).copied().ok_or(id))).collect::<BTreeMap<_, _>>();
         let running = versions(self.running());
         self.releases.history().find(|committed| versions(committed.apps.clone()) != running)
@@ -371,12 +357,12 @@ impl Snapshot {
     }
 
     pub(crate) fn forget_releases(&mut self, needed: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
-        self.archived.iter_mut().filter(|(app, _)| is_written(&app.child(Segment::Release))).for_each(|(_, parts)| parts.retain(|(request, _)| needed.contains(request)));
+        self.former.retain(|address, request| !is_written(address) || needed.contains(&request.id));
         self.releases.forget(needed, is_written);
     }
 
     pub fn settle_jobs(&mut self, without: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
-        let settled = self.archived().filter(|(app, request)| is_written(app) && without.contains(&request.id)).map(|(app, request)| (app.clone(), [request.id]));
+        let settled = self.archived().filter(|(app, request)| is_written(app) && without.contains(&request.id)).map(|(app, request)| (app, [request.id]));
         let settled = grouped::<_, _, BTreeSet<_>>(settled);
         self.without_jobs.retain(|app, _| !is_written(app));
         self.without_jobs.extend(settled);

@@ -80,7 +80,20 @@ Functions take what a declaration cannot do without, as `container("search", "bu
 - Records such as `Process` also take plain JSON, as in `.keep(json!({ "ready": { "http": "/" } }))`. The engine checks these, not the compiler
 - Suppliers have modules of their own, as in `cloudflare::r2("state")`
 
-### [01.1]-[SECRETS]
+### [01.1]-[COMMANDS]
+
+Programs that declare a backend and run the engine on it need no second copy of its names. `address()` gives the address that commands, plans and records use, and `document()` the JSON of any handle, record or choice.
+
+```rust
+let api = app("api", node("./api")).resources("db", &db);
+engine(&["logs", &api.select("web").address()])?;
+engine(&["backup", "create", "production", &api.select(&db).address()?])?;
+engine(&["state", "move", "--to", &postgres_store(url).document()?.to_string()])?;
+```
+
+Apps, machines, instances, containers and a process selected by its name always have an address. Requests have one within an app, so `db.address()` is an error while no app declares `db`. Asking an app for the address of its only process is an error too, once it has a second one.
+
+### [01.2]-[SECRETS]
 
 Types say who can read a value. `db.host()` is an `Expression<Public>`, `db.password()` an `Expression`, and a `join!`, `json` or `setting` is as private as what stands in it. Build arguments end up in an image, so `env` of a source such as `node("./site")` takes public values alone:
 

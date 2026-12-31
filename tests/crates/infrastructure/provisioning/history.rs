@@ -64,7 +64,7 @@ fn an_address_declared_again_runs_again() -> Result<(), Invalid<Object>> {
 #[test]
 fn a_refusal_holds_until_something_it_needs_changes() -> Result<(), Invalid<Object>> {
     let mut history = first(&[Object::Api]);
-    assert_eq!((due(&mut history, &[])?, history.has_completed(&Object::Api)), (BTreeSet::new(), false));
+    assert_eq!((due(&mut history, &[])?, history.completed(&Object::Api)), (BTreeSet::new(), None));
     assert_eq!(due(&mut history, &[(Object::Database, 1)])?, [Object::Server, Object::Database, Object::Api].into());
     Ok(())
 }
@@ -85,6 +85,6 @@ fn an_attempt_cut_short_repeats_what_was_due_alone(#[case] pending: &[Object], #
 fn a_change_that_waits_again_no_longer_counts_as_completed() -> Result<(), Invalid<Object>> {
     let mut history = first(&[]);
     history.record([(Object::Web, 0)].into(), &ended(&[], &[Object::Web], &[]), |_| true);
-    assert_eq!((due(&mut history, &[])?, history.has_completed(&Object::Web)), ([Object::Web].into(), false));
+    assert_eq!((due(&mut history, &[])?, history.completed(&Object::Web)), ([Object::Web].into(), None));
     Ok(())
 }

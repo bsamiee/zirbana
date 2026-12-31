@@ -2,7 +2,6 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana::resource::connection::Property;
-use zirbana_object_storage::AddressingStyle;
 use zirbana_postgres::connection::{Access, Pool};
 use zirbana_valkey::key_prefix;
 
@@ -37,28 +36,16 @@ impl<'record> ServiceConnection<'record> {
 
     fn user<'login>(&self, login: &'login str) -> Result<&'login str, PlanError>
     where 'record: 'login {
-        let user = match self.credential(login) {
-            Some(Credential::Login { user, .. }) => Some(user),
-            Some(Credential::Password(_) | Credential::Key { .. }) => Some(login),
-            None => (!self.is_named_by_supplier).then_some(login),
-        };
-        self.issued(user, IssuedValue::Login)
+        let recorded = if let Some(Credential::Login { user, .. }) = self.credential(login) { Some(user) } else { None };
+        self.issued(recorded.or_else(|| (!self.is_named_by_supplier).then_some(login)), IssuedValue::Login)
     }
 
     fn password(&self, login: &str) -> Result<&'record SecretString, PlanError> {
-        let password = self.credential(login).and_then(|credential| match credential {
-            Credential::Password(password) | Credential::Login { password, .. } => Some(password),
-            Credential::Key { .. } => None,
-        });
-        self.issued(password, IssuedValue::Login)
+        self.issued(if let Some(Credential::Login { password, .. }) = self.credential(login) { Some(password) } else { None }, IssuedValue::Login)
     }
 
     fn key(&self) -> Result<[&'record SecretString; 2], PlanError> {
-        let key = self.credential(self.login).and_then(|credential| match credential {
-            Credential::Key { id, secret } => Some([id, secret]),
-            Credential::Password(_) | Credential::Login { .. } => None,
-        });
-        self.issued(key, IssuedValue::Login)
+        self.issued(if let Some(Credential::Key { id, secret }) = self.credential(self.login) { Some([id, secret]) } else { None }, IssuedValue::Login)
     }
 
     // --- [PROPERTIES]
@@ -91,7 +78,7 @@ impl<'record> ServiceConnection<'record> {
             Property::Authority => self.endpoint()?.authority().map(|_| self.authority.clone()),
             Property::Endpoint => bucket()?.map(|endpoint| endpoint.url.clone()),
             Property::Region => bucket()?.map(|endpoint| endpoint.region.clone()),
-            Property::ForcePathStyle => bucket()?.map(|endpoint| (endpoint.addressing == AddressingStyle::Path).to_string()),
+            Property::ForcePathStyle => bucket()?.map(|endpoint| (!endpoint.virtual_hosted).to_string()),
             Property::RequestChecksumCalculation => bucket()?.map(|endpoint| endpoint.checksums.to_string()),
             Property::User => Some(self.user(self.login)?.to_owned()),
             Property::Password => Some(self.password(self.login)?.expose_secret().to_owned()),

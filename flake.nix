@@ -123,7 +123,7 @@
           devSandbox = {
             docker = true;
             warm = [
-              "cargo test --workspace --no-run"
+              "cargo test --workspace --all-features --no-run"
               "cargo clippy --workspace --all-targets --all-features"
             ];
             definition = rec {

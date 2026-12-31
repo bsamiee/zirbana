@@ -54,7 +54,6 @@ impl<T> Clone for AppProcess<T> {
 impl<T> Copy for AppProcess<T> {}
 
 impl<T> AppProcess<T> {
-    #[must_use]
     pub const fn new(app: &'static str, name: &'static str) -> Self {
         Self {
             app,
@@ -79,7 +78,6 @@ pub const ORIGIN: Resource<Origin> = Resource::new("zirbana", "ZIRBANA");
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<T> Resource<T> {
-    #[must_use]
     pub const fn with_request(self, request: Request) -> Resource<T, Request> {
         Resource {
             app: self.app,
@@ -91,7 +89,6 @@ impl<T> Resource<T> {
 }
 
 impl<T: QueueSide> Resource<T, Request> {
-    #[must_use]
     pub const fn queue(self) -> Resource<T::Queue, Request> {
         Resource {
             app: self.app,

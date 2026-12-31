@@ -4,10 +4,9 @@ use core::iter;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::errors::grouped;
+use zirbana_bindings::{pascal, unique_names};
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::statements::{BuiltIn, Description, Type};
-
-use crate::names::{pascal, unique_names};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

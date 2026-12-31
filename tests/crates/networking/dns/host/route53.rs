@@ -1,40 +1,28 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
-use itertools::Itertools;
-use uuid::Uuid;
-use zirbana_accounts::aws::{Account, Credential, connect};
-use zirbana_accounts::{Location, Progress, aws_sdk::AccessKey};
-use zirbana_accounts_tests::{Moto, Outcome, converges, online, orders_once};
-use zirbana_dns::records::{RecordChange, RecordSet, Ttl};
-use zirbana_dns::{DnsError, ZoneClient, ZoneProvider, zones::Zone};
+use zirbana_accounts::Progress;
+use zirbana_accounts_tests::{Moto, Outcome, accounts, converges, online, orders_once};
+use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::{DnsError, Publication, Stage, ZoneClient, ZoneProvider, zones::Zone};
 use zirbana_docker_tests::Service;
+
+use crate::publications::SHOP;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const DOMAIN: &str = "example.com";
-const OWNER: Uuid = Uuid::from_u128(4);
 
-async fn connected(address: &str) -> Arc<dyn ZoneProvider> {
-    let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("us-east-1")).await;
-    Arc::new(Account::new(&config.into_builder().endpoint_url(address).build(), Location { region: Some("us-east-1".to_owned()), zone: None }))
-}
-
-fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
+fn sets(rows: &[(&str, &str, &[&str])]) -> Result<BTreeSet<RecordSet>, DnsError> {
     rows.iter().map(|(name, kind, values)| RecordSet::parse(&format!("{name}.{DOMAIN}"), kind, Ttl::Seconds(300), values.iter().copied())).collect()
 }
 
-async fn held(zone: &ZoneClient) -> Result<Vec<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
+async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
 
-async fn replace(zone: &ZoneClient, desired: &[RecordSet]) -> Outcome {
-    let (provider, rows) = (zone.managed()?, zone.contents().await?);
-    let current = rows.iter().map(|row| row.observed.set()).collect::<Result<Vec<_>, _>>()?;
-    let removed = current.iter().filter(|set| !desired.contains(set)).map(|set| RecordChange { key: set.key().clone(), previous: vec![(*set).clone()], desired: None });
-    let added = desired.iter().filter(|set| !current.contains(set)).map(|set| RecordChange { key: set.key().clone(), previous: Vec::new(), desired: Some(set.clone()) });
-    let changes = removed.chain(added).collect_vec();
-    let replaced = rows.iter().filter(|row| changes.iter().any(|change| change.key == row.observed.key)).cloned().collect_vec();
-    for operation in provider.change(zone.zone(), &changes, &replaced, Some(OWNER)).await? {
-        assert_ne!(provider.status(&operation).await?, Progress::Expired, "{operation} is known to the provider");
-    }
+async fn replace(zone: &ZoneClient, former: &BTreeSet<RecordSet>, desired: &BTreeSet<RecordSet>) -> Outcome {
+    let revised = Publication::new(zone.zone().clone(), SHOP, former.clone()).revised(desired.clone());
+    let accepted = zone.advance(Publication { stage: Stage::Sent, ..revised }).await?.0;
+    let Stage::Accepted { operation } = &accepted.stage else { return Err(format!("Route 53 left the change at {:?}", accepted.stage).into()) };
+    assert_ne!(zone.managed()?.status(operation).await?, Progress::Expired, "{operation} is known to the provider");
     Ok(())
 }
 
@@ -43,7 +31,7 @@ async fn replace(zone: &ZoneClient, desired: &[RecordSet]) -> Outcome {
 #[test]
 fn route53_orders_once_and_replaces_records_of_every_kind() -> Outcome {
     online(Moto::enveloped(Service::moto()?.url()), async |internet| {
-        let zones = connected(&internet.address).await;
+        let zones = Arc::new(accounts::aws(internet, "us-east-1").await) as Arc<dyn ZoneProvider>;
         orders_once::<Zone, _>(internet, &*zones, async || Ok(()), |()| DOMAIN).await?;
         let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
         let former = sets(&[
@@ -57,12 +45,12 @@ fn route53_orders_once_and_replaces_records_of_every_kind() -> Outcome {
         ])?;
         let desired = sets(&[("www", "A", &["203.0.113.9"]), ("shop", "A", &["203.0.113.9"])])?;
         let stage = async || {
-            let id = zones.create(DOMAIN, OWNER).await?.id;
+            let id = zones.create(DOMAIN, SHOP).await?.id;
             let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, id.as_deref()).await?;
-            replace(&zone, &former).await?;
-            assert_eq!(held(&zone).await?.iter().sorted().collect_vec(), former.iter().sorted().collect_vec());
+            replace(&zone, &BTreeSet::new(), &former).await?;
+            assert_eq!(held(&zone).await?, former);
             Ok(zone)
         };
-        converges(internet, stage, async |zone| replace(zone, &desired).await, async |zone| Ok(held(zone).await?)).await
+        converges(internet, stage, async |zone| replace(zone, &former, &desired).await, async |zone| Ok(held(zone).await?)).await
     })
 }

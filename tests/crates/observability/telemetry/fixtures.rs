@@ -1,11 +1,9 @@
-use core::{cell::OnceCell, error::Error, time::Duration};
+use core::{cell::OnceCell, error::Error, net::Ipv4Addr, time::Duration};
 use std::io;
 
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
@@ -15,12 +13,13 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use zirbana_telemetry::export::{Destination, Destinations};
-use zirbana_telemetry::metrics::{Instrument, Series, number};
+use zirbana_telemetry::metrics::{Instrument, Observation, number};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
-use zirbana_telemetry::storage::Query;
+use zirbana_telemetry::storage::{Page, Query};
 use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServer, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -34,8 +33,6 @@ pub(crate) const ACCEPTED: Acceptance = Acceptance { store: None, rejected: 0, m
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
 pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
-
-pub(crate) const INSTRUMENTS: [Instrument; 5] = [Instrument::Counter, Instrument::UpDownCounter, Instrument::Gauge, Instrument::Delta, Instrument::UpDownDelta];
 
 pub(crate) fn temporary_store() -> io::Result<(TempDir, TelemetryStore)> {
     let folder = cfg_select! {
@@ -61,9 +58,19 @@ pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &
     Ok(OtlpExporter::new(&destinations(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
 }
 
+pub(crate) fn replica(endpoint: &str) -> Result<OtlpExporter, Failure> { Ok(OtlpExporter::new(&Destinations { identify_batches: true, ..destinations(endpoint, Protocol::HttpProtobuf)? }, [])?) }
+
 pub(crate) fn server(store: &TelemetryStore, limits: Limits, destinations: impl IntoIterator<Item = (String, OtlpExporter)>) -> TelemetryServer {
     TelemetryServer::new(store.clone(), limits, Forwarding { destinations: destinations.into_iter().collect(), interval: Duration::from_millis(10) })
 }
+
+pub(crate) async fn listening() -> io::Result<(TcpListener, String)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    Ok((listener, endpoint))
+}
+
+pub(crate) fn only<R>(page: Page<R>) -> Result<R, Failure> { page.records.into_iter().exactly_one().map_err(|rest| format!("{} records in place of one", rest.count()).into()) }
 
 pub(crate) fn everything<F>(filter: F) -> Query<F> { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::from(filter) } }
 
@@ -73,17 +80,11 @@ pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_pr
 
 fn resource_attributes(pairs: &[(&'static str, &str)]) -> impl Iterator<Item = KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())) }
 
-pub(crate) fn metrics(labels: &[(&'static str, &str)], records: Vec<Metric>) -> Batch {
-    Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(resource_attributes(labels), records)] })
-}
+pub(crate) fn metrics(labels: &[(&'static str, &str)], records: Vec<Metric>) -> Batch { resource_metrics(resource_attributes(labels), records).into() }
 
-pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch {
-    Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(resource_attributes(labels), records)] })
-}
+pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch { resource_logs(resource_attributes(labels), records).into() }
 
-pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch {
-    Batch::Traces(ExportTraceServiceRequest { resource_spans: vec![resource_spans(resource_attributes(labels), records)] })
-}
+pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch { resource_spans(resource_attributes(labels), records).into() }
 
 pub(crate) fn line(second: u64, text: &str) -> LogRecord {
     LogRecord { time_unix_nano: second * SECOND, body: Some(AnyValue { value: Some(Value::StringValue(text.to_owned())) }), ..LogRecord::default() }
@@ -104,6 +105,6 @@ pub(crate) fn request(id: u64, route: &str, millis: u64, is_failed: bool) -> Spa
 }
 
 pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
-    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}", instrument: Instrument::Gauge };
-    metrics(described, zirbana_telemetry::metrics::metrics([series.point(number(3), [])]))
+    let points = Observation { time: at(1), start: None }.points([], [("jobs", "{job}", Instrument::Gauge, Some(number(3)))]);
+    metrics(described, zirbana_telemetry::metrics::metrics(points))
 }

@@ -2,7 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type ProjectOptions = {
     /** Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`. */
@@ -10,7 +11,7 @@ export type ProjectOptions = {
 };
 
 /** Secret values of an existing Doppler project and config. */
-export interface Project extends Declared<"doppler.project"> {}
+export interface Project extends values.Declared<"doppler.project"> {}
 
 /** Secret values of an existing Doppler project and config. */
 function project(project: string, config: string, options?: ProjectOptions): Project;

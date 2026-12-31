@@ -2,9 +2,10 @@ use core::iter;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use zirbana_bindings::typescript::{literal_key, text};
 use zirbana_postgres::statements::BuiltIn;
 
-use super::{Binding, Import, Module, Runtime, app_heading, literal_key, object, text};
+use super::{exported, join, object};
 use crate::access::Access;
 use crate::queries::{Column, Database, Driver, Function, Parameter, QueryError, Scalar, Value, resolve};
 
@@ -119,22 +120,12 @@ const TEXT: Oids = Oids { scalar: 25, array: 1009 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn module(access: &Access<'_>) -> Result<Module, NEVec<QueryError>> {
+pub(super) fn render(access: &Access<'_>) -> Result<String, NEVec<QueryError>> {
     let databases = resolve(&PostgresJs, access.queries)?;
-    let queries = Binding::exported(
-        Some("Named SQL queries of each database, for a Postgres.js client or transaction.".to_owned()),
-        "queries".to_owned(),
-        "Queries".to_owned(),
-        object(databases.iter().map(|database| member("", database, function, ",")), ""),
-    );
-    Ok(Module {
-        heading: app_heading(access, "Queries"),
-        imports: vec![Import::values(["default as postgres"], "postgres")],
-        runtimes: vec![Runtime { types: include_str!("queries.d.ts"), code: include_str!("queries.js"), annotation: "Driver" }],
-        types: vec![format!("export interface Queries {}", object(databases.iter().map(|database| member("readonly ", database, signature, ";")), ""))],
-        bindings: vec![queries],
-        ..
-    })
+    let types = format!("export interface Queries {}", object(databases.iter().map(|database| member("readonly ", database, signature, ";")), ""));
+    let queries = object(databases.iter().map(|database| member("", database, function, ",")), "");
+    let queries = exported(Some("Named SQL queries of each database, for a Postgres.js client or transaction."), "queries", "Queries", &queries);
+    Ok(join(["import { default as postgres } from \"postgres\";".to_owned(), include_str!("queries.ts").to_owned(), types, queries]))
 }
 
 fn member(modifier: &str, database: &Database<'_, PostgresJs>, render: fn(&Function<'_, PostgresJs>) -> String, end: &str) -> String {

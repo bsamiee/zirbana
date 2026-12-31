@@ -1,187 +1,188 @@
-use core::{iter, num::NonZero, time::Duration};
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use futures::FutureExt;
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zirbana_machine::files::{Content, Entry, Placement};
+use sha2::{Digest, Sha256};
+use zirbana_machine::files::{Content, Entry, Placement, Source};
 
 use crate::collections::grouped;
-use crate::errors::{Failure, ServiceError};
+use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
-use crate::plan::Group;
-use crate::service::{FileKind, Readiness, ServiceId};
-use crate::status::{ActiveState, ProcessState, ServiceStatus};
-use crate::supervision::{Scope, ServiceReload};
+use crate::plan::{Exchange, Group, Process, Program, Transition};
+use crate::service::{FileKind, ServiceId};
+use crate::status::{ActiveState, ServiceStatus};
+use crate::supervision::Scope;
+use crate::supervisor::Ending;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-struct Invocation {
-    is_active: bool,
+pub(crate) struct Invocation {
+    pub(crate) is_active: bool,
     since: Option<Timestamp>,
     pid: Option<NonZero<u32>>,
 }
 
 impl From<&ServiceStatus> for Invocation {
-    fn from(status: &ServiceStatus) -> Self {
-        let pid = match status.process {
-            ProcessState::Running { pid } if status.since.is_none() => Some(pid),
-            ProcessState::Running { .. } | ProcessState::NotLoaded | ProcessState::Ended(_) => None,
-        };
-        Self { is_active: status.is_active(), since: status.since, pid }
-    }
+    fn from(status: &ServiceStatus) -> Self { Self { is_active: status.is_active(), since: status.since, pid: status.process.pid().filter(|_| status.since.is_none()) } }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum Stage {
     Preparing,
     Replacing,
-    Placed,
-    Starting { after: Option<Timestamp>, readiness: Option<Readiness> },
-    Reloaded { pid: NonZero<u32>, readiness: Option<Readiness> },
-}
-
-impl Stage {
-    pub(crate) fn is_reached(&self, status: &ServiceStatus) -> bool {
-        match self {
-            Self::Preparing | Self::Replacing => false,
-            Self::Placed => true,
-            Self::Starting { after, .. } => {
-                let is_running = status.finished || status.is_active() && status.active != Some(ActiveState::Activating);
-                is_running && (status.since.is_none() || status.since != *after)
-            }
-            Self::Reloaded { pid, .. } => status.process == ProcessState::Running { pid: *pid },
-        }
-    }
-
-    pub(crate) const fn readiness(&self) -> Option<&Readiness> {
-        match self {
-            Self::Starting { readiness, .. } | Self::Reloaded { readiness, .. } => readiness.as_ref(),
-            Self::Preparing | Self::Replacing | Self::Placed => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Undo<'journal> {
-    Keep,
-    Reload(&'journal ServiceReload, Duration),
-    Start,
-    Retire,
+    Placed { after: Option<Invocation> },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Journal {
-    pub(crate) id: ServiceId,
+    stage: Stage,
     former: Invocation,
-    pub(crate) reload: Option<(ServiceReload, Duration)>,
-    units: Vec<PathBuf>,
+    pub(crate) transition: Transition,
     files: BTreeSet<PathBuf>,
 }
 
 impl Journal {
-    pub(crate) fn new(manager: &ServiceManager, id: &ServiceId, status: &ServiceStatus, reload: Option<(ServiceReload, Duration)>, files: BTreeSet<PathBuf>) -> Self {
-        Self { id: id.clone(), former: status.into(), reload, units: manager.owned_paths(id).into_keys().collect(), files }
+    pub(crate) fn is_reached(&self, status: &ServiceStatus) -> bool {
+        let invocation = Invocation::from(status);
+        match (&self.stage, &self.transition.process) {
+            (Stage::Preparing | Stage::Replacing, _) => false,
+            (Stage::Placed { .. }, Process::Keep) => true,
+            (Stage::Placed { .. }, Process::Reload { .. }) => invocation == self.former,
+            (Stage::Placed { after }, Process::Start | Process::Restart) => {
+                let is_running = status.finished || status.is_active() && status.active != Some(ActiveState::Activating);
+                is_running && *after != Some(invocation)
+            }
+        }
     }
 
-    pub(crate) fn undo(&self, stage: &Stage, status: &ServiceStatus) -> Undo<'_> {
-        match (self.former == Invocation::from(status), stage, &self.reload) {
-            (false, Stage::Preparing, _) if status.is_active() || !self.former.is_active => Undo::Keep,
-            (false, ..) if self.former.is_active => Undo::Start,
-            (false, ..) => Undo::Retire,
-            (true, Stage::Replacing | Stage::Reloaded { .. }, Some((reload, within))) => Undo::Reload(reload, *within),
-            (true, Stage::Preparing | Stage::Placed | Stage::Starting { .. }, Some(_)) | (true, _, None) => Undo::Keep,
+    fn undo(&self, status: Option<&ServiceStatus>) -> Transition {
+        let Some(status) = status else { return Process::Keep.into() };
+        match (self.former == Invocation::from(status), &self.stage, &self.transition.process) {
+            (false, Stage::Preparing, _) if status.is_active() || !self.former.is_active => Process::Keep.into(),
+            (false, ..) if self.former.is_active => Transition { ending: Some(Ending::Stop), process: Process::Start, .. },
+            (false, ..) => Transition { ending: Some(Ending::Retire), process: Process::Keep, .. },
+            (true, Stage::Replacing | Stage::Placed { .. }, reload @ Process::Reload { .. }) => reload.clone().into(),
+            (true, Stage::Preparing, _) | (true, _, Process::Keep | Process::Start | Process::Restart) => Process::Keep.into(),
         }
     }
 }
 
+pub(crate) struct Attempt {
+    pub(crate) id: ServiceId,
+    pub(crate) former: Invocation,
+    pub(crate) transition: Transition,
+    pub(crate) own: Vec<Placement>,
+    pub(crate) files: BTreeMap<PathBuf, Content>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) service: ServiceId,
+    pub(crate) error: ServiceError,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ATTEMPTS]
+
+impl ServiceManager {
+    pub(crate) fn attempt(&self, id: &ServiceId, status: &ServiceStatus, transition: Transition, Exchange { units, program, files, .. }: &Exchange) -> Attempt {
+        let upload = match program {
+            Program::Upload { source, destination } => Some((destination.clone(), Content::File { source: Source::File(source.clone()), mode: 0o755, .. })),
+            Program::Keep | Program::Remove => None,
+        };
+        let replaced = self.owned_paths(id).into_iter().filter(|(_, kind)| *kind != FileKind::Programs || *program != Program::Keep).map(|(path, kind)| {
+            let content = match (units.get(&path), kind) {
+                (Some(Entry::Link(target)), _) => Content::Link(target.clone()),
+                (Some(Entry::File(bytes)), FileKind::Plist | FileKind::Env | FileKind::Record) => Content::file(bytes.clone(), 0o600),
+                (Some(Entry::File(bytes)), _) => Content::file(bytes.clone(), 0o644),
+                (None, _) => Content::Absent,
+            };
+            (path, content)
+        });
+        let own = replaced.chain(upload).map(Placement::from).collect();
+        let files = files.iter().map(|(path, change)| (path.clone(), change.file.as_ref().map_or(Content::Absent, Content::from))).collect();
+        Attempt { id: id.clone(), former: status.into(), transition, own, files }
+    }
+
+    pub(crate) fn reversal(&self, id: ServiceId, journal: Journal, status: Option<&ServiceStatus>) -> Attempt {
+        let transition = journal.undo(status);
+        let (own, files) = match journal.stage {
+            Stage::Preparing => (BTreeMap::new(), BTreeSet::new()),
+            Stage::Replacing | Stage::Placed { .. } => (self.owned_paths(&id), journal.files),
+        };
+        let copied = |path: PathBuf| {
+            let copy = self.copy_path(&id, &path);
+            (path, Content::Copy(copy))
+        };
+        let (own, files) = (own.into_keys().map(copied).map(Placement::from).collect(), files.into_iter().map(copied).collect());
+        Attempt { id, former: journal.former, transition, own, files }
+    }
+}
 
 // --- [WRITING]
 
 impl ServiceManager {
-    pub(crate) fn recorded(&self, journal: &Journal) -> Result<Vec<Placement>, ServiceError> {
-        let content = serde_json::to_vec(journal).map_err(io::Error::from)?;
-        let backup = [(self.backup_path(&journal.id), Content::Absent), (self.journal_path(&journal.id), Content::file(content, 0o600))];
-        let copies = iter::chain(self.unit_copies(journal), self.file_copies(journal)).map(|(path, copy)| (copy, Content::Copy(path.clone())));
-        Ok(backup.into_iter().chain(copies).map(Placement::from).chain([self.reached(&journal.id, &Stage::Preparing)?]).collect())
-    }
-
-    pub(crate) fn reached(&self, id: &ServiceId, stage: &Stage) -> Result<Placement, ServiceError> {
-        Ok(Placement { path: self.stage_path(id), content: Content::file(serde_json::to_vec(stage).map_err(io::Error::from)?, 0o600) })
-    }
-
-    pub(crate) async fn restore(&self, scope: Scope, journals: &[&Journal]) -> Result<(), ServiceError> {
-        let replacing = journals.iter().map(|journal| self.reached(&journal.id, &Stage::Replacing)).collect::<Result<Vec<_>, _>>()?;
-        let units = journals.iter().flat_map(|journal| self.unit_copies(journal)).map(|(path, copy)| Placement { path: path.clone(), content: Content::Copy(copy) });
-        let records = journals.iter().filter(|journal| !journal.files.is_empty()).filter_map(|journal| {
-            let record = self.record_path(&journal.id);
-            Some((journal.id.clone(), self.unit_copies(journal).find(|(path, _)| **path == record)?.1))
+    pub(crate) async fn record(&self, scope: Scope, attempts: &[Attempt]) -> Result<(), ServiceError> {
+        let placements = attempts.iter().map(|attempt| {
+            let Attempt { id, files, .. } = attempt;
+            let copied = self.owned_paths(id).into_keys().chain(files.keys().cloned()).map(|path| (self.copy_path(id, &path), Content::Copy(path)));
+            let backup = iter::once((self.backup_path(id), Content::Absent)).chain(copied).map(Placement::from);
+            Ok::<_, ServiceError>(backup.chain([self.journaled(attempt, Stage::Preparing)?]).collect::<Vec<_>>())
         });
-        let files = journals.iter().flat_map(|journal| self.file_copies(journal).map(move |(path, copy)| (&journal.id, path, copy)));
-        self.restore_files(scope, replacing.into_iter().chain(units).collect(), records.collect(), files.collect()).await
+        let placements = placements.flatten_ok().collect::<Result<_, _>>()?;
+        let locks = attempts.iter().find(|attempt| !attempt.files.is_empty()).map_or_default(|_| self.record_locks(scope));
+        self.while_locked(locks, self.write(scope, placements).boxed_local()).await
+    }
+
+    pub(crate) fn journaled(&self, Attempt { id, former, transition, files, .. }: &Attempt, stage: Stage) -> Result<Placement, ServiceError> {
+        let journal = Journal { stage, former: *former, transition: transition.clone(), files: files.keys().cloned().collect() };
+        Ok(Placement { path: self.journal_path(id), content: Content::file(serde_json::to_vec(&journal).map_err(io::Error::from)?, 0o600) })
     }
 
     pub(crate) async fn forget(&self, ids: impl IntoIterator<Item = &ServiceId>) -> Vec<Failure> {
         let scopes = grouped::<_, _, Vec<_>>(ids.into_iter().map(|id| (id.scope, [id])));
         let forgetting = scopes.into_iter().map(async |(scope, ids)| {
-            let paths = ids.iter().flat_map(|id| [self.staged_program(id), self.backup_path(id), self.stage_path(id)]);
-            let removed = self.write(scope, paths.map(|path| Placement { path, content: Content::Absent }).collect()).await;
-            removed.err().map(|error| Failure::new(ids, error))
+            let paths = ids.iter().flat_map(|id| [self.journal_path(id), self.backup_path(id)]);
+            let forgotten = self.write(scope, paths.map(|path| Placement { path, content: Content::Absent }).collect()).await;
+            iter::zip(ids, forgotten.err()).map(|(id, error)| Failure { service: id.clone(), error })
         });
         join_all(forgetting).await.into_iter().flatten().collect()
     }
 
     // --- [PATHS]
 
-    pub(crate) fn staged_program(&self, id: &ServiceId) -> PathBuf { self.program_directory(id).with_file_name(format!(".{}", id.name)) }
-
-    pub(crate) fn stage_path(&self, id: &ServiceId) -> PathBuf { self.state_path(id, "journal") }
+    pub(crate) fn journal_path(&self, id: &ServiceId) -> PathBuf { self.state_path(id, "journal") }
 
     fn backup_path(&self, id: &ServiceId) -> PathBuf { self.state_path(id, "backup") }
 
-    fn journal_path(&self, id: &ServiceId) -> PathBuf { self.backup_path(id).join("journal") }
-
-    fn unit_copies<'journal>(&self, Journal { id, units, .. }: &'journal Journal) -> impl Iterator<Item = (&'journal PathBuf, PathBuf)> {
-        let backup = self.backup_path(id);
-        units.iter().enumerate().map(move |(index, path)| (path, backup.join(index.to_string())))
-    }
-
-    fn file_copies<'journal>(&self, Journal { id, units, files, .. }: &'journal Journal) -> impl Iterator<Item = (&'journal PathBuf, PathBuf)> {
-        let backup = self.backup_path(id);
-        iter::zip(files, units.len()..).map(move |(path, index)| (path, backup.join(index.to_string())))
+    fn copy_path(&self, id: &ServiceId, path: &Path) -> PathBuf {
+        let digest = Sha256::digest(path.as_os_str().as_bytes()).0;
+        self.backup_path(id).join(digest.map(|byte| format!("{byte:02x}")).concat())
     }
 }
 
 // --- [READING]
 
-impl ServiceManager {
-    pub(crate) fn stage(&self, id: &ServiceId, bytes: &[u8]) -> Result<Stage, ServiceError> { self.decode(&self.stage_path(id), bytes) }
-
-    pub(crate) async fn journal(&self, id: &ServiceId) -> Result<Option<Journal>, ServiceError> {
-        let path = self.journal_path(id);
-        let journal = self.machine.with_privilege(id.scope.into()).read(&path).await?;
-        journal.map(|bytes| self.decode(&path, &bytes)).transpose()
-    }
-
-    fn decode<T: DeserializeOwned>(&self, path: &Path, bytes: &[u8]) -> Result<T, ServiceError> { Ok(self.machine.decode(&format!("journal at `{}`", path.display()), bytes)?) }
-}
-
 impl Group<'_> {
-    pub(crate) async fn stages(&self, scopes: &BTreeSet<Scope>) -> Result<BTreeMap<ServiceId, Vec<u8>>, ServiceError> {
+    pub(crate) async fn journals(&self, scopes: &BTreeSet<Scope>) -> Result<BTreeMap<ServiceId, Result<Journal, ServiceError>>, ServiceError> {
         let Self { manager, prefix, .. } = *self;
         let reading = scopes.iter().map(async |&scope| manager.machine.with_privilege(scope.into()).read_folders([manager.folders(scope).state.as_path()], prefix).await);
-        let stage = |(path, entry): (PathBuf, Entry)| match (self.identify(&path)?, entry) {
-            ((id, FileKind::Journal), Entry::File(bytes)) => Some((id, bytes)),
-            _ => None,
+        let journal = |(path, entry): (PathBuf, Entry)| {
+            let (id, _) = self.identify(&path).filter(|(_, kind)| *kind == FileKind::Journal)?;
+            let Entry::File(bytes) = entry else { return None };
+            Some((id, manager.machine.decode(&format!("journal at `{}`", path.display()), &bytes).map_err(ServiceError::from)))
         };
-        let stages = join_all(reading).await.into_iter().flatten_ok().process_results(|files| files.filter_map(stage).collect::<BTreeMap<_, _>>())?;
-        let names = self.selected(stages.keys()).into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
-        Ok(stages.into_iter().filter(|(id, _)| names.contains(&id.name)).collect())
+        let journals = join_all(reading).await.into_iter().flatten_ok().process_results(|files| files.filter_map(journal).collect::<BTreeMap<_, _>>())?;
+        let names = self.selected(journals.keys()).into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
+        Ok(journals.into_iter().filter(|(id, _)| names.contains(&id.name)).collect())
     }
 }

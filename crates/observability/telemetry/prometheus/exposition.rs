@@ -7,7 +7,7 @@ use prometheus_scraper::owned::MetricType;
 use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload, text_parse_family};
 use reqwest::header::HeaderValue;
 
-use super::families::sample_suffixes;
+use super::families::conventions;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,7 +18,7 @@ pub enum Exposition {
     Text,
 }
 
-const OFFERS: [(Exposition, &str); 5] = [
+pub(super) const OFFERS: [(Exposition, &str); 5] = [
     (Exposition::Protobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"),
     (Exposition::OpenMetrics, "application/openmetrics-text;version=1.0.0"),
     (Exposition::OpenMetrics, "application/openmetrics-text;version=0.0.1"),
@@ -29,24 +29,18 @@ const OFFERS: [(Exposition, &str); 5] = [
 impl Exposition {
     // --- [NEGOTIATION]
 
-    pub(super) fn accept(is_offered: impl Fn(Self) -> bool) -> String {
-        let offers = OFFERS.iter().zip((2..OFFERS.len() + 2).rev()).filter(|((exposition, _), _)| is_offered(*exposition));
+    pub(super) fn accept(offers: &[(Self, &str)]) -> String {
+        let offers = offers.iter().zip((2..offers.len() + 2).rev());
         let offers = offers.format_with(",", |((_, media), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
         format!("{offers},*/*;q=0.1")
     }
 
-    #[must_use]
     pub fn announced(content_type: &HeaderValue) -> Option<Self> {
-        let content_type = content_type.to_str().ok()?.to_ascii_lowercase();
-        match content_type.split(';').next()?.trim() {
-            "application/vnd.google.protobuf" => Some(Self::Protobuf),
-            "application/openmetrics-text" => Some(Self::OpenMetrics),
-            "text/plain" => Some(Self::Text),
-            _ => None,
-        }
+        let stated = content_type.to_str().ok()?.split(';').next()?.trim();
+        let is_stated = |media: &str| media.split(';').next().is_some_and(|media| media.eq_ignore_ascii_case(stated));
+        OFFERS.iter().find(|(_, media)| is_stated(media)).map(|(exposition, _)| *exposition)
     }
 
-    #[must_use]
     pub fn guessed(exposition: &[u8]) -> Self { if exposition.trim_ascii_end().ends_with(b"# EOF") { Self::OpenMetrics } else { Self::Text } }
 
     // --- [DECODING]
@@ -79,7 +73,7 @@ impl<'text> Header<'text> {
             Some(_) => true,
             None => {
                 let name = sample_name(line);
-                let is_own = is_first || name.is_empty() || name.strip_prefix(&*self.name).is_some_and(|suffix| sample_suffixes(self.kind).contains(&suffix));
+                let is_own = is_first || name.is_empty() || name.strip_prefix(&*self.name).is_some_and(|suffix| conventions(self.kind).1.contains(&suffix));
                 if is_first {
                     self.name = name;
                 }

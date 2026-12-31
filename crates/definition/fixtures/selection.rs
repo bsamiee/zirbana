@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use zirbana_resources::{App, AppProcess, Request, Resource, Value};
 
-use crate::engine::Handle;
+use crate::engine::Lease;
 use crate::protocol::{Entry, Properties, Subject};
 use crate::{Container, FixtureError, Instance, Part, Shared};
 
@@ -15,7 +15,7 @@ use crate::{Container, FixtureError, Instance, Part, Shared};
 #[derive(Debug)]
 #[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
 pub struct Connections {
-    pub(crate) handle: Handle,
+    pub(crate) lease: Lease,
     pub(crate) resources: BTreeMap<String, Properties>,
     pub(crate) processes: BTreeMap<String, Properties>,
 }
@@ -30,7 +30,7 @@ impl Connections {
         };
         let properties = properties.ok_or(FixtureError::Absent { app: reader.app, part })?;
         let connection = reader.read_from(|name| properties.get(name.strip_prefix(reader.variable)?.strip_prefix('_')?))?;
-        Ok(Container { connection, part, handle: self.handle.clone() })
+        Ok(Container { connection, part, lease: self.lease.clone() })
     }
 }
 

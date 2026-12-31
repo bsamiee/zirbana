@@ -78,7 +78,7 @@ impl Service {
 impl Project {
     pub fn submitted(&self, service: &Service, name: impl Into<Option<String>>) -> Result<Operation, ProviderError> {
         let missing = || ProviderError::sdk(PROVIDER, "follow the operation")("the answer omitted its name").unconfirmed();
-        name.into().filter(|name| !name.is_empty()).map(|name| Operation::new(PROVIDER, serde_json::json!((&self.id, service, name)))).ok_or_else(missing)
+        name.into().filter(|name| !name.is_empty()).map(|name| Operation::new(serde_json::json!((&self.id, service, name)))).ok_or_else(missing)
     }
 }
 

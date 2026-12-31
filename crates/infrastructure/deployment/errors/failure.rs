@@ -20,10 +20,10 @@ use super::class::FailureClass;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(extend("x-result" = stringify!(Failure)))]
-pub struct Failure<T> {
+pub struct Failure<T = ()> {
     pub message: String,
     pub class: FailureClass,
-    pub next: Option<SuggestedCall>,
+    pub next: Option<Box<SuggestedCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunHandle>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,12 +42,11 @@ pub struct RunHandle {
 }
 
 impl<T> Failure<T> {
-    #[must_use]
     pub fn new(error: &DeploymentError, partial: Option<T>) -> Self {
         Self {
             message: Report::new(error).to_string(),
             class: error.class(),
-            next: error.advice(),
+            next: error.advice().map(Box::new),
             run: error.retained_run().cloned(),
             partial,
             cancelled: error.is_cancelled(),
@@ -55,19 +54,45 @@ impl<T> Failure<T> {
         }
     }
 
-    #[must_use]
     pub const fn diagnostic(class: FailureClass, message: String) -> Self { Self { message, class, next: None, run: None, partial: None, cancelled: false, diagnostics: Vec::new() } }
 
-    #[must_use]
-    pub fn in_directory(self, directory: Option<&Path>) -> Self { Self { next: self.next.map(|call| call.in_directory(directory)), ..self } }
+    pub fn in_directory(self, directory: Option<&Path>) -> Self { Self { next: self.next.map(|call| Box::new(call.in_directory(directory))), ..self } }
 }
 
 impl Failure<Value> {
-    #[must_use]
     pub fn from_error(error: &DeploymentError, partial: Option<Value>) -> Self {
         match error.retained_failure().cloned() {
             Some(retained) => Self { partial: partial.or(retained.partial), ..retained },
             None => Self::new(error, partial),
+        }
+    }
+}
+
+impl<T> fmt::Display for Failure<T> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.message) }
+}
+
+impl From<&DeploymentError> for Failure {
+    fn from(error: &DeploymentError) -> Self { error.retained_failure().map_or_else(|| Self::new(error, None), |retained| Self { partial: None, ..retained.clone() }) }
+}
+
+impl From<DeploymentError> for Failure {
+    fn from(error: DeploymentError) -> Self { Self::from(&error) }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(rename = "Evidence_of_{T}")]
+pub(crate) enum Evidence<T> {
+    Failed { failure: Failure },
+    Read(T),
+}
+
+impl<T> From<Evidence<T>> for Result<T, Failure> {
+    fn from(evidence: Evidence<T>) -> Self {
+        match evidence {
+            Evidence::Failed { failure } => Err(failure),
+            Evidence::Read(value) => Ok(value),
         }
     }
 }
@@ -151,7 +176,6 @@ impl fmt::Display for SuggestedRemoval {
 }
 
 impl SuggestedCall {
-    #[must_use]
     pub fn in_directory(mut self, directory: Option<&Path>) -> Self {
         let (Self::Plan(SuggestedArguments { place, .. })
         | Self::StateInspect(SuggestedArguments { place, .. })

@@ -64,7 +64,6 @@ fn file(resource: &str, query: &str) -> SqlFile { SqlFile { resource: resource.t
 
 #[rstest]
 #[case::typescript(Language::TypeScript)]
-#[case::javascript(Language::JavaScript)]
 #[case::python(Language::Python)]
 fn an_app_sends_the_text_of_each_sql_file_unchanged(#[case] language: Language) -> Result<(), Failure> {
     let every = ('\u{1}'..='\u{202A}').collect::<String>();

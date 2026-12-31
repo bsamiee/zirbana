@@ -17,10 +17,10 @@ path = "main.rs"
 
 [dependencies]
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+futures.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 tempfile.workspace = true
-uuid = { workspace = true, features = ["v4", "v5"] }
+uuid = { workspace = true, features = ["v4"] }
 zirbana-backup = { workspace = true, features = ["azure", "google"] }
 zirbana-faults.workspace = true
 

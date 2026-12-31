@@ -35,10 +35,8 @@ pub struct Message {
 crate::Rewrite! { Message }
 
 impl Message {
-    #[must_use]
     pub const fn document(&self) -> &Value { &self.document }
 
-    #[must_use]
     pub const fn schemas(&self) -> &BTreeMap<Reference, Subschema> { &self.schemas }
 }
 
@@ -82,19 +80,15 @@ pub struct Reference(String);
 impl Reference {
     pub fn new<'token>(tokens: impl IntoIterator<Item = &'token str>) -> Self { tokens.into_iter().fold(Self::default(), |place, token| place.below(token)) }
 
-    #[must_use]
     pub fn definition(name: &str) -> Self { Self::new(["$defs", name]) }
 
-    #[must_use]
     pub fn local(reference: &str) -> Option<Self> {
         let pointer = percent_decode_str(reference.strip_prefix('#')?).decode_utf8().ok()?;
         (pointer.is_empty() || pointer.starts_with('/')).then(|| Self(pointer.into_owned()))
     }
 
-    #[must_use]
     pub const fn is_whole(&self) -> bool { self.0.is_empty() }
 
-    #[must_use]
     pub fn is_definition(&self) -> bool { self.0.strip_prefix("/$defs/").is_some_and(|name| !name.contains('/')) }
 
     pub fn names(&self) -> impl Iterator<Item = String> {
@@ -139,27 +133,36 @@ impl Reference {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Subschema {
+    pub title: Option<String>,
     pub description: Option<String>,
     pub default: Option<Value>,
+    pub format: Option<String>,
     pub is_deprecated: bool,
+    pub extensions: BTreeMap<String, Value>,
     pub form: Form,
 }
 
 impl Subschema {
     pub fn all_of(parts: impl IntoIterator<Item = Self>) -> Self {
         let parts = parts.into_iter().collect_vec();
+        let annotated = parts.iter().cloned().reduce(Self::annotated_by).unwrap_or_default();
+        Self { form: Form::all_of(parts), ..annotated }
+    }
+
+    pub fn annotated_by(self, other: Self) -> Self {
         Self {
-            description: parts.iter().find_map(|part| part.description.clone()),
-            default: parts.iter().find_map(|part| part.default.clone()),
-            is_deprecated: parts.iter().any(|part| part.is_deprecated),
-            form: Form::all_of(parts),
+            title: self.title.or(other.title),
+            description: self.description.or(other.description),
+            default: self.default.or(other.default),
+            format: self.format.or(other.format),
+            is_deprecated: self.is_deprecated || other.is_deprecated,
+            extensions: other.extensions.into_iter().chain(self.extensions).collect(),
+            form: self.form,
         }
     }
 
-    #[must_use]
     pub const fn reference(&self) -> Option<&Reference> { if let Form::Reference(reference) = &self.form { Some(reference) } else { None } }
 
-    #[must_use]
     pub fn references(&self) -> Vec<&Reference> { iter::chain(self.reference(), self.form.parts().into_iter().flat_map(Self::references)).collect() }
 }
 
@@ -180,14 +183,15 @@ impl<'de> Deserialize<'de> for Subschema {
 impl From<Keywords> for Subschema {
     fn from(keywords: Keywords) -> Self {
         let own = keywords.form();
-        let Keywords { id, reference, description, default, deprecated, not, all_of, any_of, one_of, discriminator, .. } = keywords;
+        let Keywords { id, reference, title, description, default, format, deprecated, not, all_of, any_of, one_of, discriminator, others, .. } = keywords;
         let is_refused = not.is_some_and(|refused| refused == Value::Bool(true) || refused.as_object().is_some_and(Map::is_empty));
         let reference = reference.and_then(|reference| Reference::local(&reference)).map(Form::Reference);
         let tag = discriminator.as_ref().and_then(|discriminator| discriminator.get("propertyName")?.as_str()).map(str::to_owned);
         let unions = [any_of, one_of].into_iter().filter(|members| !members.is_empty()).map(|members| Form::any_of(members, tag.clone()));
         let own = iter::once(own).chain(is_refused.then_some(Form::Never)).chain(reference).chain(unions).map(Self::from);
         let form = Form::all_of(own.chain(all_of));
-        Self { description, default, is_deprecated: deprecated, form: id.map_or(form, |_| Form::Any) }
+        let extensions = others.into_iter().filter(|(keyword, _)| keyword.starts_with("x-")).collect();
+        Self { title, description, default, format, is_deprecated: deprecated, extensions, form: id.map_or(form, |_| Form::Any) }
     }
 }
 
@@ -199,7 +203,10 @@ pub enum Form {
     Scalar(Scalar),
     Constants(Vec<Value>),
     Object(Object),
-    Array(Box<Subschema>),
+    Array {
+        items: Box<Subschema>,
+        minimum: u64,
+    },
     Tuple(Vec<Subschema>),
     AnyOf {
         members: Vec<Subschema>,
@@ -210,14 +217,13 @@ pub enum Form {
 }
 
 impl Form {
-    #[must_use]
     pub fn constants(values: Vec<Value>) -> Self { if values.is_empty() { Self::Never } else { Self::Constants(values) } }
 
-    #[must_use]
     pub fn any_of(members: Vec<Subschema>, tag: Option<String>) -> Self {
-        let members = members.into_iter().filter(|member| member.form != Self::Never).unique().collect_vec();
+        let members = members.into_iter().filter(|member| member.form != Self::Never).unique_by(|member| member.form.clone()).collect_vec();
         match <[Subschema; 1]>::try_from(members) {
-            Ok([only]) => only.form,
+            Ok([only]) if only.extensions.is_empty() => only.form,
+            Ok(only) => Self::AnyOf { members: only.into(), tag },
             Err(members) if members.is_empty() => Self::Never,
             Err(members) if members.iter().any(|member| member.form == Self::Any || matches!(&member.form, Self::Object(object) if object.has_only_demands())) => Self::Any,
             Err(members) => Self::AnyOf { members, tag },
@@ -225,7 +231,7 @@ impl Form {
     }
 
     pub fn all_of(parts: impl IntoIterator<Item = Subschema>) -> Self {
-        match <[Subschema; 1]>::try_from(parts.into_iter().filter(|part| part.form != Self::Any).unique().collect_vec()) {
+        match <[Subschema; 1]>::try_from(parts.into_iter().filter(|part| part.form != Self::Any).unique_by(|part| part.form.clone()).collect_vec()) {
             Ok([only]) => only.form,
             Err(parts) if parts.is_empty() => Self::Any,
             Err(parts) if parts.iter().any(|part| part.form == Self::Never) => Self::Never,
@@ -233,7 +239,6 @@ impl Form {
         }
     }
 
-    #[must_use]
     pub fn types(&self) -> JsonTypeSet {
         match self {
             Self::Any | Self::AnyOf { .. } | Self::AllOf(_) | Self::Reference(_) => JsonTypeSet::all(),
@@ -241,11 +246,10 @@ impl Form {
             Self::Scalar(scalar) => JsonType::from(*scalar).into(),
             Self::Constants(values) => values.iter().map(json_type).fold(JsonTypeSet::empty(), JsonTypeSet::insert),
             Self::Object(_) => JsonType::Object.into(),
-            Self::Array(_) | Self::Tuple(_) => JsonType::Array.into(),
+            Self::Array { .. } | Self::Tuple(_) => JsonType::Array.into(),
         }
     }
 
-    #[must_use]
     pub fn admits(&self, value: &Value) -> bool {
         match self {
             Self::Constants(values) => values.contains(value),
@@ -256,7 +260,7 @@ impl Form {
     fn parts(&self) -> Vec<&Subschema> {
         match self {
             Self::Object(Object { properties, names, others, .. }) => properties.values().chain(names.as_deref()).chain([&**others]).collect(),
-            Self::Array(items) => vec![items],
+            Self::Array { items, .. } => vec![items],
             Self::Tuple(parts) | Self::AnyOf { members: parts, .. } | Self::AllOf(parts) => parts.iter().collect(),
             Self::Any | Self::Never | Self::Scalar(_) | Self::Constants(_) | Self::Reference(_) => Vec::new(),
         }
@@ -266,7 +270,7 @@ impl Form {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Object {
     pub properties: BTreeMap<String, Subschema>,
-    pub required: BTreeSet<String>,
+    pub required: Vec<String>,
     pub names: Option<Box<Subschema>>,
     pub others: Box<Subschema>,
     pub is_typed: bool,
@@ -304,10 +308,8 @@ pub struct Integer {
 }
 
 impl Integer {
-    #[must_use]
     pub fn is_within(self, range: &RangeInclusive<i128>) -> bool { [self.minimum, self.maximum].iter().all(|bound| bound.is_some_and(|bound| range.contains(&bound))) }
 
-    #[must_use]
     pub fn is_unsigned(self) -> bool { self.minimum.is_some_and(|minimum| minimum >= 0) }
 }
 
@@ -320,9 +322,11 @@ struct Keywords {
     id: Option<Value>,
     #[serde(rename = "$ref")]
     reference: Option<String>,
+    title: Option<String>,
     description: Option<String>,
     #[serde(deserialize_with = "stated")]
     default: Option<Value>,
+    format: Option<String>,
     deprecated: bool,
 
     #[serde(rename = "type", deserialize_with = "types")]
@@ -337,7 +341,7 @@ struct Keywords {
     exclusive_maximum: Option<Number>,
 
     properties: Option<BTreeMap<String, Subschema>>,
-    required: BTreeSet<String>,
+    required: Vec<String>,
     additional_properties: Option<Box<Subschema>>,
     unevaluated_properties: Option<Box<Subschema>>,
     pattern_properties: BTreeMap<String, Subschema>,
@@ -352,6 +356,9 @@ struct Keywords {
     any_of: Vec<Subschema>,
     one_of: Vec<Subschema>,
     discriminator: Option<Value>,
+
+    #[serde(flatten)]
+    others: BTreeMap<String, Value>,
 }
 
 impl Keywords {
@@ -361,12 +368,12 @@ impl Keywords {
             (Some(constants), true) => Form::constants(constants.to_vec()),
             (Some(constants), false) => Form::constants(constants.iter().filter(|constant| self.types.contains_value_type::<SerdeJson>(constant)).cloned().collect()),
             (None, true) => {
-                let has_fields = self.properties.is_some() || !self.required.is_empty() || !self.pattern_properties.is_empty() || self.property_names.is_some() || self.others().is_some();
+                let has_fields = self.properties.is_some() || !self.required.is_empty() || !self.pattern_properties.is_empty() || self.property_names.is_some() || self.undeclared().is_some();
                 let has_items = self.items.is_some() || self.prefix_items.is_some();
                 let forms = iter::chain(has_fields.then(|| self.object(false)), has_items.then(|| self.array())).map(Subschema::from).collect_vec();
                 if forms.is_empty() { Form::Any } else { Form::any_of(forms, None) }
             }
-            (None, false) => Form::any_of(self.types.iter().map(|word| self.typed(word).into()).collect(), None),
+            (None, false) => Form::any_of(self.types.iter().map(|word| Subschema { format: self.format.clone(), ..self.typed(word).into() }).collect(), None),
         }
     }
 
@@ -384,42 +391,43 @@ impl Keywords {
 
     fn integer(&self) -> Integer {
         let bound = |bound: &Option<Number>| bound.as_ref().and_then(Number::as_i128);
+        let width = self.format.as_deref().and_then(integers);
         Integer {
-            minimum: iter::chain(bound(&self.minimum), bound(&self.exclusive_minimum).map(|bound| bound + 1)).max(),
-            maximum: iter::chain(bound(&self.maximum), bound(&self.exclusive_maximum).map(|bound| bound - 1)).min(),
+            minimum: iter::chain(bound(&self.minimum), bound(&self.exclusive_minimum).map(|bound| bound + 1)).chain(width.as_ref().map(|width| *width.start())).max(),
+            maximum: iter::chain(bound(&self.maximum), bound(&self.exclusive_maximum).map(|bound| bound - 1)).chain(width.as_ref().map(|width| *width.end())).min(),
         }
     }
 
     fn object(&self, is_typed: bool) -> Form {
-        let others = self.pattern_properties.values().cloned().chain([self.others().cloned().unwrap_or_default()]);
+        let others = self.pattern_properties.values().cloned().chain([self.undeclared().cloned().unwrap_or_default()]);
         Form::Object(Object {
             properties: self.properties.clone().unwrap_or_default(),
-            required: self.required.clone(),
+            required: self.required.iter().cloned().unique().collect(),
             names: self.property_names.clone(),
             others: Box::new(Form::any_of(others.collect(), None).into()),
             is_typed,
         })
     }
 
-    fn others(&self) -> Option<&Subschema> { self.additional_properties.as_deref().or(self.unevaluated_properties.as_deref()) }
+    fn undeclared(&self) -> Option<&Subschema> { self.additional_properties.as_deref().or(self.unevaluated_properties.as_deref()) }
 
     fn array(&self) -> Form {
-        let count = |limit: &Option<Number>| limit.as_ref().and_then(Number::as_u64).and_then(|count| usize::try_from(count).ok());
+        let count = |limit: u64| usize::try_from(limit).unwrap_or(usize::MAX);
+        let (minimum, maximum) = (self.min_items.as_ref().and_then(Number::as_u64).unwrap_or_default(), self.max_items.as_ref().and_then(Number::as_u64));
         let leading = self.prefix_items.clone().unwrap_or_default();
-        let rest = match count(&self.max_items) {
+        let rest = match maximum.map(count) {
             Some(most) if most <= leading.len() => Form::Never.into(),
             Some(_) | None => self.items.as_deref().cloned().unwrap_or_default(),
         };
         match rest.form {
-            Form::Never if !leading.is_empty() && count(&self.min_items).is_some_and(|least| least >= leading.len()) => Form::Tuple(leading),
-            _ => Form::Array(Box::new(Form::any_of(leading.into_iter().chain([rest]).collect(), None).into())),
+            Form::Never if !leading.is_empty() && count(minimum) >= leading.len() => Form::Tuple(leading),
+            _ => Form::Array { items: Box::new(Form::any_of(leading.into_iter().chain([rest]).collect(), None).into()), minimum },
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn json_type(value: &Value) -> JsonType { if value.is_i64() || value.is_u64() { JsonType::Integer } else { value.into() } }
 
 fn references(document: &Value) -> Result<BTreeSet<Reference>, MessageError> {
@@ -440,6 +448,12 @@ fn references(document: &Value) -> Result<BTreeSet<Reference>, MessageError> {
 
     let referenced = schemas.iter().filter(|schema| schema.resource() == own).filter_map(|schema| Reference::local(schema.contents().get("$ref")?.as_str()?));
     Ok(iter::once(Reference::default()).chain(referenced).collect())
+}
+
+fn integers(format: &str) -> Option<RangeInclusive<i128>> {
+    let (is_unsigned, bits) = format.strip_prefix("uint").map(|bits| (true, bits)).or_else(|| Some((false, format.strip_prefix("int")?)))?;
+    let bits = bits.parse::<u32>().ok().filter(|bits| (1..=64).contains(bits))?;
+    Some(if is_unsigned { 0..=(1 << bits) - 1 } else { -(1 << (bits - 1))..=(1 << (bits - 1)) - 1 })
 }
 
 fn stated<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> { Value::deserialize(deserializer).map(Some) }

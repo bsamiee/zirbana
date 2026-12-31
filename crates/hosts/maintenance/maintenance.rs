@@ -6,11 +6,10 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::units::{UnitName, UnitType, Units};
-use zirbana_service_manager::{ExecutedCommand, Execution, SystemState, UnitResult};
+use zirbana_service_manager::units::{Shutdown, UnitName, UnitType, Units};
+use zirbana_service_manager::{ExecutedCommand, Execution, ServiceError, SystemState, UnitResult};
 use zirbana_terminal::process::{ExitStatus, line};
 
-use crate::errors::MaintenanceError;
 use crate::system::{Boot, System};
 use crate::updates::{UNIT, Updates};
 
@@ -89,91 +88,58 @@ pub struct Maintenance {
     boot: Boot,
     updates: Updates,
     within: Duration,
-    retries_kernel: bool,
-    work: Work,
-    since: Option<Timestamp>,
-    silent_since: Option<Timestamp>,
+    pub work: Work,
+    pub since: Option<Timestamp>,
+    pub silent_since: Option<Timestamp>,
 }
 
 impl Maintenance {
-    #[must_use]
-    pub const fn new(boot: Boot, updates: Updates, within: Duration) -> Self { Self { boot, updates, within, retries_kernel: false, work: Work::Updates, since: None, silent_since: None } }
+    pub const fn new(boot: Boot, updates: Updates, within: Duration) -> Self { Self { boot, updates, within, work: Work::Updates, since: None, silent_since: None } }
 
-    #[must_use]
-    pub fn with_kernel_retry(self, retries_kernel: bool) -> Self { Self { retries_kernel, ..self } }
-
-    #[must_use]
-    pub const fn work(&self) -> Work { self.work }
-
-    #[must_use]
-    pub const fn since(&self) -> Option<Timestamp> { self.since }
-
-    #[must_use]
-    pub const fn silent_since(&self) -> Option<Timestamp> { self.silent_since }
-
-    // --- [EXECUTION]
-
-    pub async fn perform(&self, machine: &Machine) -> Result<Answer, MaintenanceError> {
-        match self.advance(machine).await {
+    pub async fn perform(&self, machine: &Machine) -> Result<Answer, ServiceError> {
+        let performing = async {
+            let (units, unit) = (Units::connect(machine, Scope::System).await?, UnitName::new(UNIT, UnitType::Service));
+            let is_due = self.since.is_none() && Boot::observe(machine).await? == self.boot;
+            match self.work {
+                Work::Updates if is_due => self.updates.start(machine, &units, self.within).await?,
+                Work::Restart if is_due => return units.shut_down(Shutdown::Reboot).await.map(|()| Answer::Working),
+                Work::Updates | Work::Restart => (),
+            }
+            let (state, updates) = join(units.system_state(), units.execution(&unit)).await;
+            match (state?, updates?) {
+                (SystemState::Stopping, _) | (_, Some(Execution { is_running: true, .. })) => Ok(Answer::Working),
+                (_, updates) => Ok(Answer::Settled { system: System::observe(machine).await?, updates }),
+            }
+        };
+        match performing.await {
             Err(_) if self.work == Work::Restart && self.since.is_some() => Ok(Answer::Unreachable),
-            Err(failure) if machine.is_disconnected() || matches!(&failure, MaintenanceError::Machine(failure) if failure.is_connection_lost()) => Ok(Answer::Unreachable),
+            Err(failure) if machine.is_disconnected() || matches!(&failure, ServiceError::Machine(failure) if failure.is_connection_lost()) => Ok(Answer::Unreachable),
             answer => answer,
         }
     }
 
-    async fn advance(&self, machine: &Machine) -> Result<Answer, MaintenanceError> {
-        let units = Units::connect(machine, Scope::System).await?;
-        let is_due = self.since.is_none() && Boot::observe(machine).await? == self.boot;
-        match self.work {
-            Work::Updates if is_due => self.updates.start(machine, &units, self.within).await?,
-            Work::Restart if is_due => return Ok(units.reboot().await.map(|()| Answer::Working)?),
-            Work::Updates | Work::Restart => (),
-        }
-        let unit = UnitName::new(UNIT, UnitType::Service);
-        let (state, updates) = join(units.system_state(), units.execution(&unit)).await;
-        match (state?, updates?) {
-            (SystemState::Stopping, _) | (_, Some(Execution { is_running: true, .. })) => Ok(Answer::Working),
-            (_, updates) => Ok(Answer::Settled { system: System::observe(machine).await?, updates }),
-        }
-    }
-
-    // --- [TRANSITIONS]
-
-    #[must_use]
     pub fn next(self, answer: Answer, now: Timestamp) -> Next {
-        match answer {
-            Answer::Unreachable => Next::Wait(Self { silent_since: self.silent_since.or(Some(now)), ..self }),
-            Answer::Working => Next::Wait(Self { since: self.since.or(Some(now)), silent_since: None, ..self }),
-            Answer::Settled { system, .. } if system.boot.host != self.boot.host => Next::Stopped(Stop::Replaced),
-            Answer::Settled { system, updates } => match self.work {
-                Work::Updates => self.updated(system, updates, now),
-                Work::Restart => self.restarted(system, now),
-            },
-        }
-    }
-
-    fn updated(self, system: System, updates: Option<Execution>, now: Timestamp) -> Next {
-        match updates.filter(|_| system.boot == self.boot) {
-            None => Next::Stopped(Stop::Interrupted { since: self.since.unwrap_or(now) }),
-            Some(execution) if execution.result != UnitResult::Success => Next::Stopped(Stop::Failed(execution.into())),
-            Some(_) => match self.pending(&system) {
-                pending if pending.is_empty() => system.conclude(false),
-                pending => Next::Restart { maintenance: Self { work: Work::Restart, since: None, silent_since: None, ..self }, pending },
-            },
-        }
-    }
-
-    fn pending(&self, system: &System) -> BTreeSet<String> {
-        let retried = system.missed_kernel.iter().filter(|_| self.retries_kernel).map(|version| format!("vmlinuz-{version}"));
-        system.pending.iter().cloned().chain(retried).collect()
-    }
-
-    fn restarted(self, system: System, now: Timestamp) -> Next {
         const RESPONSE: SignedDuration = SignedDuration::from_mins(1);
-        match self.since.unwrap_or(now) {
-            _ if system.boot != self.boot => system.conclude(true),
-            requested if now.duration_since(requested) < RESPONSE => Next::Wait(Self { silent_since: None, ..self }),
-            requested => Next::Stopped(Stop::Ignored { requested }),
+        let (system, updates) = match answer {
+            Answer::Unreachable => return Next::Wait(Self { silent_since: self.silent_since.or(Some(now)), ..self }),
+            Answer::Working => return Next::Wait(Self { since: self.since.or(Some(now)), silent_since: None, ..self }),
+            Answer::Settled { system, updates } => (system, updates),
+        };
+        let (since, is_same_boot) = (self.since.unwrap_or(now), system.boot == self.boot);
+        match (self.work, updates.filter(|_| is_same_boot)) {
+            _ if system.boot.host != self.boot.host => Next::Stopped(Stop::Replaced),
+            (Work::Restart, _) if !is_same_boot => system.conclude(true),
+            (Work::Restart, _) if now.duration_since(since) < RESPONSE => Next::Wait(Self { silent_since: None, ..self }),
+            (Work::Restart, _) => Next::Stopped(Stop::Ignored { requested: since }),
+            (Work::Updates, None) => Next::Stopped(Stop::Interrupted { since }),
+            (Work::Updates, Some(execution)) if execution.result != UnitResult::Success => Next::Stopped(Stop::Failed(execution.into())),
+            (Work::Updates, Some(_)) => {
+                let retried = system.missed_kernel.iter().filter(|_| self.updates.retries_kernel).map(|version| format!("vmlinuz-{version}"));
+                match system.pending.iter().cloned().chain(retried).collect::<BTreeSet<_>>() {
+                    pending if pending.is_empty() => system.conclude(false),
+                    pending => Next::Restart { maintenance: Self { work: Work::Restart, since: None, silent_since: None, ..self }, pending },
+                }
+            }
         }
     }
 }

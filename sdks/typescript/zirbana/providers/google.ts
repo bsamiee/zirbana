@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** Image and network of a Compute Engine instance to create. */
 export type Launch = {
@@ -34,7 +35,7 @@ export type ComputeOptions = {
 };
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
-export interface Compute extends Declared<"google.compute"> {}
+export interface Compute extends values.Declared<"google.compute"> {}
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
 function compute(options: ComputeOptions): Compute;
@@ -68,7 +69,7 @@ export type FilestoreOptions = {
 };
 
 /** Filestore instance in a Google Cloud project. */
-export interface Filestore extends Declared<"google.filestore"> {}
+export interface Filestore extends values.Declared<"google.filestore"> {}
 
 /** Filestore instance in a Google Cloud project. */
 function filestore(options: FilestoreOptions): Filestore;
@@ -89,7 +90,7 @@ export type CloudSqlOptions = {
 };
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-export interface CloudSql extends Declared<"google.cloudSql"> {}
+export interface CloudSql extends values.Declared<"google.cloudSql"> {}
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 function cloudSql(options: CloudSqlOptions): CloudSql;
@@ -100,7 +101,7 @@ function cloudSql(...stated: unknown[]): unknown {
 export type VpcOptions = { readonly credential?: string };
 
 /** Google Cloud VPC network of a project. Each of its subnets states a region. */
-export interface Vpc extends Declared<"google.vpc"> {}
+export interface Vpc extends values.Declared<"google.vpc"> {}
 
 /** Google Cloud VPC network of a project. Each of its subnets states a region. */
 function vpc(project: string, options?: VpcOptions): Vpc;
@@ -118,7 +119,7 @@ export type SecretManagerOptions = {
 };
 
 /** A Google Secret Manager version holding a JSON object of string values. */
-export interface SecretManager extends Declared<"google.secretManager"> {}
+export interface SecretManager extends values.Declared<"google.secretManager"> {}
 
 /**
  * A Google Secret Manager version holding a JSON object of string values.
@@ -136,7 +137,7 @@ export type StorageOptions = {
 };
 
 /** Existing Google Cloud Storage bucket. */
-export interface Storage extends Declared<"google.storage"> {}
+export interface Storage extends values.Declared<"google.storage"> {}
 
 /**
  * Existing Google Cloud Storage bucket.
@@ -164,7 +165,7 @@ export type DnsOptions = {
 };
 
 /** Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain. */
-export interface Dns extends Declared<"google.dns"> {}
+export interface Dns extends values.Declared<"google.dns"> {}
 
 /**
  * Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.

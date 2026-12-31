@@ -1,360 +1,414 @@
 use core::iter;
-use std::path::{Path, PathBuf};
-use std::{collections::BTreeMap, panic::resume_unwind};
-use std::{io, process::Command, thread};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Output;
+use std::{io, thread};
 
 use itertools::Itertools;
 use rstest::rstest;
+use schemars::JsonSchema;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana::decoding::read;
 use zirbana::project::{Document, Version};
+use zirbana_bindings::operations::{Operations, Sources};
 use zirbana_bindings::{Builders, Language};
 use zirbana_project_tests::samples::documents;
 
-use crate::programs::{Failure, Program, ROOT, Runtime, assert_lines, output_text, spellings};
+use crate::languages::{Evaluation, Failure, ROOT, SCRATCH, cargo, dotnet, filename, printed, run};
+use crate::programs::{Program, Syntax};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod csharp;
+mod disks;
+mod languages;
 mod programs;
-mod rust;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DEFINITIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/definitions/queue-homes");
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn ordered(value: Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.into_iter().map(ordered).sorted_by_key(|item| item.get("id").map(ToString::to_string)).collect()),
         Value::Object(fields) => fields.into_iter().map(|(key, field)| (key, ordered(field))).collect(),
-        _ => value,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value,
     }
+}
+
+fn refused_lines(text: &str) -> BTreeSet<usize> {
+    let numbered = || text.lines().map(str::trim).zip(1_usize..);
+    let listed = numbered().skip_while(|(line, _)| !line.contains("refused =")).skip_while(|(line, _)| !line.ends_with(['(', '['])).skip(1).take_while(|(line, _)| !line.starts_with([')', ']']));
+    iter::chain(listed, numbered().filter(|(line, _)| line.starts_with("fn refused_"))).map(|(_, number)| number).collect()
+}
+
+fn spellings() -> (Value, Value) {
+    let rule = |tag: &str| {
+        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
+        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
+    };
+    let partition = |variant: &str, every: &str| json!({ "title": variant, "properties": { "every": { "type": every } }, "required": ["every"] });
+    let port = json!({ "anyOf": [{ "title": "Name", "type": "string" }, { "title": "Number", "type": "integer" }] });
+    let ports = json!({ "anyOf": [port, { "title": "List", "type": "array", "items": port }] });
+    let schema = json!({
+        "title": "Backend",
+        "x-builder": { "builder": ["max-size"] },
+        "properties": {
+            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" },
+            "partitions": { "items": { "$ref": "#/$defs/Partition" } },
+            "delivery": { "$ref": "#/$defs/Delivery" }, "ports": ports, "labels": { "type": "object", "additionalProperties": ports },
+            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }, "note": { "type": ["string", "null"] },
+            "pair": { "type": "array", "prefixItems": [{ "type": "string" }, { "type": "integer" }], "minItems": 2, "maxItems": 2 }, "span": { "$ref": "#/$defs/Span" }
+        },
+        "required": ["max-size"],
+        "$defs": {
+            "Delivery": { "anyOf": [rule("github")] }, "Partition": { "anyOf": [partition("Time", "string"), partition("Count", "integer")] },
+            "Rest": { "type": "object", "additionalProperties": false }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
+            "Span": { "allOf": [{ "properties": { "start": { "type": "string" } }, "required": ["start"] }, { "properties": { "end": { "type": "string" } } }] },
+            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
+        }
+    });
+    let document = json!({
+        "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": [{ "delete": { "in": "a" } }, { "none": { "in": "b" } }],
+        "partitions": [{ "every": "1d" }, { "every": 7 }], "ports": ["http", 7], "labels": { "a": ["http", 7], "b": "http" }, "delivery": { "github": { "in": "c" } },
+        "note": "kept", "pair": ["a", 1], "span": { "start": "a", "end": "b" }
+    });
+    (schema, document)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
-    let schema = Document::schema();
-    let project = language.project()?;
-    let checked = &|(index, document): (usize, Value)| {
-        let (stem, program) = (format!("document{index}"), Program::new(language, schema.as_value(), document));
-        fs_err::write(project.path().join(language.filename(&stem)), &program.text)?;
-        let (found, sites) = language.evaluate(project.path(), &stem).map_err(|error| io::Error::other(error.to_string()))?;
-        assert_eq!(found, program.document, "{}", program.text);
+// --- [DEFINITIONS]
 
-        let line = |place: &str| iter::successors(Some(place), |held| Some(held.rsplit_once('/')?.0)).find_map(|held| program.lines.get(held)).copied();
-        let places = iter::chain(program.lines.keys(), sites.keys());
-        let wanted = places.filter_map(|place| Some((place.clone(), (language.filename(&stem), line(place)?)))).collect::<BTreeMap<_, _>>();
-        assert_eq!(sites, wanted, "each value stands at the line that writes it, in TypeScript at the line of its call: {}", program.text);
-        Ok(stem)
+#[rstest]
+fn each_builder_writes_its_record_in_each_language(#[values(Syntax::TypeScript, Syntax::Python)] syntax: Syntax) -> Result<(), Failure> {
+    let (schema, project) = (Document::schema(), syntax.project()?);
+    let (program, folder) = (Program { syntax, schema: schema.as_value() }, project.path());
+    let written = documents().into_iter().enumerate().map(|(index, document)| {
+        let (stem, text) = (format!("document{index}"), program.render(&document));
+        fs_err::write(folder.join(filename(syntax.into(), &stem)), &text)?;
+        Ok((stem, text, document))
+    });
+    let written = written.collect::<io::Result<Vec<_>>>()?;
+    let evaluated = |(stem, text, document): &(String, String, Value)| {
+        let found = Evaluation::of(syntax.into(), folder, stem).map(|found| found.document).map_err(|error| error.to_string());
+        assert_eq!(found.as_ref(), Ok(document), "{text}");
     };
     let width = thread::available_parallelism()?.get();
-    let shares = documents(true).into_iter().enumerate().into_group_map_by(|(index, _)| index % width);
-    let stems = thread::scope(|scope| {
-        let workers = shares.into_values().map(|share| scope.spawn(move || share.into_iter().map(checked).collect::<io::Result<Vec<_>>>())).collect_vec();
-        workers.into_iter().map(|worker| worker.join().unwrap_or_else(|failed| resume_unwind(failed))).collect::<io::Result<Vec<_>>>()
-    })?;
-    Ok(language.assert_typed(project.path(), &stems.concat())?)
+    thread::scope(|scope| {
+        for share in written.chunks(written.len().div_ceil(width)) {
+            scope.spawn(move || share.iter().for_each(evaluated));
+        }
+    });
+    syntax.assert_typed(folder, &written.iter().map(|(stem, ..)| stem).collect_vec())
+}
+
+#[rstest]
+#[case::typescript(Language::TypeScript, [("parts.ts", "export const shared"), ("backend.ts", "const live"), ("backend.ts", "export default backend"), ("parts.ts", "const audited")])]
+#[case::python(Language::Python, [("parts.py", "return instance("), ("backend.py", "live = "), ("backend.py", "project = "), ("parts.py", "audited = ")])]
+#[case::csharp(
+    Language::CSharp,
+    [("Parts.cs", "public static Instance Shared"), ("backend.cs", "var live"), ("backend.cs", "return Backend"), ("Parts.cs", "private static readonly GrantedDatabase Audited")]
+)]
+#[case::rust(Language::Rust, [("parts.rs", "pub fn shared"), ("backend.rs", "let live"), ("backend.rs", "backend("), ("parts.rs", "let audited")])]
+fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[case] language: Language, #[case] starts: [(&str, &str); 4]) -> Result<(), Failure> {
+    let folder = Path::new(DEFINITIONS).join("moved");
+    let decoded = |document: Value| read::<Document>(ordered(document).to_string().as_bytes());
+    let wanted = fs_err::read_to_string(folder.with_file_name("document.json"))?.replace("<version>", Version::VERSION);
+    let Evaluation { document, sites } = Evaluation::of(language, &folder, "backend")?;
+    assert_eq!(decoded(document)?, decoded(read(wanted.as_bytes())?)?);
+
+    let line = |(file, start): (&str, &str)| {
+        let text = fs_err::read_to_string(folder.join(file))?;
+        Ok(text.lines().position(|line| line.trim_start().starts_with(start)).map(|index| (file.to_owned(), index + 1)))
+    };
+    let calls = ["/local/instances/0", "/environments/0", "", "/environments/0/overrides/0/resources/ledger/granted"].map(|place| sites.get(place).cloned());
+    assert_eq!(calls.as_slice(), starts.into_iter().map(line).collect::<io::Result<Vec<_>>>()?, "a record stands where its builder was called, inside a function as well");
+    Ok(())
 }
 
 #[test]
 fn what_a_definition_prints_and_writes_is_whole_when_its_evaluation_ends() -> Result<(), Failure> {
-    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let project = TempDir::new_in(SCRATCH)?;
     let program = "import { writeFile } from 'node:fs';
 writeFile('report', Buffer.alloc(2 ** 24), () => {});
 process.stderr.write('x'.repeat(2 ** 20));
 throw new Error('the last line');";
     fs_err::write(project.path().join("backend.ts"), program)?;
-    let printed = Runtime::TypeScript.evaluate(project.path(), "backend").map_err(|error| error.to_string());
+    let printed = Evaluation::of(Language::TypeScript, project.path(), "backend").map(|_| ()).map_err(|error| error.to_string());
     let is_whole = printed.is_err_and(|text| text.contains(&"x".repeat(1 << 20)) && text.contains("the last line"));
     assert_eq!((is_whole, fs_err::metadata(project.path().join("report"))?.len()), (true, 1 << 24));
     Ok(())
 }
 
+// --- [REFUSALS]
+
 #[rstest]
-fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> Result<(), Failure> {
-    let definitions = Path::new(ROOT).join("tests/fixtures/definitions/queue-homes");
-    let wanted = zirbana::decoding::read::<Value>(fs_err::read_to_string(definitions.join("document.json"))?.replace("<version>", Version::VERSION).as_bytes())?;
-    let (moved, sites) = language.evaluate(&definitions.join("moved"), "backend")?;
-    assert_eq!(ordered(moved), ordered(wanted));
-    let starts = match language {
-        Runtime::TypeScript => [("parts.ts", "export const shared"), ("backend.ts", "const live"), ("backend.ts", "export default backend")],
-        Runtime::Python => [("parts.py", "return instance("), ("backend.py", "live = "), ("backend.py", "project = ")],
-    };
-    Ok(assert_lines(&sites, &definitions.join("moved"), starts)?)
+fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Syntax::TypeScript, Syntax::Python)] syntax: Syntax) -> Result<(), Failure> {
+    syntax.assert_typed(&Path::new(DEFINITIONS).join("moved"), &["backend", "misuse"])
 }
 
 #[rstest]
-fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Runtime::TypeScript, Runtime::Python)] language: Runtime) -> io::Result<()> {
-    language.assert_typed(&Path::new(ROOT).join("tests/fixtures/definitions/queue-homes/moved"), &["backend", "misuse"])
+#[case::csharp("misuse.cs", |folder: &Path| dotnet(folder, &["build", "misuse.cs"].map(OsStr::new)))]
+#[case::rust("misuse.rs", |folder: &Path| cargo(folder, &["check", "--message-format", "short", "--manifest-path", "misuse.rs"].map(OsStr::new)))]
+fn a_compiler_refuses_each_misuse_and_nothing_else(#[case] file: &str, #[case] compile: fn(&Path) -> Result<Output, Failure>) -> Result<(), Failure> {
+    let folder = Path::new(DEFINITIONS).join("moved");
+    let printed = printed(&compile(&folder)?);
+    let line =
+        |report: &str| report.split_once(": error").and_then(|(place, _)| place.rsplit_once(file)?.1.split(|letter: char| !letter.is_ascii_digit()).find_map(|digits| digits.parse::<usize>().ok()));
+    assert_eq!(printed.lines().filter_map(line).collect::<BTreeSet<_>>(), refused_lines(&fs_err::read_to_string(folder.join(file))?), "{printed}");
+    Ok(())
 }
 
 #[rstest]
 #[case::typescript(
-    Runtime::TypeScript,
-    "const ledger = granted.database('studio/production/app:books/database:db');
-const shop = app('shop', node('shop'), { resources: { orders: postgres() }, env: { LEDGER: ledger.readUrl } });
-export default backend('shop', shop, environment('production', override(shop, { resources: { orders: ledger } })));"
+    Language::TypeScript,
+    r"import { app, backend, environment, grant, json, local, node, postgres, queue, route } from 'zirbana';
+const [db, both, alone, loop] = [postgres(), postgres(), postgres(), {}];
+loop.self = loop;
+const several = app('several', node('several'), { processes: { web: { port: 1 }, admin: { port: 2 } } });
+const calls = [() => route(several), () => several.resource(db), () => backend('studio', [several]), () => backend('studio', null), () => backend('studio', local(), local()),
+    () => app(process.env.UNSET_NAME, node('api')), () => app({}, node('api'))];
+for (const call of calls) try { call(); console.error(`accepted ${call}`); } catch {}
+const api = app('api', node('api'), {
+    resources: { db, one: both, two: both, jobs: queue({ database: alone }), mail: queue({ database: both }) },
+    settings: { loop, absent: undefined, map: new Map(), later: Promise.resolve(1), large: 2 ** 53, none: NaN, symbol: Symbol('a'), whole: 10n, half: '\ud800', call: node, set: [new Set()] },
+    env: { NOWHERE: alone.url, LOOP: json(loop) },
+    seed: postgres(),
+});
+export default backend('studio', api, app('web', node('web'), { resources: { db } }), environment('live', grant(db, { to: ['shop/production'] })));",
+    &[
+        (8, "apps[0].settings", "loop.self absent map later large none symbol whole half call set[0]"), (8, "apps[0]", "env.NOWHERE seed"),
+        (9, "apps[0].resources", "jobs.queue.database mail.queue.database"), (11, "apps[0].env.LOOP.json.value.object", "self"), (14, "environments[0].grants[0]", "from")
+    ]
 )]
 #[case::python(
-    Runtime::Python,
-    "ledger = granted.database('studio/production/app:books/database:db')
-shop = app('shop', node('shop'), resources={'orders': postgres()}, env={'LEDGER': ledger.read_url})
-project = backend('shop', shop, environment('production', override(shop, resources={'orders': ledger})))"
+    Language::Python,
+    r#"from datetime import timedelta
+from zirbana import app, backend, environment, grant, json, local, node, postgres, queue, route
+db, both, alone, loop = postgres(), postgres(), postgres(), {}
+loop["self"] = loop
+several = app("several", node("several"), processes={"web": {"port": 1}, "admin": {"port": 2}})
+for call in (lambda: route(several), lambda: several.resource(db), lambda: backend("studio", [several]), lambda: backend("studio", None), lambda: backend("studio", local(), local())):
+    try:
+        print("accepted", call())
+    except (TypeError, ValueError):
+        pass
+api = app(
+    "api",
+    node("api"),
+    resources={"db": db, "one": both, "two": both, "jobs": queue(database=alone), "mail": queue(database=both)},
+    settings={"loop": loop, "span": timedelta(1), "set": {"eu"}, "bytes": b"eu", "none": float("nan"), "half": "\ud800", "call": node, "sets": [{1}], "keys": {1: "eu"}},
+    env={"NOWHERE": alone.url, "LOOP": json(loop)},
+)
+project = backend("studio", api, app("web", node("web"), resources={"db": db}), environment("live", grant(db, to=["shop/production"])))"#,
+    &[
+        (14, "apps[0].resources", "jobs.queue.database mail.queue.database"), (15, "apps[0].settings", "loop.self span set bytes none half call sets[0] keys"),
+        (16, "apps[0].env", "NOWHERE LOOP.json.value.object.self"), (18, "environments[0].grants[0]", "from")
+    ]
 )]
-fn what_another_backend_grants_is_read_and_bound_by_its_address(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
-    let (document, sites) = language.evaluate_statements(statements)?;
-    let read = json!({ "output": { "from": "studio/production/app:books/database:db", "field": "readUrl" } });
-    let found = ["/apps/0/env/LEDGER", "/environments/0/overrides/0/resources/orders"].map(|place| document.pointer(place).cloned());
-    assert_eq!(found, [Some(read), Some(json!({ "granted": "studio/production/app:books/database:db" }))]);
-    assert_eq!(sites.get("/environments/0/overrides/0/resources/orders/granted").map(|(_, line)| *line), Some(2), "the call that states the address");
+#[case::csharp(
+    Language::CSharp,
+    r#"#:package Zirbana.Definition@*
+
+using Zirbana.Definition;
+using static Zirbana.Definition.Builders;
+
+void Refuse(Func<object> call)
+{
+    try { Console.Error.WriteLine($"accepted {call()}"); } catch (Exception) { }
+}
+
+var (db, both, alone) = (Postgres(), Postgres(), Postgres());
+var several = App("several", Node("api"), processes: new() { ["web"] = new() { Port = 1 }, ["admin"] = new() { Port = 2 } });
+Refuse(() => Route(several));
+Refuse(() => $"{db.Url}");
+Refuse(() => several.Resource(db));
+Tree data = new();
+data["loop"] = data;
+var api = App("api", Node("api"),
+    resources: new() { ["db"] = db, ["one"] = both, ["two"] = both, ["jobs"] = Queue(database: alone), ["mail"] = Queue(database: both) },
+    settings: new() { ["half"] = "\ud800" },
+    env: new() { ["NOWHERE"] = alone.Url, ["LOOP"] = Json(data) });
+var web = App("web", Node("web"), resources: new() { ["db"] = db });
+return Backend("studio", [api, web, Environment("live", [Container("c", image: "i", env: new() { ["URL"] = db.Url })])]).Write(args);"#,
+    &[
+        (18, "apps[0]", "settings.half env.NOWHERE"), (19, "apps[0].resources", "jobs.queue.database mail.queue.database"), (21, "apps[0].env.LOOP.json.value.object", "loop"),
+        (23, "environments[0].containers[0].env", "URL")
+    ]
+)]
+fn everything_no_document_can_say_is_refused_in_one_run_at_the_line_that_says_it(#[case] language: Language, #[case] program: &str, #[case] places: &[(usize, &str, &str)]) -> Result<(), Failure> {
+    let project = TempDir::new_in(SCRATCH)?;
+    fs_err::write(project.path().join(filename(language, "backend")), program)?;
+    let printed = Evaluation::of(language, project.path(), "backend").err().ok_or("accepted all of it")?.to_string();
+    let reported = printed.lines().filter_map(|line| {
+        let (site, refusal) = line.split_once(": the value at `")?;
+        Some((site.rsplit(':').next()?.parse::<usize>().ok()?, refusal.split('`').next()?.to_owned()))
+    });
+    let wanted = places.iter().flat_map(|&(line, above, below)| below.split(' ').map(move |field| (line, format!("{above}.{field}"))));
+    assert_eq!(reported.collect::<BTreeSet<(usize, String)>>(), wanted.collect::<BTreeSet<_>>(), "{printed}");
+    assert!(!printed.contains("accepted"), "{printed}");
     Ok(())
 }
 
-#[rstest]
-#[case::typescript(
-    Runtime::TypeScript,
-    "const api = app('api', node('api'));
-const home = route(api);
-export default backend('studio', api, app('web', node('web'), { resources: { api } }), environment('live', home), environment('preview', home));"
-)]
-#[case::python(
-    Runtime::Python,
-    "api = app('api', node('api'))
-home = route(api)
-project = backend('studio', api, app('web', node('web'), resources={'api': api}), environment('live', home), environment('preview', home))"
-)]
-fn an_app_without_processes_stands_for_the_one_it_implies_wherever_it_is_passed(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
-    let (document, _) = language.evaluate_statements(statements)?;
-    let found = ["/apps/1/resources/api/process", "/environments/0/routes/0/target", "/environments/1/routes/0/target"].map(|place| document.pointer(place).and_then(Value::as_str));
-    assert_eq!(found, [Some("app:api/process:web"); 3], "one route stated in two environments stands in both");
-    Ok(())
-}
+// --- [SCHEMAS]
 
-#[rstest]
-#[case::typescript(
-    Runtime::TypeScript,
-    "const db = postgres();
-const api = app('api', node('api'), { resources: { db } });
-const to = ['shop/production'];
-export default backend('studio', api, environment('live', grant(db, { to }), grant(api.resource(db), { to })));"
-)]
-#[case::python(
-    Runtime::Python,
-    "db = postgres()
-api = app('api', node('api'), resources={'db': db})
-to = ['shop/production']
-project = backend('studio', api, environment('live', grant(db, to=to), grant(api.resource(db), to=to)))"
-)]
-fn a_resource_outside_its_app_stands_at_the_address_of_its_object(#[case] language: Runtime, #[case] statements: &str) -> Result<(), Failure> {
-    let (document, _) = language.evaluate_statements(statements)?;
-    let found = ["/environments/0/grants/0/from", "/environments/0/grants/1/from"].map(|place| document.pointer(place).and_then(Value::as_str));
-    assert_eq!(found, [Some("app:api/database:db"); 2]);
-    Ok(())
-}
-
-#[rstest]
-fn a_shared_object_taken_from_an_app_keeps_its_address_and_gives_the_login_of_that_app(
-    #[values(Runtime::TypeScript, Runtime::Python)] language: Runtime,
-    #[values("bucket", "queue")] kind: &str,
-) -> Result<(), Failure> {
-    let statements = match language {
-        Runtime::TypeScript => format!(
-            "const shared = {kind}('media');
-const api = app('api', node('api'), {{ resources: {{ files: shared }} }});
-const site = app('site', node('site'), {{ env: {{ TLS: api.resource(shared).tls }} }});
-export default backend('studio', api, site, environment('live', grant(shared, {{ to: ['shop/production'] }}), grant(api.resource(shared), {{ to: ['shop/production'] }})));"
-        ),
-        Runtime::Python => format!(
-            "shared = {kind}('media')
-api = app('api', node('api'), resources={{'files': shared}})
-site = app('site', node('site'), env={{'TLS': api.resource(shared).tls}})
-project = backend('studio', api, site, environment('live', grant(shared, to=['shop/production']), grant(api.resource(shared), to=['shop/production'])))"
-        ),
-    };
-    let (document, _) = language.evaluate_statements(&statements)?;
-    let found = ["/environments/0/grants/0/from", "/environments/0/grants/1/from", "/apps/1/env/TLS/output/from"].map(|place| document.pointer(place).and_then(Value::as_str));
-    let (object, login) = (format!("{kind}:media"), format!("app:api/{kind}:files"));
-    assert_eq!(found, [&object, &object, &login].map(|address| Some(address.as_str())));
-    Ok(())
-}
-
-#[rstest]
-#[case::several_processes(
-    "app:api has several processes. Choose web or admin",
-    "const api = app('api', node('api'), { processes: { web: { port: 1 }, admin: { port: 2 } } });
-export default backend('studio', api, environment('live', route(api)));",
-    "api = app('api', node('api'), processes={'web': {'port': 1}, 'admin': {'port': 2}})
-project = backend('studio', api, environment('live', route(api)))"
-)]
-#[case::request_under_no_key(
-    "<file>:2: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares under no key",
-    "export default backend('studio', app('api', node('api'), { resources: { jobs: queue({ database: postgres() }) } }));",
-    "project = backend('studio', app('api', node('api'), resources={'jobs': queue(database=postgres())}))"
-)]
-#[case::request_under_two_keys(
-    "<file>:3: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares as db and copy",
-    "const db = postgres();
-export default backend('studio', app('api', node('api'), { resources: { db, copy: db, jobs: queue({ database: db }) } }));",
-    "db = postgres()
-project = backend('studio', app('api', node('api'), resources={'db': db, 'copy': db, 'jobs': queue(database=db)}))"
-)]
-#[case::list_of_declarations(
-    "backend() takes app, environment, local, or telemetry as its builder returns it",
-    "export default backend('studio', [app('api', node('api'))]);",
-    "project = backend('studio', [app('api', node('api'))])"
-)]
-#[case::absent_declaration("backend() takes app, environment, local, or telemetry as its builder returns it", "export default backend('studio', null);", "project = backend('studio', None)")]
-#[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
-#[case::record_holding_itself(
-    "<file>:4: the value at `apps[0].settings.loop` holds itself",
-    "const settings = {};
-settings.loop = settings;
-export default backend('studio', app('api', node('api'), { settings }));",
-    "settings = {}
-settings['loop'] = settings
-project = backend('studio', app('api', node('api'), settings=settings))"
-)]
-#[case::resource_of_two_apps_outside_both(
-    "<file>:4: the value at `environments[0].grants[0].from` holds postgres(...), which is app:api/database:db and app:site/database:main",
-    "const db = postgres();
-const api = app('api', node('api'), { resources: { db } });
-export default backend('studio', api, app('site', node('site'), { resources: { main: db } }), environment('live', grant(db, { to: ['shop/production'] })));",
-    "db = postgres()
-api = app('api', node('api'), resources={'db': db})
-project = backend('studio', api, app('site', node('site'), resources={'main': db}), environment('live', grant(db, to=['shop/production'])))"
-)]
-#[case::tree_holding_itself(
-    "<file>:4: the value at `apps[0].settings.tree.json.value.object.self` holds itself",
-    "const tree = {};
-tree.self = tree;
-export default backend('studio', app('api', node('api'), { settings: { tree: json(tree) } }));",
-    "tree = {}
-tree['self'] = tree
-project = backend('studio', app('api', node('api'), settings={'tree': json(tree)}))"
-)]
-#[case::name_of_a_variable_that_is_not_set("app() takes its name as text, and was given undefined", "export default backend('studio', app(process.env.UNSET_NAME, node('api')));")]
-#[case::app_exported_in_place_of_the_backend("`backend.ts` declares no backend", "export default app('api', node('api'));")]
-#[case::builder_exported_in_place_of_the_backend("`backend.ts` declares no backend", "export default backend;")]
-#[case::record_in_place_of_a_name("app() takes its name as text, and was given", "export default backend('studio', app({}, node('api')));")]
-#[case::request_in_place_of_a_key(
-    "<file>:2: the value at `apps[0].seed` holds postgres(...), which app:api declares under no key",
-    "export default backend('studio', app('api', node('api'), { seed: postgres() }));"
-)]
-fn what_no_document_can_say_is_refused_in_each_language_that_states_it(#[case] refusal: &str, #[case] typescript: &str, #[case(opt)] python: Option<&str>) {
-    for (language, statements) in iter::chain([(Runtime::TypeScript, typescript)], python.map(|statements| (Runtime::Python, statements))) {
-        let refusal = refusal.replace("<file>", &language.filename("backend"));
-        let printed = language.evaluate_statements(statements).map_err(|error| error.to_string().replace('"', "'"));
-        assert!(printed.as_ref().is_err_and(|found| found.contains(&refusal) && !found.contains("/sdks/")), "{language:?} printed {printed:?}, and a trace ends at the line of the author");
-    }
-}
-
-#[rstest]
-#[case::typescript(
-    Runtime::TypeScript,
-    &["undefined", "new Map([['eu', 1]])", "Promise.resolve('eu')", "9007199254740993", "NaN", "Symbol('eu')", "10n", "'\\ud800'", "node", "[new Set()]"]
-)]
-#[case::python(Runtime::Python, &["timedelta(1)", "{'eu'}", "b'eu'", "float('nan')", "'\\ud800'", "node", "[{1}]", "{1: 'eu'}"])]
-fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] language: Runtime, #[case] values: &[&str]) {
-    let settings = values.iter().enumerate().map(|(index, value)| format!("'s{index}': {value},")).join("\n");
-    let (statements, first, rows) = match language {
-        Runtime::TypeScript => (format!("export default backend('studio', app('api', node('api'), {{ settings: {{\n{settings}\n}} }}));"), 2, 0),
-        Runtime::Python => (format!("from datetime import timedelta; project = backend('studio', app('api', node('api'), settings={{\n{settings}\n}}))"), 3, 1),
-    };
-    let printed = language.evaluate_statements(&statements).map_err(|error| error.to_string());
-    let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.filename("backend"), first + rows * index));
-    let reported = printed.as_ref().map_err(|text| text.lines().map(ToOwned::to_owned).collect_vec());
-    assert!(reported.as_ref().is_err_and(|lines| lines.len() == values.len() && iter::zip(lines, wanted).all(|(found, wanted)| found.contains(&wanted))), "{reported:?}");
-}
-
-#[rstest]
-#[case::names_nothing_declares_and_two_builders_share(
-    json!({
+#[test]
+fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place() -> Result<(), Failure> {
+    let schema = json!({
         "title": "Backend",
         "properties": { "owner": { "type": "string", "x-builder": { "reference": ["proces"] } }, "region": { "$ref": "#/$defs/Region" } },
         "$defs": {
-            "App": { "x-builder": { "builder": ["nmae"] }, "properties": { "name": { "type": "string" } } },
+            "App": { "x-builder": { "builder": ["name"] }, "properties": { "name": { "type": "string" } } },
             "Cache": { "x-builder": { "builder": [] }, "properties": {} },
             "cache": { "x-builder": { "builder": [] }, "properties": {} },
-        },
-    }),
-    &["`App` takes `nmae` by position", "`cache` makes a second builder", "`Backend.owner` refers to `proces`", "`Backend.region` refers to `Region`"]
-)]
-#[case::fields_beside_flattened_variants(
-    json!({ "title": "Backend", "properties": {}, "$defs": { "App": { "properties": { "name": { "type": "string" } }, "anyOf": [{ "type": "string" }] } } }),
-    &["`App` flattens an enum or a map"]
-)]
-#[case::parameters_a_language_spells_alike(
-    json!({
-        "title": "Backend",
-        "x-builder": { "builder": ["max-size", "max_size", "options"] },
-        "properties": { "max-size": { "type": "integer" }, "max_size": { "type": "integer" }, "options": { "type": "string" }, "region": { "type": "string" } },
-        "$defs": {
-            "App": { "x-builder": { "builder": ["name"] }, "properties": { "name": { "type": "string" } } },
+            "Grid": { "x-builder": { "builder": [] }, "properties": { "cells": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } } } },
             "Group": { "x-builder": { "builder": ["declarations"] }, "properties": { "declarations": { "type": "string" }, "apps": { "items": { "$ref": "#/$defs/App" } } } },
+            "Mixed": { "x-builder": { "builder": [] }, "properties": { "on": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "integer" } }] } } },
+            "Named": { "x-builder": { "builder": ["nmae"] }, "properties": { "name": { "type": "string" } } },
+            "Server": {
+                "x-builder": { "builder": ["max-size", "max_size", "options"] },
+                "properties": { "max-size": { "type": "integer" }, "max_size": { "type": "integer" }, "options": { "type": "string" }, "region": { "type": "string" } },
+            },
         },
-    }),
-    &[
-        "`Backend` gives two parameters the name `maxSize` in TypeScript",
-        "`Backend` gives two parameters the name `options` in TypeScript",
-        "`Backend` gives two parameters the name `max_size` in Python",
-        "`Backend` gives two parameters the name `maxSize` in C#",
-        "`Backend` gives two parameters the name `max_size` in Rust",
-        "`Group` gives two parameters the name `declarations` in TypeScript",
-        "`Group` gives two parameters the name `declarations` in Python",
-    ]
-)]
-#[case::a_list_beside_another_value(
-    json!({
-        "title": "Backend",
-        "x-builder": { "builder": [] },
-        "properties": { "on": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "integer" } }] } },
-    }),
-    &["`BackendOn` holds a list or a map beside other values"]
-)]
-#[case::a_list_of_lists(
-    json!({
-        "title": "Backend",
-        "x-builder": { "builder": [] },
-        "properties": { "grid": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } } },
-    }),
-    &["`Backend` holds a list of lists or a map of maps"]
-)]
-#[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`Backend.region` admits an empty value"])]
-fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] schema: Value, #[case] wanted: &[&str]) -> Result<(), Failure> {
-    let schema = schemars::Schema::try_from(schema)?;
-    let faults = Builders::compile(&schema).map(|_| ()).map_err(|errors| errors.iter().map(ToString::to_string).collect_vec());
-    assert!(faults.as_ref().is_err_and(|found| found.len() == wanted.len() && iter::zip(found, wanted).all(|(found, start)| found.starts_with(start))), "{faults:?}");
+    });
+    let faults = Builders::compile(&schema.try_into()?).err().ok_or("built every function")?;
+    let places = faults.iter().map(|fault| fault.at.as_str()).sorted().dedup_with_count().collect_vec();
+    let wanted = [(1, "Backend.owner"), (1, "Backend.region"), (1, "Grid"), (2, "Group"), (1, "MixedOn"), (1, "Named"), (5, "Server"), (1, "cache")];
+    assert_eq!(places, wanted, "{}", faults.iter().join("\n"));
     Ok(())
 }
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "sdks/typescript/zirbana", &["values.ts", "package.json"], &[
-    "node", "--input-type=module", "-e",
+#[case::typescript(
+    Language::TypeScript, "zirbana", "sdks/typescript/zirbana", ".", &["values.ts", "package.json"],
     "import { backend, delete_, github, none } from './definition.ts';
 console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')],
-    partitions: [{ every: '1d' }, { every: 7 }], ports: ['http', 7], labels: { a: ['http', 7], b: 'http' }, delivery: github('c') })));",
-])]
-#[case::python(Language::Python, "sdks/python/zirbana", &["python/zirbana/_values.py", "python/zirbana/_lists.py"], &[
-    "python3", "-B", "-c",
+    partitions: [{ every: '1d' }, { every: 7 }], ports: ['http', 7], labels: { a: ['http', 7], b: 'http' }, delivery: github('c'),
+    note: 'kept', pair: ['a', 1], span: { start: 'a', end: 'b' } })));"
+)]
+#[case::python(
+    Language::Python, "zirbana", "sdks/python/zirbana", ".", &["python/zirbana/_values.py", "python/zirbana/_lists.py"],
     "import json; from zirbana import Rest, Window, backend, delete, github, none
 stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')],
-    partitions=[{'every': '1d'}, {'every': 7}], ports=['http', 7], labels={'a': ['http', 7], 'b': 'http'}, delivery=github('c'))
-print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held._tag else held._record))",
-])]
-fn a_field_reaches_the_record_under_any_name(#[case] language: Language, #[case] sdk: &str, #[case] runtime: &[&str], #[case] program: &[&str]) -> Result<(), Failure> {
-    let (schema, wanted) = spellings()?;
-    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let rendered = Builders::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0");
-    let packaged = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
-    rendered.into_iter().map(Ok).chain(packaged).try_for_each(|file: io::Result<(PathBuf, String)>| {
-        let (path, text) = file?;
-        let path = project.path().join(path);
+    partitions=[{'every': '1d'}, {'every': 7}], ports=['http', 7], labels={'a': ['http', 7], 'b': 'http'}, delivery=github('c'),
+    note='kept', pair=['a', 1], span={'start': 'a', 'end': 'b'})
+print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held._tag else held._record))"
+)]
+#[case::csharp(
+    Language::CSharp, "Zirbana.Definition", "sdks/dotnet/Zirbana.Definition", ".", &["Declaration.cs", "Evaluation.cs", "Expression.cs"],
+    r#"#:include Builders.g.cs
+#:include Declaration.cs
+#:include Evaluation.cs
+#:include Expression.cs
+
+using Zirbana.Definition;
+using static Zirbana.Definition.Builders;
+
+return Backend(5, _2fa: true, readOnly: true, window: new() { From = WindowFrom.A, MaxAge = 1 }, rest: new(), rules: [Delete("a"), None("b")],
+    partitions: [Partition.Time("1d"), Partition.Count(7)], ports: ["http", 7], labels: new() { ["a"] = ["http", 7], ["b"] = "http" }, delivery: Github("c"),
+    note: "kept", pair: new System.Text.Json.Nodes.JsonArray("a", 1), span: new() { Start = "a", End = "b" }).Write(args);"#
+)]
+#[case::rust(
+    Language::Rust, "zirbana-declarations", "crates/definition/declarations", "declarations", &["declaration.rs", "evaluation.rs"],
+    r#"---
+[package]
+edition = "2024"
+[dependencies]
+zirbana-declarations.path = "declarations"
+---
+use zirbana_declarations::{Backend, Partition, Rest, Span, Window, WindowFrom, backend, delete, github, json, none};
+fn main() -> Backend {
+    let window = Window::new(WindowFrom::A).max_age(1);
+    backend(5)._2fa(true).read_only(true).window(window).rest(Rest::new()).rules((delete("a"), none("b")))
+        .partitions([Partition::time("1d"), Partition::count(7)]).ports(("http", 7)).labels("a", ("http", 7)).labels("b", "http").delivery(github("c"))
+        .note("kept").pair(json!(["a", 1])).span(Span::new("a").end("b"))
+}
+"#
+)]
+fn a_field_reaches_the_record_under_any_name(
+    #[case] language: Language,
+    #[case] name: &str,
+    #[case] sdk: &str,
+    #[case] within: &str,
+    #[case] runtime: &[&str],
+    #[case] program: &str,
+) -> Result<(), Failure> {
+    let ((schema, wanted), project) = (spellings(), TempDir::new_in(SCRATCH)?);
+    let package = project.path().join(within);
+    let builders = Builders::compile(&schema.try_into()?).map_err(|faults| faults.iter().join("\n"))?;
+    let runtime = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?))).collect::<io::Result<Vec<_>>>()?;
+    let manifest = "[package]\nname = \"zirbana-declarations\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nserde_json = \"1\"\n[workspace]\n";
+    for (path, text) in iter::chain(builders.render(language, name, "1.0.0"), runtime).chain([("Cargo.toml".into(), manifest.to_owned())]) {
+        let path = package.join(path);
         fs_err::create_dir_all(path.with_file_name(""))?;
-        fs_err::write(path, text)
-    })?;
-    let (executable, arguments) = program.split_first().ok_or("a program has a runtime")?;
-    let output = Command::new(executable).args(arguments).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
-    let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
-    assert_eq!(record, Some(wanted), "{}", output_text(&output));
+        fs_err::write(path, text)?;
+    }
+    let file = filename(language, "backend");
+    fs_err::write(project.path().join(&file), program)?;
+    let printed = run(language, project.path(), &[OsStr::new(&file)])?;
+    assert_eq!(read::<Value>(printed.lines().last().unwrap_or_default().as_bytes())?, wanted);
+    Ok(())
+}
+
+// --- [OPERATIONS]
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Status {
+    #[schemars(extend("format" = "uuid"))]
+    change: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Disk {
+    status: disks::Status,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+enum Copying {
+    Branch,
+    Clone,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Region(String);
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Zone(String);
+
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+enum Place {
+    Region(Region),
+    Zone(Zone),
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Machine {
+    status: Status,
+    disk: Disk,
+    copying: Copying,
+    place: Place,
+}
+
+#[test]
+fn types_of_one_name_are_told_apart_by_the_type_that_holds_them_and_keep_their_format() -> Result<(), Failure> {
+    let mut operations = Operations::new::<Machine, Disk>("");
+    operations.register::<(), Machine>("inspect");
+    let Sources { typescript, csharp, .. } = operations.render()?;
+    let names = typescript.lines().filter_map(|line| line.strip_prefix("export interface ")?.split(' ').next()).filter(|name| name.contains("Status")).collect_vec();
+    assert_eq!(names, ["DiskStatus", "MachineStatus"], "{typescript}");
+    assert!(typescript.contains("readonly place: string;") && !typescript.contains("Zone"), "{typescript}");
+    assert!(csharp.contains("public required Guid? Change ") && csharp.contains("record CloneCase()"), "{csharp}");
     Ok(())
 }

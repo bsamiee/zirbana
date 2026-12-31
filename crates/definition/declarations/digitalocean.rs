@@ -84,20 +84,12 @@ crate::declaration::handle! {
     pub fn zone(
         /// Domain of the zone. The document writes it as `zone:<domain>`.
         domain = "id": String => address("zone"),
-    ) -> Zone {
+    ) -> Zone at stated {
         kind { tag: "digitalocean.zone" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }

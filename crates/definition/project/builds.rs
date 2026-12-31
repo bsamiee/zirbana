@@ -1,4 +1,3 @@
-use crate::errors::{Refusal, Site, repeated};
 use crate::machine::{Machine, MachineReference};
 use crate::names::{BuildkitEndpoint, VariableName};
 use crate::registry::{ImageRepository, RootCertificate};
@@ -48,25 +47,10 @@ pub struct BuildkitTls {
 }
 
 impl Builds {
-    #[must_use]
     pub fn reserves(&self, machine: &Machine) -> bool {
         self.builders.iter().flatten().any(|builder| match builder {
             Builder::Machine(reference) => reference.includes(machine),
             Builder::Local | Builder::Buildkit(_) => false,
         })
-    }
-
-    pub(crate) fn machines(&self, at: &Site) -> impl Iterator<Item = (Site, &MachineReference)> + Clone {
-        let builders = at.rows("builders", self.builders.iter().flatten());
-        builders.filter_map(|(at, builder)| if let Builder::Machine(reference) = builder { Some((at.key("machine"), reference)) } else { None })
-    }
-
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let encrypted = at.rows("builders", self.builders.iter().flatten()).filter_map(|(at, builder)| match builder {
-            Builder::Buildkit(Buildkit { endpoint, tls: Some(_) }) if endpoint.is_socket() =>
-                Some(at.keys(&["buildkit", "tls"]).refuse(format!("`{endpoint}` is a socket of this computer, which takes no TLS"))),
-            Builder::Local | Builder::Machine(_) | Builder::Buildkit(_) => None,
-        });
-        encrypted.chain(repeated(self.machines(at).map(|(at, reference)| (reference, at)), |reference| format!("`{reference}` is a builder already"))).collect()
     }
 }

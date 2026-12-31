@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { argv, cwd, env, stdout } from 'node:process';
 import { inspect } from 'node:util';
@@ -35,9 +36,9 @@ const report = async (app: string, form: string, entry: string, read: () => unkn
     }
 };
 
-const [extension = '', ...apps] = argv.slice(2);
-await Promise.all(apps.map(async (app) => {
-    const bindings = await import(join(cwd(), `${app}.${extension}`)) as Bindings;
+await Promise.all(argv.slice(2).map(async (app) => {
+    const script = join(cwd(), `${app}.js`);
+    const bindings = await import(existsSync(script) ? script : join(cwd(), `${app}.ts`)) as Bindings;
     const values = app === 'server' ? undefined : given(app);
     await report(app, 'whole', '', () => bindings.loadResources?.(`data:application/json,${encodeURIComponent(JSON.stringify(values))}`) ?? bindings.resources(values));
     const readers = Object.entries(bindings as unknown as Readonly<Record<string, Read>>).filter(([exported]) => exported.startsWith('get'));

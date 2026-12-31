@@ -9,37 +9,28 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference};
+use zirbana_placement::resources::Run;
 use zirbana_provisioning::record::Request;
 use zirbana_reachability::paths::Path;
 use zirbana_rollouts::autoscaling::Desired;
 
 use super::Snapshot;
-use super::release::Contents;
+use super::release::{Contents, ReleaseVersion};
 use super::volumes::VolumeSource;
 use super::work::workloads::Generation;
-use super::work::{Infrastructure, Resource, Rewrite};
+use super::work::{Infrastructure, Rewrite, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Replicas {
     pub desired: Desired,
-    pub places: BTreeMap<ComputeTarget, usize>,
-    pub members: BTreeMap<String, Member>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub drained: BTreeMap<Uuid, Drain>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase")]
-pub enum Drain {
-    Requested,
-    Acknowledged,
+    pub places: BTreeMap<ComputeTarget, usize> = BTreeMap::new(),
+    pub members: BTreeMap<String, Member> = BTreeMap::new(),
+    pub drained: BTreeSet<Uuid> = BTreeSet::new(),
 }
 
 impl Replicas {
-    #[must_use]
     pub fn stands_on(&self, target: &ComputeTarget) -> bool { self.places.contains_key(target) || self.members.values().any(|member| member.on == *target) }
 
     pub fn present(&self) -> impl Iterator<Item = &Member> { self.members.values().filter(|member| member.service != Service::Stopped) }
@@ -48,7 +39,6 @@ impl Replicas {
 
     pub fn left(&self) -> impl Iterator<Item = &Member> { self.present().filter(|member| !self.places.contains_key(&member.on)) }
 
-    #[must_use]
     pub fn is_former(&self, member: &Member, next: Option<Uuid>) -> bool { !self.places.contains_key(&member.on) || next.is_some_and(|next| !member.fits.contains(&next)) }
 
     pub(crate) fn numbers(&self, target: &ComputeTarget) -> impl Iterator<Item = NonZero<usize>> {
@@ -57,43 +47,35 @@ impl Replicas {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Placed {
     pub desired: Desired,
-    pub places: BTreeMap<ComputeTarget, usize>,
+    pub places: BTreeMap<ComputeTarget, usize> = BTreeMap::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Member {
     pub release: Uuid,
     pub settings: Uuid,
-    pub fits: BTreeSet<Uuid>,
+    pub fits: BTreeSet<Uuid> = BTreeSet::new(),
     pub on: ComputeTarget,
     #[schemars(with = "String")]
     pub since: Timestamp,
     pub copies: Copies,
     pub drain: Duration,
-    pub id: Option<String>,
-    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub id: Option<String> = None,
+    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>> = BTreeMap::new(),
     #[schemars(skip)]
-    pub(crate) paths: BTreeMap<Address, Path<Address>>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub paths: BTreeMap<Address, Path<Address>> = BTreeMap::new(),
     #[schemars(skip)]
-    pub credentials: BTreeSet<Generation>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub volumes: BTreeMap<Id<{ Kind::Volume }>, VolumeSource>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub addresses: Option<BTreeSet<IpAddr>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry: Option<Retry>,
+    pub credentials: BTreeSet<Generation> = BTreeSet::new(),
+    pub volumes: BTreeMap<Id<{ Kind::Volume }>, VolumeSource> = BTreeMap::new(),
+    pub addresses: Option<BTreeSet<IpAddr>> = None,
+    pub retry: Option<Retry> = None,
     pub service: Service,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Copy, schemars::JsonSchema)]
 pub struct Retry {
     pub tries: u32,
     #[schemars(with = "String")]
@@ -112,7 +94,25 @@ impl Retry {
 }
 
 impl Member {
+    pub(crate) fn starting(run: &Run<()>, release: Uuid, on: ComputeTarget, copies: Copies, ports: BTreeMap<NonZero<u16>, NonZero<u16>>) -> Self {
+        let until = copies.deadline(run.keep.starts_within());
+        Self {
+            release,
+            settings: release,
+            fits: BTreeSet::from([release]),
+            on,
+            since: Timestamp::now(),
+            copies: copies.scaled(copies.wanted(), until),
+            drain: run.keep.drains_within(),
+            ports,
+            service: Service::Starting { until },
+            ..
+        }
+    }
+
     pub(crate) fn container<'member>(&'member self, name: &'member str) -> &'member str { self.id.as_deref().unwrap_or(name) }
+
+    pub(crate) fn fitting(&self, version: Option<ReleaseVersion<'_>>) -> Option<Uuid> { version.map(|version| version.release).filter(|release| self.fits.contains(release)) }
 
     pub(crate) const fn awaited_until(&self) -> Option<Timestamp> {
         match (self.service, self.copies) {
@@ -127,6 +127,8 @@ impl Member {
         self.volumes.iter().any(is_moved)
     }
 
+    pub(crate) fn may_retry(&self) -> bool { self.retry.is_none_or(|retry| retry.after <= Timestamp::now()) }
+
     pub(crate) fn drained_by(&self, now: Timestamp) -> Timestamp {
         match self.copies {
             Copies::Numbered(_) => after(now, self.drain),
@@ -135,8 +137,7 @@ impl Member {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase")]
+#[stored(Copy, schemars::JsonSchema)]
 pub enum Copies {
     Numbered(NonZero<usize>),
     Counted {
@@ -148,7 +149,16 @@ pub enum Copies {
 }
 
 impl Copies {
-    #[must_use]
+    pub(crate) const PROGRESS_DEADLINE: core::time::Duration = core::time::Duration::from_mins(10);
+
+    pub(crate) fn deadline(self, startup: Duration) -> Timestamp {
+        let placement = match self {
+            Self::Numbered(_) => core::time::Duration::ZERO,
+            Self::Counted { .. } => Self::PROGRESS_DEADLINE,
+        };
+        after(Timestamp::now(), startup).checked_add(placement).unwrap_or(Timestamp::MAX)
+    }
+
     pub fn count(self) -> usize {
         match self {
             Self::Numbered(_) => 1,
@@ -156,7 +166,6 @@ impl Copies {
         }
     }
 
-    #[must_use]
     pub const fn wanted(self) -> usize {
         match self {
             Self::Numbered(_) => 1,
@@ -164,7 +173,6 @@ impl Copies {
         }
     }
 
-    #[must_use]
     pub fn ready(self) -> usize {
         match self {
             Self::Numbered(_) => 1,
@@ -172,7 +180,6 @@ impl Copies {
         }
     }
 
-    #[must_use]
     pub const fn is_settled(self) -> bool {
         match self {
             Self::Numbered(_) => true,
@@ -201,7 +208,6 @@ impl Copies {
         }
     }
 
-    #[must_use]
     pub const fn number(self) -> Option<NonZero<usize>> {
         match self {
             Self::Numbered(number) => Some(number),
@@ -229,7 +235,7 @@ pub enum Service {
 
 zirbana::Rewrite! { Infrastructure: Desired }
 
-pub(crate) fn after(now: Timestamp, time: Duration) -> Timestamp { now.checked_add(core::time::Duration::from(time)).unwrap_or(Timestamp::MAX) }
+pub(crate) fn after(now: Timestamp, time: impl Into<Option<Duration>>) -> Timestamp { now.checked_add(time.into().map_or_default(core::time::Duration::from)).unwrap_or(Timestamp::MAX) }
 
 impl Snapshot {
     pub(crate) fn lacks_copy(&self, process: &ProcessReference, on: &ComputeTarget, is_same: impl Fn(&str, &Member) -> bool) -> bool {
@@ -242,7 +248,7 @@ impl Snapshot {
     }
 
     pub(crate) fn copies_of(&self, request: &Request<Infrastructure>) -> BTreeMap<ComputeTarget, usize> {
-        let (release, app) = (request.release.unwrap_or(request.id), Contents::work(&request.work).map(|contents| Address::from(&contents.app.id)));
+        let (release, app) = (request.release.unwrap_or(request.id), request.work_of::<Contents>().map(|contents| Address::from(&contents.app.id)));
         let own = self.replicas.iter().filter(|(owner, _)| app.as_ref().is_some_and(|app| app.contains(owner))).flat_map(|(_, replicas)| replicas.present());
         own.filter(|member| member.fits.contains(&release)).map(|member| (member.on.clone(), member.copies.count())).into_grouping_map().sum().into_iter().collect()
     }

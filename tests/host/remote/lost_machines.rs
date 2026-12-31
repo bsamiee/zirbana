@@ -29,10 +29,10 @@ use zirbana_provisioning::record::Waiting;
 
 use super::backups::run_in;
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, Plan, WITHIN, answering, app, eventually, internet, undisturbed};
+use crate::support::deployment::{Deployment, Plan, answering, app, eventually, internet, undisturbed};
 use crate::support::machines::{Interrupted, Machine};
 use crate::support::suppliers::Incus;
-use crate::support::{self, BUSYBOX, succeeded};
+use crate::support::{self, BUSYBOX, WITHIN, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -575,7 +575,7 @@ async fn a_new_server_starts_released_images_alone_and_an_app_that_lost_its_own_
     let commit = |version: &str| {
         let (recipe, folders) = (format!("FROM {BUSYBOX}\nCOPY version /version\n"), ["alone", "shared"]);
         let files = folders.iter().flat_map(|folder| [(format!("{folder}/Dockerfile"), recipe.clone()), (format!("{folder}/version"), format!("{version} {folder}"))]).collect::<Vec<_>>();
-        committed(shop.author.path(), &files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>(), &[])
+        committed(shop.root.path(), &files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>(), &[])
     };
     let work = |name: &str| app(name, &json!({}), &json!({ "work": resident(&json!({})) }));
     let built = |name: &str| with(work(name), &json!({ "source": { "dockerfile": { "path": format!("{name}/Dockerfile") } } }));

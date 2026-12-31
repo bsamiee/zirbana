@@ -24,7 +24,7 @@ interface Scalars {
 /** What a program reads by a form: the word of a scalar, or a record of fields such as those of `connectionFields`. */
 export type Reading<Form> = Form extends keyof Scalars ? Scalars[Form] : {
     readonly [Name in keyof Form]:
-        Form[Name] extends readonly [string, infer Part, infer Absent] ? Reading<Part> | Absent
+        Form[Name] extends readonly [string, infer Part, "absent"] ? Reading<Part> | null
         : Form[Name] extends readonly [string, infer Part] ? Reading<Part>
         : Form[Name];
 };
@@ -52,211 +52,293 @@ interface Decoding {
 
 declare const process: { readonly env: Values };
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+const decoding = {
+    whole: (text, least, most) => {
+        const value = Number(text);
+        return Number.isInteger(value) && value >= least && value <= most && String(value) === text ? value : undefined;
+    },
+    scalars: {
+        text: { expected: "text", parse: (text) => text },
+        secret: { expected: "text", parse: (text) => text },
+        port: { expected: "a port from 1 to 65535", parse: (text) => decoding.whole(text, 1, 65_535) },
+        integer: { expected: "a whole number", parse: (text) => decoding.whole(text, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) },
+        flag: { expected: "true or false", parse: (text) => text === "true" || (text === "false" ? false : undefined) },
+    },
+    decode: (values, variable, form, absent) => {
+        if (typeof form === "object") {
+            const prefix = variable && `${variable}_`;
+            const fields = Object.entries(form).map(([name, field]) =>
+                Array.isArray(field) ? { name, part: field[1], ...decoding.decode(values, prefix + field[0], field[1], field[2] === "absent" ? null : undefined) } : { name, part: undefined, value: field, faults: [] });
+            const properties = fields.map(({ name, part, value }) => [name, part === "secret" ? { get: () => value } : { enumerable: true, value }]);
+            return { value: Object.freeze(Object.defineProperties({}, Object.fromEntries(properties))), faults: fields.flatMap(({ faults }) => faults) };
+        }
+        const text = values[variable];
+        if (text === undefined) return { value: absent, faults: absent === undefined ? [`${variable} is not set`] : [] };
+        const { expected, parse } = decoding.scalars[form];
+        const value = parse(text);
+        return value === undefined ? { value: absent, faults: [`${variable} holds ${JSON.stringify(text)}, not ${expected}`] } : { value, faults: [] };
+    },
+    read: (app, [variable, form], values) => {
+        const { value, faults } = decoding.decode(values ?? process.env, variable, form);
+        if (faults.length === 0) return value;
+        const advice = values === undefined ? `: start it with \`zirbana exec app:${app} -- <command>\`` : "";
+        throw new Error(`app ${app} cannot read its resources: ${faults.join(", ")}${advice}`);
+    },
+} as Decoding;
+
+/** Reads a value or connection of an app by its form. An error names each variable that is missing or malformed. */
+export const read: Read = decoding.read;
+
 declare const carried: unique symbol;
 
-/** PostgreSQL database. */
-export interface RelationalDatabase {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    readonly database: string;
+/** Fields of `RelationalDatabase`, as `read` takes them. */
+export const relationalDatabaseFields = {
+    host: ["HOST", "text"],
+    port: ["PORT", "port"],
+    user: ["USER", "text"],
+    password: ["PASSWORD", "secret"],
+    database: ["DATABASE", "text"],
     /** Direct connection, for session state, `LISTEN` and advisory locks. */
-    readonly url: string;
+    url: ["URL", "secret"],
     /** Connection through the transaction pool, for request handlers and workers. */
-    readonly poolUrl: string;
+    poolUrl: ["POOL_URL", "secret"],
     /** Connection of a role that only reads, to the reader endpoint or the primary. */
-    readonly readUrl: string;
+    readUrl: ["READ_URL", "secret"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
+    tls: ["TLS", "flag"],
     /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-}
+    authority: ["AUTHORITY", "text", "absent"],
+} as const;
+
+/** PostgreSQL database. */
+export interface RelationalDatabase extends Reading<typeof relationalDatabaseFields> {}
+
+/** Fields of `ObjectStorage`, as `read` takes them. */
+export const objectStorageFields = {
+    endpoint: ["ENDPOINT", "text"],
+    region: ["REGION", "text"],
+    bucket: ["BUCKET", "text"],
+    accessKeyId: ["ACCESS_KEY_ID", "text"],
+    secretAccessKey: ["SECRET_ACCESS_KEY", "secret"],
+    /** Whether the server proves its name with a certificate. */
+    tls: ["TLS", "flag"],
+    /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
+    authority: ["AUTHORITY", "text", "absent"],
+    forcePathStyle: ["FORCE_PATH_STYLE", "flag"],
+    /** When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`. */
+    requestChecksumCalculation: ["REQUEST_CHECKSUM_CALCULATION", "text"],
+} as const;
 
 /** Bucket behind the S3 API. */
-export interface ObjectStorage {
-    readonly endpoint: string;
-    readonly region: string;
-    readonly bucket: string;
-    readonly accessKeyId: string;
-    readonly secretAccessKey: string;
+export interface ObjectStorage extends Reading<typeof objectStorageFields> {}
+
+/** Fields of `Cache`, as `read` takes them. */
+export const cacheFields = {
+    host: ["HOST", "text"],
+    port: ["PORT", "port"],
+    user: ["USER", "text"],
+    password: ["PASSWORD", "secret"],
+    /** Start of every key and channel this app can use. */
+    prefix: ["PREFIX", "text"],
+    url: ["URL", "secret"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
+    tls: ["TLS", "flag"],
     /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-    readonly forcePathStyle: boolean;
-    /** When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`. */
-    readonly requestChecksumCalculation: string;
-}
+    authority: ["AUTHORITY", "text", "absent"],
+} as const;
 
 /** Keys and channels of a cache, which can evict them. */
-export interface Cache {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
+export interface Cache extends Reading<typeof cacheFields> {}
+
+/** Fields of `KeyValue`, as `read` takes them. */
+export const keyValueFields = {
+    host: ["HOST", "text"],
+    port: ["PORT", "port"],
+    user: ["USER", "text"],
+    password: ["PASSWORD", "secret"],
     /** Start of every key and channel this app can use. */
-    readonly prefix: string;
-    readonly url: string;
+    prefix: ["PREFIX", "text"],
+    url: ["URL", "secret"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
+    tls: ["TLS", "flag"],
     /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-}
+    authority: ["AUTHORITY", "text", "absent"],
+} as const;
 
 /** Keys and channels that stay until they are deleted or expire. */
-export interface KeyValue {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    /** Start of every key and channel this app can use. */
-    readonly prefix: string;
-    readonly url: string;
+export interface KeyValue extends Reading<typeof keyValueFields> {}
+
+/** Fields of `Queue`, as `read` takes them. */
+export const queueFields = {
+    /** Service that holds the messages, such as `postgres`. */
+    store: ["STORE", "text"],
+    /** Direct connection, for session state, `LISTEN` and advisory locks. */
+    url: ["URL", "secret"],
+    /** Connection through the transaction pool, for request handlers and workers. */
+    poolUrl: ["POOL_URL", "secret"],
+    name: ["NAME", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-}
+    tls: ["TLS", "flag"],
+    role: "private",
+} as const;
 
 /** Queue of this app alone, which sends and receives. */
-export interface Queue<in out Message = Payload> {
-    /** Service that holds the messages, such as `postgres`. */
-    readonly store: string;
-    /** Direct connection, for session state, `LISTEN` and advisory locks. */
-    readonly url: string;
-    /** Connection through the transaction pool, for request handlers and workers. */
-    readonly poolUrl: string;
-    readonly name: string;
-    /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    readonly role: "private";
+export interface Queue<in out Message = Payload> extends Reading<typeof queueFields> {
     /** JSON Schema of its messages. Absent where the definition declares none. */
     readonly message?: MessageSchema<Message>;
     /** Type of its messages alone, never a value. */
     readonly [carried]?: (message: Message) => Message;
 }
 
-/** Queue this app sends to and another app receives from. */
-export interface QueueSender<in Message = Payload> {
+/** Fields of `QueueSender`, as `read` takes them. */
+export const queueSenderFields = {
     /** Service that holds the messages, such as `postgres`. */
-    readonly store: string;
+    store: ["STORE", "text"],
     /** Direct connection, for session state, `LISTEN` and advisory locks. */
-    readonly url: string;
+    url: ["URL", "secret"],
     /** Connection through the transaction pool, for request handlers and workers. */
-    readonly poolUrl: string;
-    readonly name: string;
+    poolUrl: ["POOL_URL", "secret"],
+    name: ["NAME", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    readonly role: "sender";
+    tls: ["TLS", "flag"],
+    role: "sender",
+} as const;
+
+/** Queue this app sends to and another app receives from. */
+export interface QueueSender<in Message = Payload> extends Reading<typeof queueSenderFields> {
     /** JSON Schema of its messages. Absent where the definition declares none. */
     readonly message?: MessageSchema<Message>;
     /** Type of its messages alone, never a value. */
     readonly [carried]?: (message: Message) => void;
 }
 
-/** Queue this app receives from. */
-export interface QueueReceiver<out Message = Payload> {
+/** Fields of `QueueReceiver`, as `read` takes them. */
+export const queueReceiverFields = {
     /** Service that holds the messages, such as `postgres`. */
-    readonly store: string;
+    store: ["STORE", "text"],
     /** Direct connection, for session state, `LISTEN` and advisory locks. */
-    readonly url: string;
+    url: ["URL", "secret"],
     /** Connection through the transaction pool, for request handlers and workers. */
-    readonly poolUrl: string;
-    readonly name: string;
+    poolUrl: ["POOL_URL", "secret"],
+    name: ["NAME", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    readonly role: "receiver";
+    tls: ["TLS", "flag"],
+    role: "receiver",
+} as const;
+
+/** Queue this app receives from. */
+export interface QueueReceiver<out Message = Payload> extends Reading<typeof queueReceiverFields> {
     /** JSON Schema of its messages. Absent where the definition declares none. */
     readonly message?: MessageSchema<Message>;
     /** Type of its messages alone, never a value. */
     readonly [carried]?: () => Message;
 }
 
-/** Event stream this app publishes and subscribes to. */
-export interface Stream<in out Message = Payload> {
+/** Fields of `Stream`, as `read` takes them. */
+export const streamFields = {
     /** Service that holds the messages, such as `postgres`. */
-    readonly store: string;
+    store: ["STORE", "text"],
     /** Direct connection, for session state, `LISTEN` and advisory locks. */
-    readonly url: string;
+    url: ["URL", "secret"],
     /** Connection through the transaction pool, for request handlers and workers. */
-    readonly poolUrl: string;
-    readonly name: string;
+    poolUrl: ["POOL_URL", "secret"],
+    name: ["NAME", "text"],
     /** Name of this app, which starts the name of each of its subscriptions. */
-    readonly app: string;
+    app: ["APP", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
+    tls: ["TLS", "flag"],
+} as const;
+
+/** Event stream this app publishes and subscribes to. */
+export interface Stream<in out Message = Payload> extends Reading<typeof streamFields> {
     /** JSON Schema of its messages. Absent where the definition declares none. */
     readonly message?: MessageSchema<Message>;
     /** Type of its messages alone, never a value. */
     readonly [carried]?: (message: Message) => Message;
 }
 
-/** Identity provider whose tokens this app verifies. */
-export interface Identity {
-    readonly issuer: string;
-    readonly discoveryUrl: string;
-    readonly jwksUrl: string;
+/** Fields of `Identity`, as `read` takes them. */
+export const identityFields = {
+    issuer: ["ISSUER", "text"],
+    discoveryUrl: ["DISCOVERY_URL", "text"],
+    jwksUrl: ["JWKS_URL", "text"],
     /** Value the `aud` claim of a token must hold. */
-    readonly audience: string;
+    audience: ["AUDIENCE", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-}
+    tls: ["TLS", "flag"],
+} as const;
+
+/** Identity provider whose tokens this app verifies. */
+export interface Identity extends Reading<typeof identityFields> {}
+
+/** Fields of `IdentityPublicClient`, as `read` takes them. */
+export const identityPublicClientFields = {
+    issuer: ["ISSUER", "text"],
+    discoveryUrl: ["DISCOVERY_URL", "text"],
+    jwksUrl: ["JWKS_URL", "text"],
+    /** Value the `aud` claim of a token must hold. */
+    audience: ["AUDIENCE", "text"],
+    /** Whether the server proves its name with a certificate. */
+    tls: ["TLS", "flag"],
+    clientId: ["CLIENT_ID", "text"],
+    callback: ["CALLBACK", "text"],
+    role: "public-client",
+} as const;
 
 /** Identity provider that signs users in to this app, which holds no secret. */
-export interface IdentityPublicClient {
-    readonly issuer: string;
-    readonly discoveryUrl: string;
-    readonly jwksUrl: string;
+export interface IdentityPublicClient extends Reading<typeof identityPublicClientFields> {}
+
+/** Fields of `IdentityConfidentialClient`, as `read` takes them. */
+export const identityConfidentialClientFields = {
+    issuer: ["ISSUER", "text"],
+    discoveryUrl: ["DISCOVERY_URL", "text"],
+    jwksUrl: ["JWKS_URL", "text"],
     /** Value the `aud` claim of a token must hold. */
-    readonly audience: string;
+    audience: ["AUDIENCE", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    readonly clientId: string;
-    readonly callback: string;
-    readonly role: "public-client";
-}
+    tls: ["TLS", "flag"],
+    clientId: ["CLIENT_ID", "text"],
+    clientSecret: ["CLIENT_SECRET", "secret"],
+    callback: ["CALLBACK", "text"],
+    /** Scopes to request, separated by spaces. */
+    scopes: ["SCOPES", "text"],
+    role: "confidential-client",
+} as const;
 
 /** Identity provider that signs users in to this app. */
-export interface IdentityConfidentialClient {
-    readonly issuer: string;
-    readonly discoveryUrl: string;
-    readonly jwksUrl: string;
-    /** Value the `aud` claim of a token must hold. */
-    readonly audience: string;
+export interface IdentityConfidentialClient extends Reading<typeof identityConfidentialClientFields> {}
+
+/** Fields of `Process`, as `read` takes them. */
+export const processFields = {
+    host: ["HOST", "text"],
+    port: ["PORT", "port"],
+    url: ["URL", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    readonly clientId: string;
-    readonly clientSecret: string;
-    readonly callback: string;
-    /** Scopes to request, separated by spaces. */
-    readonly scopes: string;
-    readonly role: "confidential-client";
-}
+    tls: ["TLS", "flag"],
+    /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
+    authority: ["AUTHORITY", "text", "absent"],
+} as const;
 
 /** Process of another app. */
-export interface Process {
-    readonly host: string;
-    readonly port: number;
-    readonly url: string;
+export interface Process extends Reading<typeof processFields> {}
+
+/** Fields of `Endpoint`, as `read` takes them. */
+export const endpointFields = {
+    host: ["HOST", "text"],
+    port: ["PORT", "port"],
+    url: ["URL", "text"],
     /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
+    tls: ["TLS", "flag"],
     /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-}
+    authority: ["AUTHORITY", "text", "absent"],
+    /** Address with a host name of its own, which keeps its cookies apart from those of another lease. */
+    publicUrl: ["PUBLIC_URL", "text"],
+} as const;
 
 /** Process of an app that runs for a test. */
-export interface Endpoint {
-    readonly host: string;
-    readonly port: number;
-    readonly url: string;
-    /** Whether the server proves its name with a certificate. */
-    readonly tls: boolean;
-    /** File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate. */
-    readonly authority: string | null;
-    /** Address with a host name of its own, which keeps its cookies apart from those of another lease. */
-    readonly publicUrl: string;
-}
+export interface Endpoint extends Reading<typeof endpointFields> {}
 
 export type Sender<Message = Payload> = Queue<Message> | QueueSender<Message> | Stream<Message>;
 
@@ -310,190 +392,6 @@ export interface Failure<Operation extends string = string, Status extends numbe
     readonly headers: Headers;
     readonly body: Body;
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const decoding = {
-    whole: (text, least, most) => {
-        const value = Number(text);
-        return Number.isInteger(value) && value >= least && value <= most && String(value) === text ? value : undefined;
-    },
-    scalars: {
-        text: { expected: "text", parse: (text) => text },
-        secret: { expected: "text", parse: (text) => text },
-        port: { expected: "a port from 1 to 65535", parse: (text) => decoding.whole(text, 1, 65_535) },
-        integer: { expected: "a whole number", parse: (text) => decoding.whole(text, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) },
-        flag: { expected: "true or false", parse: (text) => text === "true" || (text === "false" ? false : undefined) },
-    },
-    decode: (values, variable, form, absent) => {
-        if (typeof form === "object") {
-            const prefix = variable && `${variable}_`;
-            const fields = Object.entries(form).map(([name, field]) =>
-                Array.isArray(field) ? { name, part: field[1], ...decoding.decode(values, prefix + field[0], field[1], field[2]) } : { name, part: undefined, value: field, faults: [] });
-            const properties = fields.map(({ name, part, value }) => [name, part === "secret" ? { get: () => value } : { enumerable: true, value }]);
-            return { value: Object.freeze(Object.defineProperties({}, Object.fromEntries(properties))), faults: fields.flatMap(({ faults }) => faults) };
-        }
-        const text = values[variable];
-        if (text === undefined) return { value: absent, faults: absent === undefined ? [`${variable} is not set`] : [] };
-        const { expected, parse } = decoding.scalars[form];
-        const value = parse(text);
-        return value === undefined ? { value: absent, faults: [`${variable} holds ${JSON.stringify(text)}, not ${expected}`] } : { value, faults: [] };
-    },
-    read: (app, [variable, form], values) => {
-        const { value, faults } = decoding.decode(values ?? process.env, variable, form);
-        if (faults.length === 0) return value;
-        const advice = values === undefined ? `: start it with \`zirbana exec app:${app} -- <command>\`` : "";
-        throw new Error(`app ${app} cannot read its resources: ${faults.join(", ")}${advice}`);
-    },
-} as Decoding;
-
-/** Reads a value or connection of an app by its form. An error names each variable that is missing or malformed. */
-export const read: Read = decoding.read;
-
-/** Fields of `RelationalDatabase`, as `read` takes them. */
-export const relationalDatabaseFields = {
-    host: ["HOST", "text"],
-    port: ["PORT", "port"],
-    user: ["USER", "text"],
-    password: ["PASSWORD", "secret"],
-    database: ["DATABASE", "text"],
-    url: ["URL", "secret"],
-    poolUrl: ["POOL_URL", "secret"],
-    readUrl: ["READ_URL", "secret"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-} as const;
-
-/** Fields of `ObjectStorage`, as `read` takes them. */
-export const objectStorageFields = {
-    endpoint: ["ENDPOINT", "text"],
-    region: ["REGION", "text"],
-    bucket: ["BUCKET", "text"],
-    accessKeyId: ["ACCESS_KEY_ID", "text"],
-    secretAccessKey: ["SECRET_ACCESS_KEY", "secret"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-    forcePathStyle: ["FORCE_PATH_STYLE", "flag"],
-    requestChecksumCalculation: ["REQUEST_CHECKSUM_CALCULATION", "text"],
-} as const;
-
-/** Fields of `Cache`, as `read` takes them. */
-export const cacheFields = {
-    host: ["HOST", "text"],
-    port: ["PORT", "port"],
-    user: ["USER", "text"],
-    password: ["PASSWORD", "secret"],
-    prefix: ["PREFIX", "text"],
-    url: ["URL", "secret"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-} as const;
-
-/** Fields of `KeyValue`, as `read` takes them. */
-export const keyValueFields = {
-    host: ["HOST", "text"],
-    port: ["PORT", "port"],
-    user: ["USER", "text"],
-    password: ["PASSWORD", "secret"],
-    prefix: ["PREFIX", "text"],
-    url: ["URL", "secret"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-} as const;
-
-/** Fields of `Queue`, as `read` takes them. */
-export const queueFields = {
-    store: ["STORE", "text"],
-    url: ["URL", "secret"],
-    poolUrl: ["POOL_URL", "secret"],
-    name: ["NAME", "text"],
-    tls: ["TLS", "flag"],
-    role: "private",
-} as const;
-
-/** Fields of `QueueSender`, as `read` takes them. */
-export const queueSenderFields = {
-    store: ["STORE", "text"],
-    url: ["URL", "secret"],
-    poolUrl: ["POOL_URL", "secret"],
-    name: ["NAME", "text"],
-    tls: ["TLS", "flag"],
-    role: "sender",
-} as const;
-
-/** Fields of `QueueReceiver`, as `read` takes them. */
-export const queueReceiverFields = {
-    store: ["STORE", "text"],
-    url: ["URL", "secret"],
-    poolUrl: ["POOL_URL", "secret"],
-    name: ["NAME", "text"],
-    tls: ["TLS", "flag"],
-    role: "receiver",
-} as const;
-
-/** Fields of `Stream`, as `read` takes them. */
-export const streamFields = {
-    store: ["STORE", "text"],
-    url: ["URL", "secret"],
-    poolUrl: ["POOL_URL", "secret"],
-    name: ["NAME", "text"],
-    app: ["APP", "text"],
-    tls: ["TLS", "flag"],
-} as const;
-
-/** Fields of `Identity`, as `read` takes them. */
-export const identityFields = {
-    issuer: ["ISSUER", "text"],
-    discoveryUrl: ["DISCOVERY_URL", "text"],
-    jwksUrl: ["JWKS_URL", "text"],
-    audience: ["AUDIENCE", "text"],
-    tls: ["TLS", "flag"],
-} as const;
-
-/** Fields of `IdentityPublicClient`, as `read` takes them. */
-export const identityPublicClientFields = {
-    issuer: ["ISSUER", "text"],
-    discoveryUrl: ["DISCOVERY_URL", "text"],
-    jwksUrl: ["JWKS_URL", "text"],
-    audience: ["AUDIENCE", "text"],
-    tls: ["TLS", "flag"],
-    clientId: ["CLIENT_ID", "text"],
-    callback: ["CALLBACK", "text"],
-    role: "public-client",
-} as const;
-
-/** Fields of `IdentityConfidentialClient`, as `read` takes them. */
-export const identityConfidentialClientFields = {
-    issuer: ["ISSUER", "text"],
-    discoveryUrl: ["DISCOVERY_URL", "text"],
-    jwksUrl: ["JWKS_URL", "text"],
-    audience: ["AUDIENCE", "text"],
-    tls: ["TLS", "flag"],
-    clientId: ["CLIENT_ID", "text"],
-    clientSecret: ["CLIENT_SECRET", "secret"],
-    callback: ["CALLBACK", "text"],
-    scopes: ["SCOPES", "text"],
-    role: "confidential-client",
-} as const;
-
-/** Fields of `Process`, as `read` takes them. */
-export const processFields = {
-    host: ["HOST", "text"],
-    port: ["PORT", "port"],
-    url: ["URL", "text"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-} as const;
-
-/** Fields of `Endpoint`, as `read` takes them. */
-export const endpointFields = {
-    host: ["HOST", "text"],
-    port: ["PORT", "port"],
-    url: ["URL", "text"],
-    tls: ["TLS", "flag"],
-    authority: ["AUTHORITY", "text", null],
-    publicUrl: ["PUBLIC_URL", "text"],
-} as const;
 
 /** Fields of the connection that each word of a request gives, such as `postgres`. */
 export const connectionFields: {

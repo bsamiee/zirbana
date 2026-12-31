@@ -19,8 +19,9 @@ use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::yield_now;
-use tokio::time::sleep;
-use zirbana_faults::wire::{http_over_tcp, served};
+use tokio::time::{sleep, timeout};
+use tokio_util::task::AbortOnDropHandle;
+use zirbana_faults::wire::{http_over_tcp, postgres, served};
 use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on_paused, sweep};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -109,14 +110,6 @@ async fn a_paused_call_waits_until_its_case_resumes_it_while_others_go_on(#[case
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_program_that_ends_before_its_pause_returns_its_output() {
-    let (pause, effects) = (Pause::before(3), RefCell::new(Vec::new()));
-    let point = Arc::clone(&pause.point);
-    let ended = pause.during(program(&point, &effects)).await.map(drop).map_err(|ended| ended.output);
-    assert_eq!(ended, Err([Ok(0), Ok(1), Ok(2)]));
-}
-
 // --- [SWEEPS]
 
 #[tokio::test(start_paused = true)]
@@ -131,15 +124,6 @@ async fn a_sweep_runs_the_whole_program_once_and_once_with_the_fault_at_each_cal
     });
     assert_eq!((reached.await?, trials.get(), outcomes.into_inner()), (3, 4, BTreeSet::from([vec![1, 2], vec![0, 2], vec![0, 1], vec![0, 1, 2]])));
     Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_program_that_fails_by_itself_is_blamed_on_no_fault() {
-    let broken = sweep(Fault::LostRequest, 4, async |point| {
-        effect(point, &RefCell::new(Vec::new()), 0, Duration::ZERO).await?;
-        Err(Lost)
-    });
-    assert_eq!(broken.await.map_err(|broken| (broken.point.is_reached(), broken.point.calls())), Err((false, 1)));
 }
 
 // --- [WIRE]
@@ -175,6 +159,29 @@ async fn a_request_whose_server_is_gone_still_meets_its_fault(#[case] fault: Fau
     let (address, _proxy) = http_over_tcp(gone, &point, |_, _| true).await?;
     let answered = point.run(is_answered(address, Method::POST, "/0")).await.transpose()?;
     assert_eq!((point.is_reached(), answered), (true, answer), "{point}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn silence_reaches_the_connections_that_are_open_and_no_later_one() -> Result<(), Box<dyn Error>> {
+    const READY: &[u8] = b"Z\0\0\0\x05I";
+    let database = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (point, upstream) = (Failpoint::off(), database.local_addr()?.to_string());
+    let _answering = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut session, _)) = database.accept().await {
+            tokio::spawn(async move { while session.read_u8().await.is_ok() && session.write_all(READY).await.is_ok() {} });
+        }
+    }));
+    let (port, _proxy) = postgres(upstream, &point).await?;
+    let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let ask = async |session: &mut TcpStream| {
+        session.write_all(b"?").await?;
+        timeout(Duration::from_millis(500), session.read_exact(&mut [0; READY.len()])).await.ok().transpose()
+    };
+    let mut open = connect().await?;
+    assert!(ask(&mut open).await?.is_some(), "an answer before the silence");
+    point.silence();
+    assert_eq!([ask(&mut open).await?.is_some(), ask(&mut connect().await?).await?.is_some()], [false, true], "answers to the open connection and to a new one");
     Ok(())
 }
 

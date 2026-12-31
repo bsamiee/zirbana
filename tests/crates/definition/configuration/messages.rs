@@ -361,7 +361,7 @@ Console.Write($"{JsonSerializer.Serialize(sent, MessagesJson.Default.SentMessage
     Language::Rust,
     r##"mod messages;
 
-use messages::{EventsMessage, EventsMessageAmount, EventsMessageCard, EventsMessageCardKind, EventsMessageEffect, EventsMessageEffectMailMail, EventsMessageLevel};
+use messages::{EventsMessage, EventsMessageAmount, EventsMessageCard, EventsMessageCardKind, EventsMessageEffect, EventsMessageEffectMailFields, EventsMessageLevel};
 use messages::{EventsMessagePaid, EventsMessagePaidBank, EventsMessagePaidBankKind, EventsMessageStatus, EventsMessageStatusCode2, SentMessage, SentMessageCard};
 
 fn read(paid: &str, effect: &str, amount: &str) -> serde_json::Result<EventsMessage> {
@@ -372,7 +372,7 @@ fn read(paid: &str, effect: &str, amount: &str) -> serde_json::Result<EventsMess
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let known = read(r#"{ "last4": "11", "kind": "bank" }"#, r#"{ "Mail": { "to": "a" } }"#, r#""0.10""#)?;
     assert_eq!(known.paid, EventsMessagePaid::Bank(EventsMessagePaidBank { kind: EventsMessagePaidBankKind::Bank, last4: "11".to_owned() }));
-    assert_eq!(known.effect, EventsMessageEffect::Mail(EventsMessageEffectMailMail { to: "a".to_owned() }));
+    assert_eq!(known.effect, EventsMessageEffect::Mail(EventsMessageEffectMailFields { to: "a".to_owned() }));
     assert_eq!(known.levels, [(EventsMessageLevel::High, 7_u8), (EventsMessageLevel::Unrecognized("urgent".to_owned()), 9)].into());
     assert_eq!((&known.status, &known.amount), (&EventsMessageStatus::Code2(EventsMessageStatusCode2 { code: 2, note: None }), &EventsMessageAmount::String("0.10".to_owned())));
     let card = read(r#"{ "kind": "card", "last4": "4242" }"#, r#""None""#, "0.5")?;

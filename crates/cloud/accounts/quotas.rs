@@ -22,10 +22,8 @@ pub struct Quota {
 }
 
 impl Quota {
-    #[must_use]
     pub const fn remaining(&self) -> u64 { self.limit.saturating_sub(self.used) }
 
-    #[must_use]
     pub const fn is_exceeded(&self) -> bool { self.required > self.remaining() }
 }
 

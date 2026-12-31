@@ -1,9 +1,5 @@
 create schema "schema rehearsal";
 
-create table "schema rehearsal".origin as
-    select c.oid, format('%I.%I', n.nspname, c.relname) as name from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where c.relkind in ('r', 'p', 'm', 'v') and n.nspname <> 'information_schema' and not starts_with(n.nspname, 'pg_');
-
 create table "schema rehearsal".relation (
     oid       oid primary key,
     name      text not null,
@@ -47,13 +43,12 @@ create function "schema rehearsal".effects(outside_transaction jsonb) returns js
         where outside_transaction = '[]' and c.relkind = 'm' and c.relispopulated and not starts_with(n.nspname, 'pg_') and c.oid not in (select oid from "schema rehearsal".relation)
         union all select r.name, r.oid, array_position(array['nothing', 'writes', 'reads-and-writes'], e.blocks), array_position(array['definition', 'scan', 'build', 'rewrite', 'backfill'], e.work)
         from jsonb_to_recordset(outside_transaction) e(relation text, blocks text, work text) join "schema rehearsal".relation r on r.name = e.relation
-    ), effect(name, origin, blocks, work) as (
-        select coalesce(r.name, w.name), max(o.name), max(blocks), max(work)
-        from worked w left join "schema rehearsal".relation r on r.oid = w.oid left join "schema rehearsal".origin o on o.oid = w.oid group by 1
+    ), effect(name, blocks, work) as (
+        select coalesce(r.name, w.name), max(blocks), max(work) from worked w left join "schema rehearsal".relation r on r.oid = w.oid group by 1
     ), lasting as (
-        select name, origin, blocks, case when blocks > 1 then greatest(work, least(2, max(work) over ())) else work end as work from effect
+        select name, blocks, case when blocks > 1 then greatest(work, least(2, max(work) over ())) else work end as work from effect
     )
-    select coalesce(jsonb_agg(jsonb_build_object('relation', name, 'origin', origin, 'blocks', (array['nothing', 'writes', 'reads-and-writes'])[blocks],
+    select coalesce(jsonb_agg(jsonb_build_object('relation', name, 'blocks', (array['nothing', 'writes', 'reads-and-writes'])[blocks],
         'work', (array['definition', 'scan', 'build', 'rewrite', 'backfill'])[work]) order by name), '[]')
     from lasting where not starts_with(name, '"schema rehearsal".');
 end;

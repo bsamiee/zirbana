@@ -1,33 +1,17 @@
-use core::{fmt, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::json;
 use url::Host;
-use zirbana_accounts::{Comparison, Difference, Observation, Provider, Refusal, Resource, SyncStatus};
-
-use self::orders::{CAPACITY, EXPIRES_AT, MANAGED_ADMINISTRATOR};
+use zirbana_accounts::{Comparison, Condition, Difference, Observation, Refusal, Resource};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "aws")]
-mod aws;
-#[cfg(feature = "azure")]
-mod azure;
-mod connections;
 mod copying;
-#[cfg(feature = "digitalocean")]
-pub(crate) mod digitalocean;
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "neon"))]
-mod encoding;
-#[cfg(feature = "google")]
-mod google;
-#[cfg(feature = "neon")]
-pub(crate) mod neon;
 mod orders;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "neon"))]
-mod tags;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,7 +23,7 @@ pub struct Server {
     pub engine: Software,
     pub version: Option<String>,
     pub capacity: Option<Capacity>,
-    pub state: Option<State>,
+    pub state: Option<String>,
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String> = None,
@@ -56,22 +40,20 @@ pub struct Server {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub expires_at: Option<Timestamp> = None,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub retention: Option<SignedDuration> = None,
 }
 
 impl Server {
-    #[must_use]
     pub fn major(&self) -> Option<NonZero<u16>> { self.version.as_deref().and_then(major_version) }
 
-    #[must_use]
     pub fn runs(&self, engine: Engine) -> bool { self.engine == Software::Known(engine) }
 
-    #[must_use]
     pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| source.contains(network)) }
 
-    #[must_use]
     pub fn endpoint(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route, false) }
 
-    #[must_use]
     pub fn pooler(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route, true) }
 
     fn reached(&self, route: Route<'_>, pooled: bool) -> Option<&Endpoint> {
@@ -89,29 +71,28 @@ impl Resource for Server {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "database server";
-    const MANAGED: &'static [&'static str] = &[CAPACITY, SOURCES, EXPIRES_AT, MANAGED_ADMINISTRATOR];
+    const MANAGED: &'static [&'static str] = &["capacity", "sources", "expiresAt", "managedAdministrator"];
 
-    fn compare(server: &Observation<Self>, change: &Change<'_>, _: Provider, capabilities: Capabilities) -> Comparison {
-        let Self { capacity, sources, expires_at, administrator, state, .. } = &server.observed;
+    fn compare(server: &Observation<Self>, change: &Change<'_>, capabilities: Capabilities) -> Comparison {
+        let Self { capacity, sources, expires_at, administrator, .. } = &server.observed;
         let missing = change.missing(Some(&server.observed));
-        let is_unknown = server.ready && sources.is_none() && matches!(change.sources, Some(SourceChange::Admit(_) | SourceChange::Withdraw(_)));
-        let differences = [
-            missing.capacity.map(|desired| Difference::new(CAPACITY, desired, capacity)),
-            missing.sources.as_ref().map(|desired| Difference::new(SOURCES, desired, sources)),
-            missing.expires_at.map(|desired| Difference::new(EXPIRES_AT, desired, expires_at)),
-            missing.managed_administrator.then(|| Difference::new(MANAGED_ADMINISTRATOR, AdministratorSource::SecretStore, administrator.as_ref().map(|administrator| administrator.password))),
+        let changes = [
+            missing.capacity.as_ref().map(|_| (json!(change.capacity), json!(capacity))),
+            missing.sources.as_ref().map(|desired| (json!(desired), json!(sources))),
+            missing.expires_at.map(|desired| (json!(desired), json!(expires_at))),
+            missing.managed_administrator.then(|| (json!(AdministratorSource::SecretStore), json!(administrator.as_ref().map(|administrator| administrator.password)))),
         ];
-        let differences = differences.into_iter().flatten().collect::<Vec<_>>();
-        let refusal = match &server.failure {
-            _ if *state == Some(State::Deleting) => Some(Refusal::State("it is being deleted")),
-            Some(_) if differences.is_empty() => Some(Refusal::State("it has failed or is stopped")),
-            _ if is_unknown => Some(Refusal::State("its supplier does not say who reaches it")),
-            Some(_) | None => missing.refusal(capabilities),
+        let differences = iter::zip(Self::MANAGED, changes).filter_map(|(field, change)| change.map(|(desired, observed)| Difference { field: (*field).into(), desired, observed }));
+        let differences = differences.collect::<Vec<_>>();
+        let refusal = match &server.condition {
+            Condition::Leaving => Some(Refusal::State("it is being deleted")),
+            Condition::Failed(_) if differences.is_empty() => Some(Refusal::State("it has failed or is stopped")),
+            Condition::Ready if sources.is_none() && matches!(change.sources, Some(SourceChange::Admit(_) | SourceChange::Withdraw(_))) =>
+                Some(Refusal::State("its supplier does not say who reaches it")),
+            Condition::Ready | Condition::Pending | Condition::Failed(_) => missing.refusal(capabilities),
         };
         Comparison { refusal, is_changing: server.is_pending(), differences }
     }
-
-    fn removal(server: &Observation<Self>) -> SyncStatus { if server.observed.state == Some(State::Deleting) { SyncStatus::Progressing } else { SyncStatus::OutOfSync } }
 }
 
 // --- [PARTS]
@@ -121,14 +102,6 @@ impl Resource for Server {
 pub enum Software {
     Known(Engine),
     Other(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum State {
-    Deleting,
-    #[serde(untagged)]
-    Native(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -175,6 +148,6 @@ pub(crate) fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use connections::{Access, Administrator, Connection, Principal, Trust};
 pub use copying::{Backup, Billing, CopyMethod, Copying};
-pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, SOURCES, Source, SourceChange, SuspendTimeout};
+pub(crate) use orders::Missing;
+pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Source, SourceChange, SuspendTimeout};

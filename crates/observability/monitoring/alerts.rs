@@ -14,16 +14,14 @@ use crate::InvalidSetting;
 cfg_select! {
     feature = "storage" => {
         mod deliveries;
-        mod dispatch;
         mod occurrences;
         mod peers;
         mod receivers;
 
-        pub use deliveries::{Delivery, DeliveryState, Recipient};
-        pub use dispatch::{DeliveryFailure, DeliveryReport, Resend};
+        pub use deliveries::{Delivery, DeliveryFailure, DeliveryReport, DeliveryState, Recipient, Resend};
         pub use occurrences::{History, Occurrence, Silence};
         pub use peers::Peers;
-        pub use receivers::{DeliveryError, Notice, Notification, Receiver, Route};
+        pub use receivers::{DeliveryError, Notice, Notification, Receiver};
     }
     _ => {}
 }
@@ -53,7 +51,6 @@ pub enum AlertState {
 }
 
 impl AlertState {
-    #[must_use]
     pub const fn decided(certain: bool, possible: bool) -> Self {
         match (certain, possible) {
             (true, _) => Self::Firing,
@@ -124,6 +121,7 @@ pub struct Evaluation<Evidence> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Coverage {
     Except(BTreeSet<BTreeMap<String, String>>),
+    Only(BTreeMap<String, String>),
     Continued,
 }
 
@@ -132,12 +130,11 @@ impl Default for Coverage {
 }
 
 impl Coverage {
-    #[must_use]
     pub fn is_unread(&self, subject: &BTreeMap<String, String>) -> bool {
         let covers = |source: &BTreeMap<String, String>| source.iter().all(|(label, value)| subject.get(label).is_some_and(|stated| lies_within(stated, value)));
         match self {
             Self::Except(unread) => unread.iter().any(covers),
-            Self::Continued => false,
+            Self::Only(_) | Self::Continued => false,
         }
     }
 }

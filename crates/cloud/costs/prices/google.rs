@@ -9,47 +9,41 @@ use itertools::Itertools;
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use zirbana_accounts::google::{Client, items};
-use zirbana_accounts::{Cache, Provider, ProviderError};
+use zirbana_accounts::{Cache, ProviderError};
 
-use super::{Charge, Estimate, Measure, Price, PriceList, Product, Query, Tier, Usage, lists::day};
-use crate::rates::{Period, Rate};
+use super::{Charge, Estimate, Measure, Price, PriceList, Product, Query, Tier, lists::day};
+use crate::{Gap, rates::Rate};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Meters {
-    products: Arc<[Product]>,
-    region: String,
-    subjects: HashMap<String, Vec<usize>>,
-}
+pub struct Meters(HashMap<String, Vec<Product>>);
 
 impl Meters {
     pub async fn read(client: &Client, service: &str, region: &str, at: Timestamp) -> Result<Arc<Self>, ProviderError> {
         let read = async || {
             let products = client.products(Query { service, terms: &[("usageType", "OnDemand")], .. }, at).await?;
-            let subjects = products.iter().enumerate().filter_map(|(index, product)| Some((subject(product.attribute("description")?), index))).into_group_map();
-            Ok::<_, ProviderError>(Arc::new(Self { products, region: region.to_owned(), subjects }))
+            let sold = products.iter().filter(|product| product.is_sold_in(region));
+            Ok::<_, ProviderError>(Arc::new(Self(sold.filter_map(|product| Some((subject(product.attribute("description")?), product.clone()))).into_group_map())))
         };
         client.cache.get(&format!("{service}/{region} on {}", day(at)), read).await
     }
 
-    pub fn subjects(&self) -> impl Iterator<Item = &str> { self.subjects.keys().map(String::as_str) }
+    pub fn subjects(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
 
-    #[must_use]
-    pub fn estimate(&self, meter: &str) -> Estimate {
-        let products = self.subjects.get(&subject(meter)).into_iter().flatten().filter_map(|index| self.products.get(*index));
-        Estimate::of(meter, products.filter(|product| product.is_sold_in(&self.region)))
-    }
+    pub fn estimate(&self, meter: &str) -> Estimate { Estimate::of(meter, self.0.get(&subject(meter)).into_iter().flatten()) }
 
-    #[must_use]
     pub fn hourly(&self, name: &str, parts: &[(String, Decimal)]) -> Estimate {
-        let rates = parts.iter().map(|(meter, quantity)| self.estimate(meter).each(|price| price.sized(|size| quantity / Decimal::from(size))).rate());
+        let rates = parts.iter().map(|(meter, quantity)| {
+            let used = |price: Price| match price.charge {
+                Charge::Usage { rate, measure } => Price { charge: rate.times(quantity / measure.map_or(Decimal::ONE, |measure| measure.bytes().into())).into(), ..price },
+                Charge::Prepaid { .. } | Charge::Metered { .. } => price,
+            };
+            self.estimate(meter).each(used).rate()
+        });
         match Rate::sum(rates) {
-            Ok(rate) => {
-                let product = format!("{name} ({})", parts.iter().map(|(meter, _)| meter).format(", "));
-                Price { product, currency: rate.currency(), charge: Charge::Usage(Usage { amount: rate.hourly(), period: Period::Hour, .. }) }.into()
-            }
-            Err(reason) => Estimate { omissions: vec![format!("{name}: {reason}")], .. },
+            Ok(rate) => Price { product: format!("{name} ({})", parts.iter().map(|(meter, _)| meter).format(", ")), charge: rate.rounded().into() }.into(),
+            Err(reason) => Gap::Omitted(format!("{name}: {reason}")).into(),
         }
     }
 }
@@ -62,8 +56,7 @@ impl PriceList for Client {
 
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
         let catalog = self.open(CloudCatalog::builder()).await?;
-        let skus = items(catalog.list_skus().set_parent(format!("services/{}", query.service)).by_item());
-        let skus = skus.try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(Provider::Google, "read the Cloud Billing catalog"))?;
+        let skus = items(catalog.list_skus().set_parent(format!("services/{}", query.service)).by_item()).try_collect::<Vec<_>>().await?;
         Ok(skus.iter().map(Product::from).filter(|product| query.selects(product)).collect())
     }
 }

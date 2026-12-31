@@ -39,6 +39,8 @@ internal static class OrderCalls
             MemoryStream[] images = [new("one"u8.ToArray()), new("two"u8.ToArray())];
             string arrived = await orders.AddPhotosAsync("a/b", [new(images[0], "one.png"), images[1]], caption: "Désert", size: new() { Width = 3 });
             Expect.Equal("a%2Fb\ncaption:DÃ©sert\nfiles:one.png:image/png:one\nfiles:files:image/png:two\nsize:application/json:{\"width\":3}", arrived);
+            Expect.Equal("text/plain; charset=utf-8 DÃ©sert", await orders.WriteNoteAsync(7, "Désert"));
+            Expect.Equal("application/json null", await orders.ChangeNoteAsync(7, null));
             foreach (string id in new[] { "", ".." }) Expect.Equal("id", (await Expect.FailureAsync<ArgumentException>(() => orders.AddPhotosAsync(id, []))).ParamName);
 
             // --- [FAILURES]

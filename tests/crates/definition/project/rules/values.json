@@ -1,12 +1,41 @@
 {
-    "schema": { "admitted": "<version>", "excluded": ["<version>.1"] },
+    "schema": { "admitted": "<version>+private.42", "excluded": ["<version>.1", "99.0.0"] },
     "backend": "studio",
-    "exchange": { "aws.s3": { "bucket": "exchange" } },
+    "state": {
+        "postgresStore": {
+            "url": {
+                "admitted": "postgresql://zirbana@state.internal/studio",
+                "excluded": [
+                    "postgresql://zirbana:hush@state.internal/studio",
+                    "postgresql://zirbana:hush/x@state.internal/studio",
+                    "postgresql://zirbana@state.internal/studio?password=hush",
+                    "postgresql://zirbana@state.internal/studio?sslpassword=hush",
+                    "postgresql://zirbana@state.internal/studio?oauth_client_secret=hush"
+                ]
+            }
+        }
+    },
+    "exchange": {
+        "admitted": { "aws.s3": { "bucket": "exchange" } },
+        "excluded": [
+            "aws.s3",
+            "postgresql://studio:hush@state.internal/studio",
+            { "aws.s3": { "bucket": "exchange", "credential": "hush/7" } },
+            { "aws.s3": { "bucket": "exchange" }, "cloudflare.r2": { "bucket": "exchange" } }
+        ]
+    },
+    "registry": { "admitted": "registry.internal/shop", "excluded": ["studio:hush@registry.internal/shop"] },
     "delivery": { "github.delivery": { "production": "environment:production", "runner": { "admitted": "self-hosted", "excluded": [" "] } } },
     "apps": [
         {
             "id": "app:shop",
-            "source": { "node": { "path": "./shop" } },
+            "source": {
+                "node": {
+                    "path": { "admitted": "./shop", "excluded": ["https://studio:hush@git.internal/web"] },
+                    "secrets": { "admitted": { "NPM_TOKEN": { "secret": {} } }, "excluded": [{ "NPM_TOKEN=hush": { "secret": {} } }] }
+                }
+            },
+            "settings": { "stripeKey": { "admitted": { "secret": {} }, "excluded": [{ "secret": "hush" }, { "secret": { "value": "hush" } }, { "secret": ["hush"] }] } },
             "env": {
                 "LABEL": { "join": { "parts": ["item-", { "join": { "parts": [{ "admitted": "blue", "excluded": [{ "join": { "parts": [0.5] } }] }] } }] } },
                 "RATIO": { "admitted": "0.25", "excluded": [0.25, null, { "object": {} }, { "array": [] }] },
@@ -41,14 +70,36 @@
                     }
                 }
             },
-            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["true"] }, "started", "notify"] } } } }
+            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["valkey-cli", "-a", "hush", "ping"] }, { "http": "health?token=hush" }, "started", "notify"] } } } }
+        },
+        {
+            "id": "app:mail",
+            "source": { "node": { "path": "./mail" } },
+            "processes": { "send": {} },
+            "resources": {
+                "sent": {
+                    "queue": {
+                        "message": {
+                            "admitted": { "type": "object", "x-table": "orders" },
+                            "excluded": [
+                                false,
+                                { "type": "object", "properties": { "id": { "type": "text" } } },
+                                { "type": "array", "items": { "$ref": "line.json" } },
+                                { "$schema": "http://json-schema.org/draft-07/schema#", "type": "string" },
+                                { "properties": { "id": { "$id": "id.json", "$schema": "http://json-schema.org/draft-07/schema#", "type": "string" } } },
+                                { "$defs": { "Line": { "anyOf": [{ "type": "null" }, { "$ref": "#" }] } }, "$ref": "#/$defs/Line" }
+                            ]
+                        }
+                    }
+                }
+            }
         }
     ],
     "local": {
-        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
+        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "env": { "admitted": { "MODE": "x" }, "excluded": [{ "TOKEN=hush": "" }] }, "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
         "daemons": [
-            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[]] }, "keep": { "live": { "admitted": { "notify": "30s" }, "excluded": ["notify", { "notify": "30s", "tcp": 7000 }] } } },
-            { "id": "daemon:sync", "command": ["sync"], "after": { "admitted": ["daemon:net"], "excluded": [["daemon:net", "daemon:net"]] } }
+            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[], ["TOKEN=hush /srv/net"]] }, "keep": { "live": { "admitted": { "notify": "30s" }, "excluded": ["notify", { "notify": "30s", "tcp": 7000 }] } } },
+            { "id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"] }
         ]
     },
     "environments": [
@@ -63,7 +114,15 @@
                     "challenge": { "admitted": "dns", "excluded": ["dns-01", { "cloudflare.zone": { "id": "example.com" } }] }
                 }
             },
-            "machines": [{ "id": "machine:entry", "capacity": { "ssh": { "host": "entry.internal" } } }],
+            "machines": [
+                {
+                    "id": "machine:entry",
+                    "capacity": { "ssh": { "host": { "admitted": "entry.internal", "excluded": ["deploy:hush@entry.internal"] }, "user": { "admitted": "deploy", "excluded": ["deploy:hush"] } } },
+                    "connection": {
+                        "host": { "hostKey": { "admitted": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==", "excluded": ["-----BEGIN OPENSSH PRIVATE KEY-----\nhush\n"] } }
+                    }
+                }
+            ],
             "sharedFilesystems": [
                 {
                     "id": "shared-filesystem:archive",
@@ -100,7 +159,7 @@
                     "resources": {
                         "db": {
                             "admitted": { "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" },
-                            "excluded": [{}, { "existing": "db", "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" }, { "adopt": "db", "mark": "0198c0de-0000-7000-8000-000000000001" }, { "existing": "db/old" }]
+                            "excluded": [{}, { "existing": "db", "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" }, { "adopt": "db", "mark": "0198c0de-0000-7000-8000-000000000001" }, { "existing": "db/old" }, { "granted": "studio/local/app:web/database:db" }, { "granted": "studio/live/app:web/database:db@latest" }]
                         }
                     }
                 }

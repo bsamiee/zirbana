@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use serde::Serialize;
+use serde_json::json;
 use sqlx::postgres::PgArguments;
 use sqlx::{PgConnection, Postgres, query::QueryScalar, types::Json};
 
 use super::assume;
+use crate::databases::Database;
 use crate::ownership::{Claim, OwnershipComment, lock_names};
 use crate::server::{LOCAL_COMMIT, Server, execute, identifier};
 use crate::{errors::PostgresError, installation::RoleNames, replication, schema::versions};
@@ -73,9 +75,9 @@ impl PrivilegeScope {
         }
     }
 
-    pub(crate) fn of_group(claim: Claim, owner: &str, roles: &RoleNames) -> Self {
-        match claim {
-            Claim::Own if roles.iter().any(|role| role == owner) => Self::Managed,
+    pub(crate) fn of_group(database: &Database, roles: &RoleNames) -> Self {
+        match database.claim {
+            Claim::Own if roles.iter().any(|role| role == database.owner) => Self::Managed,
             Claim::Nobody | Claim::Own | Claim::Another => Self::Access,
         }
     }
@@ -94,29 +96,36 @@ impl Server<'_> {
 
     // --- [DATABASES]
 
-    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, scope: PrivilegeScope) -> Result<Vec<String>, sqlx::Error> {
+    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, groups: &[&str], scope: PrivilegeScope) -> Result<Vec<String>, sqlx::Error> {
         let former_owners = former_owners(&mut *connection, roles, scope).await?;
-        self.privilege_changes(roles, scope, &former_owners).fetch_all(connection).await
+        self.privilege_changes(roles, groups, scope, &former_owners).fetch_all(connection).await
     }
 
-    fn privilege_changes<'query>(&'query self, roles: &'query RoleNames, scope: PrivilegeScope, former_owners: &'query [String]) -> QueryScalar<'query, Postgres, String, PgArguments> {
+    fn privilege_changes<'query>(
+        &'query self,
+        roles: &'query RoleNames,
+        groups: &[&str],
+        scope: PrivilegeScope,
+        former_owners: &'query [String],
+    ) -> QueryScalar<'query, Postgres, String, PgArguments> {
         const CHANGES: &str = concat!("WITH RECURSIVE ", include_str!("granted_by.sql"), include_str!("privileges/database.sql"), include_str!("privileges/changes.sql"));
         let RoleNames { writer, reader, owner, editor, viewer, additional } = roles;
-        let grants = BTreeMap::from([(writer, SchemaGrant::WRITER), (editor, SchemaGrant::WRITER), (reader, SchemaGrant::READER), (viewer, SchemaGrant::READER)]);
+        let granted = [(writer, SchemaGrant::WRITER), (editor, SchemaGrant::WRITER), (reader, SchemaGrant::READER), (viewer, SchemaGrant::READER)];
+        let grants = granted.into_iter().filter(|(role, _)| groups.contains(&role.as_str()) || ![editor, viewer].contains(role)).collect::<BTreeMap<_, _>>();
         let schema_owners = additional.iter().chain([owner]).collect::<Vec<_>>();
         let reserved_schemas = self.reserved_schemas.iter().copied().chain([replication::SCHEMA.name]).collect::<Vec<_>>();
         let changes = sqlx::query_scalar(CHANGES).bind(Json(grants)).bind(writer).bind([reader, viewer]).bind(roles.groups()).bind(schema_owners).bind(former_owners);
-        changes.bind(reserved_schemas).bind(versions::SCHEMA.name).bind(scope.is_exact()).bind(self.owner)
+        changes.bind(reserved_schemas).bind(versions::SCHEMA.name).bind(scope.is_exact())
     }
 
-    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, scope: PrivilegeScope) -> Result<(), PostgresError> {
+    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, groups: &[&str], scope: PrivilegeScope) -> Result<(), PostgresError> {
         const ADOPTION: &str = concat!("WITH ", include_str!("granted_by.sql"), ", ", include_str!("revocations.sql"), include_str!("privileges/adoption.sql"));
         let former_owners = former_owners(&mut *connection, roles, scope).await?;
         let assumed = roles.iter().filter(|_| scope.is_exact()).chain(former_owners.iter().map(String::as_str)).collect::<Vec<_>>();
         assume(&mut *connection, &assumed).await?;
         let undeclared = former_owners.iter().map(String::as_str).filter(|former| roles.iter().all(|role| role != *former)).collect::<Vec<_>>();
         self.settle(&mut *connection, || sqlx::query_scalar(ADOPTION).bind(&roles.writer).bind(&undeclared).bind(matches!(scope, PrivilegeScope::Adopted))).await?;
-        self.settle(connection, || self.privilege_changes(roles, scope, &former_owners)).await
+        self.settle(connection, || self.privilege_changes(roles, groups, scope, &former_owners)).await
     }
 
     async fn settle<'query>(&'query self, connection: &mut PgConnection, pending: impl Fn() -> QueryScalar<'query, Postgres, String, PgArguments>) -> Result<(), PostgresError> {
@@ -138,24 +147,23 @@ impl Server<'_> {
         }
     }
 
-    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, scope: PrivilegeScope) -> Result<(), PostgresError> {
-        OwnershipComment::read_claimable(&mut *connection, database, self.owner).await?;
-        self.reconcile_privileges(&mut *connection, roles, scope).await?;
-        OwnershipComment::update(connection, database, self.owner, |comment| OwnershipComment { adopted_from: None, ..comment }).await
+    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, groups: &[&str], scope: PrivilegeScope) -> Result<(), PostgresError> {
+        self.reconcile_privileges(&mut *connection, roles, groups, scope).await?;
+        Ok(self.mark(connection, &[database], &[], &json!({ "owner": self.owner, "adopted_from": null })).await?)
     }
 
     pub(crate) async fn prepare_group(&self, database: &str, roles: &RoleNames, group: &str) -> Result<(), PostgresError> {
-        let preparing = self.with_cluster(self.administrator.database, None, async |connection| {
-            if self.own_role(&mut *connection, group).await?.is_none() {
+        let preparing = self.with_cluster(database, async |connection| {
+            let mut cluster = self.catalog(&mut *connection, &[database], &roles.groups(), &[]).await?;
+            if cluster.own_role(group)?.is_none() {
                 let comment = OwnershipComment::new(self.owner).statement("ROLE", group);
                 execute(&mut *connection, format!("{LOCAL_COMMIT}; {}; CREATE ROLE {} NOLOGIN; {comment}", lock_names([group]), identifier(group))).await?;
             }
-            let cluster = self.catalog(connection, &[database], &[]).await?;
-            let entry = cluster.databases.get(database).ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "does not exist"))?;
-            Ok(PrivilegeScope::of_group(entry.claim(self.owner), &entry.owner, roles))
+            let scope = cluster.databases.get(database).map_or(PrivilegeScope::Access, |entry| PrivilegeScope::of_group(entry, roles));
+            let groups = roles.groups().into_iter().filter(|name| *name == group || cluster.owns_role(name)).collect::<Vec<_>>();
+            self.reconcile_privileges(connection, roles, &groups, scope).await
         });
-        let scope = preparing.await?;
-        self.with_cluster(database, None, async |connection| self.reconcile_privileges(connection, roles, scope).await).await
+        preparing.await
     }
 }
 

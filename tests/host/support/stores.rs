@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
@@ -13,8 +12,13 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use zirbana::app::process::Ready;
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_accounts::aws_sdk::policies::{Policy, Statement};
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{S3Compatible, s3_compatible};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::record::Instance;
+use zirbana_docker::ProjectClient;
+use zirbana_docker::containers::exec::Limits;
 #[cfg(target_os = "linux")]
 use zirbana_docker_tests::Network;
 use zirbana_docker_tests::Service;
@@ -24,6 +28,7 @@ use zirbana_placement::catalog::Generated;
 
 #[cfg(target_os = "linux")]
 use super::machines::Machine;
+#[cfg(target_os = "linux")]
 use super::services::recorded_port;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -59,11 +64,11 @@ impl Login {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn administrator(state: &Snapshot, beside: &str, object: String) -> io::Result<Self> {
-        Self::found(state, beside, object, |server| match server.secrets.get(&Generated::Password) {
-            Some(password) if recorded_port(server, zirbana_postgres::installation::PORT).is_ok() => Some((zirbana_postgres::installation::ADMINISTRATOR, password)),
-            Some(password) => Some((zirbana_valkey::ADMINISTRATOR, password)),
-            None => Some((server.secrets.get(&Generated::AccessKeyId)?.expose_secret(), server.secrets.get(&Generated::SecretAccessKey)?)),
+        Self::found(state, beside, object, |server| {
+            let is_database = recorded_port(server, zirbana_postgres::installation::PORT).is_ok();
+            Some((if is_database { zirbana_postgres::installation::ADMINISTRATOR } else { zirbana_valkey::ADMINISTRATOR }, server.secrets.get(&Generated::Password)?))
         })
     }
 
@@ -77,7 +82,7 @@ impl Login {
     }
 
     #[cfg(target_os = "linux")]
-    async fn through(self, machine: &Machine) -> Result<Self, Box<dyn Error>> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
+    async fn through(self, machine: &Machine) -> Outcome<Self> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
 }
 
 #[derive(Debug, Clone)]
@@ -86,7 +91,14 @@ pub(crate) struct Bucket(Login);
 impl Bucket {
     pub(crate) fn recorded(state: &Snapshot, app: &str) -> io::Result<Self> { Login::issued(state, &format!("{app}-files")).map(Self) }
 
-    pub(crate) fn administrator(state: &Snapshot, neighbor: &str, app: &str) -> io::Result<Self> { Login::administrator(state, &format!("{neighbor}-files"), format!("{app}-files")).map(Self) }
+    pub(crate) async fn administrator(docker: &ProjectClient, state: &Snapshot, neighbor: &str, app: &str) -> Outcome<Self> {
+        let beside = format!("{neighbor}-files");
+        let found = state.services.instances.iter().find(|(_, server)| server.shares.contains_key(&beside));
+        let found = found.and_then(|(name, server)| Some((docker.project.container_name(name), *server.members.values().find_map(|member| member.ports.first_key_value())?.1)));
+        let (container, port) = found.ok_or_else(|| format!("no recorded server has the files of {neighbor}"))?;
+        let password = docker.read_file(&container, "/etc/root-password", Limits { .. }).await?.ok_or_else(|| format!("{container} has no root login"))?;
+        Ok(Self(Login { object: format!("{app}-files"), port, user: "Administrator".to_owned(), password: String::from_utf8(password)?.into() }))
+    }
 
     pub(crate) fn beside(self, owner: &Self) -> Self { Self(Login { object: owner.0.object.clone(), ..self.0 }) }
 
@@ -94,7 +106,7 @@ impl Bucket {
 
     pub(crate) fn storage(&self) -> ObjectStorage {
         let Login { port, user, password, .. } = &self.0;
-        ObjectStorage::compatible(&Endpoint::compatible(&format!("http://127.0.0.1:{port}"), REGION), AccessKey { id: user, secret: password.expose_secret(), session_token: None })
+        Endpoint::new(&format!("http://127.0.0.1:{port}"), REGION).open(AccessKey { id: user, secret: password.expose_secret(), session_token: None })
     }
 
     pub(crate) async fn put(&self, mark: &str) -> Result<(), String> {
@@ -103,7 +115,7 @@ impl Bucket {
         written.map(drop).map_err(|refusal| refusal.code().map_or_else(|| DisplayErrorContext(&refusal).to_string(), str::to_owned))
     }
 
-    pub(crate) async fn read(&self) -> Result<Answer, Box<dyn Error>> {
+    pub(crate) async fn read(&self) -> Outcome<Answer> {
         match self.storage().s3().get_object().bucket(self.name()).key("kept").send().await {
             Ok(found) => Ok(Answer::Holds(String::from_utf8(found.body.collect().await?.to_vec())?)),
             Err(refusal) => match refusal.code() {
@@ -135,13 +147,13 @@ impl Tenant {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn administrator(state: &Snapshot, neighbor: &str, app: &str) -> io::Result<Self> {
+    pub(crate) async fn administrator(docker: &ProjectClient, state: &Snapshot, neighbor: &str, app: &str) -> Outcome<Self> {
         let at = |suffix: &str| Login::administrator(state, &format!("{neighbor}{suffix}"), format!("{app}{suffix}"));
-        Ok(Self { database: at("_db")?, keys: at("_cart")?, files: Bucket::administrator(state, neighbor, app)? })
+        Ok(Self { database: at("_db")?, keys: at("_cart")?, files: Bucket::administrator(docker, state, neighbor, app).await? })
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn through(self, machine: &Machine) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn through(self, machine: &Machine) -> Outcome<Self> {
         Ok(Self { database: self.database.through(machine).await?, keys: self.keys.through(machine).await?, files: Bucket(self.files.0.through(machine).await?) })
     }
 
@@ -152,7 +164,7 @@ impl Tenant {
         zirbana_postgres_tests::login(pooler.unwrap_or(*port), user, password, object).await
     }
 
-    pub(crate) async fn write(&self, mark: &str) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn write(&self, mark: &str) -> Outcome {
         const EMPTY: &str = "DO $$ BEGIN IF to_regclass('kept') IS NULL THEN CREATE TABLE kept (mark text PRIMARY KEY); END IF; END $$; DELETE FROM kept";
         let mut session = self.session(None).await?;
         sqlx::raw_sql(EMPTY).execute(&mut session).await?;
@@ -162,7 +174,7 @@ impl Tenant {
         Ok(self.files.put(mark).await.map_err(|code| format!("{code} for a write to {}", self.files.name()))?)
     }
 
-    pub(crate) async fn read(&self) -> Result<[Answer; 3], Box<dyn Error>> {
+    pub(crate) async fn read(&self) -> Outcome<[Answer; 3]> {
         let row = async { sqlx::query_scalar::<_, String>("SELECT mark FROM kept").fetch_optional(&mut self.session(None).await?).await };
         let row = match row.await {
             Err(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("28P01") => Answer::Refused,
@@ -177,7 +189,7 @@ impl Tenant {
         Ok([row, value, self.files.read().await?])
     }
 
-    pub(crate) async fn set(&self, name: &str, value: &str) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn set(&self, name: &str, value: &str) -> Outcome {
         let keys = login(self.keys.port, &self.keys.user, &self.keys.password).await?;
         call::<()>(&keys, &["SET", &self.key(name), value]).await?;
         let (flushed, _) = call::<(u64, u64)>(&keys, ("WAITAOF", 1, 0, u64::try_from(Duration::from_secs(10).as_millis())?)).await?;
@@ -187,43 +199,63 @@ impl Tenant {
     fn key(&self, name: &str) -> String { format!("{}:{name}", self.keys.object) }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 // --- [ARCHIVES]
 
-pub(crate) async fn archive_store(bucket: &str, lock: bool) -> Result<(ObjectStorage, String, [[(&'static str, &'static str); 2]; 2]), Box<dyn Error>> {
+pub(crate) struct Archives {
+    pub(crate) storage: ObjectStorage,
+    pub(crate) endpoint: String,
+    pub(crate) writer: [(&'static str, &'static str); 2],
+    pub(crate) deletion: [(&'static str, &'static str); 2],
+    #[cfg(target_os = "linux")]
+    pub(crate) joined: Option<zirbana_docker_tests::Endpoint>,
+    bucket: String,
+}
+
+impl Archives {
+    async fn open(endpoint: String, bucket: &str, lock: bool) -> Outcome<Self> {
+        let [writer, deletion] = [("writer", "write-trial"), ("deletion", "remove-trial")].map(|(id, secret)| AccessKey { id, secret, session_token: None });
+        let server = Server::connect(Engine::Seaweedfs, &Endpoint::new(&endpoint, REGION), ADMINISTRATOR, Duration::from_secs(30));
+        server.storage().s3().create_bucket().bucket(bucket).object_lock_enabled_for_bucket(lock).send().await?;
+        let resource = format!("arn:aws:s3:::{bucket}");
+        let shared = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"];
+        let prune = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ListBucketMultipartUploads", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"];
+        let policy = |access: &[&str]| {
+            let action = shared.iter().chain(access).map(|action| (*action).to_owned()).collect();
+            Policy::from(vec![Statement { action, resource: vec![resource.clone(), format!("{resource}/*")], ..Statement::default() }])
+        };
+        let [writes, prunes] = [&["s3:PutObject"][..], &prune].map(policy);
+        let granted = [(writer, &writes), (deletion, &prunes)].map(|(key, policy)| (key.id, Some(Grant { bucket, access: Access::Policy(policy), key, .. })));
+        let desired = Desired { users: granted.into(), ..Desired::default() };
+        server.converge(&desired, NonZero::<usize>::MIN).await?;
+        Ok(Self {
+            storage: server.storage().clone(),
+            endpoint,
+            writer: [("S3_ACCESS_KEY_ID", writer.id), ("S3_SECRET_ACCESS_KEY", writer.secret)],
+            deletion: [("ARCHIVE_DELETE_S3_ACCESS_KEY_ID", deletion.id), ("ARCHIVE_DELETE_S3_SECRET_ACCESS_KEY", deletion.secret)],
+            #[cfg(target_os = "linux")]
+            joined: None,
+            bucket: bucket.to_owned(),
+        })
+    }
+
+    pub(crate) fn store(&self) -> S3Compatible { s3_compatible(&self.bucket, &self.endpoint, REGION) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [STARTS]
+
+pub(crate) async fn archive_store(bucket: &str, lock: bool) -> Outcome<Archives> {
     let endpoint = Service::seaweedfs(ADMINISTRATOR.id, ADMINISTRATOR.secret)?.url();
-    let (storage, keys) = archives(&endpoint, bucket, lock).await?;
-    Ok((storage, endpoint, keys))
+    Archives::open(endpoint, bucket, lock).await
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn archive_store_on(network: &Network, bucket: &str) -> Result<(String, [[(&'static str, &'static str); 2]; 2], zirbana_docker_tests::Endpoint), Box<dyn Error>> {
+pub(crate) async fn archive_store_on(network: &Network, bucket: &str) -> Outcome<Archives> {
     let service = Service::seaweedfs(ADMINISTRATOR.id, ADMINISTRATOR.secret)?;
     let joined = network.join(&service.container)?;
-    let endpoint = format!("http://{}:{}", joined.address, service.port);
-    let (_, keys) = archives(&endpoint, bucket, false).await?;
-    Ok((endpoint, keys, joined))
-}
-
-async fn archives(endpoint: &str, bucket: &str, lock: bool) -> Result<(ObjectStorage, [[(&'static str, &'static str); 2]; 2]), Box<dyn Error>> {
-    let [writer, deletion] = [("writer", "write-trial"), ("deletion", "remove-trial")].map(|(id, secret)| AccessKey { id, secret, session_token: None });
-    let server = Server::connect(Engine::Seaweedfs, &Endpoint::compatible(endpoint, REGION), ADMINISTRATOR, Duration::from_secs(30));
-    server.storage().s3().create_bucket().bucket(bucket).object_lock_enabled_for_bucket(lock).send().await?;
-    let resource = format!("arn:aws:s3:::{bucket}");
-    let shared = ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention", "s3:GetObjectLegalHold"];
-    let prune = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ListBucketMultipartUploads", "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"];
-    let policy = |access: &[&str]| {
-        let statement = json!({ "Effect": "Allow", "Action": shared.iter().chain(access).collect::<Vec<_>>(), "Resource": [resource, format!("{resource}/*")] });
-        json!({ "Version": "2012-10-17", "Statement": [statement] })
-    };
-    let [writes, prunes] = [&["s3:PutObject"][..], &prune].map(policy);
-    let granted = [(writer, &writes), (deletion, &prunes)].map(|(key, policy)| (key.id, Some(Grant { bucket, access: Access::Policy(policy), key, .. })));
-    let desired = Desired { users: granted.into(), ..Desired::default() };
-    server.apply(server.plan(&desired, NonZero::<usize>::MIN).await?, NonZero::<usize>::MIN).await.into_errors().try_for_each(Err)?;
-    let writing = [("S3_ACCESS_KEY_ID", writer.id), ("S3_SECRET_ACCESS_KEY", writer.secret)];
-    let removing = [("ARCHIVE_DELETE_S3_ACCESS_KEY_ID", deletion.id), ("ARCHIVE_DELETE_S3_SECRET_ACCESS_KEY", deletion.secret)];
-    Ok((server.storage().clone(), [writing, removing]))
+    let archives = Archives::open(format!("http://{}:{}", joined.address, service.port), bucket, false).await?;
+    Ok(Archives { joined: Some(joined), ..archives })
 }
 
 // --- [KEYS]

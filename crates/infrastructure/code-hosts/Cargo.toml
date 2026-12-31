@@ -20,13 +20,13 @@ path = "../../../tests/crates/infrastructure/code-hosts/main.rs"
 
 [dependencies]
 backon.workspace = true
-derive_more = { workspace = true, features = ["display", "into_iterator"] }
+derive_more.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 gix.workspace = true
 http.workspace = true
 itertools.workspace = true
-jiff = { workspace = true, features = ["serde", "std"] }
+jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 parse-net.workspace = true
 secrecy.workspace = true
@@ -42,7 +42,6 @@ zirbana-accounts.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 rstest.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["rt"] }

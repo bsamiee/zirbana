@@ -1,33 +1,29 @@
+use core::future::ready;
+use std::error::Report;
 use std::ffi::OsString;
 
-use schemars::JsonSchema;
-use serde::Deserialize;
+use futures::StreamExt;
+use futures::future::Either;
 use serde_with::{As, FromInto};
-use zirbana::reference::{Address, LOCAL};
-use zirbana_terminal::process;
+use zirbana::reference::Address;
+use zirbana_docker::containers::logs::{Line, Selection};
+use zirbana_docker::output::Stream;
+use zirbana_terminal::TerminalError;
+use zirbana_terminal::console::Console;
+use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::standard_streams::Writer;
 
-use super::{Answered, Moment, Operation, Process, Reply, Streams, defined, operations};
-use crate::DeploymentError;
-use crate::definition::target::Target;
+use super::{At, Execution, Kind, Moment, Operation, Reply, operations, request};
+use crate::access;
 use crate::development::command::Program;
-use crate::host::{Host, Run};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod connect;
-mod containers;
-mod logs;
+use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(subject, target)]
 pub struct Connect {
     #[arg(help = "Address of a machine, process, resource or container, such as app:shop/database:db. Prefix it with machine:<name>/ or cluster:<name>/ to select a host")]
     pub name: Address,
-    #[arg(default_value = LOCAL, help = "The environment")]
-    #[serde(default)]
-    pub environment: Target,
     #[arg(last = true, help = "Run this command and its arguments after `--`")]
     #[schemars(with = "Vec<String>", description = "The command and its arguments. Defaults to the target's shell or client")]
     #[serde(default, deserialize_with = "As::<Vec<FromInto<String>>>::deserialize")]
@@ -37,8 +33,18 @@ pub struct Connect {
     pub stdin: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+impl Operation for Connect {
+    type Report<'answer> = Execution;
+    type Output = Execution;
+
+    const KIND: Kind = Kind::Process;
+
+    async fn perform(self, context: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        context.connect(&self.name, &self.command, reply.output().map(|console| with_input(console, self.stdin.as_deref()))).await
+    }
+}
+
+#[request(Target::Local)]
 pub struct Exec {
     #[arg(help = "The app whose values the command receives, such as app:shop, or the process it runs in place of, such as app:shop/process:web")]
     pub program: Program,
@@ -52,30 +58,20 @@ pub struct Exec {
 }
 
 impl Operation for Exec {
-    type Answer<'answer> = Process;
+    type Report<'answer> = Execution;
+    type Output = Execution;
 
-    async fn answer(self, run: &Run, host: &Host, mut reply: Reply<'_, Self>) -> Result<Answered, DeploymentError> {
-        let Self { program, command, stdin } = &self;
-        let streams = match reply.streams() {
-            None => process::Streams::Inherited,
-            Some(Streams { stdout, stderr }) => process::Streams::Copied { input: stdin.as_deref().map(str::as_bytes), stdout, stderr },
-        };
-        let executing = defined(run, host, None, async |run, definition| {
-            let bound = run.bounded(async || definition.bound(host).await).await?;
-            program.exec(run, bound.as_ref().unwrap_or(definition), host, command, streams).await
-        });
-        reply.send(&executing.await?)
+    const KIND: Kind = Kind::Process;
+
+    async fn perform(self, context: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        context.exec(&self.program, &self.command, reply.output().map(|console| with_input(console, self.stdin.as_deref()))).await
     }
 }
 
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(deny_unknown_fields)]
+#[request(subject, target)]
 pub struct Logs {
     #[arg(help = "Address of an app, process, resource or container, such as app:shop/process:web. Prefix it with machine:<name>/ or cluster:<name>/ to select a host")]
     pub name: Address,
-    #[arg(default_value = LOCAL, help = "The environment")]
-    #[serde(default)]
-    pub environment: Target,
     #[arg(long, short, help = "Continue through restarts until each container is stopped or removed, or you interrupt the command")]
     #[serde(skip)]
     pub follow: bool,
@@ -95,7 +91,55 @@ pub struct Logs {
 impl Logs {
     #[expect(clippy::unnecessary_wraps, reason = "The default of a field that can also hold no limit")]
     const fn recent() -> Option<usize> { Some(100) }
+
+    async fn print(&self, access::Logs { containers, lines }: access::Logs, mut console: Console<'_>) -> Result<(), DeploymentError> {
+        let is_named = containers.len() > 1;
+        let mut failures = Vec::new();
+        let texts = lines.filter_map(|line| {
+            ready(match line {
+                Ok((address, Line { at, stream, bytes })) => {
+                    let name = if is_named { format!("{address} ") } else { String::new() };
+                    let time = if self.timestamps { format!("{at:.9} ") } else { String::new() };
+                    let ending = if is_named && !bytes.ends_with(b"\n") { "\n" } else { "" };
+                    let text = [name.as_bytes(), time.as_bytes(), &bytes, ending.as_bytes()].concat();
+                    Some(Ok(match stream {
+                        Stream::Stdout => Either::Left(text),
+                        Stream::Stderr => Either::Right(text),
+                    }))
+                }
+                Err(error) => {
+                    if self.follow {
+                        tracing::warn!(error = %Report::new(&error), "stopped reading");
+                    }
+                    failures.push(error);
+                    None
+                }
+            })
+        });
+        let printed = console.relay::<_, DeploymentError>(texts).await;
+        DeploymentError::all(failures.into_iter().chain(printed.err()))
+    }
 }
+
+impl Operation for Logs {
+    type Report<'answer> = Execution;
+    type Output = Execution;
+
+    const KIND: Kind = Kind::Process;
+
+    async fn perform(self, context: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let selection = Selection { since: self.since.map(|Moment(at)| at), until: self.until.map(|Moment(at)| at), tail: self.tail, follow: self.follow };
+        let (logs, run) = (context.logs(&self.name, selection).await?, context.run);
+        let console = reply.output().map_or_else(|| Ok::<_, TerminalError>(Console::new(Writer::stdout()?, Writer::stderr()?)), Ok)?;
+        let printing = async || self.print(logs, console).await;
+        let printed = if self.follow { run.serve(printing).await } else { run.bounded(printing).await };
+        DeploymentError::interrupted(printed.map(|()| ExitStatus::Exited(0)))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn with_input<'run>(console: Console<'run>, stdin: Option<&'run str>) -> Console<'run> { stdin.map(str::as_bytes).into_iter().fold(console, Console::with_input) }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

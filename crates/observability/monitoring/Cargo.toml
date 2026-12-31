@@ -34,6 +34,7 @@ probes = [
     "dep:reqwest",
     "dep:rust_decimal",
     "dep:rustls-platform-verifier",
+    "dep:serde_with",
     "dep:tokio",
     "dep:tokio-rustls",
     "dep:tonic",
@@ -45,18 +46,15 @@ probes = [
 schema = ["dep:schemars"]
 storage = [
     "probes",
-    "dep:hex",
     "dep:lettre",
     "dep:opentelemetry",
     "dep:opentelemetry-proto",
     "dep:opentelemetry-semantic-conventions",
     "dep:secrecy",
     "dep:serde_json",
-    "dep:sha2",
     "dep:sqlx",
     "dep:sqlx-sqlite",
     "dep:tracing",
-    "dep:zirbana-telemetry",
     "reqwest/json",
     "zirbana-telemetry/storage",
 ]
@@ -64,32 +62,31 @@ storage = [
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
 [dependencies]
-derive_more = { workspace = true, features = ["debug", "display", "into"] }
-futures = { workspace = true, features = ["alloc"], optional = true }
-hex = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["debug", "into"] }
+futures = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
-lettre = { workspace = true, features = ["aws-lc-rs", "builder", "pool", "rustls-native-certs", "smtp-transport", "tokio1-rustls"], optional = true }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
+lettre = { workspace = true, optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 opentelemetry = { workspace = true, optional = true }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
-opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+opentelemetry-proto = { workspace = true, features = ["logs"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["gzip", "http2", "rustls"], optional = true }
 rust_decimal = { workspace = true, features = ["serde-with-float", "std"], optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-schemars = { workspace = true, features = ["derive", "std", "uuid1"], optional = true }
+schemars = { workspace = true, features = ["uuid1"], optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+serde_with = { workspace = true, optional = true }
 sqlx = { workspace = true, features = ["derive"], optional = true }
-sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
+sqlx-sqlite = { workspace = true, optional = true }
 strum = { workspace = true, features = ["std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"], optional = true }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tonic = { workspace = true, features = ["codegen"], optional = true }
 tonic-health = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
@@ -97,18 +94,16 @@ tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "std", "v5"] }
 x509-cert = { workspace = true, optional = true }
-zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
+zirbana-telemetry.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 proptest = { workspace = true, features = ["attr-macro"] }
 rcgen.workspace = true
 rstest.workspace = true
-sqlx-sqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
 tonic = { workspace = true, features = ["router"] }
-tonic-health.workspace = true
 zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------

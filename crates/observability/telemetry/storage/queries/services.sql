@@ -9,7 +9,7 @@ WITH selected AS (
     FROM selected GROUP BY identity, deployment
 ), timed AS (
     SELECT *, (
-        SELECT json_insert(json_group_object(name, json_object('value', seconds, 'low', seconds, 'high', seconds)), '$.requests', requests, '$.failed', failures, '$.unknown', 0)
+        SELECT json_insert(json_group_object(name, json_object('value', seconds, 'low', seconds, 'high', seconds)), '$.succeeded', requests - failures, '$.failed', failures, '$.unknown', 0)
         FROM (SELECT column1 AS name, (durations ->> ((requests * column2 + 99) / 100 - 1)) / 1e9 AS seconds FROM (VALUES ('p50', 50), ('p95', 95), ('p99', 99)))
     ) AS timing
     FROM grouped

@@ -2,6 +2,7 @@ use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, nonpoison};
@@ -19,8 +20,7 @@ use zirbana_docker::ports::{self, Reservation};
 use zirbana_leases::{Client, Handle, Lease, LeaseError};
 use zirbana_reverse_proxy::tcp::{Upstream, forward};
 
-use super::sessions::{ComponentKey, LeaseAction, LeaseRequest, Serves, Status, Substitute};
-use crate::host::ownership::network_alias;
+use super::sessions::{ComponentKey, LeaseRequest, RelayRequest, SessionKey, Status};
 use crate::host::paths::EngineHome;
 use crate::state::checkouts::{Listening, Records, listening};
 use crate::{DeploymentError, FailureClass};
@@ -55,11 +55,6 @@ impl Listener {
 }
 
 // --- [PORTS]
-
-pub(super) fn vacant(project: &Project, document: &Document, workloads: &BTreeSet<Address>, recorded: &BTreeMap<Address, NonZero<u16>>) -> BTreeSet<Address> {
-    let listening = listening(project, document).map(|listening| listening.workload);
-    listening.filter(|workload| workloads.contains(workload) && !recorded.contains_key(workload)).collect()
-}
 
 pub(super) async fn draw(home: EngineHome<'_>, workloads: BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
     let (Records { ports: elsewhere, .. }, _) = Records::read(home).await?;
@@ -175,47 +170,40 @@ impl Drop for Started<'_> {
 // --- [LEASES]
 
 #[derive(Debug)]
-struct Leases {
-    client: Client<UnixStream>,
-    components: BTreeMap<Address, Handle>,
-    listeners: BTreeMap<Address, Opened>,
-    relays: BTreeMap<String, Relaying>,
-    substitution: Option<Handle>,
+struct Leased<K, V = ()>(BTreeMap<K, (Handle, V)>);
+
+impl<K, V> Default for Leased<K, V> {
+    fn default() -> Self { Self(BTreeMap::new()) }
 }
 
-#[derive(Debug)]
-struct Relaying {
-    handle: Handle,
-    port: NonZero<u16>,
-    target: SocketAddr,
-}
-
-#[derive(Debug)]
-struct Opened {
-    handle: Handle,
-    published: NonZero<u16>,
-    listening: Listening,
-}
-
-impl Leases {
-    async fn acquire<V: DeserializeOwned>(&mut self, request: LeaseRequest) -> Result<Lease<V>, DeploymentError> { self.client.acquire(&request).await.map_err(failed) }
-
-    async fn release(&mut self, handle: Handle) -> Result<(), DeploymentError> { self.client.release(handle).await.map_err(failed) }
-
-    async fn relay(&mut self, checkout: &str, alias: &str, port: NonZero<u16>, target: SocketAddr) -> Result<(), DeploymentError> {
-        match self.relays.get(alias) {
-            Some(relay) if (relay.port, relay.target) == (port, target) => Ok(()),
-            former => {
-                let former = former.map(|relay| relay.handle.clone());
-                let Lease { handle, values: () } = self.acquire(LeaseRequest::Relay { checkout: checkout.to_owned(), alias: alias.to_owned(), port, target }).await?;
-                self.relays.insert(alias.to_owned(), Relaying { handle, port, target });
-                match former {
-                    Some(former) => self.release(former).await,
-                    None => Ok(()),
-                }
+impl<K: Ord + Clone, V: DeserializeOwned> Leased<K, V> {
+    async fn acquire(&mut self, client: &mut Client<UnixStream>, wanted: &BTreeSet<K>, request: impl Fn(&K) -> LeaseRequest) -> Result<(), DeploymentError> {
+        for key in wanted {
+            if let Entry::Vacant(place) = self.0.entry(key.clone()) {
+                let Lease { handle, values } = client.acquire(&request(key)).await.map_err(failed)?;
+                place.insert((handle, values));
             }
         }
+        Ok(())
     }
+
+    async fn retain(&mut self, client: &mut Client<UnixStream>, wanted: &BTreeSet<K>) -> Result<(), DeploymentError> {
+        let former = self.0.iter().filter(|(key, _)| !wanted.contains(*key)).map(|(key, (handle, _))| (key.clone(), handle.clone())).collect::<Vec<_>>();
+        for (key, handle) in former {
+            client.release(handle).await.map_err(failed)?;
+            self.0.remove(&key);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Leases {
+    client: Client<UnixStream>,
+    components: Leased<Address>,
+    listeners: Leased<Address, NonZero<u16>>,
+    relays: Leased<RelayRequest>,
+    substitution: Option<Handle>,
 }
 
 #[derive(Debug)]
@@ -225,87 +213,68 @@ pub(crate) struct Addresses {
 }
 
 impl Addresses {
-    pub(crate) const fn new(project: Project, client: Client<UnixStream>) -> Self {
-        Self { project, leases: Mutex::const_new(Leases { client, components: BTreeMap::new(), listeners: BTreeMap::new(), relays: BTreeMap::new(), substitution: None }) }
+    pub(crate) fn new(project: Project, client: Client<UnixStream>) -> Self {
+        Self { project, leases: Mutex::new(Leases { client, components: Leased::default(), listeners: Leased::default(), relays: Leased::default(), substitution: None }) }
     }
 
-    fn key(&self, component: &Address) -> ComponentKey { ComponentKey { checkout: self.project.name.clone(), component: component.clone() } }
+    fn key(&self, component: &Address) -> ComponentKey { ComponentKey { session: SessionKey::of(&self.project), component: component.clone() } }
 
     // --- [COMPONENTS]
 
     pub(crate) async fn hold(&self, components: &BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let mut leases = self.leases.lock().await;
-        let missing = components.iter().filter(|component| !leases.components.contains_key(*component)).cloned().collect::<Vec<_>>();
-        for component in missing {
-            let Lease { handle, values: () } = leases.acquire(LeaseRequest::Component(self.key(&component))).await?;
-            leases.components.insert(component, handle);
-        }
-        Ok(())
+        let Leases { client, components: leased, .. } = &mut *self.leases.lock().await;
+        leased.acquire(client, components, |component| LeaseRequest::Component(self.key(component))).await
     }
 
     pub(crate) async fn retain(&self, components: &BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let mut leases = self.leases.lock().await;
-        let former = leases.components.iter().filter(|(component, _)| !components.contains(*component)).map(|(component, handle)| (component.clone(), handle.clone())).collect::<Vec<_>>();
-        for (component, handle) in former {
-            leases.release(handle).await?;
-            leases.components.remove(&component);
-        }
-        Ok(())
+        let Leases { client, components: leased, .. } = &mut *self.leases.lock().await;
+        leased.retain(client, components).await
     }
 
     pub(crate) async fn substituted(&self) -> Result<BTreeSet<Address>, DeploymentError> {
         let Status { substituted, .. } = self.leases.lock().await.client.status().await.map_err(failed)?;
-        Ok(substituted.into_iter().filter(|process| process.checkout == self.project.name).map(|process| process.component).collect())
+        let own = SessionKey::of(&self.project);
+        Ok(substituted.into_iter().filter(|process| process.session == own).map(|process| process.component).collect())
     }
 
     // --- [ADDRESSES]
 
-    pub(crate) async fn open(&self, recorded: &BTreeMap<Address, NonZero<u16>>, document: &Document, workloads: &BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
-        let mut leases = self.leases.lock().await;
-        let declared = listening(&self.project, document).filter(|listening| workloads.contains(&listening.workload));
-        let listening = declared.map(|listening| (listening.workload.clone(), listening)).collect::<BTreeMap<_, _>>();
-        let former = leases.listeners.iter().filter(|(workload, _)| !listening.contains_key(*workload)).map(|(workload, opened)| (workload.clone(), opened.handle.clone())).collect::<Vec<_>>();
-        for (workload, listening) in listening {
-            match leases.listeners.get_mut(&workload) {
-                Some(opened) => opened.listening = listening,
-                None => {
-                    let request = LeaseRequest::Listener { workload: self.key(&workload), port: recorded.get(&workload).copied(), lingers: self.project.external_network.is_none() };
-                    let Lease { handle, values: published } = leases.acquire(request).await?;
-                    leases.listeners.insert(workload, Opened { handle, published, listening });
-                }
-            }
-        }
-        for (workload, handle) in former {
-            leases.release(handle).await?;
-            leases.listeners.remove(&workload);
-        }
-        Ok(leases.listeners.iter().map(|(workload, opened)| (workload.clone(), opened.published)).collect())
+    pub(crate) async fn open(&self, recorded: &BTreeMap<Address, NonZero<u16>>, workloads: &BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
+        let Leases { client, listeners, .. } = &mut *self.leases.lock().await;
+        listeners.acquire(client, workloads, |workload| LeaseRequest::Listener { workload: self.key(workload), port: recorded.get(workload).copied() }).await?;
+        listeners.retain(client, workloads).await?;
+        Ok(listeners.0.iter().map(|(workload, (_, port))| (workload.clone(), *port)).collect())
     }
 
     pub(crate) async fn direct(&self, workload: &Address, upstream: Upstream) -> Result<(), DeploymentError> {
-        let mut leases = self.leases.lock().await;
-        let Some(handle) = leases.listeners.get(workload).map(|opened| opened.handle.clone()) else { return Ok(()) };
-        leases.client.perform(&handle, &LeaseAction::Direct(upstream)).await.map_err(failed)
+        let Leases { client, listeners, .. } = &mut *self.leases.lock().await;
+        let Some((handle, _)) = listeners.0.get(workload) else { return Ok(()) };
+        client.perform(handle, &upstream).await.map_err(failed)
     }
 
-    pub(crate) async fn substitute(&self, process: &ProcessReference) -> Result<Option<NonZero<u16>>, DeploymentError> {
+    pub(crate) async fn substitute(&self, process: &ProcessReference, document: &Document) -> Result<Option<NonZero<u16>>, DeploymentError> {
         let (mut leases, workload) = (self.leases.lock().await, Address::from(process));
-        let serves = leases.listeners.get(&workload).map(|opened| Serves { port: opened.listening.port, published: opened.published });
-        let request = Substitute { process: self.key(&workload), alias: network_alias(&self.project, process.hostname()), serves };
-        let Lease { handle, values } = leases.acquire(LeaseRequest::Substitute(request)).await?;
+        let listener = leases.listeners.0.get(&workload).zip(listening(&self.project, document).find(|listening| listening.workload == workload));
+        let relay =
+            listener.map(|(&(_, published), Listening { alias, port, .. })| RelayRequest { folder: self.project.folder.clone(), alias, port, target: (Ipv4Addr::LOCALHOST, published.get()).into() });
+        let Lease { handle, values } = leases.client.acquire(&LeaseRequest::Substitute { process: self.key(&workload), relay }).await.map_err(failed)?;
         leases.substitution = Some(handle);
         Ok(values)
     }
 
     pub(crate) async fn restore(&self) -> Result<(), DeploymentError> {
-        let mut leases = self.leases.lock().await;
-        match leases.substitution.take() {
-            Some(handle) => leases.release(handle).await,
+        let Leases { client, substitution, .. } = &mut *self.leases.lock().await;
+        match substitution.take() {
+            Some(handle) => client.release(handle).await.map_err(failed),
             None => Ok(()),
         }
     }
 
-    pub(crate) async fn relay(&self, name: &str, port: NonZero<u16>, target: SocketAddr) -> Result<(), DeploymentError> { self.leases.lock().await.relay(&self.project.name, name, port, target).await }
+    pub(crate) async fn relay(&self, relay: RelayRequest) -> Result<(), DeploymentError> {
+        let (Leases { client, relays, .. }, wanted) = (&mut *self.leases.lock().await, BTreeSet::from([relay]));
+        relays.acquire(client, &wanted, |relay| LeaseRequest::Relay { session: SessionKey::of(&self.project), relay: relay.clone() }).await?;
+        relays.retain(client, &wanted).await
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

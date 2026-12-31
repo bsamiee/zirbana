@@ -73,8 +73,6 @@ zirbana run resume <id> production
 
 `run follow` waits for the run to finish. It exits with status 0 when it delivers the report, even if the deployment failed. If the worker was killed and no controller takes over, it exits with status 75 and prints the command that goes on. Read `status.state` for the outcome and `status.failure` for the cause when available. The events of a successful run can contain a `failed` one from an earlier attempt, so they never decide the outcome. Each report includes every event after `--after`, and each event identifies the worker attempt.
 
-Failed or cancelled runs can report `end: null` when the final sequence is unknown. Once the event pages are readable and their claims have ended, repeat `run follow` with the last cursor you processed. This recovers the sequence without starting another attempt.
-
 With `--progress json`, events arrive while the run goes on. To reconnect after consuming the stream, pass the last processed `runEvent.sequence` as `--after`.
 
 Cancellation can take time while a step finishes. [Resuming a run](../docs/design/releases.md#03-interruption) keeps its ID, definition and event sequence. When present, `supersedes` names a newer release that the retained definition can replace.
@@ -189,7 +187,7 @@ Commands use the [declared secret sources](../docs/design/security.md#011-source
 
 Reports go to standard output, errors and progress to standard error. Commands can print partial reports before failing. After `error:` with the causes, a line with `next:` can suggest a command. Run it from the same working directory so relative paths in `--directory` and `--definition` still select the same project. After `--definition -` no command is suggested, as it could not read the same input again.
 
-Use `--json` for a report as JSON. `apply`, `destroy` and others whose answer can be a receipt, a plan or a result print its `kind` beside its `value`. `config` prints the evaluated definition and `config --json` includes the defaults the engine applies. For a typed result, failure and progress events, use the [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md) SDK.
+Use `--json` for a report as JSON. Answers that can be a receipt, a plan or a result have a `kind` beside their `value`, as `apply` and everything you run with `--apply` do. Previews such as `rollback` and `destroy` print the plan itself. `config` prints the evaluated definition and `config --json` includes the defaults the engine applies. For a typed result, failure and progress events, use the [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md) SDK.
 
 SDK operation timeouts start before the engine reads the arguments. If the deadline expires during that read, the SDK receives a failure of class `retry` without a run ID or partial result.
 
@@ -282,7 +280,6 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 - Order at Hostinger that waits for its payment -> `--absent` closes it and names the risk, as the payment can settle hours later
 - Task whose container is gone -> `--absent`, and the next `apply` runs it
 - Task whose machine is gone too -> recover the machine or take it out of the definition, then use `--absent`
-- Archive whose store is gone for good -> `--absent`, and the next `backup create` captures the data again
 
 ### [04.4]-[PLAN_REFUSED]
 

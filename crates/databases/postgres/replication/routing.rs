@@ -14,7 +14,6 @@ use crate::errors::PostgresError;
 pub struct BootTime(pub Duration);
 
 impl BootTime {
-    #[must_use]
     pub fn now() -> Self {
         const CLOCK: ClockId = cfg_select! {
             target_os = "linux" => ClockId::Boottime,
@@ -23,7 +22,6 @@ impl BootTime {
         Self(Duration::try_from(clock_gettime(CLOCK)).unwrap_or_default())
     }
 
-    #[must_use]
     pub const fn since(self, earlier: Self) -> Duration { self.0.saturating_sub(earlier.0) }
 }
 
@@ -61,10 +59,8 @@ pub struct Routing {
 }
 
 impl Routing {
-    #[must_use]
     pub const fn new(system: u64, timeline: u32, window: Duration) -> Self { Self { system, timeline, window, written: Vec::new(), readings: BTreeMap::new() } }
 
-    #[must_use]
     pub fn observe(self, readings: BTreeMap<MemberName, Reading>) -> Self {
         let is_member = |(name, reading): &(MemberName, Reading)| reading.position.system == self.system && reading.name.as_ref().is_none_or(|own| own == name);
         let readings = readings.into_iter().filter(is_member).collect::<BTreeMap<_, _>>();
@@ -81,10 +77,8 @@ impl Routing {
         Self { written: earlier.chain(latest).collect(), ..next }
     }
 
-    #[must_use]
     pub const fn timeline(&self) -> u32 { self.timeline }
 
-    #[must_use]
     pub fn writer(&self) -> Writer<'_> {
         let writers = self.readings.iter().filter(|(_, reading)| reading.position.timeline == self.timeline && reading.activity != Activity::Following).collect::<Vec<_>>();
         match writers.as_slice() {
@@ -95,7 +89,6 @@ impl Routing {
         }
     }
 
-    #[must_use]
     pub fn age(&self, member: &MemberName, now: BootTime) -> Option<Duration> {
         let &Reading { position, activity, .. } = self.readings.get(member)?;
         let is_following = activity == Activity::Following && position.timeline == self.timeline;
@@ -103,7 +96,6 @@ impl Routing {
         passed.map(|&(time, _)| now.since(time))
     }
 
-    #[must_use]
     pub fn reader<K: Ord>(&self, max_staleness: Duration, now: BootTime, distance: impl Fn(&MemberName) -> K) -> Option<&MemberName> {
         self.readings.keys().filter(|name| self.age(name, now).is_some_and(|age| age <= max_staleness)).min_by_key(|name| distance(name))
     }

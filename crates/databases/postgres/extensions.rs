@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures::stream::{self, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use serde::Serialize;
 use sqlx::types::Json;
@@ -18,14 +17,6 @@ use crate::server::{Server, identifier, literal};
 pub(crate) const PATHS: [&str; 2] = ["extension_control_path", "dynamic_library_path"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct ExtensionRequest<'spec> {
-    pub(crate) database: &'spec str,
-    pub(crate) extensions: &'spec BTreeMap<String, Option<String>>,
-    pub(crate) installed: Option<&'spec BTreeMap<String, String>>,
-    pub(crate) library_paths: BTreeMap<String, String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -50,31 +41,11 @@ impl ExtensionChange {
 
 // --- [OBSERVATION]
 
-impl Server<'_> {
-    pub(crate) async fn extension_changes(&self, requests: impl IntoIterator<Item = ExtensionRequest<'_>>) -> Result<BTreeMap<String, Result<Vec<ExtensionChange>, PostgresError>>, PostgresError> {
-        let initial = (!self.hosting.is_superuser()).then_some(const { &BTreeMap::new() });
-        let requests = requests.into_iter().filter(|request| !request.extensions.is_empty()).map(|request| ExtensionRequest { installed: request.installed.or(initial), ..request });
-        let requests = requests.collect::<Vec<_>>();
-        let template = requests.iter().any(|request| request.installed.is_none()).then_some("template1");
-        let sharing = requests.iter().into_group_map_by(|request| &request.library_paths);
-        let resolving = stream::iter(sharing).then(async |(library_paths, sharing)| {
-            let requested = sharing.iter().map(|request| (request.database, request.extensions)).collect();
-            let installed = sharing.iter().filter_map(|request| Some((request.database, request.installed?))).collect();
-            let resolved = self.with_cluster(template.unwrap_or(self.administrator.database), None, async |connection| {
-                select_paths(connection, library_paths).await?;
-                Ok(resolve(connection, &requested, &installed).await?)
-            });
-            resolved.await
-        });
-        resolving.try_concat().await
-    }
-}
-
 pub(crate) async fn pending(connection: &mut PgConnection, database: &str, requested: &BTreeMap<String, Option<String>>) -> Result<Vec<ExtensionChange>, PostgresError> {
     resolve(connection, &BTreeMap::from([(database, requested)]), &BTreeMap::new()).await?.into_values().flatten_ok().collect()
 }
 
-async fn resolve(
+pub(crate) async fn resolve(
     connection: &mut PgConnection,
     requested: &BTreeMap<&str, &BTreeMap<String, Option<String>>>,
     installed: &BTreeMap<&str, &BTreeMap<String, String>>,
@@ -95,7 +66,7 @@ async fn resolve(
     Ok(outcomes.collect())
 }
 
-async fn select_paths(connection: &mut PgConnection, library_paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
+pub(crate) async fn select_paths(connection: &mut PgConnection, library_paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
     let selecting = sqlx::query(
         "SELECT pg_catalog.set_config(name, coalesce($1 ->> name, reset_val), false) FROM pg_catalog.pg_settings
          WHERE name = ANY($2) AND setting <> coalesce($1 ->> name, reset_val) AND pg_catalog.has_parameter_privilege(name, 'SET')",

@@ -2,24 +2,23 @@ use core::iter;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
-use petgraph::graphmap::DiGraphMap;
-use petgraph::visit::{Dfs, Walker};
 
 use crate::app::App;
 use crate::app::source::{Base, Crate, Source};
-use crate::errors::{Refusal, Site, circular, divided, grouped, listed, repeated};
+use crate::declaration::{Identifies, Lookup};
+use crate::environment::Environment;
+use crate::errors::{Refusal, Site, Subject, circular, divided, grouped, repeated};
 use crate::names::VariableName;
 use crate::project::Document;
-use crate::reference::{Address, DeclarationIndex, Id, Kind};
+use crate::reference::Address;
 use crate::resource::queue::Role;
-use crate::rules::Scope;
 use crate::values::{Expression, Secret, View};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn check(document: &Document, index: &DeclarationIndex<'_, Id<{ Kind::App }>, App>, environments: &[View<'_>]) -> Vec<Refusal> {
-    let own = document.apps.iter().flat_map(App::check);
-    own.chain(check_sharing(&document.apps)).chain(check_folders(&document.apps)).chain(check_contexts(&document.apps, index)).chain(check_links(document, index, environments)).collect()
+pub(super) fn check(document: &Document) -> Vec<Refusal> {
+    let stated = Site::from(Subject::Backend).rows("apps", &document.apps).flat_map(|(at, app)| app.check(&at)).collect_vec();
+    stated.into_iter().chain(check_sharing(&document.apps)).chain(check_folders(&document.apps)).chain(check_contexts(document)).collect()
 }
 
 fn check_sharing(apps: &[App]) -> impl Iterator<Item = Refusal> {
@@ -57,18 +56,17 @@ fn check_folders(apps: &[App]) -> impl Iterator<Item = Refusal> {
     })
 }
 
-fn check_contexts(apps: &[App], index: &DeclarationIndex<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
-    let uses = apps.iter().flat_map(|app| {
+fn check_contexts(document: &Document) -> Vec<Refusal> {
+    let uses = document.apps.iter().flat_map(|app| {
         let source = Site::from(&app.id).key("source");
         app.source.context_apps().map(move |(name, used)| (&app.id, used, source.keys(&["dockerfile", "contexts", name.as_ref(), "app"])))
     });
     let uses = uses.collect_vec();
-    let unknown = uses.iter().filter_map(|(_, used, at)| Some(at.clone().refuse(index.find(used).err()?)));
+    let unknown = uses.iter().filter_map(|(_, used, at)| Some(at.clone().refuse(document.apps.require(*used).err()?.to_string())));
     let references = uses.iter().map(|(app, used, at)| (Address::from(*app), Address::from(*used), Some(at.clone()))).collect_vec();
-    let graph = DiGraphMap::<_, ()>::from_edges(uses.iter().map(|&(app, used, _)| (app, used)));
-    let differing = uses.iter().map(|&(app, ..)| app).unique().flat_map(|app| {
-        let built = Dfs::new(&graph, app).iter(&graph).filter_map(|id| index.find(id).ok().flatten());
-        let secrets = built.filter_map(|app| app.source.build_values(&Site::from(&app.id).key("source"))).flat_map(|(at, _, secrets)| {
+    let differing = document.apps.iter().flat_map(|app| {
+        let built = document.built_apps(app).into_iter().filter_map(|app| app.source.build_values(&Site::from(&app.id).key("source")));
+        let secrets = built.flat_map(|(at, _, secrets)| {
             let mounts = at.key("secrets");
             let entry = |id: &VariableName, value: &Expression| match value {
                 Expression::Secret(Secret { name: None }) => Expression::Secret(Secret { name: Some(id.clone()) }),
@@ -76,41 +74,40 @@ fn check_contexts(apps: &[App], index: &DeclarationIndex<'_, Id<{ Kind::App }>, 
             };
             secrets.iter().map(move |(id, value)| (id, entry(id, value), mounts.key(id)))
         });
-        divided(secrets, |id| format!("the image of `{app}` is built together with this one, and a build has one value for the secret `{id}`. Mount one of the two under another ID"))
+        divided(secrets, |id| format!("the image of `{}` is built together with this one, and a build has one value for the secret `{id}`. Mount one of the two under another ID", app.id))
     });
     let differing = differing.collect_vec();
     unknown.chain(circular(&references, "is built from")).chain(differing).collect()
 }
 
-fn check_links(document: &Document, index: &DeclarationIndex<'_, Id<{ Kind::App }>, App>, environments: &[View<'_>]) -> Vec<Refusal> {
-    let calls = document.apps.iter().flat_map(|app| app.resources.iter().filter_map(move |(key, request)| Some((app, key, request.try_as_process_ref()?))));
-    let refused = calls.flat_map(|(app, key, called)| {
-        let denied = matches!(app.source, Source::Files(_)).then(|| "static files run no process that could reach it".to_owned());
-        let target = index.find(&called.app).and_then(|target| target.map(|target| target.served(&called.process).map(|_| target)).transpose());
-        let reasons = match target {
-            Err(reason) => vec![reason],
-            Ok(None) => Vec::new(),
-            Ok(Some(target)) => {
-                let apart = environments.iter().filter(|view| view.runs(app) && !view.runs(target) && view.binding(app, key).is_none());
-                apart.map(|view| format!("{} runs `{}` without `{}`", view.site().subject, app.id, target.id)).collect()
-            }
-        };
-        iter::chain(denied, reasons).map(move |reason| app.request_site(key).refuse(reason))
-    });
-    refused.collect()
-}
-
 // --- [ENVIRONMENTS]
 
-pub(super) fn check_running(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { document, environment, site, running, .. } = scope;
-    let stated = environment.apps.iter().flatten();
-    let unknown = site.rows("apps", stated.clone()).filter_map(|(at, app)| Some(at.refuse(scope.app(app).err()?)));
-    let missing = &received(&document.apps) - &received(running.iter().copied());
-    let queues = running.iter().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue)));
-    let unreceived = queues.filter(|(_, queue)| missing.contains(queue));
-    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("`{}` runs no app that receives `{queue}`. Add the receiver to its `apps`", environment.id)));
-    unknown.chain(listed(&site.key("apps"), stated)).chain(unreceived).collect()
+impl<'document> View<'document> {
+    pub(super) fn app(self, id: &(impl Identifies<App> + ?Sized)) -> Result<&'document App, String> {
+        let app = self.usable::<App>(id)?;
+        self.runs(app).then_some(app).ok_or_else(|| format!("{} does not run `{}`", self.site().subject, app.id))
+    }
+
+    pub(super) fn check_calls(self) -> impl Iterator<Item = Refusal> {
+        let calls = self.apps().flat_map(|app| app.resources.iter().filter_map(move |(key, request)| Some((app, key, request.try_as_process_ref()?))));
+        calls.flat_map(move |(app, key, called)| {
+            let denied = matches!(app.source, Source::Files(_)).then(|| "static files run no process that could reach it".to_owned());
+            let target = self.usable::<App>(&called.app).and_then(|target| target.served(&called.process).map(|_| target));
+            let apart = target.map(|target| {
+                let is_apart = !self.runs(target) && self.binding(app, key).is_none();
+                is_apart.then(|| format!("{} runs `{}` without `{}`", self.site().subject, app.id, target.id))
+            });
+            iter::chain(denied, apart.unwrap_or_else(Some)).map(move |reason| app.request_site(key).refuse(reason))
+        })
+    }
+}
+
+pub(super) fn check_running(view: View<'_>, environment: &Environment) -> Vec<Refusal> {
+    let unknown = environment.apps.iter().flatten().filter_map(|app| Some(view.site().key("apps").refuse(view.usable::<App>(app).err()?)));
+    let missing = &received(&view.document.apps) - &received(view.apps());
+    let unreceived = view.apps().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue))).filter(|(_, queue)| missing.contains(queue));
+    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("{} runs no app that receives `{queue}`. Add the receiver to its `apps`", view.site().subject)));
+    unknown.chain(unreceived).collect()
 }
 
 fn received<'app>(apps: impl IntoIterator<Item = &'app App>) -> BTreeSet<Address> {

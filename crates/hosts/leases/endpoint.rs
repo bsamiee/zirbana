@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use futures::stream::{self, FuturesUnordered};
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -49,6 +49,13 @@ impl Endpoint {
             Ok(stream) => Ok(Some(Client::new(stream))),
             Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
             Err(error) => Err(at(&self.socket)(error)),
+        }
+    }
+
+    pub async fn status<S: DeserializeOwned>(&self) -> Result<Option<S>, LeaseError> {
+        match self.connect().await? {
+            Some(mut client) => client.status().await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -151,6 +158,7 @@ impl Listener {
         let Self { socket, claim } = self;
         let accepted = UnixListenerStream::new(socket).filter_map(async |accepted| match accepted {
             Ok(stream) => Some(stream),
+            Err(error) if error.kind() == ErrorKind::ConnectionAborted => None,
             Err(error) => {
                 tracing::warn!(%error, "could not accept a lease connection");
                 sleep(Duration::from_secs(1)).await;

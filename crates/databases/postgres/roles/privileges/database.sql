@@ -41,8 +41,7 @@
     from target cross join categories cross join schemas s left join pg_default_acl d on defaclrole = owner and defaclobjtype = type and defaclnamespace = s.oid
     where $9 and category not in ('database', 'query') and (name is null or d.oid is not null and not is_reserved)
 ), grantees as (
-    select g.*, $9 as is_exact from granted_roles g cross join lateral shobj_description(oid, 'pg_authid') comment
-    where role <> all($4) or case when comment is json object then comment::jsonb ->> 'owner' end = $10
+    select *, $9 as is_exact from granted_roles
     union all select 0, null, 'PUBLIC', null, null, null, true where $9
 ), other_changes(rank, classid, holder, step, statement) as (
     select case classid when 'pg_namespace'::regclass then 2 else 3 end, classid, holder, null::int,

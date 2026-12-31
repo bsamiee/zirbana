@@ -12,13 +12,14 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use zirbana::decoding::read;
 use zirbana::literal;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Id, Kind};
+use zirbana_deployment::inspection::History;
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_deployment::state::DeploymentIdentity;
+use zirbana_deployment::state::Committed;
 use zirbana_deployment::state::work::Disclosed;
 use zirbana_faults::Fault;
 use zirbana_postgres::schema::catalog::Work;
-use zirbana_postgres::schema::changes::Step;
+use zirbana_postgres::schema::changes::{Mode, Step};
 use zirbana_provisioning::graph::{Change, DataEffect};
 use zirbana_state::{Scope, StateFailure};
 use zirbana_state_tests::holder;
@@ -33,17 +34,6 @@ use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded};
 #[derive(Deserialize)]
 struct Reviewed {
     changes: Vec<Change<Disclosed>>,
-}
-
-#[derive(Deserialize)]
-struct History {
-    revisions: Vec<Revision>,
-}
-
-#[derive(Deserialize)]
-struct Revision {
-    release: DeploymentIdentity,
-    covers: BTreeSet<String>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -108,7 +98,7 @@ async fn a_release_that_died_finishes_from_another_checkout_on_the_database_it_m
     sqlx::raw_sql("SET ROLE web_db; CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut shop.postgres(web, "web_db").await?).await?;
     if !is_recorded {
         let database = "app:web/database:db".parse::<Address>()?;
-        let claim = shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("apply")).await?;
+        let claim = shop.store.open(&literal!(Name, "production"), Scope::everything(), &holder("apply")).await?;
         let forgotten = claim.update(|state| Ok::<_, StateFailure>(state.records.remove(&database))).await;
         claim.release().await?;
         assert!(forgotten?.is_some(), "the release that died had recorded its database");
@@ -222,7 +212,7 @@ async fn a_reviewed_schema_change_is_refused_once_its_database_changed_and_the_n
     let [apps, environment] = replicated(&json!({ "structure": { "folder": "./sql", "allow": { "drop-column": ["public.posts.likes"] } } }));
     shop.define(&apps, &environment)?;
     let write = |sql: &str| {
-        [&shop.author, &shop.runner].into_iter().try_for_each(|checkout| {
+        [&shop.root, &shop.runner].into_iter().try_for_each(|checkout| {
             fs_err::create_dir_all(checkout.path().join("sql"))?;
             fs_err::write(checkout.path().join("sql/posts.sql"), sql)
         })
@@ -237,12 +227,13 @@ async fn a_reviewed_schema_change_is_refused_once_its_database_changed_and_the_n
         Ok(read(rows.as_bytes())?)
     };
     let address = "app:web/database:db".parse::<Address>()?;
-    let reviewed = async || -> Result<(Vec<Step>, DataEffect), Box<dyn Error>> {
+    let reviewed = async || -> Result<(Vec<(Mode, Vec<String>)>, DataEffect), Box<dyn Error>> {
         let change = review(&shop).await?.into_iter().filter(|change| change.address == address).exactly_one().map_err(|changes| format!("{} changes for {address}", changes.count()))?;
-        let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/database/schema/changes/change/steps/changes/steps")).ok_or("the review shows no steps")?;
-        Ok((Deserialize::deserialize(steps)?, change.data))
+        let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/database/schema/changes/change/steps")).ok_or("the review shows no steps")?;
+        let steps = Vec::<Step>::deserialize(steps)?;
+        Ok((steps.into_iter().map(|step| (step.mode, step.statements)).collect(), change.data))
     };
-    let altering = |statements: &[&str]| statements.iter().map(|&statement| Step::Transaction { statements: vec![statement.to_owned()], work: Work::Definition }).collect::<Vec<_>>();
+    let altering = |statements: &[&str]| statements.iter().map(|&statement| (Mode::Transaction(Work::Definition), vec![statement.to_owned()])).collect::<Vec<_>>();
     let add = "ALTER TABLE public.posts ADD COLUMN stars integer";
     write(&format!("{TABLE}alter table posts add column stars int;\n"))?;
     assert_eq!(reviewed().await?, (altering(&[add]), DataEffect::Retained));
@@ -274,14 +265,15 @@ async fn a_reviewed_release_of_one_app_starts_what_that_app_needs_and_leaves_the
         Report::read(&shop.replayed().await?)?.whole()
     };
     let [api, caller] = ["app:api/process:serve/replica:1", "app:web/process:serve/replica:1"].try_map(str::parse::<Address>)?;
-    let newest = async || -> Result<Revision, Box<dyn Error>> {
-        let History { revisions } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
+    let newest = async || -> Result<Committed, Box<dyn Error>> {
+        let History { revisions, .. } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
         Ok(revisions.into_iter().exactly_one().map_err(|revisions| format!("{} newest releases", revisions.count()))?)
     };
     let daemon = |fields: &Value| json!({ "daemons": [with(json!({ "id": "daemon:exporter" }), fields)] });
     let exporter = || web.exec(&["systemctl", "show", "--property=ActiveState,MainPID", &format!("{}exporter.service", service_prefix(&shop.project))]);
 
-    let both = BTreeSet::from(["app:api", "app:web"].map(str::to_owned));
+    let web_alone = "app:web".parse::<Id<{ Kind::App }>>()?;
+    let both = BTreeSet::from(["app:api".parse()?, web_alone.clone()]);
     define("first", &json!({}))?;
     release(&["app:web"]).await?;
     let (first, partial) = (web.components().await?, newest().await?);
@@ -305,7 +297,7 @@ async fn a_reviewed_release_of_one_app_starts_what_that_app_needs_and_leaves_the
     let second = web.components().await?;
     assert_eq!((started(&first, &second), second.len()), (vec![program(&caller)], 2), "the route of the other app belongs to another release");
     assert_eq!(exporter()?, installed, "a daemon whose next program is missing here goes on as it is");
-    assert_eq!(newest().await?.covers, BTreeSet::from(["app:web".to_owned()]));
+    assert_eq!(newest().await?.covers, BTreeSet::from([web_alone]));
 
     web.docker.remove(second.get(&api).ok_or("the called app does not run")?).await?;
     let (refused, events) = web.changes(shop.replayed()).await?;

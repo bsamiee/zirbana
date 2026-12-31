@@ -1,35 +1,58 @@
+use core::time::Duration;
 use std::collections::BTreeSet;
 
+use jiff::Timestamp;
+use object_store::path::Path;
 use serde::{Deserialize, Serialize};
+use serde_with::{base64::Base64, serde_as};
 use uuid::Uuid;
 
 use crate::encryption::Vault;
+use crate::records::Fingerprint;
 use crate::scope::{Holder, Scope, Subtree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Head<S = Status> {
+pub(crate) struct Head<S = Stage> {
     pub lineage: Vec<Uuid>,
     pub vault: Option<Vault>,
-    pub status: S,
+    pub stage: S,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) enum Status {
+pub(crate) enum Stage {
     Active(Active),
-    Arriving { from: String, holder: Holder, checkpoint: Option<Uuid> },
+    Arriving { from: String, holder: Holder, of: Fingerprint, contents: Option<Contents> },
     Moved { to: String },
+    Removed { since: Option<Timestamp>, lasts: Duration },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Active {
     pub claims: Vec<ClaimRecord>,
-    pub checkpoint: Option<Uuid>,
+    pub contents: Option<Contents>,
     pub departures: Vec<Uuid>,
+    #[serde(skip)]
+    pub superseded: Superseded,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Contents {
+    Checkpoint(Uuid),
+    Plain(serde_json::Value),
+    Sealed(#[serde_as(as = "Base64")] Vec<u8>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Superseded {
+    pub ended: BTreeSet<Uuid>,
+    pub listed: Vec<Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,34 +71,34 @@ impl ClaimRecord {
 }
 
 impl From<Head<Active>> for Head {
-    fn from(Head { lineage, vault, status }: Head<Active>) -> Self { Self { lineage, vault, status: Status::Active(status) } }
+    fn from(Head { lineage, vault, stage }: Head<Active>) -> Self { Self { lineage, vault, stage: Stage::Active(stage) } }
 }
 
 impl Head {
     pub(crate) fn claims(&self) -> &[ClaimRecord] {
-        match &self.status {
-            Status::Active(active) => &active.claims,
-            Status::Arriving { .. } | Status::Moved { .. } => &[],
+        match &self.stage {
+            Stage::Active(active) => &active.claims,
+            Stage::Arriving { .. } | Stage::Moved { .. } | Stage::Removed { .. } => &[],
         }
     }
 
-    pub(crate) const fn checkpoint(&self) -> Option<Uuid> {
-        match &self.status {
-            Status::Active(Active { checkpoint, .. }) | Status::Arriving { checkpoint, .. } => *checkpoint,
-            Status::Moved { .. } => None,
+    pub(crate) const fn contents(&self) -> Option<&Contents> {
+        match &self.stage {
+            Stage::Active(Active { contents, .. }) | Stage::Arriving { contents, .. } => contents.as_ref(),
+            Stage::Moved { .. } | Stage::Removed { .. } => None,
         }
     }
 
     pub(crate) fn claimed_by(&self, claim: Uuid) -> Option<Head<Active>> {
-        match &self.status {
-            Status::Active(status) if status.record(claim).is_some_and(|record| !record.ended) => Some(Head { lineage: self.lineage.clone(), vault: self.vault.clone(), status: status.clone() }),
-            Status::Active(_) | Status::Arriving { .. } | Status::Moved { .. } => None,
+        match &self.stage {
+            Stage::Active(stage) if stage.record(claim).is_some_and(|record| !record.ended) => Some(Head { lineage: self.lineage.clone(), vault: self.vault.clone(), stage: stage.clone() }),
+            Stage::Active(_) | Stage::Arriving { .. } | Stage::Moved { .. } | Stage::Removed { .. } => None,
         }
     }
 
-    pub(crate) const fn is_plain(&self) -> bool { self.vault.is_none() && matches!(self.status, Status::Active(_)) }
+    pub(crate) const fn is_removed(&self) -> bool { matches!(self.stage, Stage::Removed { .. }) }
 
-    pub(crate) const fn is_moved(&self) -> bool { matches!(self.status, Status::Moved { .. }) }
+    pub(crate) const fn is_moved(&self) -> bool { matches!(self.stage, Stage::Moved { .. }) }
 }
 
 impl Active {
@@ -86,15 +109,22 @@ impl Active {
     pub(crate) fn rivals<'head>(&'head self, scope: &'head Scope) -> impl Iterator<Item = (&'head ClaimRecord, &'head Subtree)> {
         self.claims.iter().filter(|record| !record.ended).filter_map(|record| Some((record, scope.conflict(&record.scope)?)))
     }
+
+    pub(crate) const fn is_blank(&self) -> bool { self.claims.is_empty() && self.contents.is_none() }
+
+    pub(crate) fn folded(&self, contents: Option<Contents>) -> Self {
+        let claims = self.claims.iter().filter(|record| !record.ended).cloned().collect();
+        Self { claims, contents, departures: self.departures.clone(), ..Self::default() }
+    }
 }
 
 // --- [TRANSITIONS]
 
 impl Head<Active> {
-    pub(crate) fn new(vault: Option<Vault>) -> Self { Self { lineage: vec![Uuid::new_v4()], vault, status: Active::default() } }
+    pub(crate) fn new() -> Self { Self { lineage: vec![Uuid::new_v4()], vault: None, stage: Active::default() } }
 
     pub(crate) fn registered(mut self, record: ClaimRecord) -> Self {
-        self.status.claims.push(record);
+        self.stage.claims.push(record);
         self
     }
 
@@ -106,29 +136,24 @@ impl Head<Active> {
 
     pub(crate) fn without(self, claim: Uuid) -> Self { self.map_claims(|record| (record.id != claim).then_some(record)) }
 
-    pub(crate) fn compacted(self, checkpoint: Option<Uuid>, vault: Option<Vault>) -> Self {
-        let Self { lineage, status, .. } = self.map_claims(|record| (!record.ended).then_some(record));
-        Self { lineage, vault, status: Active { checkpoint, ..status } }
-    }
+    pub(crate) fn holding(self, contents: Contents) -> Self { Self { stage: Active { contents: Some(contents), ..self.stage }, ..self } }
 
     pub(crate) fn departing(mut self, claim: Uuid) -> Self {
-        self.status.departures.push(claim);
+        self.stage.departures.push(claim);
         self
     }
 
-    pub(crate) fn arriving(&self, claim: Uuid, vault: Option<Vault>, status: Status) -> Head { Head { lineage: self.relocated(claim), vault, status } }
-
-    pub(crate) fn moved(&self, claim: Uuid, to: String) -> Head { Head { lineage: self.relocated(claim), vault: self.vault.clone(), status: Status::Moved { to } } }
+    pub(crate) fn moved(&self, claim: Uuid, to: String) -> Head { Head { lineage: self.relocated(claim), vault: self.vault.clone(), stage: Stage::Moved { to } } }
 
     pub(crate) fn reset(self) -> Self {
-        let status = Active { departures: self.status.departures, ..Active::default() };
-        Self { lineage: [self.lineage, vec![Uuid::new_v4()]].concat(), vault: None, status }
+        let stage = Active { departures: self.stage.departures, ..Active::default() };
+        Self { lineage: [self.lineage, vec![Uuid::new_v4()]].concat(), vault: None, stage }
     }
 
     pub(crate) fn relocated(&self, claim: Uuid) -> Vec<Uuid> { [self.lineage.as_slice(), &[claim]].concat() }
 
     fn map_claims(self, change: impl FnMut(ClaimRecord) -> Option<ClaimRecord>) -> Self {
-        let claims = self.status.claims.into_iter().filter_map(change).collect();
-        Self { status: Active { claims, ..self.status }, ..self }
+        let claims = self.stage.claims.into_iter().filter_map(change).collect();
+        Self { stage: Active { claims, ..self.stage }, ..self }
     }
 }

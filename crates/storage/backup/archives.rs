@@ -1,4 +1,4 @@
-use core::{cmp::Reverse, error::Error, fmt, str::FromStr};
+use core::{cmp::Reverse, error::Error, fmt, str::FromStr, time::Duration};
 use std::io::{self, Read};
 use std::{collections::HashMap, error::Report, path::Path, sync::Arc};
 
@@ -9,13 +9,13 @@ use http::StatusCode;
 use itertools::Itertools;
 use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay, hex::Hex, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, http::parse};
 
-use crate::repository::RepositoryError;
+use crate::errors::RepositoryError;
 use crate::stores::{Hold, Object};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -44,7 +44,7 @@ impl Subject {
 }
 
 impl fmt::Display for Subject {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}.{}", self.service, self.name) }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}/{}", self.service, self.name) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -97,10 +97,17 @@ struct Record {
 }
 
 impl Archive {
-    pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
+    pub const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
 
-    #[must_use]
-    pub fn same_capture(&self, other: &Self) -> bool { *self == Self { version: self.version.clone(), hold: self.hold, ..other.clone() } }
+    pub fn started(&self) -> Timestamp {
+        let stamped = self.id.get_timestamp().and_then(|stamp| {
+            let (seconds, nanos) = stamp.to_unix();
+            Timestamp::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos)).ok()
+        });
+        stamped.unwrap_or(self.captured)
+    }
+
+    pub fn is_same_copy(&self, other: &Self) -> bool { *self == Self { hold: self.hold, ..other.clone() } }
 
     pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
         serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
@@ -136,7 +143,6 @@ pub struct ArchiveId {
 }
 
 impl ArchiveId {
-    #[must_use]
     pub fn selects(&self, archive: &Archive) -> bool { self.overlaps(&archive.into()) }
 
     pub(crate) fn overlaps(&self, other: &Self) -> bool { self.id == other.id && self.version.as_ref().zip(other.version.as_ref()).is_none_or(|(version, other)| version == other) }
@@ -148,6 +154,10 @@ impl From<Uuid> for ArchiveId {
 
 impl From<&Archive> for ArchiveId {
     fn from(Archive { id, version, .. }: &Archive) -> Self { Self { id: *id, version: version.clone() } }
+}
+
+impl From<&Unread> for ArchiveId {
+    fn from(Unread { id, version, .. }: &Unread) -> Self { Self { id: *id, version: version.clone() } }
 }
 
 impl fmt::Display for ArchiveId {
@@ -180,7 +190,6 @@ pub enum Selection {
 }
 
 impl Selection {
-    #[must_use]
     pub fn selects(&self, archive: &Archive) -> bool {
         match self {
             Self::Latest => true,
@@ -202,9 +211,10 @@ impl FromStr for Selection {
 
 // --- [LISTINGS]
 
-#[derive(Debug)]
+#[derive(Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Listing {
     pub archives: Vec<Archive>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
 }
 
@@ -223,7 +233,7 @@ impl FromIterator<Result<Archive, Unread>> for Listing {
     }
 }
 
-#[derive(Debug, Clone, Serialize, thiserror::Error, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[error("cannot read the archive for `{subject}` ({id}{}), as {defect}", .version.as_ref().map_or_default(|version| format!("@{version}")))]
 pub struct Unread {
     pub subject: Subject,
@@ -234,22 +244,22 @@ pub struct Unread {
     pub defect: Defect,
 }
 
-#[derive(Debug, Clone, Serialize, thiserror::Error, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Defect {
     #[error("its metadata is missing or in another form: {reason}")]
     Malformed {
         bytes: u64,
         hold: Option<Hold>,
-        #[serde(serialize_with = "serialize_error")]
+        #[serde(serialize_with = "serialize_error", deserialize_with = "deserialize_error")]
         #[schemars(with = "String")]
         reason: Arc<dyn Error + Send + Sync>,
     },
     #[error("the store refuses to describe it: {}. Check what the login may read, as the archive can be whole", Report::new(.refusal))]
     Undescribed {
-        #[serde(serialize_with = "serialize_error")]
+        #[serde(serialize_with = "serialize_error", deserialize_with = "deserialize_error")]
         #[schemars(with = "String")]
-        refusal: Arc<ProviderError>,
+        refusal: Arc<dyn Error + Send + Sync>,
     },
 }
 
@@ -263,16 +273,20 @@ impl Defect {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn escape(text: &str) -> String {
+fn escape(text: &str) -> String {
     const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
     utf8_percent_encode(text, ESCAPED).to_string().replace('%', "=")
 }
 
-pub(crate) fn unescape(text: &str) -> Option<String> { String::from_utf8(percent_decode_str(&text.replace('=', "%")).collect()).ok() }
+fn unescape(text: &str) -> Option<String> { String::from_utf8(percent_decode_str(&text.replace('=', "%")).collect()).ok() }
 
 fn contents(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut contents = Vec::new();
     reader.read_to_end(&mut contents).map(|_| contents)
 }
 
-fn serialize_error<S: Serializer>(error: &Arc<impl Error + ?Sized>, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
+fn serialize_error<S: Serializer>(error: &Arc<dyn Error + Send + Sync>, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
+
+fn deserialize_error<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<dyn Error + Send + Sync>, D::Error> {
+    String::deserialize(deserializer).map(|message| Box::<dyn Error + Send + Sync>::from(message).into())
+}

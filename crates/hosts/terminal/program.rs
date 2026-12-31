@@ -11,8 +11,8 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::errors::{TerminalError, during};
 use crate::process::ignore_closed;
+use crate::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

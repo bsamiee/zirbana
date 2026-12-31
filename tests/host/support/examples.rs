@@ -1,4 +1,3 @@
-use core::error::Error;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
@@ -6,6 +5,7 @@ use std::process::Stdio;
 use tempfile::TempDir;
 use tokio::process::Command;
 use walkdir::WalkDir;
+use zirbana_accounts_tests::Outcome;
 
 use super::succeeded;
 
@@ -17,7 +17,7 @@ const PACKAGES: [&str; 3] = ["Zirbana", "Zirbana.Definition", "Zirbana.Engine"];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) fn copy(example: &str, folder: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn copy(example: &str, folder: &Path) -> Outcome {
     let source = Path::new(ROOT).join("examples").join(example);
     let ignored = fs_err::read_to_string(source.join(".gitignore"))?;
     let ignored = ignored.lines().map(|line| line.trim_end_matches('/')).collect::<BTreeSet<_>>();
@@ -30,7 +30,7 @@ pub(crate) fn copy(example: &str, folder: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(crate) async fn pack(folder: &Path, engines: Option<&Path>) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn pack(folder: &Path, engines: Option<&Path>) -> Outcome {
     let built = TempDir::new()?;
     for package in PACKAGES {
         let mut packing = Command::new("dotnet");

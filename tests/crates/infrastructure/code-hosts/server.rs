@@ -30,6 +30,7 @@ pub struct State {
     pub repositories: Vec<(&'static str, u64)>,
     pub pulls: BTreeMap<u64, VecDeque<Value>>,
     pub merges: BTreeMap<String, Vec<Value>>,
+    pub pull_commits: BTreeMap<u64, Vec<Value>>,
     pub conclusions: BTreeMap<u64, Option<&'static str>>,
     pub comments: BTreeMap<u64, Vec<Value>>,
     pub deployments: Vec<Value>,
@@ -54,6 +55,7 @@ impl State {
             (&Method::PATCH, ["issues", "comments", id]) => return revised(self.comments.values_mut(), id, posted?),
             (&Method::PATCH, ["check-runs", id]) => return revised(self.checks.values_mut(), id, posted?),
             (&Method::GET, ["commits", sha, "pulls"]) => self.merges.entry((*sha).to_owned()).or_default(),
+            (&Method::GET, ["pulls", pull, "commits"]) => self.pull_commits.entry(pull.parse().ok()?).or_default(),
             (&Method::GET, ["commits", sha, "check-runs"]) => self.checks.entry((*sha).to_owned()).or_default(),
             (&Method::POST, ["check-runs"]) => self.checks.entry(posted.as_ref()?.get("head_sha")?.as_str()?.to_owned()).or_default(),
             (_, ["issues", pull, "comments"]) => self.comments.entry(pull.parse().ok()?).or_default(),
@@ -117,15 +119,12 @@ pub struct CodeHosts {
 }
 
 impl CodeHosts {
-    #[must_use]
     pub fn new(folder: &Path, state: State) -> Self { Self { folder: Some(folder.to_owned()), ..Self::without_repositories(state) } }
 
-    #[must_use]
     pub fn without_repositories(state: State) -> Self { Self { folder: None, state: Arc::new(Mutex::new(state)) } }
 
     pub fn state(&self) -> MutexGuard<'_, State> { self.state.lock() }
 
-    #[must_use]
     pub fn repository(&self, name: &str) -> PathBuf { self.folder.iter().collect::<PathBuf>().join(format!("github.com/{name}.git")) }
 
     fn github(&self, request: &Request<Bytes>) -> Option<Reply> {
@@ -228,6 +227,8 @@ fn refusal(subject: &[&str], fields: &Map<String, Value>) -> Option<&'static str
         ["statuses", _] => &["error", "failure", "pending", "success"],
         ["deployments", _, "statuses"] => &["error", "failure", "inactive", "in_progress", "pending", "queued", "success"],
         ["deployments"] if stated("ref").is_empty() => return Some("a deployment needs a ref"),
+        ["deployments"] if fields.get("required_contexts") != Some(&json!([])) => return Some("Conflict: Commit status checks failed for main."),
+        ["deployments"] if fields.get("auto_merge") != Some(&json!(false)) => return Some("Conflict merging main into the ref"),
         _ => return None,
     };
     match stated("description").chars().count() {
@@ -244,15 +245,15 @@ fn revised<'state>(histories: impl IntoIterator<Item = &'state mut Vec<Value>>, 
     Some(reply(StatusCode::OK, Value::Object(record.clone()).to_string()))
 }
 
-#[must_use]
 pub fn comment(id: u64, body: &str) -> Value { json!({ "id": id, "body": body, "html_url": format!("https://github.com/acme/shop/pull/1#issuecomment-{id}") }) }
 
-#[must_use]
 pub fn pull(head: &str, repository: Option<u64>) -> Value {
     json!({
-        "merged": false,
+        "number": 1,
         "state": "open",
         "created_at": "2011-01-26T19:01:12Z",
+        "closed_at": null,
+        "merged_at": null,
         "base": { "ref": "main", "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e", "repo": { "id": 1_296_269 } },
         "head": { "ref": "new-topic", "sha": head, "repo": repository.map(|id| json!({ "id": id })) }
     })

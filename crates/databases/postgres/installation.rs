@@ -77,7 +77,6 @@ pub struct RoleNames {
 }
 
 impl RoleNames {
-    #[must_use]
     pub fn derived(database: &str) -> Self {
         let named = |purpose: &str| format!("{database}_{purpose}");
         Self { writer: database.to_owned(), reader: named("read"), owner: named("owner"), editor: named("write"), viewer: named("view"), additional: Vec::new() }
@@ -85,13 +84,10 @@ impl RoleNames {
 
     pub fn iter(&self) -> impl Iterator<Item = &str> { self.runtime().into_iter().chain([self.owner.as_str()]).chain(self.groups()).chain(self.additional.iter().map(String::as_str)) }
 
-    #[must_use]
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
 
-    #[must_use]
     pub fn groups(&self) -> [&str; 2] { [&self.editor, &self.viewer] }
 
-    #[must_use]
     pub fn database_owner(&self, declared_schema: bool) -> &str { if declared_schema { &self.owner } else { &self.writer } }
 }
 
@@ -158,10 +154,8 @@ impl Installation {
         Ok(Self { spatial, libraries, databases })
     }
 
-    #[must_use]
     pub const fn is_spatial(&self) -> bool { self.spatial }
 
-    #[must_use]
     pub const fn is_dedicated(&self) -> bool { !self.databases.is_empty() }
 
     pub fn preserving(mut self, previous: Option<&Self>) -> Result<Self, InvalidSettings> {
@@ -208,7 +202,6 @@ impl Installation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn is_reserved(setting: &str) -> bool {
     matches!(
         setting,

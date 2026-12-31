@@ -5,7 +5,7 @@ use std::io;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
-use http::StatusCode;
+use http::{Method, StatusCode};
 use jiff::SignedDuration;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretSlice};
@@ -14,8 +14,7 @@ use tokio::time::Instant;
 use zirbana_faults::{Failpoint, Fault, block_on_paused, sweep};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Tls};
 use zirbana_reverse_proxy::traefik::{
-    Administration, Check, Connection, Expected, Failure, HealthRequest, Host, HttpBackend, HttpRoute, Probe, Protocol, Proxies, Proxy, Question, Revision, Route, RouteError, RouteState, SwitchError,
-    TcpBackend, TcpRoute, Unreadiness, UnreadyBackend,
+    Administration, Backend, Check, Expected, Failure, HealthRequest, Host, Http, Probe, Protocol, Proxies, Proxy, Revision, Route, RouteError, RouteState, Routes, SwitchError,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -39,6 +38,7 @@ struct Traefik {
     entry_points: BTreeSet<&'static str>,
     down: BTreeSet<SocketAddr>,
     refused: BTreeSet<HealthRequest>,
+    asked: BTreeSet<String>,
     invalid: BTreeSet<SocketAddr>,
     routed: Vec<BTreeSet<String>>,
 }
@@ -49,16 +49,17 @@ impl Traefik {
     // --- [API]
 
     fn report(&self) -> Value {
-        let sections = [("http", "routers", "routers"), ("http", "middlewares", "middlewares"), ("http", "services", "services"), ("tcp", "routers", "tcpRouters"), ("tcp", "services", "tcpServices")];
+        let http = [("http", "routers", "routers"), ("http", "middlewares", "middlewares"), ("http", "services", "services")];
+        let sections = [http.as_slice(), &[("tcp", "routers", "tcpRouters"), ("tcp", "services", "tcpServices"), ("udp", "services", "udpServices")]].concat().into_iter();
         let reported = sections.map(|(layer, section, key)| (key, self.entries(layer, section).map(|(name, entry)| (format!("{name}@file"), self.with_status(layer, entry))).collect::<Value>()));
-        reported.into_iter().collect()
+        reported.collect()
     }
 
     fn with_status(&self, layer: &str, entry: &Value) -> Value {
         let texts = |key: &str| entry.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         let absent = texts("entryPoints").filter(|name| !self.entry_points.contains(name)).map(|name| format!("entryPoint {name:?} doesn't exist"));
         let invalid = servers(entry).filter(|server| is_among(server, &self.invalid)).map(|server| format!("error parsing server {server}"));
-        let children = entry.pointer("/weighted/services").and_then(Value::as_array).filter(|_| entry.pointer("/weighted/healthCheck").is_some()).into_iter().flatten();
+        let children = entry.pointer("/weighted/services").and_then(Value::as_array).filter(|_| states(entry, "/weighted/healthCheck")).into_iter().flatten();
         let unprobed =
             children.filter_map(|child| child.get("name")?.as_str()).filter(|child| !self.passes_health(layer, child)).map(|child| format!("child service {child} not a healthcheck.StatusUpdater"));
         let errors = absent.chain(invalid).chain(unprobed).collect::<Vec<_>>();
@@ -68,8 +69,8 @@ impl Traefik {
     }
 
     fn passes_health(&self, layer: &str, service: &str) -> bool {
-        let found = self.entries(layer, "services").find(|(name, _)| *name == service);
-        found.is_some_and(|(_, service)| ["/loadBalancer/healthCheck", "/weighted/healthCheck"].iter().any(|health| service.pointer(health).is_some()))
+        let found = self.entries(layer, "services").find(|(name, _)| *name == service.trim_end_matches("@file"));
+        found.is_some_and(|(_, service)| ["/loadBalancer/healthCheck", "/weighted/healthCheck"].iter().any(|health| states(service, health)))
     }
 
     // --- [VISITORS]
@@ -82,7 +83,7 @@ impl Traefik {
     }
 
     fn split(&self, layer: &str, service: &str, share: f64) -> Vec<(String, f64)> {
-        let Some((_, service)) = self.entries(layer, "services").find(|(name, _)| *name == service) else { return Vec::new() };
+        let Some((_, service)) = self.entries(layer, "services").find(|(name, _)| *name == service.trim_end_matches("@file")) else { return Vec::new() };
         let weight = |child: &Value| child.get("weight").and_then(Value::as_f64).unwrap_or_default();
         match service.pointer("/weighted/services").and_then(Value::as_array) {
             Some(children) => {
@@ -101,6 +102,8 @@ fn servers(service: &Value) -> impl Iterator<Item = &str> {
     let servers = service.pointer("/loadBalancer/servers").and_then(Value::as_array).into_iter().flatten();
     servers.filter_map(|server| server.get("url").or_else(|| server.get("address"))?.as_str())
 }
+
+fn states(entry: &Value, pointer: &str) -> bool { entry.pointer(pointer).is_some_and(|stated| !stated.is_null()) }
 
 fn is_among(server: &str, backends: &BTreeSet<SocketAddr>) -> bool { backends.iter().any(|backend| server.ends_with(&backend.to_string())) }
 
@@ -144,6 +147,7 @@ impl Host for Connected {
 
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> {
         let answer = |traefik: &mut Traefik| {
+            traefik.asked.extend(requests.iter().map(|request| request.endpoint.to_string()));
             let is_up = |request: &HealthRequest| !is_among(&request.endpoint.to_string(), &traefik.down) && !traefik.refused.contains(request);
             requests.iter().map(|request| Ok(if is_up(request) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE })).collect()
         };
@@ -181,8 +185,7 @@ impl Entrances {
     fn unrecorded(&self) -> serde_json::Result<BTreeSet<(String, String)>> {
         let states = self.states.borrow();
         let covered = self.traefiks.iter().map(|(name, traefik)| {
-            let next = states.values().filter(|state| matches!(state, RouteState::Switching(_))).filter_map(|state| state.changes()?.get(name)).map(|change| &change.next);
-            let recorded = states.values().filter_map(|state| state.routes(name)).chain(next).map(serde_json::to_string).collect::<Result<String, _>>()?;
+            let recorded = states.values().flat_map(|state| [&state.serving, &state.next]).filter_map(|side| side.get(name)).map(serde_json::to_string).collect::<Result<String, _>>()?;
             Ok((name, traefik.lock().shares(PUBLIC).into_keys().filter(|backend| !recorded.contains(backend)).collect::<Vec<_>>()))
         });
         let uncovered = covered.collect::<serde_json::Result<Vec<_>>>()?;
@@ -199,7 +202,8 @@ impl Entrances {
         point.call(saving, || io::Error::other("the store gave no answer")).await
     }
 
-    async fn switch(&self, routes: Vec<Route<'_>>, point: &Arc<Failpoint>) -> Result<BTreeMap<String, RouteState<String>>, SwitchError<String>> {
+    async fn switch(&self, routes: Vec<Route>, point: &Arc<Failpoint>) -> Result<BTreeMap<String, RouteState<String>>, SwitchError<String>> {
+        let routes = Routes::new(routes).map_err(|refused| SwitchError::Refused(Failure::Proxies(BTreeMap::from([(FILE.to_owned(), refused)]))))?;
         let earlier = self.states.borrow().clone();
         self.proxies(point).switch(|_| BTreeMap::from([(FILE.to_owned(), routes.clone())]), &earlier, async |states| self.save(states, point).await).await
     }
@@ -207,13 +211,21 @@ impl Entrances {
 
 fn backend(number: u8) -> SocketAddr { ([192, 0, 2, number], 8080).into() }
 
-fn probed(backend: SocketAddr, path: &str) -> HttpBackend {
+fn probed(backend: SocketAddr, path: &str) -> Backend {
     let check = Check::Http { path: path.to_owned(), expected: Expected::Success };
-    HttpBackend { endpoint: backend.into(), probe: Some(Probe { check, interval: INTERVAL, timeout: TIMEOUT }), .. }
+    Backend { endpoint: backend.into(), probe: Some(Probe { check, interval: INTERVAL, timeout: TIMEOUT }), .. }
 }
 
-fn orders(entry_point: EntryPoint<'static>, revision: &'static str, backends: Vec<HttpBackend>) -> Route<'static> {
-    HttpRoute { entry_point, host: Some(HOST), revisions: BTreeMap::from([(revision, Revision { backends, .. })]), .. }.into()
+fn led(entry_point: EntryPoint<'_>, host: &str, revision: &str, backends: impl IntoIterator<Item = Backend>) -> Route {
+    let revisions = BTreeMap::from([(revision.to_owned(), Revision { backends: backends.into_iter().collect(), .. })]);
+    Route { entry_point: entry_point.into(), http: Some(Http { host: Some(host.to_owned()), .. }), revisions }
+}
+
+fn orders(entry_point: EntryPoint<'_>, revision: &str, backends: impl IntoIterator<Item = Backend>) -> Route { led(entry_point, HOST, revision, backends) }
+
+fn asked(backend: &Backend, hostname: Option<&str>) -> HealthRequest {
+    let probe = backend.probe.clone().unwrap_or(Probe { check: Check::Connection, interval: INTERVAL, timeout: TIMEOUT });
+    HealthRequest { hostname: hostname.map(str::to_owned), endpoint: backend.endpoint.clone(), protocol: backend.protocol, probe }
 }
 
 fn all_to(backend: SocketAddr) -> BTreeMap<String, f64> { BTreeMap::from([(backend.to_string(), 1.0)]) }
@@ -228,20 +240,18 @@ fn all_to(backend: SocketAddr) -> BTreeMap<String, f64> { BTreeMap::from([(backe
 #[tokio::test]
 async fn a_route_that_moves_between_two_files_has_one_of_them_after_every_write(#[case] former: &str, #[case] next: &str) -> Result<(), Box<dyn Error>> {
     let (entrances, point) = (Entrances::new(["edge"]), Failpoint::off());
-    let kept = || {
-        let revisions = BTreeMap::from([("v1", Revision { backends: vec![probed(backend(1), "/ready")], .. })]);
-        Route::from(HttpRoute { entry_point: PUBLIC, host: Some("kept.example.com"), revisions, .. })
-    };
-    let moving = |revision, number| orders(PUBLIC, revision, vec![probed(backend(number), "/ready")]);
+    let kept = || led(PUBLIC, "kept.example.com", "v1", [probed(backend(1), "/ready")]);
+    let moving = |revision, number| orders(PUBLIC, revision, [probed(backend(number), "/ready")]);
+    let [both, stayed, moved] = [Routes::new([kept(), moving("v1", 2)])?, Routes::new([kept()])?, Routes::new([moving("v2", 3)])?];
     let gaps = || {
         let written = entrances.traefiks.values().flat_map(|traefik| mem::take(&mut traefik.lock().routed));
         written.filter(|routers| !routers.iter().any(|router| router.contains(HOST))).collect::<Vec<_>>()
     };
     let proxies = entrances.proxies(&point);
-    let first = proxies.switch(|_| BTreeMap::from([(former.to_owned(), vec![kept(), moving("v1", 2)])]), &BTreeMap::new(), async |_| Ok(())).await?;
+    let first = proxies.switch(|_| BTreeMap::from([(former.to_owned(), both.clone())]), &BTreeMap::new(), async |_| Ok(())).await?;
     assert_eq!(gaps(), Vec::<BTreeSet<String>>::new(), "first routes");
-    let moved = |_: &String| BTreeMap::from([(former.to_owned(), vec![kept()]), (next.to_owned(), vec![moving("v2", 3)])]);
-    let second = proxies.switch(moved, &first, async |_| Ok(())).await?;
+    let parted = |_: &String| BTreeMap::from([(former.to_owned(), stayed.clone()), (next.to_owned(), moved.clone())]);
+    let second = proxies.switch(parted, &first, async |_| Ok(())).await?;
     assert_eq!(gaps(), Vec::<BTreeSet<String>>::new(), "from {former} to {next}");
     proxies.restore(&second, async |_| Ok(())).await?;
     assert_eq!(gaps(), Vec::<BTreeSet<String>>::new(), "back to {former}");
@@ -253,7 +263,7 @@ fn all_proxies_serve_the_next_routes_or_all_the_former_ones_whichever_call_fails
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
 ) -> Result<(), Box<dyn Error>> {
     let [first, second, third] = [1, 2, 3].map(backend);
-    let release = |revision, backend| vec![orders(PUBLIC, revision, vec![probed(backend, "/ready")])];
+    let release = |revision, backend| vec![orders(PUBLIC, revision, [probed(backend, "/ready")])];
     let swept = sweep(fault, 1, async |point| -> Result<(), Box<dyn Error>> {
         let (entrances, whole) = (Entrances::new(["east", "north", "west"]), Failpoint::off());
         entrances.switch(release("v1", first), &whole).await?;
@@ -280,13 +290,13 @@ fn all_proxies_serve_the_next_routes_or_all_the_former_ones_whichever_call_fails
 #[case::after_it_got_its_files(3)]
 fn a_proxy_whose_host_went_away_is_given_up_long_before_the_time_it_has_to_load(#[case] call: usize) -> Result<(), Box<dyn Error>> {
     const LOADS_WITHIN: Duration = Duration::from_mins(1);
-    let release = |revision, number| vec![orders(PUBLIC, revision, vec![probed(backend(number), "/ready")])];
+    let release = |revision, number| vec![orders(PUBLIC, revision, [probed(backend(number), "/ready")])];
     let switching = async {
         let (entrances, whole, gone) = (Entrances::new(["web"]), Failpoint::off(), Fault::Unreachable.at(call));
         let recorded = entrances.switch(release("v1", 1), &whole).await?;
         let (proxies, started) = (Proxies { loads_within: LOADS_WITHIN, ..entrances.proxies(&gone) }, Instant::now());
-        let next = |_: &String| BTreeMap::from([(FILE.to_owned(), release("v2", 2))]);
-        let ended = proxies.switch(next, &recorded, async |states| entrances.save(states, &whole).await).await;
+        let next = Routes::new(release("v2", 2))?;
+        let ended = proxies.switch(|_| BTreeMap::from([(FILE.to_owned(), next.clone())]), &recorded, async |states| entrances.save(states, &whole).await).await;
         assert_matches!(ended, Err(SwitchError::Unrestored { failure: Some(_), .. }), "nobody knows what it serves");
         assert!(started.elapsed() < LOADS_WITHIN / 2, "it was waited for during {:?}", started.elapsed());
         Ok::<_, Box<dyn Error>>(())
@@ -298,14 +308,14 @@ fn a_proxy_whose_host_went_away_is_given_up_long_before_the_time_it_has_to_load(
 async fn a_failed_switch_returns_to_the_recorded_routes_and_not_to_a_file_somebody_left() -> Result<(), Box<dyn Error>> {
     let [current, left, next] = [1, 2, 3].map(backend);
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
-    let recorded = entrances.switch(vec![orders(PUBLIC, "v1", vec![probed(current, "/ready")])], &point).await?;
+    let recorded = entrances.switch(vec![orders(PUBLIC, "v1", [probed(current, "/ready")])], &point).await?;
     entrances.change(|traefik| {
         traefik.invalid.insert(next);
         traefik.files.values_mut().for_each(|file| *file = file.to_string().replace(&current.to_string(), &left.to_string()).parse().unwrap_or_default());
     });
     assert_eq!(entrances.shares(PUBLIC), [all_to(left)], "the file no longer holds what is recorded");
-    let release = |_: &String| BTreeMap::from([(FILE.to_owned(), vec![orders(PUBLIC, "v2", vec![probed(next, "/ready")])])]);
-    let failed = entrances.proxies(&point).switch(release, &recorded, async |_| Ok(())).await;
+    let release = Routes::new([orders(PUBLIC, "v2", [probed(next, "/ready")])])?;
+    let failed = entrances.proxies(&point).switch(|_| BTreeMap::from([(FILE.to_owned(), release.clone())]), &recorded, async |_| Ok(())).await;
     assert_matches!(failed, Err(SwitchError::Returned { unsaved: None, .. }), "Traefik refuses {next}");
     assert_eq!(entrances.shares(PUBLIC), [all_to(current)]);
     Ok(())
@@ -315,41 +325,76 @@ async fn a_failed_switch_returns_to_the_recorded_routes_and_not_to_a_file_somebo
 async fn a_proxy_that_is_left_out_stays_in_the_state_until_it_is_taken_out() -> Result<(), Box<dyn Error>> {
     let [first, second, third] = [1, 2, 3].map(backend);
     let (entrances, point) = (Entrances::new(["east", "west"]), Failpoint::off());
-    let release = |revision, backend| BTreeMap::from([(FILE.to_owned(), vec![orders(PUBLIC, revision, vec![probed(backend, "/ready")])])]);
+    let release = |revision, backend| Ok::<_, RouteError>(BTreeMap::from([(FILE.to_owned(), Routes::new([orders(PUBLIC, revision, [probed(backend, "/ready")])])?)]));
+    let [v1, v2, v3] = [release("v1", first)?, release("v2", second)?, release("v3", third)?];
     let east = || {
         let proxies = entrances.proxies(&point);
         Proxies { members: proxies.members.into_iter().filter(|(name, _)| name == "east").collect(), ..proxies }
     };
     let save = async |states: &BTreeMap<String, RouteState<String>>| entrances.save(states, &point).await;
-    let both = entrances.proxies(&point).switch(|_| release("v1", first), &BTreeMap::new(), &save).await?;
-    let one = east().switch(|_| release("v2", second), &both, &save).await?;
+    let both = entrances.proxies(&point).switch(|_| v1.clone(), &BTreeMap::new(), &save).await?;
+    let one = east().switch(|_| v2.clone(), &both, &save).await?;
     assert_eq!(entrances.shares(PUBLIC), [all_to(second), all_to(first)], "west still leads to {first}, and the state says so");
 
     let unanswered = async |states: &BTreeMap<String, RouteState<String>>| entrances.save(states, &point).await.and(Err(io::Error::other("the store took it and gave no answer")));
-    let refused = entrances.proxies(&point).switch(|_| release("v3", third), &one, unanswered).await;
+    let refused = entrances.proxies(&point).switch(|_| v3.clone(), &one, unanswered).await;
     assert_matches!(refused, Err(SwitchError::Refused(Failure::Storage(_))));
     let interrupted = entrances.states.borrow().clone();
-    let unknown = east().switch(|_| release("v3", third), &interrupted, &save).await;
+    let unknown = east().switch(|_| v3.clone(), &interrupted, &save).await;
     let Err(SwitchError::Unrestored { failure: None, restoring: Failure::Proxies(failures) }) = unknown else { return Err(format!("nobody knows what west serves: {unknown:?}").into()) };
     assert_matches!(failures.iter().collect::<Vec<_>>()[..], [(name, RouteError::LeftOut)] if name == "west");
     assert_eq!(entrances.shares(PUBLIC), [all_to(second), all_to(first)], "nothing was touched");
 
-    let withdrawn = interrupted.into_iter().map(|(file, state)| (file, state.without(&"west".to_owned()))).collect();
-    let alone = east().switch(|_| release("v3", third), &withdrawn, async |_| Ok(())).await?;
-    assert_eq!(alone.values().flat_map(RouteState::served).map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["east"]);
+    let withdrawn = interrupted.into_iter().map(|(file, state)| (file, state.filter(|name| name != "west"))).collect();
+    let alone = east().switch(|_| v3.clone(), &withdrawn, async |_| Ok(())).await?;
+    assert_eq!(alone.values().flat_map(|state| state.serving.keys()).collect::<Vec<_>>(), ["east"]);
     assert_eq!(entrances.shares(PUBLIC), [all_to(third), all_to(first)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_switch_can_return_to_routes_that_only_a_file_holds() -> Result<(), Box<dyn Error>> {
+    let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
+    let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [probed(backend(1), "/ready")].into(), .. })]);
+    let request_headers = BTreeMap::from([("X-Shop".to_owned(), Some("orders".to_owned())), ("X-Debug".to_owned(), None)]);
+    let http = Http { host: Some(HOST.to_owned()), path: Some("/api".to_owned()), methods: vec![Method::GET], request_headers, response_timeout: Some(TIMEOUT) };
+    let former = Routes::new([Route { entry_point: PUBLIC.into(), http: Some(http), revisions }])?;
+    let contents = serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_slice(former.render(FILE).expose_secret()))?;
+    entrances.change(|traefik| drop(traefik.files.insert(format!("/routes/{FILE}.yml"), contents.clone())));
+
+    let switched = entrances.switch(vec![orders(PUBLIC, "v2", [probed(backend(2), "/ready")])], &point).await?;
+    let previous = switched.get(FILE).and_then(|state| state.former.get("web"));
+    assert_eq!((previous, entrances.shares(PUBLIC)), (Some(&former), vec![all_to(backend(2))]));
+    entrances.proxies(&point).restore(&switched, async |_| Ok(())).await?;
+    assert_eq!(entrances.shares(PUBLIC), [all_to(backend(1))]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_whose_routes_nobody_can_read_leaves_the_proxy() -> Result<(), Box<dyn Error>> {
+    let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
+    entrances.switch(vec![orders(PUBLIC, "v1", [probed(backend(1), "/ready")])], &point).await?;
+    entrances.change(|traefik| {
+        let markers = traefik.files.values_mut().filter_map(|file| file.pointer_mut(&format!("/udp/services/{FILE}/loadBalancer/servers/0/address")));
+        markers.for_each(|marker| *marker = r#"{"routes":{"former":{}}}"#.into());
+    });
+    let proxies = entrances.proxies(&point);
+    let proxy = proxies.members.get("web").ok_or("the entrance has a proxy")?;
+    assert_eq!(proxy.loaded().await?.files().collect::<Vec<_>>(), [FILE]);
+    proxy.install([(FILE, &Routes::default())], WITHIN).await?;
+    assert_eq!(entrances.shares(PUBLIC), [BTreeMap::new()]);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_release_costs_four_calls_at_each_proxy_and_one_that_changes_nothing_costs_none() -> Result<(), Box<dyn Error>> {
     let (entrances, point) = (Entrances::new(["east", "west"]), Failpoint::off());
-    let routes = vec![orders(PUBLIC, "v1", vec![probed(backend(1), "/ready"), probed(backend(2), "/ready")])];
+    let routes = vec![orders(PUBLIC, "v1", [1, 2].map(|number| probed(backend(number), "/ready")))];
     let first = entrances.switch(routes.clone(), &point).await?;
     assert_eq!(point.calls(), 2 * 4 + 2, "each proxy is read, asks, gets its files and is read again, and the state is saved twice");
     let (loaded, unanswered) = entrances.proxies(&point).answering(WITHIN).await;
     assert_eq!(unanswered.len(), 0, "both answer");
-    let (before, proxies) = (point.calls(), Proxies { loaded, ..entrances.proxies(&point) });
+    let (before, proxies, routes) = (point.calls(), Proxies { loaded, ..entrances.proxies(&point) }, Routes::new(routes)?);
     let again = proxies.switch(|_| BTreeMap::from([(FILE.to_owned(), routes.clone())]), &first, async |states| entrances.save(states, &point).await).await?;
     assert_eq!((again, point.calls()), (first, before), "neither a proxy, a backend nor the store is asked");
     Ok(())
@@ -359,20 +404,19 @@ async fn a_release_costs_four_calls_at_each_proxy_and_one_that_changes_nothing_c
 async fn a_backend_moves_between_proxies_of_its_own_files_in_one_step() -> Result<(), Box<dyn Error>> {
     let [current, next] = [1, 2].map(backend);
     let (entrances, point) = (Entrances::new(["east", "west"]), Failpoint::off());
-    let calls = |revision: &'static str, backend: SocketAddr| {
-        let backends = vec![TcpBackend { endpoint: backend.into(), .. }];
-        Route::from(TcpRoute { entry_point: PRIVATE, revisions: BTreeMap::from([(revision, Revision { backends, .. })]) })
-    };
-    let step = |revision: &'static str, backend: SocketAddr, caller: &'static str| {
-        move |proxy: &String| {
-            let called = (proxy == caller).then(|| ("calls".to_owned(), vec![calls(revision, backend)]));
-            iter::once((FILE.to_owned(), vec![orders(PUBLIC, revision, vec![probed(backend, "/ready")])])).chain(called).collect::<BTreeMap<_, _>>()
-        }
+    let step = |revision: &str, backend: SocketAddr, caller: &'static str| {
+        let revisions = BTreeMap::from([(revision.to_owned(), Revision { backends: [Backend { endpoint: backend.into(), .. }].into(), .. })]);
+        let calls = Routes::new([Route { entry_point: PRIVATE.into(), http: None, revisions }])?;
+        let visits = Routes::new([orders(PUBLIC, revision, [probed(backend, "/ready")])])?;
+        Ok::<_, RouteError>(move |proxy: &String| {
+            let called = (proxy == caller).then(|| ("calls".to_owned(), calls.clone()));
+            iter::once((FILE.to_owned(), visits.clone())).chain(called).collect::<BTreeMap<_, _>>()
+        })
     };
     let save = async |states: &BTreeMap<String, RouteState<String>>| entrances.save(states, &point).await;
-    let first = entrances.proxies(&point).switch(step("v1", current, "east"), &BTreeMap::new(), &save).await?;
+    let first = entrances.proxies(&point).switch(step("v1", current, "east")?, &BTreeMap::new(), &save).await?;
     assert_eq!(entrances.shares(PRIVATE), [all_to(current), BTreeMap::new()]);
-    entrances.proxies(&point).switch(step("v2", next, "west"), &first, &save).await?;
+    entrances.proxies(&point).switch(step("v2", next, "west")?, &first, &save).await?;
     assert_eq!((entrances.shares(PUBLIC), entrances.shares(PRIVATE)), (vec![all_to(next); 2], vec![BTreeMap::new(), all_to(next)]), "calls end at one proxy where they begin at the other");
     Ok(())
 }
@@ -391,14 +435,13 @@ async fn visitors_reach_the_former_backend_where_a_failed_switch_would_have_sent
 ) -> Result<(), Box<dyn Error>> {
     let [internal, current, failing] = [1, 2, 3].map(backend);
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
-    let administration =
-        |backend| Route::from(HttpRoute { entry_point: PRIVATE, host: Some("admin.example.com"), revisions: BTreeMap::from([("v1", Revision { backends: vec![probed(backend, "/ready")], .. })]), .. });
-    entrances.switch(vec![orders(former, "v1", vec![probed(current, "/ready")]), administration(internal)], &point).await?;
+    let administration = |backend| led(PRIVATE, "admin.example.com", "v1", [probed(backend, "/ready")]);
+    entrances.switch(vec![orders(former, "v1", [probed(current, "/ready")]), administration(internal)], &point).await?;
     entrances.change(|traefik| {
         traefik.entry_points = open.iter().chain([&PRIVATE]).map(|entry_point| entry_point.name).collect();
         traefik.invalid.insert(failing);
     });
-    let failed = entrances.switch(vec![orders(next, "v2", vec![probed(failing, "/ready")]), administration(internal)], &point).await;
+    let failed = entrances.switch(vec![orders(next, "v2", [probed(failing, "/ready")]), administration(internal)], &point).await;
     assert_matches!(failed, Err(SwitchError::Returned { unsaved: None, .. }), "Traefik refuses {failing}");
     let reached = [PUBLIC, TLS, EDGE, PRIVATE].map(|entry_point| (entry_point.name, entrances.shares(entry_point).into_iter().flatten().collect::<BTreeMap<_, _>>()));
     let expected = [PUBLIC, TLS, EDGE].map(|entry_point| {
@@ -420,12 +463,12 @@ async fn a_revision_gets_its_weight_whatever_probes_its_backends_have(#[case] pr
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
     let stable = (1..).zip(probes).map(|(number, probe)| match probe {
         Some(path) => probed(backend(number), path),
-        None => HttpBackend { endpoint: backend(number).into(), .. },
+        None => Backend { endpoint: backend(number).into(), .. },
     });
     let stable = Revision { weight: NonZero::new(3).ok_or("weight")?, backends: stable.collect() };
-    let candidate = Revision { backends: vec![probed(backend(4), "/ready")], .. };
-    let route = HttpRoute { entry_point: PUBLIC, host: Some(HOST), revisions: BTreeMap::from([("v1", stable), ("v2", candidate)]), .. };
-    entrances.switch(vec![route.clone().into()], &point).await?;
+    let candidate = Revision { backends: [probed(backend(4), "/ready")].into(), .. };
+    let route = Route { revisions: BTreeMap::from([("v1".to_owned(), stable), ("v2".to_owned(), candidate)]), ..orders(PUBLIC, "v1", []) };
+    entrances.switch(vec![route.clone()], &point).await?;
     assert_eq!(entrances.shares(PUBLIC), [(1..=4).map(|number| (backend(number).to_string(), 0.25)).collect::<BTreeMap<_, _>>()], "three quarters for three backends, one for the fourth");
     let (loaded, _) = entrances.proxies(&point).answering(WITHIN).await;
     assert_eq!(loaded.values().map(|loaded| loaded.revisions(&route.name())).collect::<Vec<_>>(), [BTreeSet::from(["v1", "v2"])]);
@@ -439,10 +482,10 @@ async fn a_backend_that_gives_no_answer_keeps_its_part_and_is_checked_earlier_th
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
     let split = |weight: u32| {
         let revisions = BTreeMap::from([
-            ("v1", Revision { backends: vec![probed(first, "/ready"), probed(second, "/ready")], .. }),
-            ("v2", Revision { weight: NonZero::new(weight).unwrap_or(NonZero::<u32>::MIN), backends: vec![probed(candidate, "/ready")] }),
+            ("v1".to_owned(), Revision { backends: [first, second].map(|backend| probed(backend, "/ready")).into(), .. }),
+            ("v2".to_owned(), Revision { weight: NonZero::new(weight).unwrap_or(NonZero::<u32>::MIN), backends: [probed(candidate, "/ready")].into() }),
         ]);
-        vec![HttpRoute { entry_point: PUBLIC, host: Some(HOST), revisions, .. }.into()]
+        vec![Route { revisions, ..orders(PUBLIC, "v1", []) }]
     };
     let intervals = || {
         let traefiks = entrances.traefiks.values().map(|traefik| traefik.lock()).collect::<Vec<_>>();
@@ -469,46 +512,65 @@ async fn a_backend_that_gives_no_answer_keeps_its_part_and_is_checked_earlier_th
 async fn backends_of_an_app_that_is_down_can_leave_and_the_last_one_that_answers_cannot() -> Result<(), Box<dyn Error>> {
     let [first, second, search] = [1, 2, 3].map(backend);
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
-    let to = |backends: &[SocketAddr]| vec![orders(PUBLIC, "v1", backends.iter().map(|backend| probed(*backend, "/ready")).collect())];
+    let to = |backends: &[SocketAddr]| vec![orders(PUBLIC, "v1", backends.iter().map(|backend| probed(*backend, "/ready")))];
     entrances.switch(to(&[first, second]), &point).await?;
     entrances.change(|traefik| traefik.down.extend([second]));
     let refused = entrances.switch(to(&[second]), &point).await;
     let Err(SwitchError::Refused(Failure::Proxies(failures))) = refused else { return Err(format!("{first} still answers: {refused:?}").into()) };
-    let question = Question::Http { protocol: Protocol::Http1, hostname: Some(HOST.to_owned()), path: "/ready".to_owned() };
-    let silent = UnreadyBackend { request: HealthRequest { endpoint: second.into(), question, timeout: TIMEOUT }, reason: Unreadiness::Status(StatusCode::SERVICE_UNAVAILABLE) };
-    assert_matches!(failures.get("web"), Some(RouteError::Unready(backends)) if *backends == [silent]);
+    let silent = BTreeMap::from([(asked(&probed(second, "/ready"), Some(HOST)), Ok(StatusCode::SERVICE_UNAVAILABLE))]);
+    assert_matches!(failures.get("web"), Some(RouteError::Unready(backends)) if *backends == silent);
 
     entrances.change(|traefik| traefik.down.extend([first]));
-    let searching = HttpRoute { entry_point: PUBLIC, host: Some("search.example.com"), revisions: BTreeMap::from([("v1", Revision { backends: vec![probed(search, "/ready")], .. })]), .. };
+    let release = BTreeMap::from([(FILE.to_owned(), Routes::new(to(&[second]))?), ("search".to_owned(), Routes::new([led(PUBLIC, "search.example.com", "v1", [probed(search, "/ready")])])?)]);
     let earlier = entrances.states.borrow().clone();
-    let release = |_: &String| BTreeMap::from([(FILE.to_owned(), to(&[second])), ("search".to_owned(), vec![searching.clone().into()])]);
-    entrances.proxies(&point).switch(release, &earlier, async |states| entrances.save(states, &point).await).await?;
+    entrances.proxies(&point).switch(|_| release.clone(), &earlier, async |states| entrances.save(states, &point).await).await?;
     assert_eq!(entrances.shares(PUBLIC), [BTreeMap::from([second, search].map(|backend| (backend.to_string(), 1.0)))], "an app that is down holds up no other");
     Ok(())
 }
 
-#[rstest]
-#[case::http(Question::Http { protocol: Protocol::Http2, hostname: Some(HOST.to_owned()), path: "/ready".to_owned() })]
-#[case::grpc(Question::Grpc { service: "orders.v1.Orders".to_owned() })]
-#[case::grpc_as_traefik_asks(Question::Grpc { service: String::new() })]
-#[case::tcp(Question::Connection)]
 #[tokio::test]
-async fn a_new_backend_one_proxy_cannot_use_stops_the_switch_before_anything_changes(#[case] question: Question) -> Result<(), Box<dyn Error>> {
+async fn a_backend_that_leaves_is_asked_only_where_no_other_one_answers() -> Result<(), Box<dyn Error>> {
+    let [gone, stays, next] = [1, 2, 3].map(backend);
+    let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
+    let asked_for = async |backends: &[SocketAddr]| {
+        entrances.change(|traefik| traefik.asked.clear());
+        entrances.switch(vec![orders(PUBLIC, "v1", backends.iter().map(|backend| probed(*backend, "/ready")))], &point).await?;
+        Ok::<_, SwitchError<String>>(entrances.traefiks.values().flat_map(|traefik| traefik.lock().asked.clone()).collect::<Vec<_>>())
+    };
+    asked_for(&[gone, stays]).await?;
+    entrances.change(|traefik| traefik.down.extend([gone]));
+    assert_eq!(asked_for(&[stays, next]).await?, [stays, next].map(|backend| backend.to_string()), "a copy that is gone answers after the timeout of its probe alone");
+    entrances.change(|traefik| traefik.down.extend([stays, next]));
+    assert_eq!(asked_for(&[next]).await?, [stays, next].map(|backend| backend.to_string()), "nobody answers, so the last ones that did are asked");
+    Ok(())
+}
+
+#[rstest]
+#[case::http(true)]
+#[case::tcp(false)]
+fn a_visitor_waits_for_a_connection_as_long_as_a_probe_also_with_a_single_backend(#[case] is_http: bool) -> Result<(), Box<dyn Error>> {
+    let route = orders(PUBLIC, "v1", [probed(backend(1), "/ready")]);
+    let routes = Routes::new([Route { http: route.http.filter(|_| is_http), ..route }])?;
+    let document = String::from_utf8(routes.render(FILE).expose_secret().to_vec())?;
+    assert!(document.contains(&format!(r#""dialTimeout":"{}ns""#, TIMEOUT.as_nanos())), "{document}");
+    Ok(())
+}
+
+#[rstest]
+#[case::http(Check::Http { path: "/ready".to_owned(), expected: Expected::Success }, Protocol::Http2, Some(HOST))]
+#[case::grpc(Check::Grpc { service: Some("orders.v1.Orders".to_owned()) }, Protocol::Http2, Some(HOST))]
+#[case::tcp(Check::Connection, Protocol::Http1, None)]
+#[tokio::test]
+async fn a_new_backend_one_proxy_cannot_use_stops_the_switch_before_anything_changes(#[case] check: Check, #[case] protocol: Protocol, #[case] hostname: Option<&str>) -> Result<(), Box<dyn Error>> {
     let [current, next] = [1, 2].map(backend);
     let (entrances, point) = (Entrances::new(["east", "west"]), Failpoint::off());
-    let route = |revision, backend: SocketAddr| match &question {
-        Question::Connection => {
-            let backends = vec![TcpBackend { endpoint: backend.into(), probe: Some(Probe { check: Connection, interval: INTERVAL, timeout: TIMEOUT }) }];
-            Route::from(TcpRoute { entry_point: PUBLIC, revisions: BTreeMap::from([(revision, Revision { backends, .. })]) })
-        }
-        Question::Http { .. } => orders(PUBLIC, revision, vec![HttpBackend { protocol: Protocol::Http2, ..probed(backend, "/ready") }]),
-        Question::Grpc { .. } => {
-            let check = Check::Grpc { service: Some("orders.v1.Orders".to_owned()) };
-            orders(PUBLIC, revision, vec![HttpBackend { endpoint: backend.into(), protocol: Protocol::Http2, probe: Some(Probe { check, interval: INTERVAL, timeout: TIMEOUT }) }])
-        }
+    let checked = |backend: SocketAddr| Backend { endpoint: backend.into(), protocol, probe: Some(Probe { check: check.clone(), interval: INTERVAL, timeout: TIMEOUT }), .. };
+    let route = |revision: &str, backend: SocketAddr| {
+        let route = orders(PUBLIC, revision, [checked(backend)]);
+        Route { http: route.http.filter(|_| hostname.is_some()), ..route }
     };
     entrances.switch(vec![route("v1", current)], &point).await?;
-    let (recorded, request) = (entrances.states.borrow().clone(), HealthRequest { endpoint: next.into(), question: question.clone(), timeout: TIMEOUT });
+    let (recorded, request) = (entrances.states.borrow().clone(), asked(&checked(next), hostname));
     let west = entrances.traefiks.get("west").ok_or("west")?;
     west.lock().refused.insert(request.clone());
     let refused = entrances.switch(vec![route("v2", next)], &point).await;
@@ -517,8 +579,8 @@ async fn a_new_backend_one_proxy_cannot_use_stops_the_switch_before_anything_cha
         RouteError::Unready(backends) => Ok((proxy, backends)),
         other => Err(other),
     });
-    let expected = UnreadyBackend { request, reason: Unreadiness::Status(StatusCode::SERVICE_UNAVAILABLE) };
-    assert_eq!(unready.collect::<Result<Vec<_>, _>>()?, [("west".to_owned(), vec![expected])], "the other proxy could use {next}");
+    let expected = BTreeMap::from([(request, Ok(StatusCode::SERVICE_UNAVAILABLE))]);
+    assert_eq!(unready.collect::<Result<Vec<_>, _>>()?, [("west".to_owned(), expected)], "the other proxy could use {next}");
     assert_eq!((entrances.shares(PUBLIC), entrances.states.into_inner()), (vec![all_to(current); 2], recorded), "{current} serves on");
     Ok(())
 }
@@ -528,19 +590,18 @@ fn a_resume_names_the_backend_that_stays_unhealthy_within_its_time() -> Result<(
     const LAST_REQUEST: Duration = Duration::from_secs(5);
     let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
     let (resumed, took) = block_on_paused(async {
-        let states = entrances.switch(vec![orders(PUBLIC, "v1", vec![probed(backend(1), "/ready")])], &point).await?;
+        let states = entrances.switch(vec![orders(PUBLIC, "v1", [probed(backend(1), "/ready")])], &point).await?;
         entrances.change(|traefik| {
             traefik.files.clear();
             traefik.down.insert(backend(1));
         });
         let (proxies, started) = (entrances.proxies(&point), Instant::now());
         let proxy = proxies.members.get("web").ok_or("web")?;
-        let recorded = states.iter().filter_map(|(file, state)| Some((file.as_str(), state.routes(&"web".to_owned())?)));
+        let recorded = states.iter().filter_map(|(file, state)| Some((file.as_str(), state.serving.get("web")?)));
         Ok::<_, Box<dyn Error>>((proxy.resume(recorded, WITHIN).await, started.elapsed()))
     })??;
-    let question = Question::Http { protocol: Protocol::Http1, hostname: Some(HOST.to_owned()), path: "/ready".to_owned() };
-    let unready = UnreadyBackend { request: HealthRequest { endpoint: backend(1).into(), question, timeout: TIMEOUT }, reason: Unreadiness::Reported(Some("DOWN".to_owned())) };
-    assert_matches!(&resumed, Err(RouteError::Unready(backends)) if *backends == [unready], "{} stays down", backend(1));
+    let unready = asked(&probed(backend(1), "/ready"), Some(HOST));
+    assert_matches!(&resumed, Err(RouteError::Unready(backends)) if backends.keys().eq([&unready]), "{} stays down", backend(1));
     assert_eq!(entrances.shares(PUBLIC), [all_to(backend(1))], "its route is back all the same");
     assert!(took <= WITHIN + LAST_REQUEST, "one last request may outlast {WITHIN:?}, and this took {took:?}");
     Ok(())

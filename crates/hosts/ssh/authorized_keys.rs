@@ -11,7 +11,6 @@ pub struct AuthorizedKeys(Vec<u8>);
 impl AuthorizedKeys {
     pub fn grants(&self, key: &PublicKey) -> impl Iterator<Item = Grant<'_>> { self.0.split(|&byte| byte == b'\n').filter_map(move |line| Grant::matching(line, key)) }
 
-    #[must_use]
     pub fn with<'line>(&'line self, key: &PublicKey, grants: impl IntoIterator<Item = Grant<'line>>) -> Self {
         let public = format!("{} {}", key.algorithm(), key.public_key_base64());
         let mut existing = self.grants(key).collect::<HashSet<_>>();
@@ -24,7 +23,6 @@ impl AuthorizedKeys {
         Self(iter::chain(self.0.iter().copied(), separator).chain(added).collect())
     }
 
-    #[must_use]
     pub fn without(&self, key: &PublicKey) -> Self { Self(self.0.split_inclusive(|&byte| byte == b'\n').filter(|line| Grant::matching(line, key).is_none()).flatten().copied().collect()) }
 }
 

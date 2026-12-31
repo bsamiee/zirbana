@@ -2,7 +2,7 @@
 name = "zirbana-jobs-tests"
 version.workspace = true
 edition.workspace = true
-description = "Delivery contract and queue fixtures shared by the memory and PostgreSQL stores"
+description = "Contract of a job store, for the one in memory and the one in PostgreSQL"
 publish = false
 
 [lib]
@@ -16,13 +16,9 @@ path = "main.rs"
 
 [dependencies]
 futures.workspace = true
-jiff = { workspace = true, features = ["serde", "std"] }
+jiff = { workspace = true, features = ["serde"] }
 proptest = { workspace = true, features = ["attr-macro"] }
-serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
-thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util", "time"] }
 uuid.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres", "runtime"] }
@@ -30,10 +26,13 @@ zirbana-postgres-tests.workspace = true
 
 [dev-dependencies]
 opentelemetry = { workspace = true, features = ["trace"] }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
-opentelemetry_sdk = { workspace = true, features = ["trace"] }
+opentelemetry-proto.workspace = true
+opentelemetry_sdk.workspace = true
 rstest.workspace = true
 schemars.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true

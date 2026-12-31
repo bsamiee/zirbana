@@ -1,4 +1,9 @@
-use bollard_buildkit_proto::pb::{self, Definition, DiffOp, FileAction, FileActionMkFile, FileOp, Input, LowerDiffInput, Op, OpMetadata, SourceOp, UpperDiffInput, file_action::Action, op};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use bollard_buildkit_proto::pb::{
+    self, Definition, DiffOp, ExecOp, FileAction, FileActionCopy, FileActionMkFile, FileOp, Input, LowerDiffInput, Op, OpMetadata, SourceOp, UpperDiffInput, file_action::Action, op,
+};
 use itertools::Itertools;
 use prost::{DecodeError, Message};
 use zirbana_registry::sha256;
@@ -51,4 +56,26 @@ pub(super) fn sources(graph: &Definition) -> Result<Vec<(SourceOp, Option<pb::Pl
         _ => Ok(None),
     };
     graph.def.iter().map(read).filter_map(Result::transpose).collect()
+}
+
+pub(super) fn paths(graph: &Definition, context: &str) -> Result<BTreeSet<String>, DecodeError> {
+    let steps = graph.def.iter().map(|step| Ok((sha256(step).to_string(), Op::decode(step.as_slice())?))).collect::<Result<BTreeMap<_, _>, DecodeError>>()?;
+    let is_context = |step: &Op, input: i64| {
+        let read = usize::try_from(input).ok().and_then(|input| steps.get(&step.inputs.get(input)?.digest)).and_then(|read| read.op.as_ref());
+        matches!(read, Some(op::Op::Source(source)) if source.identifier.strip_prefix("local://") == Some(context))
+    };
+    let read = steps.values().flat_map(|step| match &step.op {
+        Some(op::Op::File(FileOp { actions })) => actions.iter().filter(|action| is_context(step, action.secondary_input)).filter_map(|action| action.action.as_ref()).flat_map(copied).collect(),
+        Some(op::Op::Exec(ExecOp { mounts, .. })) => mounts.iter().filter(|mount| is_context(step, mount.input)).map(|mount| mount.selector.replace(['*', '[', ']', '\\'], "?")).collect(),
+        _ => Vec::new(),
+    });
+    Ok(read.collect())
+}
+
+fn copied(action: &Action) -> Vec<String> {
+    match action {
+        Action::Copy(FileActionCopy { src, include_patterns, .. }) if include_patterns.is_empty() => vec![src.clone()],
+        Action::Copy(FileActionCopy { src, include_patterns, .. }) => include_patterns.iter().map(|pattern| Path::new(src).join(pattern).display().to_string()).collect(),
+        _ => Vec::new(),
+    }
 }

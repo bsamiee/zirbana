@@ -14,9 +14,10 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 use tokio_util::task::TaskTracker;
 
+use crate::client::ClientConfig;
 use crate::endpoint::Endpoint;
 use crate::errors::SshError;
-use crate::host_keys::Trust;
+use crate::host_keys::HostKeys;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,14 +26,15 @@ pub(crate) struct Transport {
     pub(crate) ended: CancellationToken,
     pub(crate) tasks: TaskTracker,
     pub(crate) remote_listeners: Mutex<HashMap<Endpoint, RemoteListener>>,
-    trust: Trust,
+    trust: HostKeys,
     host_key: OnceLock<PublicKey>,
     cause: OnceLock<Arc<SshError>>,
 }
 
 impl Transport {
-    pub(crate) fn new(host: Arc<str>, trust: Trust) -> Self {
-        Self { host, ended: CancellationToken::new(), tasks: TaskTracker::new(), remote_listeners: Mutex::default(), trust, host_key: OnceLock::new(), cause: OnceLock::new() }
+    pub(crate) fn new(ClientConfig { host, trust, .. }: &ClientConfig) -> Self {
+        let (ended, tasks, remote_listeners) = (CancellationToken::new(), TaskTracker::new(), Mutex::default());
+        Self { host: host.clone(), ended, tasks, remote_listeners, trust: trust.clone(), host_key: OnceLock::new(), cause: OnceLock::new() }
     }
 
     pub(crate) fn host_key(&self) -> Result<PublicKey, SshError> { Ok(self.host_key.get().cloned().ok_or(russh::Error::UnknownKey)?) }
@@ -63,23 +65,12 @@ impl Transport {
             Err(_) => Err(self.disconnected().await),
         }
     }
-
-    // --- [REMOTE_LISTENERS]
-
-    async fn deliver(&self, connected: Endpoint, connection: IncomingConnection) {
-        let listeners = self.remote_listeners.lock().await;
-        let shares_port = |address: &Endpoint| matches!((address, &connected), (Endpoint::Tcp { port: bound, .. }, Endpoint::Tcp { port, .. }) if bound == port);
-        let listener = listeners.get(&connected).or_else(|| listeners.iter().filter(|(address, _)| shares_port(address)).map(|(_, listener)| listener).exactly_one().ok());
-        if let Some(listener) = listener {
-            drop(listener.connections.send(connection));
-        }
-    }
 }
 
 pub(crate) struct RemoteListener {
     pub(crate) connections: mpsc::UnboundedSender<IncomingConnection>,
     pub(crate) closing: CancellationToken,
-    pub(crate) released: CancellationToken,
+    pub(crate) released: DropGuard,
 }
 
 pub(crate) struct IncomingConnection {
@@ -97,7 +88,13 @@ impl Handler {
 
     fn deliver(&self, connected: Endpoint, channel: Channel<Msg>, reply: ChannelOpenHandle) -> Ready<Result<(), SshError>> {
         let transport = Arc::clone(&self.transport);
-        self.transport.tasks.spawn(async move { transport.deliver(connected, IncomingConnection { channel, reply }).await });
+        self.transport.tasks.spawn(async move {
+            let listeners = transport.remote_listeners.lock().await;
+            let on_port = |port| listeners.iter().filter(move |(address, _)| address.port() == Some(port)).map(|(_, listener)| listener).exactly_one().ok();
+            if let Some(listener) = listeners.get(&connected).or_else(|| connected.port().and_then(on_port)) {
+                drop(listener.connections.send(IncomingConnection { channel, reply }));
+            }
+        });
         ready(Ok(()))
     }
 }
@@ -106,7 +103,8 @@ impl client::Handler for Handler {
     type Error = SshError;
 
     fn check_server_key(&mut self, presented: &PublicKeyOrCertificate) -> impl Future<Output = Result<bool, SshError>> + Send {
-        ready(self.transport.trust.verify(&self.transport.host, presented).map(|()| self.transport.host_key.set(presented.public_key()).is_ok()))
+        let Transport { host, trust, host_key, .. } = &*self.transport;
+        ready(trust.verify(host, presented).map(|()| host_key.set(presented.public_key()).is_ok()))
     }
 
     fn disconnected(&mut self, reason: DisconnectReason<SshError>) -> impl Future<Output = Result<(), SshError>> + Send {

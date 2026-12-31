@@ -29,7 +29,7 @@ async fn a_dockerfile_reads_the_epoch_of_the_image_it_builds() -> Outcome<()> {
     let (docker, checkout) = (engine()?, TempDir::new()?);
     let recipe = format!("FROM {}\nUSER 0\nARG SOURCE_DATE_EPOCH\nRUN echo \"$SOURCE_DATE_EPOCH\" > /epoch\nENTRYPOINT [\"cat\"]\n", IMAGES.curl);
     let capture = captured(&checkout, &recipe, Dockerfile { path: "Dockerfile".into(), .. }).await?;
-    let image = loaded(&docker, &capture, &repository()?).await.map_err(|failures| format!("{failures:?}"))?;
+    let image = loaded(&docker, &capture, &repository()?).await?;
     assert_eq!(String::from_utf8(run(&image, &["/epoch"])?.stdout)?, "0\n", "epoch in {}", image.reference);
     Ok(())
 }
@@ -108,7 +108,7 @@ async fn a_dockerfile_reads_the_folder_the_image_and_the_app_it_names_as_context
     let stored = Capture::find(&registry, &apps, &digest, &nev![docker.daemon().await?.platform], None).await?;
     let Some(Artifact::Capture(stored)) = stored else { return Err(format!("{stored:?} in place of the capture").into()) };
     assert_eq!(stored.digest(), digest);
-    let image = loaded(&docker, &stored, &repository()?).await.map_err(|failures| format!("{failures:?}"))?;
+    let image = loaded(&docker, &stored, &repository()?).await?;
     let printed = run(&image, &["/shared/greeting.txt", "/site.html", "/listing"])?;
     assert_eq!(String::from_utf8(printed.stdout)?, "hello\npage\ngreeting.txt\n");
     Ok(())

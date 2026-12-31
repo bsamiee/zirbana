@@ -2,12 +2,10 @@ use core::{error::Error, net::SocketAddr, num::NonZero, time::Duration};
 use std::io;
 
 use futures::future::join_all;
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
+use russh::keys::PublicKey;
 use zirbana_docker_tests::{Launch, Network, SystemContainer, build_image, docker, image, mount_disk, unique_name};
-use zirbana_ssh::authentication::public_key;
-use zirbana_ssh::host_keys::{HostKeys, Trust};
-use zirbana_ssh::{Client, ClientConfig, SshError, wait_for_login};
+use zirbana_ssh::authentication::{generate_key, public_key};
+use zirbana_ssh::{Client, ClientConfig, SshError, host_keys::HostKeys, wait_for_login};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -77,12 +75,11 @@ impl Container {
             install -d -m 700 -o trial /home/trial/.ssh
             install -m 600 -o trial /dev/stdin /home/trial/.ssh/authorized_keys
             cat /etc/ssh/ssh_host_ed25519_key.pub";
-        let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
+        let login = generate_key();
         let (name, address) = boot(system, "enrolled", &[&["--publish=127.0.0.1::22"], mounts].concat())?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-ec", ENROLL], &login.public_key().to_openssh()?)?)?;
-        let trust = Trust::Keys(HostKeys { keys: vec![host_key.clone()], .. });
         let port = NonZero::try_from(address.port())?;
-        let options = ClientConfig { host: address.ip().to_string().into(), port, user: "trial".into(), auth: login.into(), trust, timeout: Duration::from_secs(10), .. };
+        let options = ClientConfig { host: address.ip().to_string().into(), port, user: "trial".into(), auth: login.into(), trust: host_key.clone().into(), timeout: Duration::from_secs(10), .. };
         let container = Self { name, options, host_key };
         let client = container.ready().await?;
         Ok((container, client))
@@ -90,18 +87,17 @@ impl Container {
 
     pub async fn order(Order { system, user, port, vendor_data }: Order<'_>, user_data: impl FnOnce(&str) -> String) -> Result<(Self, Client), Box<dyn Error>> {
         const FIRST_BOOT: Duration = Duration::from_secs(60);
-        let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
+        let login = generate_key();
         let user_data = user_data(&login.public_key().to_openssh()?);
         let options = [format!("--publish=127.0.0.1::{port}"), format!("--env=USER_DATA={user_data}"), format!("--env=VENDOR_DATA={vendor_data}")];
         let (name, address) = boot(system, "ordered", &options.each_ref().map(String::as_str))?;
-        let (host, port, trust) = (address.ip().to_string().into(), NonZero::try_from(address.port())?, Trust::FirstUse { revoked: Vec::new() });
+        let (host, port, trust) = (address.ip().to_string().into(), NonZero::try_from(address.port())?, HostKeys { accept_new: true, .. });
         let options = ClientConfig { host, port, user: user.into(), auth: login.into(), trust, timeout: Duration::from_secs(10), .. };
         let is_early = |error: &SshError| error.is_login_refused() || error.is_retryable();
         let report = || docker(&["exec", &name, "sh", "-c", "cloud-init status --long || :"], "").unwrap_or_else(|error| error.to_string());
         let client = wait_for_login(FIRST_BOOT, || Client::open(options.clone()), is_early).await.map_err(|error| format!("{error}\n{}", report()))?;
         let host_key = client.host_key().clone();
-        let trust = Trust::Keys(HostKeys { keys: vec![host_key.clone()], .. });
-        Ok((Self { name, options: ClientConfig { trust, ..options }, host_key }, client))
+        Ok((Self { name, options: ClientConfig { trust: host_key.clone().into(), ..options }, host_key }, client))
     }
 
     pub async fn restart(&mut self) -> Result<Client, Box<dyn Error>> {
@@ -143,13 +139,12 @@ impl Container {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn launch_systems<const COUNT: usize>(network: &Network, hostnames: [&str; COUNT], options: &[String]) -> Result<[(SystemContainer, Client); COUNT], Box<dyn Error>> {
-    let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
+    let login = generate_key();
     let authorized_key = login.public_key().to_openssh()?;
-    let systems = SystemContainer::launch(network, hostnames.map(|hostname| Launch { hostname, authorized_key: &authorized_key, options }))?;
+    let systems = SystemContainer::launch(network, hostnames.map(|hostname| Launch { hostname, authorized_key: &authorized_key, options, .. }))?;
     let opening = systems.map(async |system| {
         let host_key = system.exec(&["cut", "-d ", "-f1,2", "/etc/ssh/ssh_host_ed25519_key.pub"], "")?;
-        let trust = Trust::Keys(HostKeys { keys: vec![public_key(&host_key)?], .. });
-        let client = Client::open(ClientConfig { host: system.address.to_string().into(), user: "root".into(), auth: login.clone().into(), trust, .. }).await?;
+        let client = Client::open(ClientConfig { host: system.address.to_string().into(), user: "root".into(), auth: login.clone().into(), trust: public_key(&host_key)?.into(), .. }).await?;
         Ok::<_, Box<dyn Error>>((system, client))
     });
     join_all(opening).await.into_iter().collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "a machine is missing".into())

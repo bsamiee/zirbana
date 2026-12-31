@@ -9,7 +9,6 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use bollard::query_parameters::ListImagesOptions;
 use fs_err::os::unix::fs::symlink;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::process::Command;
@@ -18,34 +17,15 @@ use walkdir::WalkDir;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_code_hosts_tests::committed;
+use zirbana_deployment::images::{ImageReport, RepositoryReport};
 use zirbana_docker_tests::Service;
 use zirbana_state::Scope;
 use zirbana_state_tests::holder;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, internet};
+use crate::support::deployment::{Deployment, internet};
 use crate::support::machines::private_url;
-use crate::support::{BUSYBOX, Report, succeeded, unique};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Cleanup {
-    repositories: Vec<Repository>,
-    obstacles: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct Repository {
-    needed: Vec<Needed>,
-    unneeded: BTreeMap<String, Vec<String>>,
-    removed: BTreeSet<String>,
-}
-
-#[derive(Deserialize)]
-struct Needed {
-    image: String,
-}
+use crate::support::{BUSYBOX, Report, WITHIN, succeeded, unique};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -64,7 +44,7 @@ async fn a_runner_without_the_source_releases_a_saved_build_and_returns_to_it_on
 import {{ resources }} from "./zirbana/resources.ts";
 createServer((_, response) => response.end("{word} " + resources().page)).listen(8080);"#
         );
-        committed(shop.author.path(), &[("web/src/server.ts", &server)], &[])
+        committed(shop.root.path(), &[("web/src/server.ts", &server)], &[])
     };
     let project = [
         (".gitignore", "node_modules/\n"),
@@ -72,9 +52,9 @@ createServer((_, response) => response.end("{word} " + resources().page)).listen
         ("web/package-lock.json", r#"{ "lockfileVersion": 3, "packages": { "": { "name": "web" } } }"#),
         ("web/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#),
     ];
-    committed(shop.author.path(), &project, &[])?;
-    fs_err::create_dir(shop.author.path().join("web/node_modules"))?;
-    symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/typescript"), shop.author.path().join("web/node_modules/typescript"))?;
+    committed(shop.root.path(), &project, &[])?;
+    fs_err::create_dir(shop.root.path().join("web/node_modules"))?;
+    symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/typescript"), shop.root.path().join("web/node_modules/typescript"))?;
 
     edited("first")?;
     shop.saved(&["plan", "production"]).await?;
@@ -90,7 +70,7 @@ createServer((_, response) => response.end("{word} " + resources().page)).listen
     };
     let released = images().await?;
     web.exec(&["docker", "container", "prune", "--force"])?;
-    web.docker.prune_images(|image, _| !image.digests.iter().any(|digest| digest.starts_with(&host)), NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
+    web.docker.prune_images(|image, _| !image.digests.iter().any(|digest| digest.starts_with(&host)), NonZero::<usize>::MIN).await?;
     let lost = &released - &images().await?;
     let running = web.docker.running_containers().await?.into_iter().map(|held| (held.names, held.image, held.status)).collect::<Vec<_>>();
     assert_eq!(lost.len(), 1, "the machine loses the image of the former release alone once its stopped copies are pruned: {lost:?} of {released:?}, while these run: {running:?}");
@@ -125,7 +105,7 @@ ARG ORIGIN
 RUN printf %s "$ORIGIN" >> index.html
 CMD ["httpd", "-f", "-p", "8080"]"#
     );
-    committed(shop.author.path(), &[("Dockerfile", &recipe), ("public/index.html", &page)], &[])?;
+    committed(shop.root.path(), &[("Dockerfile", &recipe), ("public/index.html", &page)], &[])?;
     committed(shop.runner.path(), &[("Dockerfile", &recipe), ("public/index.html", "another page")], &[])?;
     let mut archive = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
@@ -166,7 +146,7 @@ CMD ["httpd", "-f", "-p", "8080"]"#
     );
 
     let next = unique("page");
-    committed(shop.author.path(), &[("public/index.html", &next)], &[])?;
+    committed(shop.root.path(), &[("public/index.html", &next)], &[])?;
     Report::read(&run(shop.engine(&["apply", "--json", "production"])).await?)?.whole()?;
     assert_eq!(web.served("example.org").await?, format!("{next}{footer}{}", private_url("example.org", "")));
     succeeded(run(shop.engine(&["rollback", "production", "--apply"])).await?)?;
@@ -188,10 +168,10 @@ async fn a_cleanup_leaves_what_a_release_a_rollback_a_saved_plan_and_a_builder_n
     };
     define(&json!({}))?;
     let recipe = format!("FROM {BUSYBOX}\nWORKDIR /www\nCOPY index.html .\nCMD [\"httpd\", \"-f\", \"-p\", \"8080\"]");
-    let write = |page: &str| committed(shop.author.path(), &[("Dockerfile", &recipe), ("index.html", page)], &[]);
-    let cleaned = async |arguments: &[&str]| -> Result<(bool, Cleanup, Repository), Box<dyn Error>> {
+    let write = |page: &str| committed(shop.root.path(), &[("Dockerfile", &recipe), ("index.html", page)], &[]);
+    let cleaned = async |arguments: &[&str]| -> Result<(bool, ImageReport, RepositoryReport), Box<dyn Error>> {
         let output = timeout(WITHIN, shop.engine(&[&["images", "--json"], arguments].concat()).envs(internet()).output()).await??;
-        let mut report = zirbana::decoding::read::<Cleanup>(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        let mut report = zirbana::decoding::read::<ImageReport>(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
         let repository = report.repositories.pop().ok_or_else(|| format!("no repository is listed: {output:?}"))?;
         Ok((output.status.success(), report, repository))
     };
@@ -207,12 +187,12 @@ async fn a_cleanup_leaves_what_a_release_a_rollback_a_saved_plan_and_a_builder_n
 
     succeeded(shop.replayed().await?)?;
     assert_eq!(web.served("example.org").await?, "planned", "a runner without the files builds from what the cleanup left");
-    let needed = |repository: &Repository| repository.needed.iter().map(|needed| needed.image.clone()).collect::<BTreeSet<_>>();
+    let needed = |repository: &RepositoryReport| repository.needed.keys().cloned().collect::<BTreeSet<_>>();
     let (_, _, listed) = cleaned(&[]).await?;
     let unneeded = listed.unneeded.keys().cloned().collect::<BTreeSet<_>>();
     assert_eq!((needed(&listed).len(), unneeded.is_empty(), &listed.removed), (2, false, &BTreeSet::new()), "the first release lost its last reason");
 
-    let deployment = shop.store().open(&literal!(Name, "production"), Scope::everything().except([Segment::Operation]), &holder("apply")).await?;
+    let deployment = shop.store.open(&literal!(Name, "production"), Scope::everything().except([Segment::Operation]), &holder("apply")).await?;
     let (is_complete, report, blocked) = cleaned(&["--apply"]).await?;
     deployment.release().await?;
     assert_eq!((is_complete, report.obstacles.len(), &blocked.removed), (false, 1, &BTreeSet::new()), "a deployment can name images that no state has yet");

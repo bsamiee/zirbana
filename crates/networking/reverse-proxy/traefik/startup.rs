@@ -4,7 +4,9 @@ use core::{iter, time::Duration};
 use ipnet::IpNet;
 use itertools::{Either, Itertools, chain};
 use nonempty_collections::NEVec;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
+use serde::{Deserialize, Serialize};
+use zirbana_certificates::ExternalAccountKey;
 
 use super::{Administration, Certificate, CertificateName};
 
@@ -12,7 +14,8 @@ use super::{Administration, Certificate, CertificateName};
 
 // --- [ENTRY_POINTS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Tls {
     Disabled,
     Optional,
@@ -66,8 +69,6 @@ pub struct EntryPoint<'name> {
 }
 
 impl EntryPoint<'_> {
-    pub(super) const PROXIED: &str = " && (HeaderRegexp(`X-Forwarded-For`, `.`) || Header(`X-Forwarded-Proto`, `https`))";
-
     const UNVOUCHED: [&str; 9] = [
         "X-Forwarded-Host",
         "X-Forwarded-Method",
@@ -80,15 +81,12 @@ impl EntryPoint<'_> {
         "X-Scheme",
     ];
 
-    #[must_use]
     pub const fn scheme(&self) -> &'static str {
         match self.tls {
             Tls::Terminated => "https",
             Tls::Disabled | Tls::Optional | Tls::Redirect { .. } => "http",
         }
     }
-
-    pub(super) const fn condition(&self) -> &'static str { if self.requires_proxy { Self::PROXIED } else { "" } }
 
     pub(super) fn dropped_headers(&self) -> impl Iterator<Item = &str> {
         let unvouched = match (self.trusted_headers, self.requires_proxy, self.forwarded_headers) {
@@ -130,13 +128,7 @@ pub struct Resolver<'names> {
 #[derive(Debug, Clone, Copy)]
 pub struct Authority<'names> {
     pub directory: &'names str,
-    pub external_account: Option<ExternalAccount<'names>> = None,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ExternalAccount<'names> {
-    pub id: &'names str,
-    pub key: &'names SecretString,
+    pub external_account: Option<&'names ExternalAccountKey> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +147,7 @@ impl Resolver<'_> {
         let account = [format!("storage={folder}/{}", Self::STORAGE), format!("email={email}")];
         let proof = [format!("httpChallenge.entryPoint={}", http.name), format!("httpChallenge.delay={}s", Self::PROVES_AFTER.as_secs())];
         let authority = authority.into_iter().flat_map(|Authority { directory, external_account }| {
-            let binding = external_account.map(|ExternalAccount { id, key }| [format!("eab.kid={id}"), format!("eab.hmacEncoded={}", key.expose_secret())]);
+            let binding = external_account.map(|ExternalAccountKey { id, key }| [format!("eab.kid={id}"), format!("eab.hmacEncoded={}", key.expose_secret())]);
             iter::once(format!("caServer={directory}")).chain(binding.into_iter().flatten())
         });
         let profile = profile.into_iter().flat_map(|Profile { name, lifetime }| [format!("profile={name}"), format!("certificatesDuration={}", lifetime.as_secs().div_ceil(60 * 60))]);
@@ -207,10 +199,8 @@ pub struct Startup<'names> {
 }
 
 impl Startup<'_> {
-    #[must_use]
     pub fn command(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), self.arguments().collect())) }
 
-    #[must_use]
     pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
 
     pub fn arguments(&self) -> impl Iterator<Item = String> {
@@ -225,7 +215,6 @@ impl Startup<'_> {
         )
     }
 
-    #[must_use]
     pub fn stop_timeout(&self) -> Duration {
         const CLOSES_WITHIN: Duration = Duration::from_secs(10);
         self.entry_points().map(|entry| entry.shutdown.total()).fold(self.management().total(), Duration::max).saturating_add(CLOSES_WITHIN)

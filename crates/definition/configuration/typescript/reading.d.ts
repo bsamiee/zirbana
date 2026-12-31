@@ -22,7 +22,7 @@ interface Scalars {
 /** What a program reads by a form: the word of a scalar, or a record of fields such as those of `connectionFields`. */
 export type Reading<Form> = Form extends keyof Scalars ? Scalars[Form] : {
     readonly [Name in keyof Form]:
-        Form[Name] extends readonly [string, infer Part, infer Absent] ? Reading<Part> | Absent
+        Form[Name] extends readonly [string, infer Part, "absent"] ? Reading<Part> | null
         : Form[Name] extends readonly [string, infer Part] ? Reading<Part>
         : Form[Name];
 };

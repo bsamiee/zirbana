@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use http::{Request, header::AUTHORIZATION};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -30,8 +30,8 @@ use crate::configuration::{NodeName, Phase, Role, Token};
 use crate::connection::{address, connect};
 use crate::errors::K3sError;
 use crate::etcd;
-use crate::members::{self, Data, Database, Host, Store};
-use crate::membership::{Action, Cause, Command, ControlPlane, Cordon, Installation, Observation, Registration, Step, System, Topology, Voter};
+use crate::members::{self, Data, Database, Host, Milestone, Store};
+use crate::membership::{Action, Command, ControlPlane, Cordon, Installation, Observation, Reason, Registration, Step, System, Topology, Voter};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,6 +56,24 @@ pub struct Policy {
     pub grace: Duration = Duration::from_secs(30),
     pub drain: Drain = Drain { .. },
     pub deletes: BTreeSet<Data> = BTreeSet::new(),
+}
+
+pub impl(crate) trait Approval {
+    type Error: From<K3sError>;
+
+    fn withheld(self) -> Result<Option<String>, Self::Error>;
+}
+
+impl Approval for () {
+    type Error = K3sError;
+
+    fn withheld(self) -> Result<Option<String>, K3sError> { Ok(None) }
+}
+
+impl<E: From<K3sError>> Approval for Result<Option<String>, E> {
+    type Error = E;
+
+    fn withheld(self) -> Self { self }
 }
 
 impl Policy {
@@ -87,6 +105,8 @@ impl Members<'_> {
         };
         Ok(Observation { hosts, silent, control_plane })
     }
+
+    pub async fn next(&self) -> Result<Step, K3sError> { Ok(self.topology.next(&self.observe().await?, self.fenced)) }
 }
 
 impl Installation {
@@ -173,18 +193,27 @@ async fn renewals(cluster: &Cluster) -> Result<BTreeMap<String, Timestamp>, Kube
 // --- [EXECUTION]
 
 impl Members<'_> {
-    pub async fn converge(&self, within: Duration, report: impl Fn(&Step)) -> Result<Step, K3sError> {
-        let deadline = Instant::now() + within;
+    pub async fn converge<Answer: Approval>(&self, patience: Duration, before: impl AsyncFn(&Step) -> Answer) -> Result<Result<(), Reason>, Answer::Error> {
+        let (deadline, mut fenced) = (Instant::now() + patience, self.fenced.clone());
         loop {
-            let step = self.topology.next(&self.observe().await?, self.fenced);
-            report(&step);
-            match step {
-                Step::Run(command) if Instant::now() < deadline => match (Members { policy: &self.policy.until(deadline), ..*self }).run(command).await {
-                    Err(failure) if !failure.is_silence() || Instant::now() >= deadline => break Err(failure),
-                    Ok(()) | Err(_) => (),
-                },
-                Step::Wait(reason) if reason.is_transient() && Instant::now() < deadline => (),
-                step => break Ok(step),
+            let observation = self.observe().await?;
+            if let Ok(control_plane) = &observation.control_plane {
+                fenced.retain(|node| control_plane.nodes.contains_key(node));
+            }
+            let step = self.topology.next(&observation, &fenced);
+            match (before(&step).await.withheld()?.map(Reason::Withheld), step) {
+                (None, Step::Settled) => break Ok(Ok(())),
+                (None, Step::Run(command)) => {
+                    if let Some(node) = command.action().new_member() {
+                        fenced.remove(node);
+                    }
+                    match self.run(command).await {
+                        Err(failure) if !failure.is_silence() || Instant::now() >= deadline => break Err(failure.into()),
+                        Ok(()) | Err(_) => (),
+                    }
+                }
+                (Some(reason), _) | (None, Step::Wait(reason)) if reason.is_transient() && Instant::now() < deadline => (),
+                (Some(reason), _) | (None, Step::Wait(reason)) => break Ok(Err(reason)),
             }
             sleep(PAUSE).await;
         }
@@ -195,47 +224,40 @@ impl Members<'_> {
         match command.into_action() {
             Action::Found(node) => self.install(&node, &Phase::Founding).await,
             Action::Join { node, join, .. } => self.install(&node, &Phase::Joining(join)).await,
-            Action::Update { node, cause: Cause::Expiration(_), .. } => self.restart(&node).await,
-            Action::Update { node, join, cause: Cause::Declaration } => self.install(&node, &join.map_or(Phase::Voting, Phase::Joining)).await,
-            Action::Start { nodes, role } => self.start(&nodes, role).await,
-            Action::Renew(servers) => self.start(&servers, Role::Server).await,
-            Action::Confirm(node) => members::confirm(&self.reach(&node).await?).await,
+            Action::Update { node, join } => self.install(&node, &join.map_or(Phase::Voting, Phase::Joining)).await,
+            Action::Start { nodes, role, .. } => {
+                let started = nodes.iter().map(async |node| members::start(&self.reach(node).await?, role, Milestone::Process, policy.start).await);
+                join_all(started).await.into_iter().collect()
+            }
             Action::Redirect { node, join, .. } => {
-                let (agent, machine) = (topology.agents.get(&node).ok_or_else(|| unreached(&node))?, self.reach(&node).await?);
-                agent.redirect(&machine, join).await?;
-                members::start(&machine, Role::Agent).await?.ready(&machine, policy.start).await
+                let machine = self.reach(&node).await?;
+                members::configure(&machine, &topology.cluster.token, &Phase::Joining(join)).await?;
+                members::start(&machine, Role::Agent, Milestone::Readiness, policy.start).await
             }
             Action::Rotate { through, login, former } => {
                 let server = self.reach(&through).await?;
-                members::configure(&server, &former).await?;
+                members::configure(&server, &former, &Phase::Voting).await?;
                 rotate(&server, &login, &topology.cluster.token).await?;
                 self.rotated(&server).await
             }
             Action::Open { node, token } => {
                 let server = self.reach(&node).await?;
-                members::configure(&server, &token).await?;
-                members::start(&server, Role::Server).await?.begun(&server, policy.start).await
+                members::configure(&server, &token, &Phase::Voting).await?;
+                members::start(&server, Role::Server, Milestone::Process, policy.start).await
             }
             Action::Drain(node) => self.drain(&node, Cordon::Convergence).await,
             Action::Readmit(node) => self.readmit(&node, Cordon::Convergence).await,
-            Action::Expel { node, member } => etcd::remove(&self.connect().await?, &node, &member).await,
+            Action::Expel { node, member } => {
+                let leaving = self.machines.get(&node).filter(|_| topology.role(&node) != Some(Role::Server));
+                if let Some(Ok(server)) = OptionFuture::from(leaving.map(Machine::current)).await {
+                    members::confirm(&server).await?;
+                }
+                etcd::remove(&self.connect().await?, &node, &member).await
+            }
             Action::Remove(node) => self.remove(&self.reach(&node).await?).await,
             Action::TakeOutOfService(node) => Ok(self.connect().await?.take_out_of_service(&node.to_string()).await?),
             Action::Forget { node, uid } => Ok(self.connect().await?.remove_node(&node.to_string(), &uid).await?),
         }
-    }
-
-    async fn restart(&self, node: &NodeName) -> Result<(), K3sError> {
-        let (machine, role) = (self.reach(node).await?, self.topology.role(node).ok_or_else(|| unreached(node))?);
-        members::start(&machine, role).await?.ready(&machine, self.policy.start).await
-    }
-
-    async fn start(&self, nodes: &BTreeSet<NodeName>, role: Role) -> Result<(), K3sError> {
-        let started = nodes.iter().map(async |node| {
-            let machine = self.reach(node).await?;
-            members::start(&machine, role).await?.begun(&machine, self.policy.start).await
-        });
-        join_all(started).await.into_iter().collect()
     }
 
     async fn rotated(&self, server: &Machine) -> Result<(), K3sError> {
@@ -254,22 +276,15 @@ impl Members<'_> {
 
     async fn install(&self, node: &NodeName, phase: &Phase) -> Result<(), K3sError> {
         let Self { topology, policy, .. } = *self;
-        let machine = self.reach(node).await?;
-        match (topology.servers.get(node), topology.agents.get(node)) {
-            (Some(server), _) => {
-                match phase {
-                    Phase::Founding | Phase::Joining(_) => members::clear(&machine).await?,
-                    Phase::Voting => (),
-                }
-                server.install(&machine, phase, policy.start).await?;
-                members::start(&machine, Role::Server).await?.ready(&machine, policy.start).await?;
-                members::confirm(&machine).await
-            }
-            (None, Some(agent)) => {
-                agent.install(&machine, phase, policy.start).await?;
-                members::start(&machine, Role::Agent).await?.ready(&machine, policy.start).await
-            }
-            (None, None) => Err(unreached(node)),
+        let (member, machine) = (topology.member(node).ok_or_else(|| unreached(node))?, self.reach(node).await?);
+        member.install(&machine, &topology.release, &topology.cluster.token, phase, policy.start).await?;
+        if *phase == Phase::Founding && !matches!(self.next().await?, Step::Run(command) if *command.action() == Action::Found(node.clone())) {
+            return members::confirm(&machine).await;
+        }
+        members::start(&machine, member.role, Milestone::Readiness, policy.start).await?;
+        match member.role {
+            Role::Server => members::confirm(&machine).await,
+            Role::Agent => Ok(()),
         }
     }
 
@@ -328,7 +343,7 @@ async fn mark(cluster: &Cluster, node: &str, cordon: Option<Cordon>) -> Result<(
 
 impl Members<'_> {
     pub async fn connect(&self) -> Result<Cluster, K3sError> {
-        let servers = self.machines.iter().sorted_by_key(|(node, _)| !self.topology.servers.contains_key(*node)).map(|(_, machine)| machine.clone()).collect();
+        let servers = self.machines.iter().sorted_by_key(|(node, _)| self.topology.role(node) != Some(Role::Server)).map(|(_, machine)| machine.clone()).collect();
         connect(NEVec::try_from_vec(servers).ok_or(K3sError::NoServer)?).await
     }
 

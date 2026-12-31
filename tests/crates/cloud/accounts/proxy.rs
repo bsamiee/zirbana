@@ -1,20 +1,23 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use core::{error::Error, fmt::Debug, net::Ipv4Addr};
+use std::ffi::OsString;
 use std::io::{self, Write};
-use std::{collections::BTreeMap, ffi::OsString};
+use std::path::PathBuf;
 use std::{net::TcpListener, sync::Arc, sync::nonpoison::Mutex, thread};
 
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
-use http::{Method, Request, Response, StatusCode, header::RETRY_AFTER};
+use http::header::{HOST, RETRY_AFTER};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{rt, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, PKCS_RSA_SHA256};
-use serde_json::{Value, json};
-use tempfile::NamedTempFile;
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+use serde_json::Value;
+use tempfile::{NamedTempFile, TempDir};
+use tokio::net::UnixListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::{task::spawn_blocking, time::advance};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer};
@@ -42,7 +45,22 @@ pub trait Cloud: Debug + Send + Sync {
 
     fn refusal(&self, status: StatusCode) -> Reply { reply(status, "{}") }
 
-    fn writes(&self, request: &Request<Bytes>) -> bool { request.method() != Method::GET }
+    fn writes(&self, request: &Request<Bytes>) -> bool { !is_read(request) }
+
+    fn answering(self, times: usize, answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> Interposed<Self>
+    where Self: Sized {
+        Interposed { cloud: self, times, left: AtomicUsize::new(times), step: Step::Answer(Box::new(answer)) }
+    }
+
+    fn preceded(self, times: usize, rival: impl Fn(&Request<Bytes>) -> Option<Request<Bytes>> + Send + Sync + 'static) -> Interposed<Self>
+    where Self: Sized {
+        Interposed { cloud: self, times, left: AtomicUsize::new(times), step: Step::Rival(Box::new(rival)) }
+    }
+
+    fn altered(self, alter: impl Fn(&Request<Bytes>, Reply) -> Reply + Send + Sync + 'static) -> Interposed<Self>
+    where Self: Sized {
+        Interposed { cloud: self, times: usize::MAX, left: AtomicUsize::new(usize::MAX), step: Step::Alteration(Box::new(alter)) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -69,6 +87,7 @@ pub struct Internet {
     connections: AtomicUsize,
     written: AtomicUsize,
     pub address: String,
+    pub socket: PathBuf,
 }
 
 impl Internet {
@@ -83,16 +102,13 @@ impl Internet {
         answer
     }
 
-    #[must_use]
     pub fn losses(&self) -> &'static [(Fault, Loss)] { if self.cloud.is_near() { &Loss::EVERY } else { &[(Fault::LostReply, Loss::Closed), (Fault::LostRequest, Loss::Throttled)] } }
 
-    #[must_use]
     pub fn misreads(&self) -> &'static [(Fault, Loss)] {
         const MISREADS: [(Fault, Loss); 3] = [(Fault::LostRequest, Loss::Closed), (Fault::LostRequest, Loss::Denied), (Fault::LostReply, Loss::Garbled)];
         if self.cloud.is_near() { &MISREADS } else { MISREADS.split_at(2).0 }
     }
 
-    #[must_use]
     pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
 
     pub fn written(&self) -> usize { self.written.swap(0, Ordering::Relaxed) }
@@ -182,6 +198,27 @@ impl Cloud for Answers {
 }
 
 #[derive(Debug)]
+pub struct Suppliers<const COUNT: usize>(pub [(&'static str, Box<dyn Cloud>); COUNT]);
+
+#[async_trait]
+impl<const COUNT: usize> Cloud for Suppliers<COUNT> {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let host = request.headers().get(HOST).and_then(|host| host.to_str().ok()).unwrap_or_default();
+        match self.0.iter().find(|(domain, _)| host.ends_with(domain)) {
+            Some((_, cloud)) => cloud.answer(request).await,
+            None => reply(StatusCode::NOT_FOUND, "{}"),
+        }
+    }
+
+    async fn reset(&self) -> Outcome {
+        for (_, cloud) in &self.0 {
+            cloud.reset().await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub struct Unplugged;
 
 #[async_trait]
@@ -191,60 +228,52 @@ impl Cloud for Unplugged {
     fn is_reached(&self) -> bool { false }
 }
 
-// --- [MOTO]
-
-#[derive(Debug)]
-pub struct Moto {
-    address: String,
-    is_enveloped: bool,
-    tokens: Mutex<BTreeMap<String, Bytes>>,
+#[derive(derive_more::Debug)]
+pub struct Interposed<Under> {
+    cloud: Under,
+    times: usize,
+    left: AtomicUsize,
+    #[debug(skip)]
+    step: Step,
 }
 
-impl Moto {
-    #[must_use]
-    pub fn ec2(address: String) -> Self { Self { address, is_enveloped: false, tokens: Mutex::default() } }
-
-    #[must_use]
-    pub fn enveloped(address: String) -> Self { Self { is_enveloped: true, ..Self::ec2(address) } }
+enum Step {
+    Answer(Box<dyn Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync>),
+    Rival(Box<dyn Fn(&Request<Bytes>) -> Option<Request<Bytes>> + Send + Sync>),
+    Alteration(Box<dyn Fn(&Request<Bytes>, Reply) -> Reply + Send + Sync>),
 }
 
 #[async_trait]
-impl Cloud for Moto {
+impl<Under: Cloud> Cloud for Interposed<Under> {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let (head, body) = request.into_parts();
-        let mut form = str::from_utf8(&body).unwrap_or_default().split('&');
-        let token = form.next().zip(form.find(|field| field.starts_with("ClientToken="))).map(|(action, token)| format!("{action}&{token}"));
-        if let Some(answered) = token.as_ref().and_then(|token| self.tokens.lock().get(token).cloned()) {
-            return reply(StatusCode::OK, answered);
-        }
-        match reqwest::Client::new().request(head.method, format!("{}{}", self.address, head.uri)).headers(head.headers).body(body).send().await {
-            Err(error) => reply(StatusCode::BAD_GATEWAY, error.to_string()),
-            Ok(answer) => {
-                let status = answer.status();
-                let answered = Bytes::from(answer.text().await.unwrap_or_default().replace("{'State': 'associated'}", "associated"));
-                self.tokens.lock().extend(token.filter(|_| status.is_success()).map(|token| (token, answered.clone())));
-                reply(status, answered)
+        let is_due = || self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok();
+        match &self.step {
+            Step::Answer(answer) => match answer(&request).filter(|_| is_due()) {
+                Some(answer) => answer,
+                None => self.cloud.answer(request).await,
+            },
+            Step::Rival(rival) => {
+                if let Some(rival) = rival(&request).filter(|_| is_due()) {
+                    self.cloud.answer(rival).await;
+                }
+                self.cloud.answer(request).await
             }
+            Step::Alteration(alter) => alter(&request, self.cloud.answer(request.clone()).await),
         }
     }
 
     async fn reset(&self) -> Outcome {
-        self.tokens.lock().clear();
-        reqwest::Client::new().post(format!("{}/moto-api/reset", self.address)).send().await?.error_for_status().map(drop).map_err(Into::into)
+        self.left.store(self.times, Ordering::Relaxed);
+        self.cloud.reset().await
     }
 
-    fn is_near(&self) -> bool { false }
+    fn is_near(&self) -> bool { self.cloud.is_near() }
 
-    fn refusal(&self, status: StatusCode) -> Reply {
-        let (status, code) = match status {
-            StatusCode::TOO_MANY_REQUESTS => (StatusCode::SERVICE_UNAVAILABLE, "RequestLimitExceeded"),
-            _ => (status, "AccessDenied"),
-        };
-        let error = format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>");
-        reply(status, if self.is_enveloped { format!("<ErrorResponse>{error}</ErrorResponse>") } else { format!("<Response><Errors>{error}</Errors></Response>") })
-    }
+    fn is_reached(&self) -> bool { self.cloud.is_reached() }
 
-    fn writes(&self, request: &Request<Bytes>) -> bool { request.method() != Method::GET && !request.uri().path().ends_with("/tags/hostedzone") && !request.body().starts_with(b"Action=Describe") }
+    fn refusal(&self, status: StatusCode) -> Reply { self.cloud.refusal(status) }
+
+    fn writes(&self, request: &Request<Bytes>) -> bool { self.cloud.writes(request) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -255,9 +284,11 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Reply {
     answer
 }
 
-pub fn google_key(project: &str) -> Outcome<String> {
-    let key = KeyPair::generate_for(&PKCS_RSA_SHA256)?.serialize_pem();
-    Ok(json!({ "type": "service_account", "project_id": project, "client_email": format!("deploy@{project}.iam.gserviceaccount.com"), "private_key_id": "1", "private_key": key }).to_string())
+pub(crate) fn is_read(request: &Request<Bytes>) -> bool {
+    let is_query = ["Action=Describe", "Action=Get"].iter().any(|action| request.body().starts_with(action.as_bytes()));
+    let is_action = ["/providers/", "/locations/"].iter().all(|part| request.uri().path().contains(part));
+    let operation = request.headers().get("x-amz-target").and_then(|target| Some(target.to_str().ok()?.split_once('.')?.1));
+    request.method() == Method::GET || request.method() == Method::POST && is_action || is_query || operation.is_some_and(|operation| ["Get", "List"].iter().any(|verb| operation.starts_with(verb)))
 }
 
 pub fn online(cloud: impl Cloud + 'static, run: impl AsyncFnOnce(&Internet) -> Outcome) -> Outcome { connected(cloud, |internet, runtime| runtime.block_on(run(internet))) }
@@ -270,21 +301,27 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
     let authority = CertifiedIssuer::self_signed(issuer, KeyPair::generate()?)?;
     let mut trusted = NamedTempFile::new()?;
     trusted.write_all(authority.pem().as_bytes())?;
-    let address = format!("http://{}", listener.local_addr()?);
+    let (address, sockets) = (format!("http://{}", listener.local_addr()?), TempDir::new_in("/tmp")?);
+    let socket = sockets.path().join("supplier.sock");
     let variables =
         [("https_proxy", Some(OsString::from(&address))), ("HTTPS_PROXY", Some(OsString::from(&address))), ("SSL_CERT_FILE", Some(trusted.path().into())), ("NO_PROXY", None), ("no_proxy", None)];
     let is_near = cloud.is_near();
-    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), address });
+    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), address, socket });
     temp_env::with_vars(variables, || {
         let runtime = Builder::new_current_thread().enable_all().start_paused(is_near).build()?;
         runtime.block_on(async {
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            let server = Arc::clone(&internet);
+            let (listener, local) = (tokio::net::TcpListener::from_std(listener)?, UnixListener::bind(&internet.socket)?);
+            let [server, neighbor] = [&internet; 2].map(Arc::clone);
             drop(tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await
                     && stream.set_nodelay(true).is_ok()
                 {
                     drop(tokio::spawn(Arc::clone(&server).serve(TokioIo::new(stream))));
+                }
+            }));
+            drop(tokio::spawn(async move {
+                while let Ok((stream, _)) = local.accept().await {
+                    drop(tokio::spawn(Arc::clone(&neighbor).serve(TokioIo::new(stream))));
                 }
             }));
             drop(tokio::spawn(async move {

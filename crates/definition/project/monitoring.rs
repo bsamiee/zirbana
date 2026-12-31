@@ -29,7 +29,7 @@ pub struct Monitoring {
     pub rehearsals: Option<Rehearsals> = None,
 }
 
-#[words]
+#[words(strum::VariantArray)]
 pub enum DefaultAlert {
     RouteUnreachable,
     BackupLate,
@@ -47,6 +47,24 @@ pub enum DefaultAlert {
     DutyFailing,
     ControllerSilent,
     DemandUnmet,
+}
+
+impl DefaultAlert {
+    pub const fn severity(self) -> Severity {
+        match self {
+            Self::RouteUnreachable | Self::DatabaseUnreachable => Severity::Critical,
+            Self::BackupLate
+            | Self::RecoveryPointLate
+            | Self::MachineSilent
+            | Self::DeadJob
+            | Self::RelayStuck
+            | Self::RestartLoop
+            | Self::RehearsalLate
+            | Self::DutyFailing
+            | Self::ControllerSilent => Severity::Error,
+            Self::CertificateExpiring | Self::CollectionLate | Self::DiskFull | Self::Drift | Self::DemandUnmet => Severity::Warning,
+        }
+    }
 }
 
 #[record]
@@ -106,7 +124,6 @@ pub enum Indicator {
 }
 
 impl Indicator {
-    #[must_use]
     pub const fn pinned(&self) -> Option<&Id<{ Kind::Machine }>> {
         match self {
             Self::Probe { on, .. } => on.as_ref(),

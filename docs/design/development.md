@@ -250,7 +250,8 @@ Lease an app to test it as a whole: `await using api = await fixture(fixtures.ap
 - Apps that call a container that expires or runs on request are refused too, as such a container outlasts a lease
 - `after` states [order alone](definition.md#042-start_order), so a lease starts without the programs it names
 - Settings and secrets come from the shell of the test and the sources of `local`. Only the apps that start need theirs
-- `environment` of an `Engine` sets variables for the app, which otherwise has those the test process had at its first fixture
+- `environment` of an `Engine` sets variables for the app
+- All other variables are those the test process had at its first fixture, or in Rust at the start of each fixture
 - Many leases of one app run at once, also beside `up` in the same checkout
 - Containers, ports, addresses and images belong to one lease, whatever `port` the app declares
 - Fixtures name each process that keeps running. Those with a port have `HOST`, `PORT` and `URL` on `127.0.0.1`

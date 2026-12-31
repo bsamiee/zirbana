@@ -21,7 +21,7 @@ pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -
 
 pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) -> Result<BTreeMap<String, InstanceTypeInfo>, ProviderError> {
     let batches = names.chunks(100).map(async |batch| client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).send().await);
-    let answers = join_all(batches).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(read_error("describe the EC2 instance types"))?;
+    let answers = join_all(batches).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(read_error)?;
     Ok(answers.into_iter().flat_map(|answer| answer.instance_types.unwrap_or_default()).filter_map(|spec| Some((spec.instance_type()?.as_str().to_owned(), spec))).collect())
 }
 
@@ -38,13 +38,11 @@ pub(crate) fn hardware(spec: &InstanceTypeInfo) -> Hardware {
     }
 }
 
-pub(crate) fn vcpus(spec: &InstanceTypeInfo) -> Option<u64> { spec.v_cpu_info()?.default_v_cpus()?.try_into().ok() }
-
 // --- [IMAGES]
 
 pub(crate) async fn boot_image(account: &Account, id: &str) -> Result<Image, ProviderError> {
     let read = async || {
-        let images = Client::new(account.config()).describe_images().image_ids(id).send().await.map_err(read_error("read the EC2 boot image"))?;
+        let images = Client::new(account.config()).describe_images().image_ids(id).send().await.map_err(read_error)?;
         images.images.unwrap_or_default().into_iter().next().ok_or_else(|| Provider::Aws.refuse(id, Refusal::Absent))
     };
     account.cache.get(id, read).await

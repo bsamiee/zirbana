@@ -1,16 +1,16 @@
 use core::iter;
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{env, io};
 
 use ipnet::Ipv4Net;
 use itertools::Itertools;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use crate::reaper::{docker, unique_name};
+use crate::{Volume, docker, machine_image, unique_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,13 +51,10 @@ impl Network {
         Ok(Self { name: name.into(), subnet, assigned: Arc::new(AtomicU32::new(quarter + random % (2 * quarter))) })
     }
 
-    #[must_use]
     pub const fn subnet(&self) -> Ipv4Net { self.subnet }
 
-    #[must_use]
     pub fn gateway(&self) -> Ipv4Addr { self.address(1) }
 
-    #[must_use]
     pub fn place(&self) -> (Ipv4Addr, [String; 2]) {
         let address = self.next_address();
         (address, [format!("--network={}", self.name), format!("--ip={address}")])
@@ -93,6 +90,7 @@ pub struct Launch<'case> {
     pub hostname: &'case str,
     pub authorized_key: &'case str,
     pub options: &'case [String] = &[],
+    pub volume: Option<Volume> = None,
 }
 
 #[derive(Debug, Clone)]
@@ -112,16 +110,14 @@ impl SystemContainer {
         Ok(booting)
     }
 
-    pub fn boot(network: &Network, Launch { hostname, authorized_key, options }: Launch<'_>) -> io::Result<Self> {
+    pub fn boot(network: &Network, Launch { hostname, authorized_key, options, volume }: Launch<'_>) -> io::Result<Self> {
         const OPTIONS: [&str; 6] = ["--privileged", "--cgroupns=private", "--restart=unless-stopped", "--tmpfs=/run", "--tmpfs=/run/lock", "--env=container=docker"];
         const DISKS: [&str; 3] = ["--volume=/var/lib/containerd", "--volume=/var/lib/docker", "--volume=/var/lib/rancher"];
-        const PREPARED: [(&str, &str); 2] = [("ZIRBANA_TESTS_IMAGES", "/srv/images"), ("ZIRBANA_TESTS_CLUSTERS", "/srv/clusters")];
-        let image = env::var("ZIRBANA_TESTS_MACHINE").map_err(|_| io::Error::other("no machine is prepared. `cargo nextest run --profile host` prepares the machines of a run"))?;
-        let prepared = PREPARED.into_iter().filter_map(|(name, path)| Some(format!("--volume={}:{path}:ro", env::var(name).ok()?))).collect::<Vec<_>>();
+        let (image, volume) = (machine_image()?, volume.map(Volume::prepare).transpose()?);
         let (name, (address, placement), sockets) = (unique_name(hostname)?, network.place(), TempDir::new_in("/tmp")?);
         fs_err::os::unix::fs::symlink(ENGINE_SOCKET, sockets.path().join(DOCKER_SOCKET))?;
         let identity = [format!("--name={name}"), format!("--hostname={hostname}"), format!("--env=AUTHORIZED_KEY={authorized_key}"), format!("--volume={}:/srv/docker", sockets.path().display())];
-        let options = iter::chain(OPTIONS, DISKS).chain(identity.iter().chain(&prepared).chain(&placement).chain(options).map(String::as_str));
+        let options = iter::chain(OPTIONS, DISKS).chain(identity.iter().chain(&volume).chain(&placement).chain(options).map(String::as_str));
         docker(&["run", "--detach"].into_iter().chain(options).chain([image.as_str()]).collect::<Vec<_>>(), "")?;
         Ok(Self { hostname: hostname.to_owned(), container: name, address, network: Arc::clone(&network.name), placeholder: unique_name("silent")?.into(), sockets: sockets.into() })
     }
@@ -142,10 +138,8 @@ impl SystemContainer {
 
     // --- [DOCKER]
 
-    #[must_use]
     pub fn engine_socket(&self) -> PathBuf { self.sockets.path().join(ENGINE_SOCKET) }
 
-    #[must_use]
     pub fn docker_socket(&self) -> PathBuf { self.sockets.path().join(DOCKER_SOCKET) }
 
     // --- [ADDRESSES]

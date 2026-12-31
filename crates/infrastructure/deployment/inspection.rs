@@ -3,9 +3,9 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
-use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
@@ -16,7 +16,8 @@ use zirbana_state::{Holder, Readers, Scope};
 use crate::DeploymentError;
 use crate::definition::disclosure::Withheld;
 use crate::errors::refused;
-use crate::host::{Host, Run};
+use crate::host::Host;
+use crate::operator::Context;
 use crate::releases::delivery::preview;
 use crate::rotation::Rotated;
 use crate::state::work::Disclosed;
@@ -27,14 +28,13 @@ use crate::state::{ClaimStore, Committed, DeploymentIdentity, Observation, Snaps
 
 mod adoption;
 mod partitions;
-mod repair;
 mod settlement;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [STATE]
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Inspection {
     pub backend: Name,
     pub environment: Name,
@@ -58,7 +58,7 @@ impl fmt::Display for Inspection {
     }
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StateRecord {
     pub basis: Fingerprint,
     pub revisions: Vec<Committed>,
@@ -78,7 +78,7 @@ impl StateRecord {
             revisions: state.releases.history().collect(),
             pending: state.releases.pending().cloned(),
             applied: state.releases.applied().cloned(),
-            rotation: crate::rotation::recorded(&state, environment),
+            rotation: Rotated::recorded(&state, environment),
             objects: state.records.keys().filter_map(|address| Some((address.clone(), state.object(address)?.identity.id.clone()))).collect(),
             records: state.all_records().map(|(address, record)| (address, Disclosed::record(record.clone()))).collect(),
             contents: state.into(),
@@ -113,37 +113,23 @@ impl fmt::Display for StateRecord {
     }
 }
 
-// --- [REVISIONS]
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
+#[display("Revision history for {environment}\n{}", revisions.iter().format_with("", |revision, out| out(&format_args!("  {revision}\n"))))]
 pub struct History {
     pub environment: Name,
     pub revisions: Vec<Committed>,
 }
 
-impl fmt::Display for History {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Revision history for {}", self.environment)?;
-        self.revisions.iter().try_for_each(|revision| writeln!(out, "  {revision}"))
-    }
-}
-
-// --- [AUTHORITIES]
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct AuthorityReport {
-    pub environment: Name,
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
+#[schemars(rename = "AuthorityReport")]
+pub struct Certificates {
     #[schemars(description = "Certificates of the environment's own authority in PEM. While another one takes over, both are here")]
     pub certificates: String,
 }
 
-impl fmt::Display for AuthorityReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.certificates) }
-}
-
 // --- [CLAIMS]
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClaimRemoval {
     pub environment: Name,
     pub addresses: Vec<Address>,
@@ -165,72 +151,56 @@ impl fmt::Display for ClaimRemoval {
 
 fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
-pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
-    run.bounded(async || {
-        let store = storage(document, host, environment, ClaimStore::declared).await?;
-        let Observation { snapshot, holders, .. } = store.inspect(environment).await?;
-        Ok(Inspection {
-            backend: document.backend.clone(),
-            environment: environment.clone(),
-            readers: store.environment(environment).readers().await?,
-            holders,
-            state: snapshot.map(|state| StateRecord::new(state, environment)).transpose()?.map(Box::new),
-        })
-    })
-    .await
-}
+impl Context<'_> {
+    pub async fn inspect(&self, environment: &Name) -> Result<Inspection, DeploymentError> {
+        let Observation { snapshot, holders, readers } = self.observed(environment).await?;
+        let state = snapshot.map(|state| StateRecord::new(state, environment)).transpose()?.map(Box::new);
+        Ok(Inspection { backend: self.document.backend.clone(), environment: environment.clone(), readers, holders, state })
+    }
 
-pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
-    let state = run.bounded(async || Ok::<_, DeploymentError>(storage(document, host, environment, ClaimStore::declared).await?.read(environment).await?)).await?;
-    Ok(History { environment: environment.clone(), revisions: state.releases.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
-}
+    pub async fn history(&self, environment: Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
+        let state = self.observed(&environment).await?.snapshot.unwrap_or_default();
+        Ok(History { environment, revisions: state.releases.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
+    }
 
-pub async fn authority(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<AuthorityReport, DeploymentError> {
-    let state = run.bounded(async || Ok::<_, DeploymentError>(storage(document, host, environment, ClaimStore::declared).await?.read(environment).await?)).await?;
-    let reason = "has no certificate authority of its own yet. `apply` makes one for the first private route or server whose certificate no public authority issues";
-    let trust = state.trust.as_ref().ok_or_else(|| refused(&Segment::Environment(environment.clone()).into(), reason))?;
-    Ok(AuthorityReport { environment: environment.clone(), certificates: trust.bundle() })
-}
+    pub async fn authority(&self, environment: &Name) -> Result<Certificates, DeploymentError> {
+        let reason = "has no certificate authority of its own yet. `apply` makes one for the first private route or server whose certificate no public authority issues";
+        let trust = self.observed(environment).await?.snapshot.and_then(|state| state.trust);
+        let trust = trust.ok_or_else(|| refused(&Segment::Environment(environment.clone()).into(), reason))?;
+        Ok(Certificates { certificates: trust.bundle() })
+    }
 
-pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
-    let scope = match addresses {
-        [] => Scope::everything(),
-        [_, ..] => Scope::write(addresses),
-    };
-    run.bounded(async || {
-        let store = storage(document, host, &environment, ClaimStore::unread).await?;
-        let removed = store.environment(&environment).take_over(&scope).await?;
-        Ok(ClaimRemoval { environment, addresses: addresses.to_vec(), removed })
-    })
-    .await
-}
+    pub async fn unlock(&self, environment: &Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
+        let scope = match addresses {
+            [] => Scope::everything(),
+            [_, ..] => Scope::write(addresses),
+        };
+        let unlocking = self.run.bounded(async || {
+            let store = self.stored(environment, ClaimStore::unread).await?;
+            Ok::<_, DeploymentError>(store.environment(environment).take_over(&scope).await?)
+        });
+        Ok(ClaimRemoval { environment: environment.clone(), addresses: addresses.to_vec(), removed: unlocking.await? })
+    }
 
-async fn storage(
-    document: &Document,
-    host: &Host,
-    name: &Name,
-    open: impl AsyncFnOnce(&Document, &Host, Option<&Environment>) -> Result<ClaimStore, DeploymentError>,
-) -> Result<ClaimStore, DeploymentError> {
-    match (name.as_ref(), document.environment(name)) {
-        (LOCAL, _) => Ok(ClaimStore::local(document, host)),
-        (_, Some(declared)) => open(document, host, Some(declared)).await,
-        (_, None) => {
-            let store = open(document, host, preview::index_environment(document)).await?;
-            let previews = store.previews();
-            let is_preview = previews.environment(name).is_initialized().await?;
-            Ok(if is_preview { previews } else { store })
+    async fn observed(&self, environment: &Name) -> Result<Observation, DeploymentError> {
+        self.run.bounded(async || Ok(self.stored(environment, ClaimStore::declared).await?.inspect(environment).await?)).await
+    }
+
+    async fn stored(&self, name: &Name, open: impl AsyncFnOnce(&Document, &Host, Option<&Environment>) -> Result<ClaimStore, DeploymentError>) -> Result<ClaimStore, DeploymentError> {
+        match (name.as_ref(), self.document.environments.find(name)) {
+            (LOCAL, _) => Ok(ClaimStore::local(self.document, self.host)),
+            (_, Some(declared)) => open(self.document, self.host, Some(declared)).await,
+            (_, None) => {
+                let store = open(self.document, self.host, preview::index_environment(self.document)).await?;
+                let previews = store.previews();
+                Ok(if previews.environment(name).location().await?.is_some() { previews } else { store })
+            }
         }
     }
 }
 
-fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {
-    let declared = environment.hosts().find(|machine| machine.id.name() == name);
-    declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no declared server or direct SSH host with this name", environment.id) })
-}
-
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use adoption::{Adoption, adopt};
-pub use partitions::{Partition, Rewrite, Rewritten, share, transfer};
-pub use repair::{RepairReport, repair};
-pub use settlement::{Decision, Settlement, decide};
+pub use adoption::Adoption;
+pub use partitions::{Partition, Rewrite, Rewritten};
+pub use settlement::{Recovery, Requests, Settlement};

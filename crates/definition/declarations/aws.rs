@@ -24,12 +24,12 @@ crate::declaration::record! {
 crate::declaration::choice! {
     /// Throughput mode of an EFS filesystem.
     Throughput {
+        /// Hold a fixed throughput in MiB per second.
+        fn provisioned(provisioned: i64);
         /// Follow the load, and pay for each byte read or written.
         fn elastic = "elastic";
         /// Follow the amount of stored data, with credits for bursts.
         fn bursting = "bursting";
-        /// Hold a fixed throughput in MiB per second.
-        fn provisioned(provisioned: i64);
     }
 }
 
@@ -63,16 +63,11 @@ crate::declaration::handle! {
     ) -> Efs {
         kind { tag: "aws.efs" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
+            ..origin;
             /// Daily backups that AWS keeps and charges for. Omit to leave them to AWS, which makes them for a filesystem in a single `zone`. The `backup` of an environment is separate and writes archives of its own.
             automatic_backups = "automaticBackups": bool;
             /// Credential variable prefix for the AWS account.
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// IDs of existing security groups, whose rules decide who connects to the filesystem. Leave it out when declared subnets list the machines that mount it.
             security_groups = "securityGroups": [String];
             /// IDs of existing subnets to mount the filesystem from, one per Availability Zone. Leave it out when declared subnets list the machines that mount it.
@@ -162,20 +157,12 @@ crate::declaration::handle! {
     pub fn route53(
         /// Domain of the zone. The document writes it as `zone:<domain>`.
         domain = "id": String => address("zone"),
-    ) -> Route53 {
+    ) -> Route53 at stated {
         kind { tag: "aws.route53" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.
             region: String;
         }

@@ -1,53 +1,57 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
+use std::sync::{Arc, LazyLock};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
-use itertools::Itertools;
 use nonempty_collections::nev;
 use zirbana::app::process::Trigger;
 use zirbana::daemon::HostDuty;
-use zirbana::errors::{Subject, grouped};
+use zirbana::declaration::Lookup;
+use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Kind, LOCAL, ProcessReference, Producer, Segment};
-use zirbana_docker::{Docker, containers::comparison::Difference};
-use zirbana_docker::{projects::Observation, projects::plan::Change};
+use zirbana::reference::{Address, Kind, LOCAL, Producer, Segment};
+use zirbana_docker::{ProjectClient, containers::comparison::Difference, projects::Observation};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::dependencies::Dependencies;
+use zirbana_placement::placement::Intent;
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Instance;
-use zirbana_provisioning::graph::{Action, Graph, Wait};
+use zirbana_provisioning::desired::{Desired, Management, ObservedState};
+use zirbana_provisioning::graph::{self, Action, Graph, Reason, Wait};
 use zirbana_provisioning::history::History;
 
-use super::checkouts::Stack;
-use super::environment::{Inputs, LocalEnvironment, runs};
-use crate::changes::observation::{ObservedState, ResourceObservation};
-use crate::changes::{self, DesiredAction, DesiredChange, Reconciliation, machine_address};
+use super::builds::Files;
+use super::environment::{Inputs, LocalEnvironment};
+use crate::changes::observation::ResourceObservation;
+use crate::changes::{Reconciliation, Workloads};
+use crate::definition::disclosure::Kept;
 use crate::definition::values::{Reader, Suppliers};
 use crate::errors::both;
-use crate::host::Run;
 use crate::host::docker::LocalEngine;
-use crate::host::paths::EngineHome;
-use crate::operator::Operator;
-use crate::plan::inventory::supervision::Supervised;
+use crate::plan::inventory::{Findings, reasons};
+use crate::plan::notes::Note;
 use crate::plan::report::Plan;
 use crate::plan::report::local::{self, Effect};
 use crate::plan::{resources, values};
 use crate::services::ServiceTarget;
-use crate::services::ports::{Operations, part};
+use crate::services::hosts::Services;
+use crate::services::operations::{Operations, part};
 use crate::services::postgres::queues::exchange::{MessageExchange, uses_messaging};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{Reached, Review};
 use crate::state::Snapshot;
 use crate::state::release::BuildInputs;
 use crate::state::volumes::VolumeEntry;
-use crate::state::work::servers::Server;
-use crate::state::work::sessions::Parts;
+use crate::state::work::sessions::{HostAction, Parts};
+use crate::state::work::steps::StepKind;
 use crate::state::work::workloads::{Artifacts, Process};
-use crate::state::work::{Infrastructure, Work};
+use crate::state::work::{Disclosed, Infrastructure, Work};
 use crate::{DeploymentError, FailureClass};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+static HERE: LazyLock<Name> = LazyLock::new(|| literal!(Name, LOCAL));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,33 +65,36 @@ pub(super) struct Reading {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn here(part: Option<Segment>) -> Address { machine_address(&literal!(Name, LOCAL), part) }
+// --- [STEPS]
+
+pub(super) fn here(kind: fn(&'static Name) -> StepKind<'static>) -> Address { kind(&HERE).into() }
 
 pub(super) fn remover(address: &Address, is_declared: impl Fn(&Address) -> bool) -> Option<Address> {
-    let app = Address::from(address.root().clone());
-    match address.segments() {
-        [Segment::App(_), Segment::Process(_)] if is_declared(&app) => Some(app.child(Segment::Release)),
-        [Segment::App(_), ..] => Some(here(Some(Segment::Runtime))),
-        [Segment::Container(_)] => Some(here(Some(Segment::Services))),
-        [Segment::Daemon(_)] => Some(here(Some(Segment::Daemons))),
+    match StepKind::of(address) {
+        Some(StepKind::Process(app, _)) if is_declared(&Segment::App(app.clone()).into()) => Some(StepKind::Release(app).into()),
+        Some(StepKind::Process(..)) => Some(here(StepKind::Runtime)),
+        Some(StepKind::Container(_)) => Some(here(StepKind::Services)),
+        Some(StepKind::Daemon(_)) => Some(here(StepKind::Daemons)),
         _ => None,
     }
 }
 
-fn ordered(change: &DesiredChange, declared: &BTreeMap<Address, DesiredChange>) -> DesiredChange {
-    let parts = |app: &Segment, is_needed: fn(&Segment) -> bool| {
-        let parts = declared.keys().filter(|address| matches!(address.segments(), [owner, part] if owner == app && is_needed(part)));
-        parts.cloned().collect::<Vec<_>>()
-    };
-    let needs = match change.address.segments() {
-        [Segment::Machine(_), Segment::Daemons] => vec![here(None)],
-        [app @ Segment::App(_), Segment::Release] => parts(app, |part| matches!(part, Segment::Process(_))),
-        [app @ Segment::App(_), Segment::Process(_)] => parts(app, |part| matches!(part, Segment::Database(_) | Segment::Bucket(_) | Segment::Cache(_) | Segment::Kv(_) | Segment::Identity(_))),
-        _ => Vec::new(),
-    };
-    let is_relay = matches!(change.address.segments(), [Segment::Machine(_), Segment::Daemon(_)]);
-    let queues = declared.keys().filter(|address| is_relay && matches!(address.kind(), Kind::Queue | Kind::Stream)).cloned();
-    change.clone().needing(needs).following(queues)
+fn ordered(change: &Desired<Infrastructure>, declared: &BTreeMap<Address, Desired<Infrastructure>>) -> Desired<Infrastructure> {
+    let steps = |is_earlier: &dyn Fn(StepKind<'_>) -> bool| declared.keys().filter(|address| StepKind::of(address).is_some_and(is_earlier)).cloned().collect::<Vec<_>>();
+    let change = change.clone();
+    match StepKind::of(&change.address) {
+        Some(StepKind::Daemons(_)) => change.needing([here(StepKind::Machine)]),
+        Some(StepKind::Release(app)) => {
+            let processes = steps(&|kind| matches!(kind, StepKind::Process(owner, _) if owner == app));
+            change.needing(processes)
+        }
+        Some(StepKind::Process(app, _)) => {
+            let shares = steps(&|kind| matches!(kind, StepKind::Share(share) if share.root().try_as_app_ref() == Some(app)));
+            change.needing(shares)
+        }
+        Some(StepKind::Duty(..)) => change.following(steps(&|kind| matches!(kind, StepKind::Queue(_)))),
+        _ => change,
+    }
 }
 
 impl LocalEnvironment<'_> {
@@ -99,19 +106,19 @@ impl LocalEnvironment<'_> {
         history: &History<Infrastructure, DeploymentError>,
         substituted: &BTreeSet<Address>,
     ) -> (BTreeSet<Address>, Vec<(Address, BTreeMap<Producer, Wait>)>) {
-        let is_built = |process: &ProcessReference| {
-            let app = self.document.app(process.app.name())?;
-            Some(inputs.prepared.contains_key(&self.artifact(app, app.process(&process.process)?)))
-        };
-        let processes = self.selected.processes.iter().filter(|run| is_built(&run.process).unwrap_or_default()).map(|run| {
-            let address = Address::from(&run.process);
-            let needs = self.selected.dependencies.awaited(&address).filter(|needed| needed.kind() == Kind::Process).cloned().collect::<BTreeSet<_>>();
-            (address, needs)
-        });
+        let selected = &self.selection.selected;
         let refused = self.external().flat_map(|bound| bound.refused_tasks().map(|(task, _)| task).collect::<Vec<_>>()).collect::<BTreeSet<_>>();
         let is_excluded = |address: &Address| substituted.contains(address) || refused.contains(address);
-        let processes = processes.filter(|(address, _)| !is_excluded(address)).collect::<BTreeMap<_, _>>();
-        let is_met = |starting: &BTreeSet<Address>, needed: &Address| starting.contains(needed) || is_excluded(needed) || history.has_completed(needed) && !inputs.unbuilt_tasks.contains(needed);
+        let processes = selected.processes.iter().filter(|run| self.image(inputs, &run.process).is_some()).map(|run| Address::from(&run.process)).filter(|address| !is_excluded(address));
+        let processes = processes.map(|address| {
+            let needs = selected.dependencies.awaited(&address).filter(|needed| needed.kind() == Kind::Process).cloned().collect::<BTreeSet<_>>();
+            (address, needs)
+        });
+        let processes = processes.collect::<BTreeMap<_, _>>();
+        let is_met = |starting: &BTreeSet<Address>, needed: &Address| {
+            let has_completed = history.completed(needed).is_some() && !inputs.unbuilt_tasks.contains(needed);
+            starting.contains(needed) || is_excluded(needed) || has_completed
+        };
         let narrowed = iter::successors(Some(processes.keys().cloned().collect::<BTreeSet<_>>()), |starting| {
             let next = starting.iter().filter(|address| processes.get(*address).into_iter().flatten().all(|needed| is_met(starting, needed))).cloned().collect::<BTreeSet<_>>();
             (next.len() < starting.len()).then_some(next)
@@ -130,69 +137,48 @@ impl LocalEnvironment<'_> {
         starting: &BTreeSet<Address>,
         Reading { effects, observations, leaving, refusals }: Reading,
     ) -> Result<Graph<Infrastructure>, DeploymentError> {
-        let (name, record, instances) = (&literal!(Name, LOCAL), &state.services, self.instances());
-        let (Resources { containers, daemons, volumes, .. }, dependencies) = (&self.selected.resources, &self.selected.dependencies);
+        let (record, instances, selected) = (&state.services, self.instances(), &self.selection.selected);
+        let (Resources { containers, daemons, volumes, .. }, dependencies) = (&selected.resources, &selected.dependencies);
         let works = self.works(state, inputs)?;
-        let declared = (dependencies, &works);
-        let engine = (!self.scopes().is_empty()).then(|| DesiredChange::step(here(None), Action::Check));
-        let left = leaving.into_iter().map(|address| DesiredChange { part_of: Some(here(Some(Segment::Daemons))), ..DesiredChange::new(address, DesiredAction::Withdrawn, Work::None) });
+        let workloads = Workloads { dependencies, works: &works, services: record };
+        let engine = (!self.scopes().is_empty()).then(|| Desired::step(here(StepKind::Machine), Action::Check));
+        let left = leaving.into_iter().map(|address| Desired::withdrawn(address).within(&here(StepKind::Daemons)));
         let suppliers = self.suppliers(Reader::Program, state);
         let external = self.external().map(|bound| {
             let differs = observations.get(&bound.address).is_some_and(|observation| matches!(observation.state, ObservedState::Differs(_)));
-            let change = bound.change(self.values().view(), bound.describe(self.values(), &suppliers).ok().as_ref(), &inputs.schemas);
-            let intent = if differs { DesiredAction::Step(Action::Update) } else { change.intent };
-            DesiredChange { intent, ..change }.needing(bound.reconciled().map(|_| here(Some(Segment::Runtime))))
+            let change = bound.change(bound.resolve(self, &suppliers).and_then(|endpoint| endpoint.describe()).ok().as_ref(), &inputs.files.schemas);
+            let change = if differs { Desired { management: Management::Performed(Action::Update, Reason::Requested), ..change } } else { change };
+            change.needing(bound.reconciled().map(|_| here(StepKind::Runtime)))
         });
-        let supervised = changes::daemons(name, daemons, declared).into_iter().chain(engine).chain(left).chain(external);
-        let kept = (!self.is_session()).then(|| DesiredChange::step(here(Some(Segment::Release)), Action::Check));
+        let supervised = workloads.daemons(&HERE, daemons).chain(engine).chain(left).chain(external);
+        let kept = (!self.is_session()).then(|| Desired::step(here(StepKind::MachineRelease), Action::Check));
         let includes = |address: &Address| address.kind() == Kind::Instance || dependencies.declares(address);
-        let served = is_docker_used.then(|| changes::services(name, &instances.iter().collect::<Vec<_>>(), containers, declared, record, &includes));
-        let runtime = is_docker_used.then(|| DesiredChange::step(here(Some(Segment::Runtime)), Action::Check));
+        let served = is_docker_used.then(|| workloads.servers(&HERE, &instances.iter().collect::<Vec<_>>(), containers, &includes));
+        let runtime = is_docker_used.then(|| Desired::step(here(StepKind::Runtime), Action::Check));
         let relayed = instances.iter().filter(|instance| self.is_session() && uses_messaging(instance, record)).map(Instance::address).collect::<BTreeSet<_>>();
-        let relay = (!relayed.is_empty()).then(|| DesiredChange::step(here(Some(HostDuty::OutboxRelay.into())), Action::Run).needing(relayed));
-        let apps = (self.is_session() && is_docker_used).then(|| self.app_changes(inputs, declared, starting));
-        let volumes = volumes.iter().map(|volume| crate::containers::volumes::change(volume, here(Some(Segment::Runtime))));
+        let relay = (!relayed.is_empty()).then(|| Desired::step(here(StepKind::Machine).child(HostDuty::OutboxRelay.into()), Action::Run).needing(relayed));
+        let apps = (self.is_session() && is_docker_used).then(|| self.app_changes(inputs, workloads, starting));
+        let volumes = volumes.iter().map(|volume| crate::containers::volumes::change(volume).needing([here(StepKind::Runtime)]));
         let desired = supervised.chain(kept).chain(served.into_iter().flatten()).chain(runtime).chain(relay).chain(apps.into_iter().flatten()).chain(volumes).collect::<Vec<_>>();
         let parts = grouped::<_, _, BTreeSet<_>>(desired.iter().filter(|_| self.is_session()).filter_map(|change| Some((change.part_of.clone()?, [change.address.clone()]))));
         let desired = desired.into_iter().map(|change| match parts.get(&change.address) {
-            Some(parts) => DesiredChange { work: Parts(parts.clone()).into(), ..change },
+            Some(parts) => Desired { work: Parts(parts.clone()).into(), ..change },
             None => change,
         });
-        let desired = desired.collect::<Vec<_>>();
-        let observations = effects.iter().fold(observations, |mut observations, (address, held)| {
-            let observation = observations.entry(address.clone()).or_insert_with(|| ObservedState::Current.into());
-            if observation.state == ObservedState::Current {
-                observation.state = held.iter().map(|effect| format!("{} {}", effect.action, effect.subject)).collect::<BTreeSet<_>>().into();
-            }
-            observations
-        });
-        let decisions = Reconciliation { state, observations: &observations, protected: changes::protected(self.document, None), refusals, .. };
-        let wholes = desired.iter().filter_map(|change| Some((&change.address, change.part_of.as_ref()?))).collect::<BTreeMap<_, _>>();
-        let effects = grouped::<_, _, Vec<_>>(effects.into_iter().map(|(address, held)| (wholes.get(&address).copied().cloned().unwrap_or(address), held)));
-        decisions.graph(
-            name,
-            desired,
-            ordered,
-            |_| false,
-            |_| Vec::new(),
-            |change| match effects.get(&change.address) {
-                Some(held) => local::stated(change, held),
-                None => change,
-            },
-        )
+        let decisions = Reconciliation { state, observations: &observations, protections: self.view.into(), refusals, .. };
+        decisions.graph(desired, ordered, |change| {
+            let effects = effects.get(&change.address).map_or(&[][..], Vec::as_slice);
+            local::stated(graph::Change { cost: Some(Vec::new()), ..change }, effects)
+        })
     }
 
-    fn works(&self, state: &Snapshot, Inputs { schemas, prepared, tasks, .. }: &Inputs) -> Result<BTreeMap<Address, Work>, DeploymentError> {
-        let (Self { document, selected, .. }, key, values) = (self, state.key().unwrap_or_else(Snapshot::fresh_key), self.values());
+    fn works(&self, state: &Snapshot, inputs: &Inputs) -> Result<BTreeMap<Address, Work>, DeploymentError> {
+        let (selected, key, values) = (&self.selection.selected, state.key().unwrap_or_else(Snapshot::fresh_key), self.values());
         let servers = self.instances().iter().map(|instance| {
-            let settings = match instance.hosting {
-                ServiceEngine::Postgres => instance.startup(&document.local.postgres),
-                _ => instance.settings.clone(),
-            };
-            let server = Server { settings, ..resources::server(instance, BTreeSet::new(), instance.hosting.image().clone()) };
+            let server = resources::server(instance, instance.hosting.image().clone());
             (instance.address().child(Segment::Runtime), server.into())
         });
-        let shares = resources::shares(self.instances(), schemas.digests().map(|schema| (schema.owner, schema.digest)).collect());
+        let shares = resources::shares(self.instances(), inputs.files.schemas.digests().map(|schema| (schema.owner, schema.digest)).collect());
         let containers = selected.resources.containers.iter().map(|container| {
             let program = values.container(container).specification(&key)?;
             Ok(((&container.id).into(), resources::container(container, program).into()))
@@ -202,35 +188,29 @@ impl LocalEnvironment<'_> {
             Ok(((&daemon.id).into(), resources::daemon(daemon, None, program).into()))
         });
         let runs = selected.processes.iter().filter(|run| !matches!(run.trigger, Trigger::Seed(_))).filter_map(|run| {
-            let app = document.app(run.process.app.name())?;
+            let app = self.document.apps.find(run.process.app.name())?;
             Some((run, app, app.process(&run.process.process)?))
         });
         let processes = runs.map(|(run, app, declared)| {
             let address = Address::from(&run.process);
             let program = values.process(app, (&run.process.process, declared)).specification(&key)?;
-            let source = prepared
-                .get(&self.artifact(app, declared))
-                .filter(|_| run.trigger != Trigger::Release)
-                .map(|prepared| Artifacts::Captured(BuildInputs { capture: prepared.source.clone(), sources: zirbana_build::Sources::default() }));
-            let process = Process { artifacts: source, inputs: tasks.get(&address).cloned(), ..resources::process(app, run, BTreeMap::new(), program)? };
+            let image = self.image(inputs, &run.process).filter(|_| run.trigger != Trigger::Release);
+            let artifacts = image.map(|image| Artifacts::Captured(BuildInputs { capture: image.prepared.source.clone(), sources: zirbana_build::Sources::default() }));
+            let process = Process { artifacts, inputs: inputs.task(&address).cloned(), ..resources::process(app, run, program)? };
             Ok((address, process.into()))
         });
         let programs = containers.chain(daemons).chain(processes).collect::<Result<Vec<(Address, Work)>, DeploymentError>>()?;
         Ok(servers.chain(shares).chain(programs).collect())
     }
 
-    fn app_changes(&self, inputs: &Inputs, declared: (&Dependencies, &BTreeMap<Address, Work>), starting: &BTreeSet<Address>) -> Vec<DesiredChange> {
-        let apps = self.apps().filter(|app| inputs.prepared.keys().any(|artifact| artifact.app == app.id)).collect::<Vec<_>>();
-        let runs = self.selected.processes.iter().filter(|run| starting.contains(&(&run.process).into())).cloned().collect::<Vec<_>>();
+    fn app_changes(&self, inputs: &Inputs, workloads: Workloads<'_>, starting: &BTreeSet<Address>) -> Vec<Desired<Infrastructure>> {
+        let apps = self.apps().filter(|app| inputs.images.keys().any(|artifact| artifact.app == app.id)).collect::<Vec<_>>();
+        let runs = self.selection.selected.processes.iter().filter(|run| starting.contains(&(&run.process).into())).cloned().collect::<Vec<_>>();
         let released = apps.iter().map(|app| {
-            let lasting = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Continuous)).map(|(name, _)| Address::from(&app.id).child(Segment::Process(name.clone())));
-            DesiredChange { work: Parts(lasting.collect()).into(), ..DesiredChange::step(Address::from(&app.id).child(Segment::Release), Action::Remove) }
+            let lasting = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Continuous)).map(|(name, _)| StepKind::Process(app.id.name(), name).into());
+            Desired { work: Parts(lasting.collect()).into(), ..Desired::<Infrastructure>::step(StepKind::Release(app.id.name()).into(), Action::Remove) }
         });
-        let processes = changes::apps(declared, apps.iter().copied(), &runs, |_| true).into_iter().filter(|change| change.address.kind() == Kind::Process);
-        let processes = processes.map(|change| {
-            let needs = change.needs.into_iter().filter(|needed| needed.kind() != Kind::Artifacts).chain([here(Some(Segment::Runtime))]).collect();
-            DesiredChange { needs, ..change }
-        });
+        let processes = apps.iter().flat_map(|app| workloads.processes(app, &runs, |_| true)).map(|change| change.needing([here(StepKind::Runtime)]));
         processes.chain(released).collect()
     }
 
@@ -239,123 +219,145 @@ impl LocalEnvironment<'_> {
     fn inputs(&self, state: &Snapshot) -> BTreeMap<Address, values::Inputs> {
         values::inputs(self.values(), |program| {
             let suppliers = match program.owner().root() {
-                Segment::App(name) if let Some(app) = self.document.app(name) => self.app_values(app, state),
-                Segment::Daemon(name) if let Some(daemon) = self.declared.resources.daemons.iter().find(|daemon| daemon.id.name() == name) => self.daemon_values(daemon, state),
+                Segment::App(name) if let Some(app) = self.document.apps.find(name) => self.app_values(app, state),
+                Segment::Daemon(name) if let Some(daemon) = self.selection.declared.resources.daemons.find(name) => self.daemon_values(daemon, state),
                 _ => self.suppliers(Reader::Container, state),
             };
             nev![Box::new(suppliers) as Box<dyn Suppliers + '_>]
         })
     }
 
-    pub(super) async fn planned(&self, run: &Run, state: &Snapshot, withholds: bool) -> Result<Plan, DeploymentError> {
-        let Self { document, host, stack: Stack { project, .. }, selected, bound, .. } = self;
+    pub(super) async fn planned(&self, state: &Snapshot, withholds: bool) -> Result<(Plan, Arc<Files>), DeploymentError> {
+        let (selected, needs_docker) = (&self.selection.selected, self.needs_docker());
         let observing = async {
-            let docker = LocalEngine::find(EngineHome::User(&host.home))?;
-            let (engine, runtime) = if self.needs_docker() { docker.plan(project, document).await? } else { (docker.observe().await?, Vec::new()) };
-            let foreign = engine.as_ref().zip(state.checkout.as_ref()).and_then(|((_, daemon), checkout)| checkout.require(daemon.info.id.as_deref()).err());
+            let docker = LocalEngine::find(self.home())?;
+            let (engine, runtime) = if needs_docker { docker.plan(self).await? } else { (docker.observe().await?, Vec::new()) };
+            let foreign = engine.as_ref().zip(state.checkout.as_ref()).and_then(|((_, daemon), checkout)| checkout.require(Some(&daemon.id)).err());
             let engine = match foreign {
-                None => Ok(engine),
-                Some(_) if !self.needs_docker() => Ok(None),
-                Some(foreign) => Err(foreign),
-            }?;
-            let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe_project(project, *bound))).await.transpose()?;
+                None => engine,
+                Some(_) if !needs_docker => None,
+                Some(foreign) => return Err(foreign.into()),
+            };
+            let engine = engine.map(|(docker, daemon)| Ok::<_, DeploymentError>((self.client(docker)?, daemon))).transpose()?;
+            let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe())).await.transpose()?;
             Ok::<_, DeploymentError>((runtime, engine.zip(observed)))
         };
-        let (planned, reached, (schemas, uncaptured)) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
-        let ((install, Supervised { observations: daemons, leaving, failures: overridden, .. }), (runtime, engine)) = both(planned, reached)?;
-        let is_docker_used = self.needs_docker() || engine.as_ref().is_some_and(|(_, observed)| self.owns_objects(observed));
+        let (supervised, reached, files) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
+        let ((install, (mut findings, leaving)), (runtime, engine)) = both(supervised, reached)?;
+        let observed = engine.as_ref().map(|(_, observed)| observed);
+        let is_docker_used = needs_docker || observed.is_some_and(|observed| self.owns_objects(observed));
         let is_unseen = withholds && engine.is_none() && runtime.is_empty() && self.has_started(state);
-        let unseen = is_unseen.then(|| (here(Some(Segment::Runtime)), DeploymentError::Unresolved("Docker containers")));
-        let (services, unresolved) = self.resolved(&schemas);
-        let installed = install.iter().flat_map(local::installed).map(|effect| (here(None), effect));
-        let prepared = installed.chain(runtime.into_iter().map(|effect| (here(Some(Segment::Runtime)), effect)));
-        let is_running = |server: &Name| engine.as_ref().is_some_and(|(_, observed)| runs(project, observed, server));
-        let exchange = self.exchange(run, state, is_running).await.reviewed(&Operator::connecting(run, document, None, host), run, state.into()).await;
-        let awaited = exchange.awaited();
+        findings.extend(is_unseen.then(|| (here(StepKind::Runtime), DeploymentError::Unresolved("Docker containers"))));
+        findings.extend(files.refused(|_| true));
+        let inputs = Inputs { files: files.into(), ..Inputs::default() };
+        let schemas = &inputs.files.schemas;
+        let installed = install.iter().flat_map(local::installed).map(|effect| (here(StepKind::Machine), effect));
+        let prepared = installed.chain(runtime.into_iter().map(|effect| (here(StepKind::Runtime), effect)));
+        let exchange = self.exchange(state, |server| observed.is_some_and(|observed| self.runs(observed, server))).await.reviewed(self, state.into()).await;
         let operating = engine.as_ref().filter(|_| is_docker_used).map(async |((docker, daemon), observed)| {
-            let mut found = state.clone();
-            found.forget_gone(observed, |_| true);
-            let owner = self.owner(docker, daemon)?;
-            let (_, operations) = self.operations(&services, (docker, daemon, owner.as_ref()), (observed, &awaited), &found, None, &services.reserved_ports()).await?;
+            let mut current = state.clone();
+            current.forget_gone(observed, |_| true);
+            let kept = self.kept_containers(&current, &exchange);
+            let services = Services { session: self.project.owner.as_ref(), kept: &kept, ..self.services(docker, daemon, self.requests(schemas).0) };
+            let operations = services.operations((&current).into(), observed, &BTreeSet::new(), |_| true).await?;
             Ok::<_, DeploymentError>((docker, observed, operations))
         });
         let operating = OptionFuture::from(operating).await.transpose()?;
-        let (databases, unanswered) = self.databases(state, &exchange, &schemas, operating.as_ref()).await;
+        findings.extend([self.databases(state, &exchange, schemas, operating.as_ref()).await]);
         let suppliers = self.suppliers(Reader::Program, state);
         let comparing = self.external().filter(|bound| bound.reconciled().is_some() && !schemas.is_unread(&bound.address)).map(async |bound| {
             let compared = match &engine {
-                Some(((docker, _), _)) => Box::pin(bound.compare(self.values(), &suppliers, (docker, &project.namespace), (&schemas, state))).await,
+                Some(((docker, _), _)) => Box::pin(async { bound.resolve(self, &suppliers)?.compare(docker, schemas, state).await }).await,
                 None => Err(DeploymentError::Unresolved("a local Docker engine, which compares the declared schema")),
             };
-            compared.map(|(_, observation)| (bound.address.clone(), observation)).map_err(|failure| (bound.address, failure))
+            (bound.address, compared.map(|(_, observation)| observation))
         });
-        let (compared, incomparable): (Vec<_>, Vec<_>) = join_all(comparing).await.into_iter().partition_result();
+        findings.extend([Findings::read(join_all(comparing).await)]);
         let (queues, misplaced) = exchange.observations(state);
+        findings.extend(queues);
+        findings.extend(misplaced);
         let recorded = selected.resources.volumes.iter().filter_map(|volume| state.volumes.named.get_key_value(&volume.id)).map(VolumeEntry::from);
-        let lost = engine.iter().flat_map(|(_, observed)| recorded.clone().filter_map(move |volume| Some((volume.owner(), DeploymentError::reported(FailureClass::Refused, volume.lost(observed)?)))));
-        let (contained, unplanned) = operating.map_or_default(|(.., Operations { plan, units, unread, .. })| {
+        let lost = |observed| recorded.clone().filter_map(move |volume| Some((volume.owner(), DeploymentError::reported(FailureClass::Refused, volume.lost(observed)?))));
+        findings.extend(observed.into_iter().flat_map(lost));
+        let (contained, unplanned) = operating.map_or_default(|(.., Operations { plan, units, parts })| {
             let effects = plan.steps.iter().flat_map(|step| {
-                let owner = units.get(step.change.resources().first().name()).map_or_else(|| here(Some(Segment::Services)), part);
-                Effect::of(&step.change).into_iter().map(move |effect| (owner.clone(), effect))
+                let owner = units.get(step.resources.first().name()).map(part);
+                Effect::of(step).into_iter().map(move |effect| (owner.clone(), effect))
             });
-            (effects.collect::<Vec<_>>(), unread)
+            let unread = parts.into_iter().flat_map(|(owner, part)| part.failures.into_iter().map(move |failure| (owner.clone(), failure)));
+            (effects.collect::<Vec<_>>(), unread.collect::<Vec<_>>())
         });
-        let overridden = overridden.into_iter().map(|failure| match failure {
-            DeploymentError::At { subject: Subject::Declared(daemon), source } => (daemon, *source),
-            failure => (here(Some(Segment::Daemons)), failure),
-        });
-        let uncaptured = uncaptured.into_iter().map(|(owner, failure)| (owner, DeploymentError::from(failure)));
-        let refused = uncaptured.chain(unresolved).chain(unplanned).chain(unanswered).chain(incomparable).chain(misplaced).chain(overridden).chain(unseen).chain(lost).collect::<Vec<_>>();
-        let reasons = grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()])));
-        let reasons = reasons.into_iter().map(|(owner, reasons)| (owner, reasons.join("\n"))).collect::<BTreeMap<_, _>>();
+        findings.extend(unplanned);
+        let Findings { observations, failures, .. } = findings;
+        let failures = failures.into_iter().map(|failure| self.located(failure)).collect::<Vec<_>>();
+        let reasons = reasons(&failures);
         let unread = reasons.iter().map(|(owner, reason)| (owner.clone(), ResourceObservation::unread(reason.clone())));
+        let mut observations = observations.into_iter().chain(unread).collect::<BTreeMap<_, _>>();
+        let changed = grouped::<_, _, BTreeSet<_>>(contained.iter().filter_map(|(owner, effect)| Some((owner.clone()?, [format!("{} {}", effect.action, effect.subject)]))));
+        for (owner, changes) in changed {
+            let observation = observations.entry(owner).or_insert_with(|| ObservedState::Current.into());
+            if observation.state == ObservedState::Current {
+                observation.state = changes.into();
+            }
+        }
+        let contained = contained.into_iter().map(|(_, effect)| (here(StepKind::Services), effect));
         let reading = Reading {
             effects: grouped(prepared.chain(contained).map(|(address, effect)| (address, [effect]))),
-            observations: databases.into_iter().chain(compared).chain(queues).chain(daemons).chain(unread).collect(),
-            leaving: leaving.into_iter().filter(|address| !self.declared.dependencies.declares(address)).collect(),
+            observations,
+            leaving: leaving.into_iter().filter(|address| !self.selection.declared.dependencies.declares(address)).collect(),
             refusals: if withholds { reasons } else { BTreeMap::new() },
         };
-        let graph = self.graph(state, is_docker_used, &Inputs { schemas, ..Inputs::default() }, &BTreeSet::new(), reading)?;
-        let failures = refused.into_iter().map(|(owner, error)| error.at(owner)).collect();
-        Ok(Plan::local(document, (&selected.resources, &self.declared.dependencies), graph, engine.as_ref().map(|(_, observed)| observed), self.inputs(state)).unresolved(failures))
+        let overridden = reading.effects.iter().flat_map(|(address, effects)| {
+            let overridden = effects.iter().filter(|effect| effect.action == HostAction::Overridden);
+            overridden.map(|effect| DeploymentError::reported(FailureClass::Refused, format!("{} is {}", effect.subject, effect.action)).at(address.clone()))
+        });
+        let mut findings = failures.into_iter().chain(overridden).collect::<Findings>();
+        let is_silent = engine.is_none() && !(self.instances().is_empty() && selected.resources.containers.is_empty());
+        findings.extend(is_silent.then_some(Note::SilentDocker));
+        let graph = self.graph(state, is_docker_used, &inputs, &BTreeSet::new(), reading)?;
+        let plan = Plan {
+            changes: Some(Disclosed::graph(graph.clone())),
+            graph: Some(Kept(graph)),
+            observed: observed.map_or_default(local::observed),
+            inputs: self.inputs(state),
+            inventory: Box::new(findings.into()),
+            ..Plan::new(self.view, &Intent { processes: self.selection.declared.processes.clone(), ..selected.clone() })
+        };
+        Ok((plan, inputs.files))
     }
 
-    async fn databases(
-        &self,
-        state: &Snapshot,
-        exchange: &MessageExchange,
-        inputs: &SchemaInputs,
-        reached: Option<&(&Docker, &Observation, Operations)>,
-    ) -> (BTreeMap<Address, ResourceObservation>, Vec<(Address, DeploymentError)>) {
-        let (Self { stack: Stack { project, .. }, bound, .. }, instances) = (self, self.instances());
-        let read = instances.iter().filter(|instance| instance.hosting == ServiceEngine::Postgres).map(async |instance| {
+    async fn databases(&self, state: &Snapshot, exchange: &MessageExchange, inputs: &SchemaInputs, reached: Option<&(&ProjectClient, &Observation, Operations)>) -> Findings {
+        let (project, bound) = (&self.project, self.run.parallel);
+        let read = self.instances().iter().filter(|instance| instance.hosting == ServiceEngine::Postgres).map(async |instance| {
             let (stored, unit) = (state.services.member(instance.name(), None).ok(), project.container_name(instance.name()));
-            let named = instance.volume.as_ref().map(|volume| crate::containers::volumes::name(project, &state.volumes, volume));
-            let replaces = |change: &Change| matches!(change, Change::Install(members) if members.iter().any(|member| member.spec.name == unit && member.reasons.contains(&Difference::IMAGE)));
-            let is_compatible = reached.is_some_and(|(.., operations)| !operations.plan.steps.iter().any(|step| replaces(&step.change)));
-            let is_serving = |observed: &Observation| observed.containers.iter().any(|held| held.name == unit.as_str() && held.is_running());
+            let volume = instance.volume.as_ref().map(|volume| crate::containers::volumes::name(project, &state.volumes, volume));
+            let is_compatible = reached.is_some_and(|(.., operations)| operations.plan.replacement(&unit).is_none_or(|member| !member.reasons.contains(&Difference::IMAGE)));
             let server = match (reached, stored) {
                 (_, None) => Reached::New,
                 (None, Some(_)) => Reached::Silent("Docker does not answer"),
-                (Some((docker, observed, _)), Some(stored)) if is_serving(observed) => Reached::Serving(ServiceTarget { docker, project, stored, bound: *bound }),
-                (Some((_, observed, _)), _) if observed.lacks_volume(named.as_deref().unwrap_or(&unit)) => Reached::New,
+                (Some((docker, observed, _)), Some(stored)) if self.runs(observed, instance.name()) => Reached::Serving { target: ServiceTarget { docker, stored }, is_compatible },
+                (Some((_, observed, _)), _) if observed.lacks_volume(volume.as_deref().unwrap_or(&unit)) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
-            let reviewed = Review::of(instance, exchange.server(instance.name()), (inputs, state), is_compatible, |_| true, server).await;
-            reviewed.unwrap_or_else(|error| Review { failures: vec![(instance.address(), error)], ..Review::default() })
+            (instance.address(), Review::of(instance, exchange, inputs, state, |_| true, server).await)
         });
-        let read = stream::iter(read).buffered(bound.get()).map(|Review { observations, failures, .. }| (observations, failures));
-        let (observations, failures): (Vec<_>, Vec<_>) = read.unzip().await;
-        (observations.into_iter().flatten().collect(), failures.into_iter().flatten().collect())
+        let mut findings = Findings::default();
+        for (address, reviewed) in stream::iter(read).buffered(bound.get()).collect::<Vec<_>>().await {
+            let Review { observations, failures, .. } = findings.settle(address, reviewed).unwrap_or_default();
+            findings.extend(observations);
+            findings.extend(failures);
+        }
+        findings
     }
 
     fn owns_objects(&self, Observation { containers, networks, volumes, .. }: &Observation) -> bool {
-        let is_owned = |labels| self.stack.project.owns(labels);
+        let is_owned = |labels| self.project.owns(labels);
         !containers.is_empty() || networks.iter().any(|network| is_owned(network.labels.as_ref())) || volumes.iter().any(|volume| is_owned(Some(&volume.labels)))
     }
 
     fn has_started(&self, state: &Snapshot) -> bool {
-        let stands = |part: Address| state.record(&part).is_some_and(|record| record.current.is_some());
-        self.selected.resources.containers.iter().any(|container| stands((&container.id).into())) || self.instances().iter().any(|instance| stands(instance.address().child(Segment::Runtime)))
+        let containers = self.selection.selected.resources.containers.iter().map(|container| Address::from(&container.id));
+        let mut started = containers.chain(self.instances().iter().map(|instance| instance.address().child(Segment::Runtime)));
+        started.any(|part| state.record(&part).is_some_and(|record| record.current.is_some()))
     }
 }

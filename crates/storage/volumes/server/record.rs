@@ -51,9 +51,8 @@ impl Disk {
             done"#;
         let disks = disks.into_iter().collect::<BTreeSet<_>>();
         let arguments = disks.iter().flat_map(|disk| [disk.mount.clone().into_os_string(), disk.filesystem.to_string().into()]);
-        let reply = root.exec(shell(FIND).args(arguments)).await?;
-        let mounted = root.records::<2>("disks its NFS server exports", &reply)?;
-        Ok(disks.into_iter().filter(|disk| mounted.contains(&[disk.mount.as_os_str().as_bytes(), disk.filesystem.to_string().as_bytes()])).cloned().collect())
+        let mounted = root.records::<2>("disks its NFS server exports", shell(FIND).args(arguments)).await?;
+        Ok(disks.into_iter().filter(|disk| mounted.contains(&[disk.mount.as_os_str().as_bytes().to_vec(), disk.filesystem.to_string().into_bytes()])).cloned().collect())
     }
 
     pub(super) async fn excluded<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Self>) -> Result<BTreeMap<Uuid, Exclusion>, MachineError> {
@@ -98,16 +97,12 @@ pub struct Exclusion {
 }
 
 impl Exclusion {
-    #[must_use]
     pub const fn request(&self) -> Uuid { self.request }
 
-    #[must_use]
     pub const fn filesystem(&self) -> Uuid { self.filesystem }
 
-    #[must_use]
     pub fn directory(&self) -> &Path { &self.directory }
 
-    #[must_use]
     pub const fn clients(&self) -> &NEBTreeSet<IpAddr> { &self.clients }
 
     fn applies_to(&self, Row { directory, client, disk, .. }: &Row<'_>) -> bool {

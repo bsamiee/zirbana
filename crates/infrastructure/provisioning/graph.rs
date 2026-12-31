@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::errors::{ChangeError, Fault};
 use crate::record::{Record, Request};
-use crate::resources::Resources;
+use crate::resources::{Resource, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,7 +34,6 @@ pub enum Action {
 }
 
 impl Action {
-    #[must_use]
     pub const fn is_change(self) -> bool { !matches!(self, Self::Keep | Self::Check) }
 }
 
@@ -130,7 +129,6 @@ impl Wait {
         }
     }
 
-    #[must_use]
     pub fn on(&self, address: impl Display) -> impl Display {
         fmt::from_fn(move |out| match self {
             Self::End => write!(out, "{address} to end"),
@@ -181,18 +179,16 @@ pub struct Change<R: Resources> {
 }
 
 impl<R: Resources> Change<R> {
-    pub(crate) fn with_basis(&self, basis: Option<Uuid>) -> Box<Self> { Box::new(Self { basis, ..self.clone() }) }
+    pub fn work_of<K: Resource<R>>(&self) -> Option<&K> { K::work(&self.work) }
 
     pub(crate) fn required(&self) -> impl Iterator<Item = &R::Address> { self.dependencies.keys().chain(&self.inputs) }
 
     fn prerequisites(&self) -> impl Iterator<Item = &R::Address> { self.required().chain(&self.part_of) }
 
-    #[must_use]
     pub fn needs(&self) -> BTreeSet<&R::Address> { self.prerequisites().collect() }
 
     pub(crate) fn earlier(&self) -> impl DoubleEndedIterator<Item = &R::Address> { self.needs().into_iter().chain(&self.after) }
 
-    #[must_use]
     pub fn waits(&self) -> BTreeMap<&R::Address, Wait> {
         let needed = self.dependencies.iter().map(|(address, names)| match self.action {
             _ if !names.is_empty() => (address, Wait::Values(names.clone())),
@@ -292,12 +288,10 @@ impl<R: Resources> Graph<R> {
         Ok(Self(order.iter().filter_map(|address| changes.remove(address)).collect()))
     }
 
-    #[must_use]
     pub fn map<S: Resources<Address = R::Address, Scope = R::Scope>>(self, work: impl Fn(&R::Address, R::Work) -> S::Work, observed: impl Fn(R::Observed) -> S::Observed) -> Graph<S> {
         Graph(self.0.into_iter().map(|change| Change { work: work(&change.address, change.work), observed: change.observed.map(&observed), ..change }).collect())
     }
 
-    #[must_use]
     pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> (Self, BTreeSet<R::Address>) {
         let mut included = BTreeSet::new();
         self.iter().rev().for_each(|change| {
@@ -318,7 +312,8 @@ impl<R: Resources> Graph<R> {
 
     pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<R>> { self.iter().filter(|change| change.action.is_change()) }
 
-    #[must_use]
+    pub fn find(&self, address: &R::Address) -> Option<&Change<R>> { self.iter().find(|change| change.address == *address) }
+
     pub fn waits(&self) -> BTreeMap<&R::Address, BTreeMap<&R::Address, Wait>> {
         let changing = self.changes().map(|change| &change.address).collect::<BTreeSet<_>>();
         self.iter().fold(BTreeMap::new(), |mut waits, change| {
@@ -331,13 +326,11 @@ impl<R: Resources> Graph<R> {
         })
     }
 
-    #[must_use]
     pub fn carries(&self, release: Uuid, address: &R::Address, record: &Record<R>) -> bool {
-        let planned = self.iter().find(|change| change.recorded && &change.address == address);
-        planned.zip(record.last()).is_some_and(|(change, request)| request.release == Some(release) && request.is_of(change))
+        let planned = self.find(address).filter(|change| change.recorded).map(|change| Request::planned(change, BTreeMap::new(), Some(release)));
+        planned.zip(record.last()).is_some_and(|(planned, last)| last.release == planned.release && last.has_work_of(&planned) && last.has_edges_of(&planned))
     }
 
-    #[must_use]
     pub fn cost(&self) -> Option<Vec<Charge>> {
         let charges = self.changes().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
         let (rates, fixed): (Vec<_>, Vec<_>) = charges.into_iter().flatten().partition(|charge| charge.by_use);
@@ -393,7 +386,6 @@ fn components<'graph, R: Resources>(changes: &'graph BTreeMap<R::Address, Change
     kosaraju_scc(&graph).into_iter().rev().map(|members| members.into_iter().map(|node| graph[node]).collect()).collect()
 }
 
-#[must_use]
 pub fn waiting<Address: Display>(needs: &BTreeMap<Address, Wait>) -> impl Display {
     fmt::from_fn(move |out| write!(out, "waits for {}", needs.iter().format_with(", ", |(address, wait), text| text(&wait.on(address)))))
 }

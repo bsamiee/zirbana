@@ -25,7 +25,7 @@ pub struct Ec2 {
 impl Ec2 {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() } },
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() }, .. },
             launches: self.launch.is_some(),
             login: Login::Stated,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.subnet.is_none()),
@@ -93,7 +93,7 @@ pub struct Efs {
 }
 
 impl Efs {
-    pub(crate) fn scope(&self) -> ProviderScope<'_> { ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() } } }
+    pub(crate) fn scope(&self) -> ProviderScope<'_> { ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() }, .. } }
 }
 
 #[record(Copy)]
@@ -126,7 +126,6 @@ pub struct Zone {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn reserves_bucket_name(name: &str) -> bool {
     ["xn--", "sthree-", "amzn-s3-demo-"].into_iter().any(|prefix| name.starts_with(prefix))
         || ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3", "-an"].into_iter().any(|suffix| name.ends_with(suffix))

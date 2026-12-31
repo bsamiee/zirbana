@@ -23,14 +23,13 @@ use tonic_health::ServingStatus;
 use tonic_health::server::health_reporter;
 use zirbana_faults::wire::served;
 use zirbana_monitoring::Probe;
-use zirbana_monitoring::probes::{FailureKind, HealthFailure, HttpRequest, Target, TransportFailure, Validity};
+use zirbana_monitoring::probes::{FailureKind, HttpRequest, Target, Validity};
 
 use crate::{Failure, PROBE, at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_secs(8);
-const TIMEOUT: FailureKind = FailureKind::Transport(TransportFailure::Timeout);
 
 fn answers() -> Router {
     let stalled = || Body::from_stream(stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"begun")) }).chain(stream::once(pending())));
@@ -64,20 +63,20 @@ fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), 
 #[case::answered("http://HOST/ready", Some(200), None)]
 #[case::missing("http://HOST/missing", Some(404), Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
 #[case::moved("http://HOST/moved", Some(307), Some(FailureKind::Status(StatusCode::TEMPORARY_REDIRECT)))]
-#[case::stalled("http://HOST/stalled", Some(200), Some(TIMEOUT))]
+#[case::stalled("http://HOST/stalled", Some(200), Some(FailureKind::Timeout))]
 #[case::endless("http://HOST/endless", Some(200), None)]
 #[case::events_without_an_end("http://HOST/events", Some(200), None)]
 #[case::connected("tcp://HOST", None, None)]
-#[case::plain_where_tls_is_due("tls://HOST", None, Some(FailureKind::Transport(TransportFailure::Tls)))]
-#[case::plain_where_https_is_due("https://HOST/ready", None, Some(FailureKind::Transport(TransportFailure::Tls)))]
-#[case::closed_tcp_port("tcp://CLOSED", None, Some(FailureKind::Transport(TransportFailure::Connect)))]
-#[case::closed_http_port("http://CLOSED/", None, Some(FailureKind::Transport(TransportFailure::Connect)))]
+#[case::plain_where_tls_is_due("tls://HOST", None, Some(FailureKind::Tls))]
+#[case::plain_where_https_is_due("https://HOST/ready", None, Some(FailureKind::Tls))]
+#[case::closed_tcp_port("tcp://CLOSED", None, Some(FailureKind::Connect))]
+#[case::closed_http_port("http://CLOSED/", None, Some(FailureKind::Connect))]
 #[tokio::test]
 async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &str, #[case] status: Option<u16>, #[case] failure: Option<FailureKind>) -> Result<(), Failure> {
     let (served, _serving) = served(answers()).await?;
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.to_string();
     let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://")).replace("CLOSED", &closed);
-    let limit = if failure == Some(TIMEOUT) { Duration::from_millis(300) } else { PATIENCE };
+    let limit = if failure == Some(FailureKind::Timeout) { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.timeout(limit).check().await;
     assert_eq!((&check.endpoint, check.status, check.failure.as_ref().map(|refusal| refusal.kind)), (&endpoint, status, failure), "{check:?}");
     Ok(())
@@ -85,10 +84,10 @@ async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &s
 
 #[rstest]
 #[case::the_server_serves(health, None, None)]
-#[case::a_service_is_down(health, Some("shop.Mail"), Some(FailureKind::Health(HealthFailure::NotServing)))]
-#[case::a_service_it_does_not_know(health, Some("shop.Cart"), Some(FailureKind::Health(HealthFailure::UnknownService)))]
+#[case::a_service_is_down(health, Some("shop.Mail"), Some(FailureKind::NotServing))]
+#[case::a_service_it_does_not_know(health, Some("shop.Cart"), Some(FailureKind::UnknownService))]
 #[case::a_server_without_health_checks(async || Routes::default().into_axum_router(), None, None)]
-#[case::a_service_that_nobody_can_ask_about(async || Routes::default().into_axum_router(), Some("shop.Cart"), Some(FailureKind::Health(HealthFailure::Refused)))]
+#[case::a_service_that_nobody_can_ask_about(async || Routes::default().into_axum_router(), Some("shop.Cart"), Some(FailureKind::Refused))]
 #[case::a_server_without_grpc(async || answers(), None, Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
 #[tokio::test]
 async fn a_grpc_check_passes_unless_the_server_denies_that_it_serves(

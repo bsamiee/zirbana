@@ -1,6 +1,6 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use bollard::models::Volume;
 use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use zirbana::names::Name;
@@ -8,18 +8,19 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::outputs::Outputs;
 
-use super::report::{Effect, Reason, Settlement, Target};
-use super::selection::Inputs;
+use super::report::{Effect, Forgotten, Reason, Settlement};
+use super::selection::Survey;
 use super::workloads::Runtime;
-use super::{RemovalError, Removing, in_use};
+use super::{Difference, RemovalError, Removing};
+use crate::DeploymentError;
 use crate::services::{ServiceTarget, removal::alike};
 use crate::state::Snapshot;
 use crate::state::record::Instance;
 use crate::state::volumes::VolumeEntry;
+use crate::state::work::Infrastructure;
 use crate::state::work::filesystems::HostedFilesystem;
-use crate::state::work::servers::{Disposal, DisposedServer};
-use crate::state::work::{Infrastructure, Resource};
-use crate::{DeploymentError, changes::machine_address};
+use crate::state::work::servers::Disposal;
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,8 +31,7 @@ pub(super) struct Server<'held> {
     copy: Option<&'held Name>,
     stored: &'held Instance,
     is_leaving: bool,
-    inputs: &'held Inputs<'held>,
-    state: &'held Snapshot,
+    survey: Survey<'held>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +55,7 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     let is_emptied = |name: &Name| state.services.instances.get(name).is_some_and(|held| !held.is_shared());
     match address.segments() {
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
-        [Segment::SharedFilesystem(_)] => state.work(address).and_then(HostedFilesystem::work).is_some(),
+        [Segment::SharedFilesystem(_)] => state.work_of::<HostedFilesystem>(address).is_some(),
         [Segment::Instance(_), Segment::Runtime] if state.hosted_server(address).is_some() => true,
         _ => state.services.stored_in(address).is_some() || volume_of(state, address).is_some_and(is_emptied) || state.volumes.selected(address).next().is_some(),
     }
@@ -67,8 +67,9 @@ fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'sta
     state.stored().map(|(name, _)| name).find(|name| state.services.address(name).child(Segment::Runtime) == *address)
 }
 
-impl Inputs<'_> {
-    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
+impl<'run> Survey<'run> {
+    pub(super) fn is_abandoned(&self, owner: &Address) -> bool {
+        let state = self.state;
         if let Some((.., on)) = state.service_copies().find(|(copy, ..)| copy == owner) {
             return self.has_left(on);
         }
@@ -81,7 +82,8 @@ impl Inputs<'_> {
         }
     }
 
-    pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
+    pub(super) fn server(&self, owner: &Address) -> Option<Server<'run>> {
+        let state = self.state;
         let (name, copy) = state.service_copies().find(|(copy, ..)| copy == owner).map(|(_, name, on)| (name, Some(on))).or_else(|| Some((server_of(state, owner)?, None)))?;
         let address = state.services.address(name);
         let writer = state.writer(name).ok().and_then(|server| server.machine).map(Id::name);
@@ -94,12 +96,12 @@ impl Inputs<'_> {
             (_, Some(on)) => Site::Machine(on),
             (_, None) => Site::Hosted,
         };
-        let is_leaving = matches!(site, Site::Machine(_)) && (copy.is_some() || !self.declares(&address) && self.protection(state, &address).is_none());
-        Some(Server { address, name, site, copy, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
+        let is_leaving = matches!(site, Site::Machine(_)) && (copy.is_some() || !self.declares(&address) && self.protection(&address).is_none());
+        Some(Server { address, name, site, copy, stored: state.services.instances.get(name)?, is_leaving, survey: *self })
     }
 }
 
-// --- [REMOVAL]
+// --- [REVIEW]
 
 impl Server<'_> {
     fn whole(&self) -> Address { self.address.child(self.copy.map_or(Segment::Runtime, |on| Segment::Machine(on.clone()))) }
@@ -111,22 +113,23 @@ impl Server<'_> {
         }
     }
 
-    fn volume(&self) -> Option<&str> { Some(self.state.services.member(self.name, self.machine()).ok()?.member.volume.as_ref()?.volume.as_str()) }
+    fn volume(&self) -> Option<&str> { Some(self.survey.state.services.member(self.name, self.machine()).ok()?.member.volume.as_ref()?.volume.as_str()) }
 
-    pub(super) fn left_behind(&self, owner: &Address, data: &BTreeSet<Address>) -> BTreeSet<Address> {
-        let is_whole = self.is_leaving && self.copy.is_none() && (*owner == self.whole() || self.shares().all(|(share, _)| data.contains(share)));
-        let others = self.state.service_copies().filter(|(copy, name, on)| is_whole && *name == self.name && Some(*on) != self.machine() && !self.inputs.has_left(on) && !data.contains(copy));
+    pub(super) fn left_behind(&self, owner: &Address) -> BTreeSet<Address> {
+        let survey = &self.survey;
+        let is_whole = self.is_leaving && self.copy.is_none() && (*owner == self.whole() || self.shares().all(|(share, _)| survey.is_chosen(share)));
+        let others = survey.state.service_copies().filter(|(copy, name, on)| is_whole && *name == self.name && Some(*on) != self.machine() && !survey.has_left(on) && !survey.is_chosen(copy));
         others.map(|(copy, ..)| copy).collect()
     }
 
-    fn is_needed(&self, data: &BTreeSet<Address>) -> bool {
-        let follows = |on: &Name| self.state.services.member(self.name, Some(on)).is_ok_and(|server| server.member.slot.is_some());
+    fn is_needed(&self) -> bool {
+        let follows = |on: &Name| self.survey.state.services.has_data(self.name, on);
         let mut shares = self.stored.ownership.iter().flat_map(|held| held.shares.values()).peekable();
-        let is_ending = data.contains(&self.address.child(Segment::Runtime)) || shares.peek().is_some() && shares.all(|share| data.contains(share));
+        let is_ending = self.survey.is_chosen(&self.address.child(Segment::Runtime)) || shares.peek().is_some() && shares.all(|share| self.survey.is_chosen(share));
         !is_ending && self.copy.is_some_and(follows)
     }
 
-    fn gone(&self) -> Outputs<Infrastructure> { self.copy.map_or_else(|| Disposal::complete(DisposedServer { server: Some(self.name.clone().into()) }, ()), |_| Outputs::default()) }
+    fn gone(&self) -> Outputs<Infrastructure> { self.copy.map_or_else(|| Outputs::of::<Disposal>(self.name.clone().into()), |_| Outputs::default()) }
 
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> {
         self.stored.ownership.iter().filter(|_| self.copy.is_none()).flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str()))
@@ -134,27 +137,26 @@ impl Server<'_> {
 
     pub(super) fn unread(&self, machines: &BTreeMap<Name, Runtime>) -> Option<&Name> {
         let Site::Machine(name) = self.site else { return None };
-        (self.inputs.former.contains(name) && !machines.contains_key(name)).then_some(name)
+        (self.survey.empties(name) && !machines.contains_key(name)).then_some(name)
     }
 
     fn storage(&self, name: &str, machine: &Name) -> Result<VolumeEntry<'_>, RemovalError> {
         let is_held = |volume: &VolumeEntry<'_>| volume.name() == name && volume.machine().is_none_or(|on| on == machine);
-        self.state.service_volumes(self.name).find(is_held).ok_or_else(|| RemovalError::refused(format!("no retained storage matches {name}")))
+        self.survey.state.service_volumes(self.name).find(is_held).ok_or_else(|| RemovalError::refused(format!("no retained storage matches {name}")))
     }
 
-    pub(super) async fn describe(&self, owner: &Address, data: &BTreeSet<Address>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, DeploymentError> {
-        let named = self.volume();
-        let (volume, is_last) = (named.map_or_else(|| self.inputs.operator.project.container_name(self.name), str::to_owned), self.shares().all(|(share, _)| data.contains(share)));
+    pub(super) async fn describe(&self, owner: &Address, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, DeploymentError> {
+        let (survey, named) = (&self.survey, self.volume());
+        let volume = named.map_or_else(|| survey.operator.project.container_name(self.name), str::to_owned);
         match self.site {
-            Site::Abandoned(machine) => return Ok(Effect::Abandoned(machine_address(machine, None))),
+            Site::Abandoned(machine) => return Ok(Effect::Forgotten(Forgotten::Machine(StepKind::Machine(machine).into()))),
             Site::Machine(machine) => {
-                let refused = || RemovalError::refused(format!("it follows the writer of {}. Lower `count` of its `standbys` and apply first", self.address));
-                (!self.is_needed(data)).ok_or_else(refused)?;
+                (!self.is_needed()).ok_or_else(|| RemovalError::refused(format!("it follows the writer of {}. Lower `count` of its `standbys` and apply first", self.address)))?;
                 let runtime = machines.get(machine).ok_or_else(|| RemovalError::refused(format!("machine:{machine} holds it and was not reached")))?;
                 match named {
                     None if self.is_leaving && runtime.view.lacks_volume(&volume) => return Ok(Effect::Object(None)),
-                    Some(name) if data.contains(owner) => {
-                        let stored = self.storage(name, machine)?.observe(self.inputs, self.state, &runtime.docker, machine).await?;
+                    Some(name) if survey.is_chosen(owner) => {
+                        let stored = survey.observe_volume(self.storage(name, machine)?, &runtime.docker, machine).await?;
                         (self.is_leaving || stored.is_some()).ok_or_else(|| RemovalError::refused(format!("the volume {name} is missing")))?;
                     }
                     _ => (),
@@ -162,40 +164,38 @@ impl Server<'_> {
             }
             Site::Hosted => (),
         }
+        let is_last = self.shares().all(|(share, _)| survey.is_chosen(share));
         let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| match owner.kind() {
             Kind::Bucket => format!("{name} of {} with every object, locked ones too", self.address),
             _ => format!("{name} of {}", self.address),
         });
-        Ok(Effect::Object(Some(match held {
-            Some(held) if self.is_leaving && is_last && named.is_none() => format!("{held}, and volume {volume} once nothing else is on it"),
-            Some(held) => held,
-            None if named.is_some() => format!("the server of {volume}"),
-            None => self.copy.map_or_else(|| format!("volume {volume} with everything on it"), |on| format!("volume {volume} on machine:{on}, a copy of {}", self.address)),
+        Ok(Effect::Object(Some(match (held, named, self.copy) {
+            (Some(held), None, _) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
+            (Some(held), ..) => held,
+            (None, Some(_), _) => format!("the server of {volume}"),
+            (None, None, Some(on)) => format!("volume {volume} on machine:{on}, a copy of {}", self.address),
+            (None, None, None) => format!("volume {volume} with everything on it"),
         })))
     }
+}
 
-    async fn clear<'runtime>(
-        &self,
-        named: &BTreeSet<&Address>,
-        machine: impl FnOnce(&Name) -> Result<&'runtime Runtime, RemovalError>,
-        is_blocked: bool,
-        bound: NonZero<usize>,
-    ) -> Result<Cleared, DeploymentError> {
-        let project = &self.inputs.operator.project;
-        let writer = self.state.writer(self.name).ok().and_then(|server| server.machine).map(Id::name);
+// --- [REMOVAL]
+
+impl Server<'_> {
+    async fn clear<'runtime>(&self, named: &BTreeSet<&Address>, machine: impl FnOnce(&Name) -> Result<&'runtime Runtime, RemovalError>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
+        let state = self.survey.state;
+        let writer = state.writer(self.name).ok().and_then(|server| server.machine).map(Id::name);
         self.copy.is_none_or(|on| writer.is_some_and(|writer| writer != on)).ok_or_else(|| RemovalError::refused("it writes since the plan was made. Review the removal again"))?;
         match self.site {
             Site::Hosted => {
-                let discard = async |shares| alike(&shares, Box::pin(crate::services::hosted::discard(&self.address, &shares, &self.inputs.operator, self.state, bound)).await);
+                let discard = async |shares| alike(&shares, Box::pin(self.survey.operator.discard_hosted_databases(&self.address, &shares, state)).await);
                 Ok(self.discarded(named, discard).await)
             }
             Site::Abandoned(_) => Ok(self.given_up(named)),
             Site::Machine(on) => {
-                let docker = machine(on)?.current().await?;
-                let target = ServiceTarget { docker, project, stored: self.state.services.member(self.name, Some(on))?, bound };
+                let target = ServiceTarget { docker: machine(on)?.current().await?, stored: state.services.member(self.name, Some(on))? };
                 let name = target.volume();
-                let volume = self.storage(&name, on)?.observe(self.inputs, self.state, target.docker, on).await?;
-                match volume.as_ref() {
+                match self.survey.observe_volume(self.storage(&name, on)?, target.docker, on).await?.as_ref() {
                     volume if self.is_leaving => Box::pin(self.leave(target, volume, named, is_blocked)).await,
                     Some(_) => Ok(self.discarded(named, async |shares| target.discard(shares).await).await),
                     None => Err(RemovalError::refused(format!("the volume {name} is missing")).into()),
@@ -205,16 +205,16 @@ impl Server<'_> {
     }
 
     fn given_up(&self, named: &BTreeSet<&Address>) -> Cleared {
-        let (whole, is_protected) = (self.whole(), self.copy.is_none() && self.inputs.protection(self.state, &self.address).is_some());
+        let (whole, is_protected) = (self.whole(), self.copy.is_none() && self.survey.protection(&self.address).is_some());
         let is_whole = !is_protected && self.shares().all(|(share, _)| named.contains(share));
         let outputs = if is_whole { self.gone() } else { Outputs::default() };
         let settled = named.iter().filter(|owner| is_whole || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
         Cleared { settled: settled.collect(), ..Cleared::default() }
     }
 
-    async fn leave(&self, target: ServiceTarget<'_>, volume: Option<&bollard::models::Volume>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
+    async fn leave(&self, target: ServiceTarget<'_>, volume: Option<&Volume>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
         let occupants = target.occupants().await?;
-        (!(is_blocked && occupants.is_running())).ok_or_else(in_use)?;
+        (!(is_blocked && occupants.is_running())).ok_or_else(RemovalError::in_use)?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
         let is_named = self.volume().is_some();
         let kept = match volume.filter(|_| is_named || !(is_last && named.contains(&self.whole()))) {
@@ -255,34 +255,28 @@ impl Server<'_> {
 
 impl Removing<'_> {
     pub(super) async fn clear(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
-        let address = &step.change.address;
-        let guarded = self.claim.state().writers.keys().filter(|instance| *instance == address).cloned().collect();
-        let clearing = self.claim.replicating(&guarded, async |_| {
-            let state = &self.claim.with_current_writers().await?;
-            let named = self.named(state, address)?;
+        let (address, claim) = (&step.change.address, self.claimed.claim);
+        let guarded = claim.state().writers.keys().filter(|instance| *instance == address).cloned().collect::<BTreeSet<_>>();
+        let clearing = claim.replicating(&guarded, async |_| {
+            let state = claim.with_current_writers().await?;
+            let survey = self.survey(&state);
+            let named = self.plan.removals.resources.keys().filter(|owner| survey.server(owner).is_some_and(|server| server.address == *address)).collect::<BTreeSet<_>>();
+            named.iter().all(|owner| self.found.resources.contains_key(*owner)).ok_or_else(|| self.plan.stale(Difference::Observed))?;
             let (copies, shares): (BTreeSet<_>, BTreeSet<_>) = named.into_iter().partition(|owner| state.service_copies().any(|(copy, ..)| copy == **owner));
             let groups = copies.into_iter().map(|copy| BTreeSet::from([copy])).chain((!shares.is_empty()).then_some(shares));
-            stream::iter(groups).map(Ok).try_for_each(async |named| self.clear_named(step, state, &named).await).await
+            stream::iter(groups).map(Ok).try_for_each(async |named| self.clear_named(step, survey, &named).await).await
         });
         clearing.await
     }
 
-    fn named(&self, state: &Snapshot, address: &Address) -> Result<BTreeSet<&Address>, RemovalError> {
-        let named = self.plan.actions.iter().filter_map(|(target, effect)| match target {
-            Target::Resource(owner) if self.inputs.server(state, owner).is_some_and(|server| server.address == *address) => Some(self.confirmed(target, effect).map(|_| owner)),
-            _ => None,
-        });
-        named.collect()
-    }
-
-    async fn clear_named(&self, step: &Step<'_, Infrastructure, DeploymentError>, state: &Snapshot, named: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
-        let Some(server) = named.first().and_then(|owner| self.inputs.server(state, owner)) else { return Ok(()) };
-        let Cleared { settled, unnamed } = server.clear(named, |on| self.runtime(&machine_address(on, None)), self.is_blocked, self.bound).await?;
+    async fn clear_named(&self, step: &Step<'_, Infrastructure, DeploymentError>, survey: Survey<'_>, named: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
+        let Some(server) = named.first().and_then(|owner| survey.server(owner)) else { return Ok(()) };
+        let Cleared { settled, unnamed } = server.clear(named, |on| self.runtime(on), self.is_blocked).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
             let whole = server.whole();
             let reason = Reason::Stated(format!("it holds {}, which nobody named. Name `{whole}` to delete its volume with everything on it", unnamed.iter().format(", ")));
-            self.settled.lock().insert(Target::Resource(whole), Settlement::Kept(reason));
+            self.settled.lock().insert(whole.into(), Settlement::Kept(reason));
         }
         Ok(())
     }

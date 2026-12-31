@@ -2,7 +2,6 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod cloud_init;
 mod commands;
 mod docker;
 mod facts;

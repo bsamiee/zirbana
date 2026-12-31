@@ -16,7 +16,7 @@ name = "ssh"
 path = "main.rs"
 
 [dependencies]
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 rand.workspace = true
 russh.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

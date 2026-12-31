@@ -44,7 +44,7 @@ Apps, processes, containers and daemons [set variables](design/definition.md#041
 
 App values, supplier logins and state access have independent [sources](design/security.md#011-sources). Choose the environment, a sealed file, Doppler, AWS Secrets Manager, Google Secret Manager, Azure Key Vault or OpenBao. Local and named environments override backend choices. With the environment as source, AWS, Azure and Google Cloud accept [computer logins](design/providers.md#011-credentials), and state and backup stores validate their first credential on open. Developers and runners need access to the sources their commands use.
 
-Local `exec` uses the app's values for the checkout. Its [watchdog](design/development.md#042-completion) stops a child even if the engine dies during launch.
+Local `exec` uses the app's values for the checkout. Its [supervisor](design/development.md#042-completion) stops a child even if the engine dies during launch.
 
 > From a second developer’s machine, run `up` and `exec`. From a fresh runner, run `plan` and `apply`. Neither needs exported values or access to unrelated sources.
 
@@ -196,7 +196,7 @@ Updates run in a systemd unit of the host, so they go on without a connection, a
 
 After removing a reader with [`state share`](design/security.md#03-state_keys), use [`rotate`](design/security.md#041-rotation) for a named environment or individual addresses. Without `--apply`, it shows which logins change, which programs restart, what is refused and which runs and backups hold a login. With `--apply`, it records both credentials, issues replacements, moves consumers, waits for running jobs and backups holding a former login without holding the claim, and retires the old credentials. Repeat `--apply` to resume, or withdraw with `--withdraw --apply` before the first former login ends. Replacement PostgreSQL logins inherit the same role, including queue and stream access. Key-value logins, bucket keys and machine SSH keys can overlap. Keys of a [WireGuard network](design/security.md#044-mesh_keys) and of the [certificate account](design/routes.md#022-orders_of_the_engine) rotate with the same command.
 
-Programs with an exclusive port or a writable volume and unscheduled daemons stop before their replacements start, which `--interrupt` allows. Containers with `keepRunning` and server containers stay refused. RustFS rotates its administrator service account and keeps its root password until container replacement. The engine skips shared SSH logins and reports why. An app that takes over in [steps](#044-judged_releases) has to be through first. The logins of [replication and routers](design/security.md#07-not_built) stay as they are. Replace provider-managed logins and revoke certificates with their issuers.
+Programs with an exclusive port or a writable volume and unscheduled daemons stop before their replacements start, which `--interrupt` allows. Containers with `keepRunning` and server containers stay refused. SeaweedFS and RustFS rotate the keys of their buckets and keep their root login until container replacement. The engine skips shared SSH logins and reports why. An app that takes over in [steps](#044-judged_releases) has to be through first. The logins of [replication and routers](design/security.md#07-not_built) stay as they are. Replace provider-managed logins and revoke certificates with their issuers.
 
 > Replace every credential of a running environment, resume after interruption at any step and retire the former access without losing a request.
 

@@ -5,22 +5,21 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use tempfile::{Builder, TempDir};
 use tokio::task::spawn_blocking;
-use tokio_util::task::TaskTracker;
 use walkdir::WalkDir;
-use zirbana_accounts::{Company, Provider, ProviderError, Refusal, http::parse};
+use zirbana_accounts::{Provider, ProviderError, Refusal, http::parse};
 use zirbana_filesystem::replacement::{Occupied, create_folder, rename};
 use zirbana_filesystem::{existing, replace};
 
-use super::{Backend, Creation, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Removal, Store, UPLOAD, UnfinishedUploads, Upload, Versions};
+use super::{Backend, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, occupied};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Other(&Company { name: "The archive folder", .. });
+const PROVIDER: Provider = Provider::Other("The archive folder");
 const CONTENTS: &str = "contents";
 const METADATA: &str = "metadata.json";
 const UNFINISHED: &str = ".unfinished";
@@ -33,7 +32,6 @@ struct Folder {
 }
 
 impl Store {
-    #[must_use]
     pub fn folder(root: PathBuf) -> Self { Self::new(Folder { root }) }
 }
 
@@ -59,8 +57,6 @@ impl Folder {
 #[async_trait]
 impl Backend for Folder {
     fn provider(&self) -> Provider { PROVIDER }
-
-    fn unfinished_uploads(&self) -> Option<&dyn UnfinishedUploads> { Some(self) }
 
     async fn list(&self, prefix: &str, _: Versions) -> Result<Vec<ObjectVersion>, ProviderError> {
         let root = self.root.clone();
@@ -95,25 +91,26 @@ impl Backend for Folder {
         blocking(READ, reading).await
     }
 
-    async fn create(&self, key: &str, Upload { file, metadata, .. }: Upload<'_>, _: &TaskTracker) -> Result<Creation, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, metadata, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+        OptionFuture::from(retain_until.map(|until| self.retain_until(key, None, until))).await.transpose()?;
         let (object, stage, file) = (self.object(key, None)?, self.stage(key), file.to_owned());
         let saving = move || {
             let staged = stage()?;
             fs_err::copy(file, staged.path().join(CONTENTS))?;
             fs_err::write(staged.path().join(METADATA), serde_json::to_vec(&metadata)?)?;
             match rename(staged.path(), &object, Occupied::Refuse) {
-                Err(occupied) if occupied.kind() == ErrorKind::AlreadyExists => Ok(Creation::Exists),
+                Err(taken) if taken.kind() == ErrorKind::AlreadyExists => Ok(false),
                 renamed => {
                     renamed?;
                     drop(staged.keep());
-                    Ok(Creation::Stored { version: None })
+                    Ok(true)
                 }
             }
         };
-        blocking(UPLOAD, saving).await
+        blocking(UPLOAD, saving).await?.ok_or_else(|| occupied(PROVIDER)).map(|()| None)
     }
 
-    async fn create_empty(&self, key: &str, _: &TaskTracker) -> Result<(), ProviderError> {
+    async fn create_empty(&self, key: &str) -> Result<(), ProviderError> {
         let object = self.object(key, None)?;
         blocking("create an empty object", move || replace(&object, None, io::empty())).await
     }
@@ -127,7 +124,7 @@ impl Backend for Folder {
         blocking(DOWNLOAD, copying).await
     }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<Removal, ProviderError> {
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         let (object, stage) = (self.object(key, version)?, self.stage(key));
         let removing = move || match existing(fs_err::symlink_metadata(&object))? {
             None => Ok(()),
@@ -138,12 +135,9 @@ impl Backend for Folder {
             }
             Some(_) => existing(fs_err::remove_file(&object)).map(drop),
         };
-        blocking(DELETE, removing).await.map(|()| Removal::Deleted)
+        blocking(DELETE, removing).await
     }
-}
 
-#[async_trait]
-impl UnfinishedUploads for Folder {
     async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError> {
         let folder = self.staging(prefix);
         let listing = move || {

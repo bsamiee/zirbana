@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use tokio::task;
 use zirbana::literal;
 use zirbana::project::Document;
@@ -19,7 +18,7 @@ use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_filesystem::{entries, existing};
 use zirbana_service_manager::ServiceId;
 
-use super::work::Rewrite;
+use super::work::{Infrastructure, stored};
 use super::{ClaimStore, Snapshot};
 use crate::DeploymentError;
 use crate::definition::values::Endpoint;
@@ -28,25 +27,19 @@ use crate::host::paths::{EngineHome, Location};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Checkout {
     pub folder: OsString,
     pub disk: Option<OsString>,
     pub docker: Option<CheckoutDocker>,
     pub guest: Option<zirbana::local::Docker>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub ports: BTreeMap<Address, NonZero<u16>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<Address, NonZero<u16>> = BTreeMap::new(),
     pub container_ports: BTreeMap<Address, NonZero<u16>> = BTreeMap::new(),
-    #[serde(default, skip_serializing_if = "Writers::is_empty")]
     pub paused: Writers = Writers { containers: BTreeSet::new(), daemons: BTreeSet::new() },
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub databases: BTreeMap<Address, BranchedDatabase> = BTreeMap::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct BranchedDatabase {
     pub url: String,
     pub environment: RecordedName,
@@ -54,15 +47,13 @@ pub struct BranchedDatabase {
     pub expires: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct CheckoutDocker {
     pub daemon: String,
     pub socket: PathBuf,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema, Rewrite)]
-#[serde(deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Writers {
     pub containers: BTreeSet<String>,
     pub daemons: BTreeSet<ServiceId>,
@@ -129,6 +120,8 @@ impl Records {
         Ok((Self { projects, ports, unfinished }, unread))
     }
 }
+
+zirbana::Rewrite! { Infrastructure: OsString }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

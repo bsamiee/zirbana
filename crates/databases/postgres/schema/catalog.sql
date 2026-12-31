@@ -72,7 +72,7 @@ with recursive scope as materialized (
     left join pg_index x on x.indexrelid = k.conindid and k.contype in ('p', 'u', 'x')
     where (r.oid is not null or y.oid is not null) and k.contype <> 't'
 ), clauses as (
-    select c.oid, c.attnum, c.path, c.is_own, c.name, c.data_type, 'constraint ' || k.path as required,
+    select c.oid, c.attnum, c.path, c.is_own, c.name, c.data_type, 'constraint ' || k.path as required, case when k.conislocal and not k.is_open then format('CONSTRAINT %s NOT NULL %s', k.name, c.name) end as not_null,
            concat_ws(' ', c.name, c.data_type, case c.attgenerated when 's' then format('GENERATED ALWAYS AS (%s) STORED', c.value) when 'v' then format('GENERATED ALWAYS AS (%s) VIRTUAL', c.value) else 'DEFAULT ' || c.value end,
                      'GENERATED ' || c.identity || ' AS IDENTITY (' || array_to_string(c.settings, ' ') || ')', case when not k.is_open then format('CONSTRAINT %s NOT NULL', k.name) end, case when k.connoinherit and not k.is_open then 'NO INHERIT' end) as clause
     from columns c left join constraints k on k.conrelid = c.oid and k.contype = 'n' and k.conkey = array[c.attnum]
@@ -84,7 +84,7 @@ with recursive scope as materialized (
     select t.*, t.oid::regtype::text as name, case t.typtype when 'd' then 'domain ' else 'type ' end || t.oid::regtype as id
     from pg_type t join namespaces n on n.oid = t.typnamespace where t.typtype in ('d', 'e', 'r') and ('pg_type'::regclass::oid, t.oid) not in (select classid, objid from members)
 ), lists as (
-    select oid, string_agg(concat(name, ' ', data_type), ', ' order by attnum) as columns, string_agg(clause, ', ' order by attnum) filter (where is_own) as clauses
+    select oid, string_agg(concat(name, ' ', data_type), ', ' order by attnum) as columns, string_agg(case when is_own then clause else not_null end, ', ' order by attnum) as clauses
     from clauses group by oid
 ), firing(code, word) as (
     values ('D'::"char", 'DISABLE'), ('A', 'ENABLE ALWAYS'), ('R', 'ENABLE REPLICA')
@@ -107,8 +107,8 @@ with recursive scope as materialized (
 ), products as materialized (
     select x.indexrelid as oid, x.indrelid, x.indisreplident, x.indisclustered, k.oid is not null as is_constraint, coalesce('constraint ' || k.path, 'index ' || x.indexrelid::regclass) as id, r.id as relation,
            x.indexrelid::regclass::text as path, quote_ident(i.relname) as name, i.relispartition as is_inherited, r.rel, form.unique_word, form.body, x.indnullsnotdistinct as rejects_null, x.indpred is null and x.indexprs is null as is_total, x.indisunique,
-           json_object('schema': quote_ident(n.nspname), 'name': quote_ident(i.relname), 'relation': r.rel, 'keyword': form.unique_word || 'INDEX', 'body': form.body,
-                       'is_usable': x.indislive and x.indisready and (x.indisvalid or i.relkind = 'I'), 'is_online': i.relkind = 'i' and scope.schema is null) as state,
+           json_object('schema': quote_ident(n.nspname), 'name': quote_ident(i.relname), 'path': x.indexrelid::regclass::text, 'relation': r.rel, 'keyword': form.unique_word || 'INDEX', 'body': form.body, 'is_online': i.relkind = 'i' and scope.schema is null) as state,
+           not (x.indislive and x.indisready and (x.indisvalid or i.relkind = 'I')) as is_unfinished,
            array(select quote_ident(attname) from unnest(x.indkey::int2[]) with ordinality key(attnum, place) join pg_attribute a using (attnum) where a.attrelid = x.indrelid and place <= x.indnkeyatts order by attnum) as keys,
            array(select quote_ident(a.attname) from pg_depend d join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
                  where d.classid = 'pg_class'::regclass and d.objid = x.indexrelid and d.refclassid = 'pg_class'::regclass and d.refobjid = x.indrelid and d.refobjsubid > 0 group by a.attnum, a.attname order by a.attnum) as columns
@@ -117,7 +117,7 @@ with recursive scope as materialized (
     cross join lateral (select case when x.indisunique then 'UNIQUE ' else '' end, case when i.relkind = 'I' then 'ONLY ' else '' end) w(unique_word, only_word)
     cross join lateral (select w.unique_word, substr(pg_get_indexdef(x.indexrelid), length(format('CREATE %sINDEX %I ON %s%s ', w.unique_word, i.relname, w.only_word, r.rel)) + 1)) form(unique_word, body)
 ), inheritances as materialized (
-    select inhrelid as oid, inhparent as parent, case when r.relispartition then 'partition ' || r.rel else format('inheritance %s from %s', r.rel, inhparent::regclass) end as id
+    select inhrelid as oid, inhparent as parent, r.relispartition, case when r.relispartition then 'partition ' || r.rel else format('inheritance %s from %s', r.rel, inhparent::regclass) end as id
     from pg_inherits join relations r on r.oid = inhrelid
 ), ancestry(classid, objid, subid, link) as (
     select 'pg_class'::regclass::oid, c.oid, c.attnum::int, i.id from columns c join inheritances i using (oid) join pg_attribute a on a.attrelid = i.parent and a.attname = c.attname and not a.attisdropped where c.is_inherited
@@ -125,6 +125,10 @@ with recursive scope as materialized (
         left join pg_attribute own on own.attrelid = k.conrelid and own.attnum = k.conkey[1] left join pg_attribute given on given.attrelid = a.conrelid and given.attnum = a.conkey[1]
         where k.is_inherited and case when k.conparentid <> 0 then a.oid = k.conparentid when k.contype = 'n' then given.attname = own.attname else a.conname = k.conname end
     union all select 'pg_class'::regclass, x.oid, 0, i.id from products x join inheritances i on i.oid = x.indrelid where x.is_inherited and not x.is_constraint
+), own_names(oid, statement) as (
+    select k.conrelid, format('; ALTER TABLE %s ', k.table_name) || string_agg(format('ALTER COLUMN %s DROP NOT NULL, ADD CONSTRAINT %s NOT NULL %1$s', k.columns[1], k.name), ', ')
+    from constraints k join inheritances i on i.oid = k.conrelid and i.relispartition join constraints given on given.conrelid = i.parent and given.contype = 'n' and given.columns = k.columns
+    where k.contype = 'n' and given.name <> k.name group by k.conrelid, k.table_name
 ), linked(classid, objid, subid, links) as (
     select classid, objid, subid, json_agg(link) from ancestry group by classid, objid, subid
 ), options(oid, scope, target, need, entry) as (
@@ -163,9 +167,9 @@ with recursive scope as materialized (
         'create': concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'TABLE', r.rel,
             case when r.relispartition then format('(LIKE %s INCLUDING ALL EXCLUDING COMMENTS EXCLUDING IDENTITY EXCLUDING INDEXES EXCLUDING STATISTICS)', i.parents) else format('(%s)', l.clauses) end,
             case when not r.relispartition then 'INHERITS (' || i.parents || ')' end, 'PARTITION BY ' || pg_get_partkeydef(r.oid), 'USING ' || quote_ident(r.method))
-            || case when r.relispartition then format('; ALTER TABLE ONLY %s ATTACH PARTITION %s %s', i.parents, r.rel, pg_get_expr(r.relpartbound, r.oid)) else '' end,
-        'detail': json_object('table': json_object('is_partitioned': r.relkind = 'p', 'is_partition': r.relispartition, 'has_children': r.relkind = 'r' and exists (select from pg_inherits where inhparent = r.oid))) absent on null)
-    from relations r left join lateral (select string_agg(inhparent::regclass::text, ', ' order by inhseqno) as parents from pg_inherits where inhrelid = r.oid) i on true left join lists l on l.oid = r.oid where r.relkind in ('r', 'p')
+            || concat(w.statement) || case when r.relispartition then format('; ALTER TABLE ONLY %s ATTACH PARTITION %s %s', i.parents, r.rel, pg_get_expr(r.relpartbound, r.oid)) else '' end,
+        'detail': json_object('table': json_object('has_children': r.relkind = 'r' and exists (select from pg_inherits where inhparent = r.oid))) absent on null)
+    from relations r left join lateral (select string_agg(inhparent::regclass::text, ', ' order by inhseqno) as parents from pg_inherits where inhrelid = r.oid) i on true left join lists l on l.oid = r.oid left join own_names w on w.oid = r.oid where r.relkind in ('r', 'p')
 
     union all
     select 'pg_class'::regclass, c.oid, c.attnum, 'column ' || c.path, c.relation, null, c.is_inherited, json_object('is_inline': true, 'ordinal': c.attnum,
@@ -173,7 +177,7 @@ with recursive scope as materialized (
         'work': case when c.attgenerated = 's' or c.is_volatile or c.sequence is not null or c.is_constrained then 'rewrite' end,
         'alter': json_object('within': c.attgenerated, 'statement': format('%s TYPE %s', c.target, c.data_type) || case c.attgenerated when '' then format(' USING %s::%s', c.name, c.base_type) else '' end, 'work': 'rewrite'),
         'detail': json_object('column': json_object('name': c.name, 'data_type': c.data_type, 'is_not_null': c.is_not_null,
-            'value': case when c.attgenerated = 's' then json_object('stored': json_object('drop_expression': c.target || ' DROP EXPRESSION')) when c.attgenerated = 'v' then to_json('virtual'::text) when c.attidentity = 'a' then to_json('identity-always'::text)
+            'value': case when c.attgenerated = 's' then to_json('stored'::text) when c.attgenerated = 'v' then to_json('virtual'::text) when c.attidentity = 'a' then to_json('identity-always'::text)
                 when c.attidentity = 'd' then to_json('identity-by-default'::text) when coalesce(c.value, c.domain_default) is not null then json_object('default': json_object('expression': coalesce(c.value, c.domain_default), 'is_volatile': c.is_volatile)) end,
             'keys': array(select 'primary' from pg_constraint k where k.conrelid = c.oid and k.contype = 'p' and c.attnum = any(k.conkey)
                           union all select 'partition' from pg_partitioned_table p where p.partrelid = c.oid and (c.attnum = any(p.partattrs::int2[]) or exists (
@@ -202,8 +206,8 @@ with recursive scope as materialized (
     union all
     select 'pg_constraint'::regclass, k.oid, 0, 'constraint ' || k.path, coalesce('column ' || c.path, k.relation, 'domain ' || k.domain), case k.contype when 'p' then array(select format('constraint %s.%I', k.table_name, n.conname) from pg_constraint n where n.conrelid = k.conrelid and n.contype = 'n' and n.conkey[1] = any(k.conkey)) end, k.is_inherited, json_object('is_inline': nullif(c.oid is not null and not k.is_open, false),
         'definition': k.rule, 'create': format('%s ADD CONSTRAINT %s %s%s', k.target, k.name, k.rule, case when k.is_open then ' NOT VALID' end),
-        'work': case when not k.conenforced or k.is_open then null when x.oid is not null then 'build' else 'scan' end, 'drop': format('%s DROP CONSTRAINT %s', k.target, k.name),
-        'rename': case when k.contype <> 'n' or not exists (
+        'is_unfinished': nullif(k.is_open, false), 'work': case when not k.conenforced or k.is_open then null when x.oid is not null then 'build' else 'scan' end, 'drop': format('%s DROP CONSTRAINT %s', k.target, k.name),
+        'rename': case when k.contype <> 'n' or not k.is_inherited and not exists (
             with recursive heirs(oid) as (select inhrelid from pg_inherits where inhparent = k.conrelid union select inhrelid from heirs join pg_inherits on inhparent = heirs.oid)
             select from heirs join pg_constraint h on h.conrelid = heirs.oid and h.contype = 'n' and h.conname <> k.conname join pg_attribute a on a.attrelid = h.conrelid and a.attnum = h.conkey[1] and a.attname = c.attname
         ) then json_object('name': k.name, 'statement': format('%s RENAME CONSTRAINT %s TO ', k.target, k.name)) end,
@@ -211,12 +215,12 @@ with recursive scope as materialized (
             'rejects_null': k.contype in ('c', 'n', 'p') or x.rejects_null is true or k.contype = 'f' and k.confmatchtype = 'f' and cardinality(k.conkey) > 1,
             'references': case when k.contype = 'f' and array[k.confdeltype, k.confupdtype] && array['a', 'r']::"char"[] then json_object('table': 'table ' || k.confrelid::regclass,
                 'refuses': array_remove(array[case when k.confdeltype in ('a', 'r') then 'delete' end, case when k.confupdtype in ('a', 'r') then 'update' end], null)) end absent on null),
-        'detail': json_object('constraint': json_object('is_open': k.is_open, 'is_online': k.is_online, 'validate': format('%s VALIDATE CONSTRAINT %s', k.target, k.name), 'key': case when x.oid is not null then json_object('index': x.state,
+        'detail': json_object('constraint': json_object('is_online': k.is_online, 'validate': format('%s VALIDATE CONSTRAINT %s', k.target, k.name), 'key': case when x.oid is not null then json_object('index': x.state,
             'attach': array[format('%s ADD CONSTRAINT %s %s USING INDEX', k.target, k.name, case k.contype when 'p' then 'PRIMARY KEY' else 'UNIQUE' end), concat(case when k.condeferrable then ' DEFERRABLE' end, case when k.condeferred then ' INITIALLY DEFERRED' end)]) end absent on null)) absent on null)
     from constraints k left join columns c on c.oid = k.conrelid and k.contype = 'n' and k.conkey[1] = c.attnum left join products x on x.oid = k.conindid and k.contype in ('p', 'u', 'x')
 
     union all
-    select 'pg_class'::regclass, x.oid, 0, x.id, x.relation, null, x.is_inherited, json_object('definition': concat(x.unique_word, 'INDEX ', x.body), 'create': format('CREATE %sINDEX %s ON %s %s', x.unique_word, x.name, x.rel, x.body), 'work': 'build', 'drop': 'DROP INDEX ' || x.path,
+    select 'pg_class'::regclass, x.oid, 0, x.id, x.relation, null, x.is_inherited, json_object('definition': concat(x.unique_word, 'INDEX ', x.body), 'create': format('CREATE %sINDEX %s ON %s %s', x.unique_word, x.name, x.rel, x.body), 'work': 'build', 'drop': 'DROP INDEX ' || x.path, 'is_unfinished': nullif(x.is_unfinished, false),
         'rename': json_object('name': x.name, 'statement': format('ALTER INDEX %s RENAME TO ', x.path)), 'detail': json_object('index': x.state),
         'rule': case when x.indisunique then json_object('class': 'key', 'enforcement': 'immediate', 'columns': x.columns, 'keys': x.keys, 'is_total': x.is_total, 'rejects_null': x.rejects_null) end absent on null)
     from products x where not x.is_constraint
@@ -224,8 +228,8 @@ with recursive scope as materialized (
     union all
     select 'pg_class'::regclass, r.oid, 0, r.id, null, null, false, json_object('definition': q.definition, 'create': concat_ws(' ', 'CREATE', w.keyword, r.rel, q.definition, case when r.relkind = 'm' and not r.relispopulated then 'WITH NO DATA' end),
         'work': case when r.relkind = 'm' and r.relispopulated then 'build' end, 'alter': case r.relkind when 'v' then json_object('statement': concat_ws(' ', 'CREATE OR REPLACE VIEW', r.rel, q.definition)) end, 'drop': concat_ws(' ', 'DROP', w.keyword, r.rel),
-        'detail': json_object('view': json_object('columns': o.columns, 'is_updatable': pg_relation_is_updatable(r.oid, true) & 28 = 28, 'is_online': nullif(r.relkind = 'm' and scope.schema is null, false), 'is_populated': r.relispopulated,
-            'security': json_object('is_invoker': v.invoker is true, 'is_barrier': v.barrier is true), 'base': case when pg_relation_is_updatable(r.oid, false) <> 0 then (
+        'rights': case when v.invoker then 'caller' else 'owner' end, 'is_barrier': nullif(v.barrier is true, false), 'detail': json_object('view': json_object('columns': o.columns, 'is_updatable': pg_relation_is_updatable(r.oid, true) & 28 = 28, 'is_online': nullif(r.relkind = 'm' and scope.schema is null, false), 'is_populated': r.relispopulated,
+            'base': case when pg_relation_is_updatable(r.oid, false) <> 0 then (
                 select case when count(*) = 1 and bool_and(t.relkind in ('r', 'p')) then 'table ' || min(t.oid)::regclass end from pg_class t where t.oid <> r.oid and t.oid in (
                     select d.refobjid from pg_rewrite b join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.objid = b.oid and d.refclassid = 'pg_class'::regclass where b.ev_class = r.oid and b.rulename = '_RETURN')) end absent on null)) absent on null)
     from relations r cross join scope left join outputs o on o.oid = r.oid cross join lateral (select case r.relkind when 'v' then 'VIEW' else 'MATERIALIZED VIEW' end) w(keyword)
@@ -247,7 +251,7 @@ with recursive scope as materialized (
 
     union all
     select 'pg_type'::regclass, t.oid, 0, t.id, null, null, false, json_object('definition': f.form, 'create': concat('CREATE ', f.form), 'drop': concat('DROP ', case t.typtype when 'd' then 'DOMAIN ' else 'TYPE ' end, t.name),
-        'detail': json_object('type': case t.typtype when 'e' then json_object('enum': json_object('labels': e.labels, 'add': format('ALTER TYPE %s ADD VALUE ', t.name))) else json_object('composed': f.form) end))
+        'detail': json_object('type': case t.typtype when 'e' then json_object('enum': e.labels) else json_object('composed': f.form) end))
     from types t left join pg_type b on b.oid = t.typbasetype left join pg_range g on g.rngtypid = t.oid left join lateral (select array_agg(quote_literal(enumlabel) order by enumsortorder) as labels from pg_enum where enumtypid = t.oid) e on true
     cross join lateral (select case t.typtype
         when 'd' then concat_ws(' ', 'DOMAIN', t.name, 'AS', format_type(t.typbasetype, t.typtypmod), 'COLLATE ' || nullif(t.typcollation, b.typcollation)::regcollation)
@@ -273,8 +277,8 @@ with recursive scope as materialized (
     select 'pg_proc'::regclass, p.oid, 0, p.id, null, null, false, json_object('definition': f.form, 'create': f.form, 'alter': case when p.prokind <> 'a' then json_object('statement': p.definition,
             'within': concat_ws('|', pg_get_function_result(p.oid), p.proargnames::text, p.proargmodes::text)) end,
         'drop': case p.prokind when 'a' then format('DROP AGGREGATE %I.%I(%s)', p.nspname, p.proname, p.arguments) else 'DROP ROUTINE ' || p.identity end,
-        'detail': json_object('routine': json_object('signature': concat_ws(' ', '(' || pg_get_function_identity_arguments(p.oid) || ')', 'RETURNS ' || pg_get_function_result(p.oid)), 'defaults': p.pronargdefaults, 'returns_trigger': p.prorettype = 'trigger'::regtype,
-            'is_definer': p.prosecdef, 'is_opaque': p.prosqlbody is null, 'body': md5(concat_ws(' ', coalesce(pg_get_function_sqlbody(p.oid), p.prosrc), p.probin, p.proconfig::text, a.aggtransfn, a.aggfinalfn, a.agginitval)))) absent on null)
+        'rights': case when p.prorettype = 'trigger'::regtype then null when p.prosecdef then 'owner' else 'caller' end, 'detail': json_object('routine': json_object('signature': concat_ws(' ', '(' || pg_get_function_identity_arguments(p.oid) || ')', 'RETURNS ' || pg_get_function_result(p.oid)), 'defaults': p.pronargdefaults,
+            'is_opaque': p.prosqlbody is null, 'body': md5(concat_ws(' ', coalesce(pg_get_function_sqlbody(p.oid), p.prosrc), p.probin, p.proconfig::text, a.aggtransfn, a.aggfinalfn, a.agginitval)))) absent on null)
     from routines p left join pg_aggregate a on a.aggfnoid = p.oid cross join lateral (select coalesce(p.definition, format('CREATE AGGREGATE %I.%I(%s) (%s)', p.nspname, p.proname, p.arguments,
             concat_ws(', ', 'SFUNC = ' || a.aggtransfn, 'STYPE = ' || format_type(a.aggtranstype, null), 'SSPACE = ' || nullif(a.aggtransspace, 0), 'FINALFUNC = ' || nullif(a.aggfinalfn, 0)::regproc, case when a.aggfinalextra then 'FINALFUNC_EXTRA' end,
                 case when a.aggfinalfn <> 0 then 'FINALFUNC_MODIFY = ' || case a.aggfinalmodify when 'r' then 'READ_ONLY' when 's' then 'SHAREABLE' else 'READ_WRITE' end end, 'COMBINEFUNC = ' || nullif(a.aggcombinefn, 0)::regproc,

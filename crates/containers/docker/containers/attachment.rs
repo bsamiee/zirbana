@@ -26,7 +26,6 @@ pub struct Attached {
 }
 
 impl Attached {
-    #[must_use]
     pub fn into_stream(self) -> Join<Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>> {
         let Self { id, input, output } = self;
         let received = output.map_err(io::Error::other).try_filter_map(move |frame| {

@@ -1,6 +1,7 @@
 use core::{assert_matches, error::Error, mem, pin::pin};
+use std::sync::Arc;
 
-use futures::FutureExt;
+use futures::{FutureExt, future::OptionFuture};
 use proptest::collection::vec;
 use proptest::prelude::{Strategy, prop_oneof};
 use proptest::{prelude::prop_assert_eq, property_test, test_runner::TestCaseError};
@@ -8,7 +9,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::sleep;
 use zirbana_faults::{Fault, Pause, Schedule, SweepError, Unreached, block_on_paused, preempt_after, sweep};
-use zirbana_state::{Document, Files, Partition, Scope, StateFailure};
+use zirbana_state::{Blob, Document, Files, Partition, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::{key, object_count};
@@ -18,6 +19,10 @@ use crate::{key, object_count};
 const INITIAL: [Option<&str>; 4] = [Some("ann"), Some("bob"), None, None];
 
 const TREE: [Option<&str>; 4] = [Some("release"), Some("queue"), Some("attempt"), Some("dark")];
+
+const EDITED: [Option<&str>; 4] = [Some("later release"), Some("later queue"), Some("attempt"), Some("light")];
+
+const ARCHIVE: &[u8] = b"a working tree";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,12 +61,23 @@ fn theme(root: &Partition) -> Document<String> { root.child("views").document("t
 
 async fn choose(theme: &Document<String>, value: &str) -> Result<(), StateFailure> { theme.revise(|_| Ok((value.to_owned(), ()))).await }
 
-async fn plant(root: &Partition) -> Result<(), StateFailure> {
+async fn plant(root: &Partition) -> Result<Blob, StateFailure> {
     let runs = root.child("runs");
     write_web(root, "release").await?;
     write_web(&runs, "queue").await?;
     write_web(&runs.child("1"), "attempt").await?;
-    choose(&theme(root), "dark").await
+    choose(&theme(root), "dark").await?;
+    let claim = root.claim::<String, String>(Scope::write(["archive"]), &holder("ann")).await?;
+    let archive = claim.attach(&"archive".to_owned(), ARCHIVE.to_vec()).await?;
+    claim.release().await.map(|()| archive)
+}
+
+async fn edit(root: &Partition) -> Result<(), StateFailure> {
+    write_web(root, "later release").await?;
+    write_web(&root.child("runs"), "later queue").await?;
+    choose(&theme(root), "light").await?;
+    choose(&root.document("first"), "written later").await?;
+    root.child("runs").document::<u8>("notice").remove().await
 }
 
 async fn tree(root: &Partition) -> Result<[Option<String>; 4], StateFailure> {
@@ -116,9 +132,10 @@ async fn replay(steps: Vec<Step>) -> Result<(), StateFailure> {
                     }
                 },
         }
+        let states = stores.each_ref().map(|(_, state)| state);
         for (store, state) in &stores {
             let value = if let State::Active { value, .. } = state { Some(value) } else { None };
-            assert_eq!(web_value(&over(store.clone())).await?.as_ref(), value, "{state:?} after {step:?} in {stores:?}");
+            assert_eq!(web_value(&over(store.clone())).await?.as_ref(), value, "{state:?} after {step:?} in {states:?}");
         }
     }
     Ok(())
@@ -128,86 +145,41 @@ async fn replay(steps: Vec<Step>) -> Result<(), StateFailure> {
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn retrying_an_interrupted_transfer_preserves_the_latest_write(
+async fn a_tree_goes_on_as_a_whole_until_its_root_has_left_and_arrives_when_the_move_is_repeated(
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<StateFailure>> {
-    sweep(fault, 1, async |point| {
-        let [from, to] = [Memory::default(), Memory::default()];
-        write_web(&over(from.clone()), "w1").await?;
-        let first = point.run(transfer(&over(from.behind(point)), &over(to.behind(point)))).await;
-        let [from, to] = [over(from), over(to)];
-        sleep(from.lease * 2).await;
-        let values = [web_value(&from).await?, web_value(&to).await?];
-        let writers = values.iter().flatten().count();
-        assert!(writers == 1 || (writers == 0 && !matches!(first, Some(Ok(())))), "{point} left {writers} writers after {first:?}");
-        for (store, _) in [&from, &to].into_iter().zip(values).filter(|(_, value)| value.is_some()) {
-            write_web(store, "w2").await?;
-        }
-        transfer(&from, &to).await?;
-        let expected = if writers == 1 { "w2" } else { "w1" };
-        assert_eq!((web_value(&from).await?, web_value(&to).await?.as_deref()), (None, Some(expected)), "{point} latest write after retry");
-        assert_matches!(from.claim::<String, String>(Scope::everything(), &holder("bob")).await, Err(StateFailure::Moved { .. }), "{point}");
-        write_web(&to, "w3").await?;
-        assert_eq!((object_count(&from).await?, object_count(&to).await?), (1, 2), "{point} source head, destination head and checkpoint");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn an_interrupted_move_of_a_tree_completes_when_repeated(
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
+    #[values(true, false)] is_edited: bool,
 ) -> Result<(), SweepError<StateFailure>> {
     sweep(fault, 1, async |point| {
         let stores = [Memory::default(), Memory::default()];
         let [from, to] = stores.clone().map(over);
-        plant(&from).await?;
-        let [origin, destination] = stores.map(|store| over(store.behind(point)));
-        point.run(transfer(&origin, &destination)).await;
-        sleep(from.lease * 2).await;
-        transfer(&from, &to).await?;
-        assert_eq!(tree(&to).await?.each_ref().map(Option::as_deref), TREE, "{point}");
-        assert_eq!((tree(&from).await?, object_count(&from).await?), ([const { None }; 4], 4), "{point} one mark for each partition and document");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_tree_goes_on_as_a_whole_until_its_root_has_left(
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<StateFailure>> {
-    sweep(fault, 1, async |point| {
-        let stores = [Memory::default(), Memory::default()];
-        let [from, to] = stores.clone().map(over);
-        plant(&from).await?;
+        let archive = plant(&from).await?;
         let notice = from.child("runs").document::<u8>("notice");
         notice.revise(|_| Ok::<_, StateFailure>((1, ()))).await?;
         let [origin, destination] = stores.map(|store| over(store.behind(point)));
-        point.run(transfer(&origin, &destination)).await;
+        let first = point.run(transfer(&origin, &destination)).await;
         sleep(from.lease * 2).await;
-        let was_moved = moved(&from).await;
-        let expected = if was_moved {
+        let (was_moved, has_arrived) = (moved(&from).await, web_value(&to).await?.is_some());
+        assert!(has_arrived || !matches!(first, Some(Ok(()))), "{point} ended with {first:?}");
+        if was_moved {
             assert_matches!(notice.read().await, Err(StateFailure::Moved { .. }) | Ok(Some(1)), "{point}");
-            TREE
         } else {
-            assert_eq!(tree(&from).await?.each_ref().map(Option::as_deref), TREE, "{point} everything stands where it was");
-            choose(&from.document("first"), "written after the program died").await?;
-            write_web(&from.child("runs"), "later queue").await?;
-            choose(&theme(&from), "light").await?;
-            notice.remove().await?;
-            [Some("release"), Some("later queue"), Some("attempt"), Some("light")]
-        };
+            assert_eq!((tree(&from).await?.each_ref().map(Option::as_deref), has_arrived), (TREE, false), "{point} everything stands where it was, and there alone");
+        }
+        let edited = [(&from, !was_moved), (&to, has_arrived)].into_iter().find(|(_, serves)| is_edited && *serves).map(|(root, _)| root);
+        OptionFuture::from(edited.map(edit)).await.transpose()?;
         transfer(&from, &to).await?;
-        assert_eq!(tree(&to).await?.each_ref().map(Option::as_deref), expected, "{point}");
-        assert_eq!(to.document::<String>("first").read().await?.is_some(), !was_moved, "{point}");
-        assert_eq!(to.child("runs").document::<u8>("notice").read().await?, was_moved.then_some(1), "{point} a removed value stays away");
+        assert_eq!(tree(&to).await?.each_ref().map(Option::as_deref), if edited.is_some() { EDITED } else { TREE }, "{point}");
+        assert_eq!((tree(&from).await?, object_count(&from).await?), ([const { None }; 4], 5), "{point} one mark for each partition and document");
+        assert_matches!(from.claim::<String, String>(Scope::everything(), &holder("bob")).await, Err(StateFailure::Moved { .. }), "{point}");
+        let runs = to.child("runs");
+        let notices = (runs.document::<u8>("notice").read().await?, runs.documents::<u8>().await?.contains_key("notice"));
+        assert_eq!(notices, (edited.is_none().then_some(1), edited.is_none()), "{point} a removed value stays away and leaves nothing behind");
+        assert_eq!((to.document::<String>("first").read().await?.is_some(), to.open(&archive).await?.as_slice()), (edited.is_some(), ARCHIVE), "{point}");
+        for place in [&to, &runs, &runs.child("1")] {
+            write_web(place, "last").await?;
+        }
         choose(&theme(&to), "dim").await?;
-        assert_eq!(theme(&to).read().await?.as_deref(), Some("dim"), "{point}");
+        assert_eq!((theme(&to).read().await?.as_deref(), object_count(&to).await?), (Some("dim"), 9), "{point} three heads with checkpoints, two documents and the archive");
         Ok(())
     })
     .await
@@ -265,32 +237,91 @@ async fn a_move_ends_the_claims_it_may_displace_and_no_other() -> Result<(), Sta
     Ok(())
 }
 
+#[rstest]
+#[case::another_value_at_the_old_place(Some("light"), false)]
+#[case::a_removal_at_the_old_place(None, false)]
+#[case::another_value_at_the_new_place(Some("light"), true)]
 #[tokio::test(start_paused = true)]
-async fn a_program_that_slept_through_the_rest_of_a_move_takes_nothing_back() -> Result<(), SweepError<StateFailure>> {
+async fn a_slow_program_takes_back_no_change_made_while_another_finished_its_move(#[case] change: Option<&str>, #[case] has_slept: bool) -> Result<(), SweepError<StateFailure>> {
     Pause::before_each(1, async |pause| {
         let stores = [Memory::default(), Memory::default()];
         let [from, to] = stores.clone().map(over);
-        plant(&from).await?;
-        let claim = from.claim::<String, String>(Scope::write(["archive"]), &holder("ann")).await?;
-        let archive = claim.attachments(&"archive".to_owned()).save(b"archive".to_vec()).await?;
-        claim.release().await?;
-        let [origin, destination] = stores.map(|store| over(store.behind(&pause.point)));
-        let mut sleeping = pin!(transfer(&origin, &destination));
-        let paused = match pause.during(sleeping.as_mut()).await {
+        let (archive, point) = (plant(&from).await?, Arc::clone(&pause.point));
+        let [origin, destination] = stores.map(|store| over(store.behind(&point)));
+        let mut slow = pin!(transfer(&origin, &destination));
+        let paused = match pause.during(slow.as_mut()).await {
             Ok(paused) => paused,
             Err(Unreached { output, .. }) => return output,
         };
-        sleep(from.lease * 2).await;
+        OptionFuture::from(has_slept.then(|| sleep(from.lease * 2))).await;
         for root in [&from, &to] {
             root.take_over(&Scope::everything()).await?;
         }
-        transfer(&from, &to).await?;
-        choose(&theme(&to), "light").await?;
+        let changing = async |root: &Partition| match change {
+            Some(value) => choose(&theme(root), value).await,
+            None => theme(root).remove().await,
+        };
+        let changed = if has_slept {
+            transfer(&from, &to).await?;
+            Ok(changing(&to).await?)
+        } else {
+            let changed = changing(&from).await;
+            transfer(&from, &to).await.map(|()| changed)?
+        };
         write_web(&to.child("runs"), "later queue").await?;
+        let later = to.child("later");
+        let claim = later.claim::<String, String>(Scope::everything(), &holder("ann")).await?;
+        let input = claim.attach(&"run".to_owned(), ARCHIVE.to_vec()).await?;
+        claim.release().await?;
         paused.resume();
-        drop(sleeping.await);
-        assert_eq!(tree(&to).await?.each_ref().map(Option::as_deref), [Some("release"), Some("later queue"), Some("attempt"), Some("light")]);
-        assert_eq!(to.open(&archive).await?, b"archive");
+        drop(slow.await);
+        let expected = [Some("release"), Some("later queue"), Some("attempt"), if changed.is_ok() { change } else { Some("dark") }];
+        assert_eq!(tree(&to).await?.each_ref().map(Option::as_deref), expected, "{point} with an answer of {changed:?}");
+        assert_eq!([to.open(&archive).await?, later.open(&input).await?], [ARCHIVE, ARCHIVE], "{point} and a partition with a blob alone, which began at the new place");
+        Ok(())
+    })
+    .await
+    .map(drop)
+}
+
+#[tokio::test]
+async fn a_document_removed_at_the_new_place_can_begin_again_once_the_state_returned() -> Result<(), StateFailure> {
+    let [first, second] = [Memory::default(), Memory::default()].map(over);
+    plant(&first).await?;
+    transfer(&first, &second).await?;
+    theme(&second).remove().await?;
+    transfer(&second, &first).await?;
+    assert_eq!((theme(&first).read().await?, first.child("views").documents::<String>().await?.len()), (None, 0));
+    choose(&theme(&first), "light").await?;
+    assert_eq!(theme(&first).read().await?.as_deref(), Some("light"));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_partition_emptied_between_two_attempts_of_a_move_leaves_nothing_at_either_place(#[values(Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
+    sweep(fault, 1, async |point| {
+        let stores = [Memory::default(), Memory::default()];
+        let [from, to] = stores.clone().map(over);
+        write_web(&from, "release").await?;
+        let runs = from.child("runs").claim::<String, String>(Scope::everything(), &holder("ann")).await?;
+        let input = runs.attach(&"web".to_owned(), b"input".to_vec()).await?;
+        runs.set("web".to_owned(), Some("secret".to_owned())).await?;
+        runs.release().await?;
+        let [origin, destination] = stores.map(|store| over(store.behind(point)));
+        point.run(transfer(&origin, &destination)).await;
+        sleep(from.lease * 2).await;
+        let is_emptied = match from.child("runs").claim::<String, String>(Scope::everything(), &holder("bob")).await {
+            Err(StateFailure::Moved { .. }) => false,
+            claim => claim?.reset().await.map(|()| true)?,
+        };
+        transfer(&from, &to).await?;
+        let [left, arrived] = [&from, &to].map(|root| root.child("runs"));
+        if is_emptied {
+            assert_eq!([object_count(&left).await?, object_count(&arrived).await?], [0, 0], "{point} neither head nor value nor blob");
+        } else {
+            assert_eq!((web_value(&arrived).await?.as_deref(), arrived.open(&input).await?), (Some("secret"), b"input".to_vec()), "{point} it had left before");
+        }
         Ok(())
     })
     .await

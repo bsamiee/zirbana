@@ -14,8 +14,8 @@ use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::SignalKind;
 
-use crate::errors::{TerminalError, during};
 use crate::signals::Signals;
+use crate::{TerminalError, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ const RESET_SEQUENCES: &str = concat!(
 #[derive(Debug)]
 pub struct Terminal {
     fd: Arc<File>,
-    settings: Termios,
+    pub mut(self) settings: Termios,
 }
 
 impl Terminal {
@@ -50,17 +50,7 @@ impl Terminal {
 
     pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(during("read terminal size")) }
 
-    #[must_use]
-    pub const fn settings(&self) -> &Termios { &self.settings }
-
-    #[must_use]
-    pub fn special_code(&self, index: SpecialCodeIndex) -> Option<u8> {
-        let disabled = cfg_select! {
-            target_os = "linux" => 0,
-            _ => u8::MAX,
-        };
-        Some(self.settings.special_codes[index]).filter(|code| *code != disabled)
-    }
+    pub fn special_code(&self, index: SpecialCodeIndex) -> Option<u8> { Some(self.settings.special_codes[index]).filter(|code| *code != libc::_POSIX_VDISABLE) }
 
     pub fn raw(&self) -> Result<RawGuard, TerminalError> {
         static INSTALLED: Once = Once::new();
@@ -142,7 +132,7 @@ impl RawGuard {
             if self.size.replace(current) != Some(current) {
                 break Ok(current);
             }
-            let kind = signals.recv().await;
+            let kind = (&mut signals).await;
             self.size = self.size.filter(|_| kind != continued);
         }
     }

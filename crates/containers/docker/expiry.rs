@@ -1,7 +1,8 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Report;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::{error::Report, io};
 
 use bollard::errors::Error;
 use bollard::models::ContainerSummary;
@@ -9,15 +10,14 @@ use bollard::query_parameters::RemoveContainerOptions;
 use futures::{future, future::OptionFuture};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
-use tokio::task;
-use zirbana_filesystem::existing;
+use zirbana_filesystem::replacement::{Content, Placement};
+use zirbana_filesystem::{entries, existing};
 use zirbana_machine::Machine;
 
-use crate::client::{Docker, filters, joined, run_bounded};
+use crate::client::{Docker, filters, run_bounded};
 use crate::containers::{specification::ContainerSpec, summary_id};
-use crate::errors::{DockerError, allow_missing, combine_failures, decode};
+use crate::errors::{DockerError, allow_missing, decode};
 use crate::ownership::{Label, Namespace, Project};
 use crate::projects::Observation;
 
@@ -41,10 +41,8 @@ impl Lifetime {
         Self::new(time, namespace.value(labels, Label::Renew).is_some()).map(Some)
     }
 
-    #[must_use]
     pub fn after(&self, now: Timestamp) -> Timestamp { now.checked_add(self.time).unwrap_or(Timestamp::MAX) }
 
-    #[must_use]
     pub fn renewed(&self, held: Option<&Deadline>, labelled: Option<Timestamp>, accepted: Option<u64>, now: Timestamp) -> Deadline {
         let next = self.after(now);
         let held = held.copied().unwrap_or_else(|| Deadline { at: labelled.filter(|&at| at >= now).unwrap_or(next), accepted: accepted.unwrap_or_default() });
@@ -70,6 +68,7 @@ impl Deadline {
 
 #[derive(Debug)]
 pub struct Deadlines {
+    namespace: Namespace,
     lifetimes: BTreeMap<String, Lifetime>,
     ended: BTreeSet<String>,
     current: BTreeMap<String, (Lifetime, Timestamp)>,
@@ -90,17 +89,15 @@ impl Deadlines {
             let recorded = records.get(&file).and_then(|record| Deadline::decode(&file, record).inspect_err(unreadable).ok()).map(|record| record.at);
             Some((container.name.clone(), (lifetime, recorded.or_else(|| deadline_label(namespace, container.labels()))?)))
         });
-        Ok(Self { lifetimes, ended, current: current.collect() })
+        Ok(Self { namespace: namespace.clone(), lifetimes, ended, current: current.collect() })
     }
 
-    #[must_use]
     pub fn has_ended(&self, identity: &str) -> bool { self.ended.contains(identity) }
 
-    #[must_use]
     pub fn limit(&self, spec: ContainerSpec, now: Timestamp) -> ContainerSpec {
         let Some(&lifetime) = self.lifetimes.get(&spec.identity) else { return spec };
         let inherited = spec.names().filter_map(|name| self.current.get(name)).find_map(|&(held, at)| (held == lifetime).then_some(at));
-        spec.expiring(lifetime, inherited.unwrap_or_else(|| lifetime.after(now)))
+        spec.expiring(&self.namespace, lifetime, inherited.unwrap_or_else(|| lifetime.after(now)))
     }
 }
 
@@ -117,15 +114,15 @@ pub struct Sweep<'sweep> {
 }
 
 impl Sweep<'_> {
-    pub async fn remove_expired(&self) -> Result<(), NEVec<DockerError>> {
+    pub async fn remove_expired(&self) -> Result<(), DockerError> {
         let helpers = future::join_all(self.engines.iter().map(|engine| engine.remove_ended_helpers(self)));
         let (helpers, expired) = future::join(helpers, self.sweep_deadlines()).await;
-        combine_failures(helpers.into_iter().chain([expired]).filter_map(Result::err).flatten().collect())
+        DockerError::all(helpers.into_iter().chain([expired]).filter_map(Result::err))
     }
 
-    async fn sweep_deadlines(&self) -> Result<(), NEVec<DockerError>> {
+    async fn sweep_deadlines(&self) -> Result<(), DockerError> {
         let &Self { engines, namespace, home, deadlines, now, bound } = self;
-        let recorded = recorded_container_ids(deadlines).await?;
+        let recorded = entries(deadlines.to_owned()).await?;
         let listing = engines.iter().map(async |engine| Ok::<_, DockerError>((engine, engine.containers(filters("label", vec![namespace.key(Label::Time)])).await?)));
         let (listed, unread): (Vec<_>, Vec<_>) = future::join_all(listing).await.into_iter().partition_result();
         let belongs_to_home = |held: &&ContainerSummary| {
@@ -135,9 +132,14 @@ impl Sweep<'_> {
         let ids = listed.iter().flat_map(|(_, held)| held).filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
         let expiring = listed.iter().flat_map(|(engine, held)| held.iter().filter(belongs_to_home).map(move |container| engine.expire(self, container)));
         let is_every_engine_listed = !listed.is_empty() && unread.is_empty();
-        let absent = recorded.iter().filter(|id| is_every_engine_listed && !ids.contains(id.as_str())).map(|id| remove_stale_record(deadlines.join(id), now));
+        let is_absent = |file: &Path| is_every_engine_listed && file.file_name().and_then(OsStr::to_str).is_some_and(|id| !ids.contains(id));
+        let absent = recorded.iter().filter(|(file, kind)| kind.is_file() && is_absent(file)).map(async |(file, _)| match Deadline::read(file).await {
+            Ok(Some(Deadline { at, .. })) if at >= now => Ok(()),
+            Ok(_) | Err(DockerError::Malformed { .. }) => place([(file, Content::Absent)]).await,
+            Err(unread) => Err(unread),
+        });
         let (expired, released) = future::join(run_bounded(expiring.collect(), bound), run_bounded(absent.collect(), bound)).await;
-        combine_failures(unread.into_iter().chain(expired.err().into_iter().chain(released.err()).flatten()).collect())
+        DockerError::all(unread.into_iter().chain(expired.err()).chain(released.err()))
     }
 }
 
@@ -146,18 +148,17 @@ impl Sweep<'_> {
 // --- [CONTAINERS]
 
 impl ContainerSpec {
-    #[must_use]
-    pub fn expiring(mut self, lifetime: Lifetime, deadline: Timestamp) -> Self {
+    pub fn expiring(mut self, namespace: &Namespace, lifetime: Lifetime, deadline: Timestamp) -> Self {
         let renewal = lifetime.renews_on_activity.then(|| (Label::Renew, "activity".to_owned()));
         let labels = [(Label::Time, lifetime.time.to_string()), (Label::Deadline, deadline.to_string())].into_iter().chain(renewal);
-        self.body.labels.get_or_insert_default().extend(self.project.namespace.keyed(labels));
+        self.body.labels.get_or_insert_default().extend(namespace.keyed(labels));
         self
     }
 }
 
 impl Docker {
-    async fn remove_ended_helpers(&self, sweep: &Sweep<'_>) -> Result<(), NEVec<DockerError>> {
-        let helpers = self.project_containers(&Project::helper(sweep.namespace.clone())).await?;
+    async fn remove_ended_helpers(&self, sweep: &Sweep<'_>) -> Result<(), DockerError> {
+        let helpers = self.project(&Project::helper(sweep.namespace.clone()), sweep.bound).summaries().await?;
         let remove_unless_running = async |helper: &ContainerSummary| {
             let options = RemoveContainerOptions { force: false, v: true, ..RemoveContainerOptions::default() };
             match self.api().remove_container(summary_id(helper)?, Some(options)).await {
@@ -168,33 +169,28 @@ impl Docker {
         run_bounded(helpers.iter().map(remove_unless_running).collect(), sweep.bound).await.map(drop)
     }
 
-    async fn expire(&self, &Sweep { namespace, deadlines, now, .. }: &Sweep<'_>, container: &ContainerSummary) -> Result<(), DockerError> {
+    async fn expire(&self, &Sweep { namespace, deadlines, now, bound, .. }: &Sweep<'_>, container: &ContainerSummary) -> Result<(), DockerError> {
         let (id, labels) = (summary_id(container)?, container.labels.as_ref());
         let Some(lifetime) = Lifetime::read(namespace, id, labels)? else { return Ok(()) };
         let (file, labelled) = (deadlines.join(id), deadline_label(namespace, labels));
         let held = match Deadline::read(&file).await {
-            Err(unreadable @ DockerError::Malformed { .. }) => return discard(&file).await.and(Err(unreadable)),
+            Err(unreadable @ DockerError::Malformed { .. }) => return place([(&file, Content::Absent)]).await.and(Err(unreadable)),
             held => held?,
         };
-        let deadline = if lifetime.renews_on_activity {
-            let next = lifetime.renewed(held.as_ref(), labelled, self.accepted_connections(namespace, id).await?, now);
-            if held != Some(next) {
-                write(file.clone(), serde_json::to_vec(&next)?).await?;
-            }
-            Some(next)
-        } else {
-            held
-        };
+        let counting = lifetime.renews_on_activity.then(async || self.project(&Project::helper(namespace.clone()), bound).accepted_connections(id).await);
+        let accepted = OptionFuture::from(counting).await.transpose()?;
+        let deadline = accepted.map(|accepted| lifetime.renewed(held.as_ref(), labelled, accepted, now)).or(held);
         let is_due = deadline.map(|record| record.at).or(labelled).is_some_and(|at| at < now);
 
         let stated = namespace.value(labels, Label::Project).zip(namespace.value(labels, Label::Name));
         let ended = stated.map(|(project, identity)| ended_lifetime(&Project::new(namespace.clone(), project), identity, deadlines));
         if is_due {
-            OptionFuture::from(ended.map(|ended| write(ended, lifetime.to_string().into_bytes()))).await.transpose()?;
+            place(ended.map(|ended| (ended, Content::file(lifetime.to_string(), 0o600)))).await?;
             self.stop_and_remove(id).await?;
-            discard(&file).await
+            place([(file, Content::Absent)]).await
         } else {
-            OptionFuture::from(ended.as_deref().map(discard)).await.unwrap_or(Ok(()))
+            let changed = deadline.filter(|next| held != Some(*next)).map(|next| Ok::<_, DockerError>((file, Content::file(serde_json::to_vec(&next)?, 0o600)))).transpose()?;
+            place(changed.into_iter().chain(ended.map(|ended| (ended, Content::Absent)))).await
         }
     }
 }
@@ -207,24 +203,4 @@ fn ended_lifetime(project: &Project, identity: &str, deadlines: &Path) -> PathBu
 
 fn file_name(text: &str) -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() }
 
-async fn recorded_container_ids(deadlines: &Path) -> Result<Vec<String>, DockerError> {
-    let folder = deadlines.to_owned();
-    let listing = task::spawn_blocking(move || {
-        let entries = existing(fs_err::read_dir(folder))?.into_iter().flatten();
-        let files = entries.map(|entry| entry.and_then(|entry| Ok(entry.file_type()?.is_file().then(|| entry.file_name()))));
-        files.filter_map(Result::transpose).collect::<io::Result<Vec<_>>>()
-    });
-    Ok(joined(listing.await)??.into_iter().filter_map(|name| name.into_string().ok()).collect())
-}
-
-async fn write(file: PathBuf, bytes: Vec<u8>) -> Result<(), DockerError> { Ok(joined(task::spawn_blocking(move || zirbana_filesystem::replace(&file, Some(0o600), bytes.as_slice())).await)??) }
-
-async fn discard(file: &Path) -> Result<(), DockerError> { Ok(existing(fs_err::tokio::remove_file(file).await).map(drop)?) }
-
-async fn remove_stale_record(file: PathBuf, now: Timestamp) -> Result<(), DockerError> {
-    match Deadline::read(&file).await {
-        Ok(Some(Deadline { at, .. })) if at >= now => Ok(()),
-        Ok(_) | Err(DockerError::Malformed { .. }) => discard(&file).await,
-        Err(unread) => Err(unread),
-    }
-}
+async fn place(files: impl IntoIterator<Item: Into<Placement>>) -> Result<(), DockerError> { Ok(Machine::LOCAL.place(files).await.map(drop)?) }

@@ -5,11 +5,11 @@ use itertools::{Either, Itertools, chain};
 
 use super::columns::{Held, Renaming};
 use super::objects::{Move, current_path};
-use super::pairs::{Arrival, Closing, Conversion, Leaving, Opening, Pair, trigger_body};
+use super::pairs::{Arrival, Closing, Conversion, Leaving, Pair, trigger_body};
 use super::{Due, Judgement, Limitation, TRIGGER, Transition, column_id, definitions, renamed_objects, trigger_function};
 use crate::hazards::split_path;
 use crate::schema::catalog::{Catalog, Column, ColumnValue, Id, Kind, Object, Rule, RuleClass, Work};
-use crate::schema::changes::{Blocks, Effect, Step};
+use crate::schema::changes::{Effect, Mode, Step};
 use crate::schema::digest;
 use crate::schema::versions::{ColumnRename, SCHEMA, State};
 use crate::server::literal;
@@ -30,12 +30,12 @@ pub(super) struct Table<'schema> {
 
 impl<'schema> Table<'schema> {
     pub(super) fn names(&self) -> impl Iterator<Item = &'schema str> {
-        chain!(self.pairs.iter().flat_map(|pair| [pair.former.name, pair.current.name]), self.closings.iter().filter_map(|closing| closing.dropped), self.computed.iter().copied())
+        chain!(self.pairs.iter().flat_map(|pair| [pair.former.name(), pair.current.name()]), self.closings.iter().filter_map(|closing| closing.dropped), self.computed.iter().copied())
     }
 
     fn diverged(&self) -> Vec<Limitation> {
-        let lost = self.pairs.iter().filter(|pair| self.installed.is_none() && pair.opening.is_none() && pair.state == State::Synchronized);
-        lost.map(|pair| Limitation::Diverged { table: self.id.clone(), former: pair.former.name.to_owned(), current: pair.current.name.to_owned() }).collect()
+        let lost = self.pairs.iter().filter(|pair| self.installed.is_none() && pair.arrival.is_none() && pair.state == State::Synchronized);
+        lost.map(|pair| Limitation::Diverged { table: self.id.clone(), former: pair.former.name().to_owned(), current: pair.current.name().to_owned() }).collect()
     }
 
     fn removal(&self, constraint: &Id) -> String {
@@ -44,7 +44,7 @@ impl<'schema> Table<'schema> {
     }
 
     fn recorded_state(&self, pairs: &[&Pair<'_>], state: State) -> Option<String> {
-        let names = pairs.iter().map(|pair| literal(pair.current.name)).join(", ");
+        let names = pairs.iter().map(|pair| literal(pair.current.name())).join(", ");
         (!pairs.is_empty()).then(|| format!("UPDATE {}.column_rename SET state = '{state}' WHERE relation = {}::regclass AND current IN ({names})", SCHEMA.name, literal(self.path)))
     }
 
@@ -64,7 +64,7 @@ impl<'schema> Table<'schema> {
             [] => chain!([format!("DROP TRIGGER IF EXISTS {TRIGGER} ON {path}")], altered, [format!("DROP FUNCTION IF EXISTS {function}()")], forgotten).collect(),
             remaining => chain!([trigger_function(function, &trigger_body(remaining.iter().copied()))], altered, forgotten).collect(),
         };
-        (!closings.is_empty()).then_some(Step::Transaction { statements, work: Work::Definition })
+        (!closings.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. })
     }
 }
 
@@ -106,10 +106,10 @@ impl<'schema> Transition<'schema> {
 
         let opened = renamings.iter().filter_map(|renaming| if let Renaming::Opened(pair) = renaming { Some(*pair) } else { None }).collect_vec();
         let joined =
-            self.records.columns(id).iter().map(|rename| (rename.former.as_str(), rename.current.as_str())).chain(opened.iter().map(|pair| (pair.former.name, pair.current.name))).collect_vec();
-        let recorded = self.records.columns(id).iter().filter(|rename| !opened.iter().any(|pair| pair.current.name == rename.current));
+            self.records.columns(id).iter().map(|rename| (rename.former.as_str(), rename.current.as_str())).chain(opened.iter().map(|pair| (pair.former.name(), pair.current.name()))).collect_vec();
+        let recorded = self.records.columns(id).iter().filter(|rename| !opened.iter().any(|pair| pair.current.name() == rename.current));
         let (open, closed): (Vec<_>, Vec<_>) = recorded.partition_map(|rename| self.open(id, path, rename, installed.is_some(), &joined));
-        let pairs = chain!(open, opened).sorted_by_key(|pair| (pair.former.name, pair.current.name)).collect_vec();
+        let pairs = chain!(open, opened).sorted_by_key(|pair| (pair.former.name(), pair.current.name())).collect_vec();
         let retired =
             renamings.iter().filter_map(|renaming| if let &Renaming::Computed { former, is_used: false } = renaming { Some(Closing { record: former, dropped: Some(former) }) } else { None });
         let closings = chain!(closed, pairs.iter().filter_map(Pair::closing), retired).collect();
@@ -127,15 +127,15 @@ impl<'schema> Transition<'schema> {
     }
 
     fn open(&self, table: &'schema Id, path: &str, rename: &'schema ColumnRename, is_installed: bool, joined: &[(&str, &str)]) -> Either<Pair<'schema>, Closing<'schema>> {
-        let closing = |dropped: Option<&Held<'schema>>| Either::Right(Closing { record: &rename.current, dropped: dropped.map(Held::name) });
+        let closing = |dropped: Option<&Held<'schema>>| Either::Right(Closing { record: &rename.current, dropped: dropped.map(|held| held.side.name()) });
         let (former, current) = match [&rename.former, &rename.current].map(|name| self.held(table, path, name)) {
             [Some(former), Some(current)] => (former, current),
             [former, _] => return closing(former.as_ref().filter(|former| !former.is_used())),
         };
         let is_wanted = |name: &str| self.declared.held_column(path, name).is_some() || self.held(table, path, name).is_some_and(|held| held.is_used());
-        let feeds = |held: &Held<'schema>| joined.iter().any(|&(former, current)| former == held.name() && current != rename.current && is_wanted(current));
+        let feeds = |held: &Held<'schema>| joined.iter().any(|&(former, current)| former == held.side.name() && current != rename.current && is_wanted(current));
         let leaving = match [&former, &current].map(|held| held.is_used() || feeds(held)) {
-            [true, true] if former.source.declared.is_some() && current.source.declared.is_some() => Leaving::Trigger,
+            [true, true] if former.side.declared.is_some() && current.side.declared.is_some() => Leaving::Trigger,
             [true, true] => Leaving::Nothing,
             [true, false] => Leaving::Current,
             [false, true] => Leaving::Former,
@@ -143,7 +143,7 @@ impl<'schema> Transition<'schema> {
         };
         let is_written = || self.records.versions.values().any(|version| current.names.iter().any(|id| version.interface.names(id)));
         let state = if is_installed || is_written() { rename.state } else { State::Filling };
-        Either::Left(Pair::new([former.source, current.source], rename.conversion(), state, leaving))
+        Either::Left(Pair { former: former.side, current: current.side, conversion: rename.conversion(), state, arrival: None, leaving })
     }
 
     // --- [STEPS]
@@ -161,12 +161,14 @@ impl<'schema> Transition<'schema> {
         let fills = unfilled.iter().map(|pair| pair.fill()).collect_vec();
         let finished = table.recorded_state(&unfilled, State::Synchronized).into_iter().flat_map(|recorded| [recorded, table.forgotten_positions()]);
         let synchronized = definitions(chain!(replaced, self.defaults(table), relaxed, finished).collect());
-        let analyzed = (!fills.is_empty()).then(|| Step::Alone {
-            statement: format!("ANALYZE {} ({})", table.path, fills.iter().map(|fill| &fill.column).format(", ")),
-            effects: vec![Effect { relation: table.path.to_owned(), blocks: Blocks::Nothing, work: Work::Scan }],
+        let effects = |work| vec![Effect { relation: table.path.to_owned(), work, .. }];
+        let analyzed = (!fills.is_empty()).then(|| Step {
+            mode: Mode::Alone,
+            statements: vec![format!("ANALYZE {} ({})", table.path, fills.iter().map(|fill| &fill.column).format(", "))],
+            effects: effects(Work::Scan),
         });
-        let backfill = (!fills.is_empty()).then(|| Step::Backfill { relation: table.path.to_owned(), columns: fills });
-        let judgements = table.pairs.iter().map(|pair| Judgement { column: column_id(table.path, pair.former.name), statements: pair.judged() });
+        let backfill = (!fills.is_empty()).then(|| Step { mode: Mode::Backfill { relation: table.path.to_owned(), columns: fills }, effects: effects(Work::Backfill), .. });
+        let judgements = table.pairs.iter().map(|pair| Judgement { column: column_id(table.path, pair.former.name()), statements: pair.judged() });
         Due {
             before: chain!(expansion, backfill, synchronized, analyzed).collect(),
             after: table.closing().into_iter().collect(),
@@ -178,23 +180,24 @@ impl<'schema> Transition<'schema> {
 
     fn expansion(&self, table: &Table<'schema>) -> Option<Step> {
         let Table { id, path, function, pairs, installed, .. } = table;
-        let openings = pairs.iter().filter_map(|pair| Some((pair, pair.opening?))).collect_vec();
+        let openings = pairs.iter().filter_map(|pair| Some((pair, pair.arrival?))).collect_vec();
         if openings.is_empty() && (installed.is_some() || pairs.is_empty()) {
             return None;
         }
-        let altered = openings.iter().filter(|(_, opening)| opening.is_added()).flat_map(|(_, Opening { id, column, arrival })| {
-            let (Column { name, data_type, value, .. }, default) = (column, self.declared.own_default(id));
-            let is_volatile = matches!(value, Some(ColumnValue::Default { is_volatile: true, .. }));
+        let altered = openings.iter().filter(|(_, arrival)| arrival.is_added()).flat_map(|(pair, arrival)| {
+            let Column { name, data_type, value, .. } = pair.current.column;
+            let default = self.declared.own_default(&column_id(path, name));
+            let is_volatile = matches!(value, ColumnValue::Default { is_volatile: true, .. });
             let given = default.filter(|_| !is_volatile).map_or_default(|default| format!(" DEFAULT {default}"));
             let following = default.filter(|_| is_volatile).map(|default| format!("ALTER COLUMN {name} SET DEFAULT {default}"));
             chain!((*arrival == Arrival::Retyped).then(|| format!("DROP COLUMN {name}")), [format!("ADD COLUMN {name} {data_type}{given}")], following)
         });
         let altered = altered.collect_vec();
-        let refilled = openings.iter().filter(|(_, opening)| !opening.is_added()).map(|(pair, _)| pair.current.name).collect::<BTreeSet<_>>();
+        let refilled = openings.iter().filter(|(_, arrival)| !arrival.is_added()).map(|(pair, _)| pair.current.name()).collect::<BTreeSet<_>>();
         let freed = self.live.constraints(&id.path).filter(|(_, rule, _)| rule.columns.iter().any(|column| refilled.contains(column.as_str()))).map(|(id, ..)| table.removal(id));
         let rows = openings.iter().map(|(pair, _)| {
             let [up, down] = pair.conversion.map_or_else(|| ["NULL"; 2].map(str::to_owned), |Conversion { up, down }| [up, down].map(literal));
-            format!("({}::regclass, {}, {}, {up}, {down})", literal(path), literal(pair.former.name), literal(pair.current.name))
+            format!("({}::regclass, {}, {}, {up}, {down})", literal(path), literal(pair.former.name()), literal(pair.current.name()))
         });
         let recorded = (!openings.is_empty()).then(|| {
             format!(
@@ -204,8 +207,8 @@ impl<'schema> Transition<'schema> {
                 rows.format(", ")
             )
         });
-        let copied = openings.iter().map(|(pair, _)| format!("CALL {}.copy_privileges({}::regclass, {}, {})", SCHEMA.name, literal(path), literal(pair.former.name), literal(pair.current.name)));
-        let lost = pairs.iter().filter(|pair| installed.is_none() && pair.opening.is_none() && pair.state == State::Filling).collect_vec();
+        let copied = openings.iter().map(|(pair, _)| format!("CALL {}.copy_privileges({}::regclass, {}, {})", SCHEMA.name, literal(path), literal(pair.former.name()), literal(pair.current.name())));
+        let lost = pairs.iter().filter(|pair| installed.is_none() && pair.arrival.is_none() && pair.state == State::Filling).collect_vec();
         let statements = chain!(
             freed,
             table.recorded_state(&lost, State::Filling),
@@ -218,14 +221,14 @@ impl<'schema> Transition<'schema> {
                 format!("ALTER TABLE {path} ENABLE ALWAYS TRIGGER {TRIGGER}"),
             ],
         );
-        let work = openings.iter().filter(|(_, opening)| opening.is_added()).filter_map(|(_, opening)| self.declared.get(opening.id)).map(|object| object.work).max();
-        Some(Step::Transaction { statements: statements.collect(), work: work.unwrap_or_default() })
+        let work = openings.iter().filter(|(_, arrival)| arrival.is_added()).filter_map(|(pair, _)| self.declared.get(&column_id(path, pair.current.name()))).map(|object| object.work).max();
+        Some(Step { mode: Mode::Transaction(work.unwrap_or_default()), statements: statements.collect(), .. })
     }
 
     fn defaults(&self, table: &Table<'schema>) -> Option<String> {
-        let held = table.pairs.iter().flat_map(|pair| [Some(pair.former), (!pair.opening.is_some_and(|opening| opening.is_added())).then_some(pair.current)]).flatten();
-        let changed = held.filter(|side| side.is_declared).filter_map(|side| {
-            let [(id, declared), (_, live)] = [self.declared.held_column(table.path, side.name)?, self.live.held_column(&table.id.path, side.name)?];
+        let held = table.pairs.iter().flat_map(|pair| [Some(pair.former), (!pair.arrival.is_some_and(Arrival::is_added)).then_some(pair.current)]).flatten();
+        let changed = held.filter(|side| side.declared.is_some()).filter_map(|side| {
+            let [(id, declared), (_, live)] = [self.declared.held_column(table.path, side.name())?, self.live.held_column(&table.id.path, side.name())?];
             let default = self.declared.own_default(id).map_or_else(|| "DROP DEFAULT".to_owned(), |default| format!("SET DEFAULT {default}"));
             (declared.value != live.value).then(|| format!("ALTER COLUMN {} {default}", declared.name))
         });
@@ -237,9 +240,9 @@ impl<'schema> Transition<'schema> {
 
     fn constraints(&self, table: &Table<'schema>) -> (Vec<String>, Vec<Limitation>) {
         let pairs = table.pairs.iter().filter(|pair| pair.is_shared()).filter_map(|pair| Some((pair.by_declaration()?, pair.conversion.is_some()))).collect_vec();
-        let names = pairs.iter().map(|([kept, declared], _)| (kept.name, declared.name)).collect::<BTreeMap<_, _>>();
+        let names = pairs.iter().map(|([kept, declared], _)| (kept.name(), declared.name())).collect::<BTreeMap<_, _>>();
         let inverse = names.iter().map(|(&kept, &declared)| (declared, kept)).collect::<BTreeMap<_, _>>();
-        let converted = pairs.iter().filter(|(_, is_converted)| *is_converted).flat_map(|(sides, _)| sides.map(|side| side.name)).collect::<BTreeSet<_>>();
+        let converted = pairs.iter().filter(|(_, is_converted)| *is_converted).flat_map(|(sides, _)| sides.map(|side| side.name())).collect::<BTreeSet<_>>();
         let is_converted = |rule: &Rule| rule.columns.iter().any(|column| converted.contains(column.as_str()));
         let concerned = |catalog: &'schema Catalog, path: &str, names: &BTreeMap<&str, &str>| {
             catalog.constraints(path).filter(|(_, rule, _)| rule.columns.iter().any(|column| names.contains_key(column.as_str()))).collect_vec()
@@ -269,8 +272,8 @@ impl<'schema> Transition<'schema> {
     fn silent_triggers(&self, table: &Table<'schema>) -> Vec<Limitation> {
         let sides = table.pairs.iter().filter(|pair| pair.is_shared()).filter_map(Pair::by_declaration);
         let triggers = sides.flat_map(|[kept, declared]| {
-            let triggers = self.declared.rules(table.path).filter(move |(_, rule, _)| rule.class == RuleClass::Trigger && rule.columns.contains(declared.name));
-            triggers.map(move |(id, ..)| Limitation::Trigger { trigger: id.clone(), column: declared.name.to_owned(), other: kept.name.to_owned() })
+            let triggers = self.declared.rules(table.path).filter(move |(_, rule, _)| rule.class == RuleClass::Trigger && rule.columns.contains(declared.name()));
+            triggers.map(move |(id, ..)| Limitation::Trigger { trigger: id.clone(), column: declared.name().to_owned(), other: kept.name().to_owned() })
         });
         triggers.collect()
     }

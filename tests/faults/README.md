@@ -92,4 +92,5 @@ Time stands while a `Schedule` draws its order. A program that sleeps goes on af
 - PostgreSQL has executed a statement when its answer is counted, so a fault or pause before a call acts there like the one after it
 - To stop a statement before it runs, take a lock it needs in a session of the case
 - `wire::postgres` reads connections without TLS alone
+- `Failpoint::silence` leaves the connections that run through `wire::postgres` open without another byte, as a dropped route does. New ones work
 - Drop the handle of a proxy to end it

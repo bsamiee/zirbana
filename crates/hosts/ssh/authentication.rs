@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use itertools::Itertools;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use russh::client::{AuthResult, Handle};
+use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_key};
 use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use secrecy::{ExposeSecret, SecretString};
@@ -31,7 +33,7 @@ impl From<PrivateKey> for Auth {
 
 impl Auth {
     pub fn certificate(key: PrivateKey, certificate: &str) -> Result<Self, SshError> {
-        let certificate = Certificate::from_openssh(certificate).map_err(|source| SshError::Certificate { source: Box::new(source) })?;
+        let certificate = Certificate::from_openssh(certificate).map_err(undecoded("the SSH certificate"))?;
         Ok(Self::Certificate { key: Arc::new(key), certificate: Arc::new(certificate) })
     }
 
@@ -44,7 +46,6 @@ impl Auth {
         Ok(Self::Agent { socket: socket.map(Path::to_path_buf), identity: Arc::new(identity) })
     }
 
-    #[must_use]
     pub fn public_key(&self) -> Cow<'_, PublicKey> {
         match self {
             Self::Key(key) | Self::Certificate { key, .. } => Cow::Borrowed(key.public_key()),
@@ -52,7 +53,8 @@ impl Auth {
         }
     }
 
-    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, transport: &Transport) -> Result<(), SshError> {
+    pub(crate) async fn login(&self, handle: &mut Handle<Handler>, transport: &Transport, user: &str) -> Result<(), SshError> {
+        let host = &*transport.host;
         let hash = match self.public_key().algorithm() {
             Algorithm::Rsa { .. } => transport.check(handle.best_supported_rsa_hash().await).await?.unwrap_or(Some(HashAlg::Sha512)),
             _ => None,
@@ -61,7 +63,7 @@ impl Auth {
             Self::Key(key) => handle.authenticate_publickey_direct(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await,
             Self::Certificate { key, certificate } => handle.authenticate_openssh_cert(user, PrivateKeyWithHashAlg::new(key.clone(), hash), certificate.as_ref().clone()).await,
             Self::Agent { socket, identity } => {
-                let failure = |source| SshError::Agent { host: transport.host.to_string(), user: user.to_owned(), source: Box::new(source) };
+                let failure = |source| SshError::Agent { host: host.to_owned(), user: user.to_owned(), source: Box::new(source) };
                 let mut agent = connect_agent(socket.as_deref()).await.map_err(|source| failure(source.into()))?;
                 if let Some(binding) = handle.agent_session_binding() {
                     let bound = agent.bind_session(binding, false).await.or_else(|refusal| matches!(refusal, russh::keys::Error::AgentFailure).ok_or(refusal));
@@ -77,7 +79,7 @@ impl Auth {
                 }
             }
         };
-        let refusal = |partial| SshError::Login { host: transport.host.to_string(), user: user.to_owned(), partial };
+        let refusal = |partial| SshError::Login { host: host.to_owned(), user: user.to_owned(), partial };
         match transport.check(answer).await? {
             AuthResult::Success => Ok(()),
             AuthResult::Failure { remaining_methods, partial_success: partial } if partial || !remaining_methods.is_empty() => Err(refusal(partial)),
@@ -91,11 +93,17 @@ impl Auth {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub fn generate_key() -> PrivateKey { Ed25519Keypair::random(&mut UnwrapErr(SysRng)).into() }
+
 pub fn private_key(key: &SecretString, passphrase: Option<&SecretString>) -> Result<PrivateKey, SshError> {
-    decode_secret_key(key.expose_secret(), passphrase.map(ExposeSecret::expose_secret)).map_err(|source| SshError::PrivateKey { source: Box::new(source) })
+    decode_secret_key(key.expose_secret(), passphrase.map(ExposeSecret::expose_secret)).map_err(undecoded("the private SSH key"))
 }
 
-pub fn public_key(text: &str) -> Result<PublicKey, SshError> { PublicKey::from_openssh(text).map_err(|source| SshError::PublicKey { text: text.to_owned(), source: Box::new(source) }) }
+pub fn public_key(text: &str) -> Result<PublicKey, SshError> { PublicKey::from_openssh(text).map_err(undecoded(format!("`{text}` as an SSH public key"))) }
+
+fn undecoded<Failure: Into<russh::keys::Error>>(subject: impl Into<String>) -> impl FnOnce(Failure) -> SshError {
+    move |source| SshError::Decode { subject: subject.into(), source: Box::new(source.into()) }
+}
 
 async fn connect_agent(socket: Option<&Path>) -> Result<AgentClient<UnixStream>, russh::keys::Error> {
     match socket {

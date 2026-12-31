@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::fmt::{self, Display};
 use core::iter;
+use std::error::Report;
 use std::io::{self, ErrorKind};
 
 use object_store::RetryError;
@@ -42,10 +43,8 @@ pub enum StateFailure {
 }
 
 impl StateFailure {
-    #[must_use]
     pub fn conflict(subject: &impl Display, reason: impl Display) -> Self { Self::Conflict { subject: subject.to_string(), reason: reason.to_string() } }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Held { .. } | Self::Changed { .. } | Self::Arriving { .. } => ErrorKind::ResourceBusy,
@@ -80,6 +79,21 @@ impl From<object_store::Error> for StateFailure {
 
 impl From<StateFailure> for io::Error {
     fn from(failure: StateFailure) -> Self { Self::new(failure.kind(), failure) }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}. The claim it worked under could not be released either")]
+pub struct Unreleased<E> {
+    pub failure: E,
+    #[source]
+    pub release: StateFailure,
+}
+
+impl From<Unreleased<Self>> for StateFailure {
+    fn from(Unreleased { failure, release }: Unreleased<Self>) -> Self {
+        tracing::warn!(error = %Report::new(release), "could not release the claim of a change that failed");
+        failure
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]

@@ -23,7 +23,6 @@ pub struct PositiveDuration(#[serde(serialize_with = "jiff::fmt::serde::unsigned
 impl PositiveDuration {
     pub const MAX: Self = Self(Duration::from_hours(24 * 365 * 1_000));
 
-    #[must_use]
     pub const fn new(length: Duration) -> Option<Self> {
         match length.as_micros() {
             micros @ 1.. if micros <= Self::MAX.0.as_micros() && length.subsec_nanos().is_multiple_of(1_000) => Some(Self(length)),
@@ -31,10 +30,8 @@ impl PositiveDuration {
         }
     }
 
-    #[must_use]
     pub const fn get(self) -> Duration { self.0 }
 
-    #[must_use]
     pub const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
 }
 
@@ -140,16 +137,13 @@ impl Cron {
         Ok(Self { expression: Box::new(parsed), zone, text })
     }
 
-    #[must_use]
     pub fn newest(&self, at: Timestamp) -> Option<Timestamp> {
         let second = Timestamp::from_second(at.as_second()).ok()?;
         self.expression.find_previous_occurrence(&second.to_zoned_datetime(self.zone.clone()), true).ok().map(|slot| slot.timestamp())
     }
 
-    #[must_use]
     pub fn preceding(&self, at: Timestamp) -> Option<Timestamp> { self.newest(at.checked_sub(SignedDuration::from_nanos(1)).ok()?) }
 
-    #[must_use]
     pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_next_occurrence(&at.to_zoned_datetime(self.zone.clone()), false).ok().map(|slot| slot.timestamp()) }
 
     pub fn due(&self, missed: MissedTimes, last: Option<Timestamp>, since: Timestamp, now: Timestamp) -> impl Iterator<Item = Timestamp> {

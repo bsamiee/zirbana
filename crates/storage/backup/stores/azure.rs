@@ -19,10 +19,9 @@ use azure_storage_blob::{
 };
 use futures::TryStreamExt;
 use jiff::Timestamp;
-use tokio_util::task::TaskTracker;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
-use super::{Backend, CONCURRENT_PARTS, Creation, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectLock, ObjectVersion, READ, Removal, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
+use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -76,8 +75,6 @@ impl Azure {
 impl Backend for Azure {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn object_lock(&self) -> Option<&dyn ObjectLock> { Some(self) }
-
     async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError> {
         let include = (versions == Versions::All).then(|| vec![ListBlobsIncludeItem::Versions]);
         let options = BlobContainerClientListBlobsOptions { prefix: Some(prefix.to_owned()), include, ..Default::default() };
@@ -88,8 +85,7 @@ impl Backend for Azure {
             .map_err(failed)
             .and_then(async |blob| {
                 let received = blob.properties.and_then(|properties| timestamp(properties.creation_time?).ok());
-                let version = blob.version_id;
-                blob.name.zip(received).map(|(key, received)| ObjectVersion { key, version, received }).ok_or_else(|| ProviderError::incomplete(PROVIDER, prefix))
+                ObjectVersion::new(PROVIDER, prefix, blob.name, blob.version_id, received)
             })
             .try_collect()
             .await
@@ -110,14 +106,13 @@ impl Backend for Azure {
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until }: Upload<'_>, _: &TaskTracker) -> Result<Creation, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, bytes, content_type, metadata, retain_until }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         const BLOCK_BYTES: NonZero<u64> = NonZero::new(4 << 20).unwrap();
         const MAX_BLOCKS: NonZero<u64> = NonZero::new(50_000).unwrap();
         const MAX_METADATA_BYTES: usize = 8 << 10;
         let metadata_bytes = metadata.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
         (metadata_bytes <= MAX_METADATA_BYTES).ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its description does not fit into the 8 KiB of metadata of a blob")))?;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
-        let bytes = file.metadata().await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?.len();
         let body = FileStream::builder(file.into_parts().0).build().await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let options = BlobClientUploadOptions {
             blob_content_type: Some(content_type.to_owned()),
@@ -129,8 +124,7 @@ impl Backend for Azure {
             ..Default::default()
         };
         let answer = self.container.blob_client(key).upload(Body::from(body).into(), Some(options.if_not_exists())).await;
-        let stored = answer.map_err(|source| ProviderError::sdk(PROVIDER, UPLOAD)(source).mutation())?;
-        Ok(Creation::Stored { version: stored.version_id })
+        answer.map(|stored| stored.version_id).map_err(|source| ProviderError::sdk(PROVIDER, UPLOAD)(source).mutation())
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
@@ -140,28 +134,21 @@ impl Backend for Azure {
         write_to(file, blob.body.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await.map(|()| true)
     }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<Removal, ProviderError> {
-        let answer = match version {
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        match version {
             None => deleted(self.delete(key, BlobClientDeleteOptions { delete_snapshots: Some(DeleteSnapshotsOptionType::Include), ..Default::default() }).await),
             Some("") => Err(PROVIDER.refuse(key, Refusal::Invalid("its version is empty"))),
             Some(version) => match self.delete_version(key, version).await {
                 Err(refused) if error_code(&refused) == Some(CURRENT_VERSION) => {
                     self.demote(key, version).await?;
-                    match deleted(self.delete_version(key, version).await) {
-                        Err(refusal) if refusal.is_rejected() => return Ok(Removal::Hidden { refusal }),
-                        answer => answer,
-                    }
+                    deleted(self.delete_version(key, version).await).map_err(ProviderError::unconfirmed)
                 }
                 answer => deleted(answer),
             },
-        };
-        answer.map(|()| Removal::Deleted)
+        }
     }
-}
 
-#[async_trait]
-impl ObjectLock for Azure {
-    async fn is_enabled(&self) -> Result<bool, ProviderError> {
+    async fn has_object_lock(&self) -> Result<bool, ProviderError> {
         let failed = ProviderError::sdk(PROVIDER, "read whether the archive container locks single blobs");
         let headers = self.container.get_properties(None).await.map_err(&failed)?;
         Ok(headers.is_immutable_storage_with_versioning_enabled().map_err(failed)? == Some(true))

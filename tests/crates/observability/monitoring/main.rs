@@ -1,7 +1,7 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::error::Error;
-use core::{num::NonZero, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::{io, sync::Arc};
@@ -19,13 +19,14 @@ use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, Coverage, Delivery, Evaluation, Notification, Occurrence, Receiver, Recipient, Severity};
 use zirbana_monitoring::probes::ProbeIdentity;
 use zirbana_monitoring::storage::StoreError;
+use zirbana_monitoring::thresholds::{MetricRule, Reading, ThresholdState};
+use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod comparison;
 mod contact;
 mod deliveries;
-mod loss;
 mod objectives;
 mod peers;
 mod probes;
@@ -68,6 +69,15 @@ fn evaluation<Evidence>(rule: &str, alerts: impl IntoIterator<Item = Alert<Evide
 
 fn availability(state: AlertState) -> Evaluation<()> { evaluation("availability", [alert("availability", "cart", state)]) }
 
+fn metric(rule: &str, metric: &str) -> Result<MetricRule, Failure> {
+    Ok(MetricRule { rule: rule.parse()?, metric: metric.to_owned(), origin: ServiceIdentity::default(), reading: Reading::Value, .. })
+}
+
+async fn evaluated(store: &MonitoringStore, metric: &MetricRule, telemetry: &TelemetryStore, second: i64) -> Result<Evaluation<ThresholdState>, StoreError> {
+    let (evaluation, failures) = store.evaluate_metrics(SHOP, core::slice::from_ref(metric), telemetry, at(second)).await?;
+    failures.into_iter().next().map_or(Ok(evaluation), Err)
+}
+
 // --- [STORES]
 
 fn folder() -> io::Result<TempDir> {
@@ -86,8 +96,8 @@ fn open_store() -> io::Result<(TempDir, MonitoringStore)> {
 async fn occurrences(store: &MonitoringStore, active: bool) -> Result<Vec<Occurrence>, StoreError> { Ok(store.history(active, None, NonZero::<u32>::MAX, Timestamp::MIN).await?.alerts) }
 
 async fn deliveries(store: &MonitoringStore) -> Result<Vec<Delivery>, StoreError> {
-    let recipients = occurrences(store, false).await?.into_iter().flat_map(|occurrence| occurrence.recipients);
-    Ok(recipients.flat_map(|Recipient { firing, recovery, .. }| [Some(firing), recovery]).flatten().collect())
+    let recipients = occurrences(store, false).await?.into_iter().flat_map(|occurrence| occurrence.recipients.into_values());
+    Ok(recipients.flat_map(|Recipient { firing, recovery, .. }| iter::once(firing).chain(recovery)).collect())
 }
 
 // --- [RECEIVERS]

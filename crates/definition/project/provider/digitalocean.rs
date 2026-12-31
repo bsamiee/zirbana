@@ -22,7 +22,7 @@ pub struct Droplet {
 impl Droplet {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Digitalocean { region: self.region.as_deref() } },
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Digitalocean { region: self.region.as_deref() }, .. },
             launches: self.launch.is_some(),
             lacks: self.region.is_none().then_some("a DigitalOcean region"),
             login: Login::Unprivileged,

@@ -1,19 +1,17 @@
-use core::error::Error;
-use core::fmt::Debug;
-use core::net::Ipv4Addr;
+use core::{error::Error, net::Ipv4Addr};
 use std::net::TcpListener;
 
-use proptest::collection::vec;
+use itertools::Itertools;
 use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, any};
-use proptest::sample::select;
-use proptest::test_runner::TestRunner;
-use proptest::{prop_assert_eq, prop_oneof};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Row, ValueRef};
+use proptest::{prop_assert_eq, prop_oneof, sample::select, test_runner::TestRunner};
+use rstest::rstest;
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row, ValueRef};
 use tokio::runtime::Builder;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres::statements::{BuiltIn, Descriptions, Digits, Position, Type, describe};
-use zirbana_postgres_tests::SharedServer;
+use zirbana_postgres_tests::{Database, SharedServer};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -130,7 +128,6 @@ const NUMBERS: &[(&str, Option<(u16, i16)>)] = &[
     ("$1::paid", None),
     ("plain", None),
 ];
-const ERRORS: &[(&str, &str)] = &[("absent", "42703"), ("absent()", "42883"), (")", "42601")];
 
 fn queries() -> impl Strategy<Value = (String, bool)> {
     let relations = select(RELATIONS).prop_map(|(table, is_required)| (table.to_owned(), is_required)).prop_recursive(3, 8, 2, |inner| {
@@ -148,99 +145,78 @@ fn queries() -> impl Strategy<Value = (String, bool)> {
 
 async fn described(connection: &mut PgConnection, sql: &str) -> Result<Descriptions, PostgresError> { describe(connection, [("statement".to_owned(), sql.to_owned())]).await }
 
-fn on_postgresql<T: Debug + 'static>(
-    known: impl IntoIterator<Item = T>,
-    drawn: &impl Strategy<Value = T>,
-    holds: &impl AsyncFn(&mut PgConnection, T) -> Result<(), TestCaseError>,
-) -> Result<(), Box<dyn Error>> {
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    let opening = runtime.block_on(async {
-        let server = SharedServer::of_this_run()?;
-        let pool = server.pool("statements").await?;
-        sqlx::raw_sql(TABLES).execute(&pool).await?;
-        Ok::<_, Box<dyn Error>>((server, pool))
-    });
-    let (server, pool) = opening?;
-    let check = |case: T| -> Result<(), TestCaseError> {
-        runtime.block_on(async {
-            let mut transaction = pool.begin().await?;
-            holds(&mut transaction, case).await?;
-            Ok(transaction.rollback().await?)
-        })
-    };
-    known.into_iter().try_for_each(check).map_err(|broken| broken.to_string())?;
-    TestRunner::new(ProptestConfig::with_cases(256)).run(drawn, check)?;
-    Ok(runtime.block_on(server.drop_database(&pool))?)
+async fn holding(sql: &str) -> Result<Database, Box<dyn Error>> {
+    let database = SharedServer::of_this_run()?.database("statements").await?;
+    database.execute(sql).await?;
+    Ok(database)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn a_column_is_called_required_exactly_where_no_row_can_hold_null() -> Result<(), Box<dyn Error>> {
-    on_postgresql(STATEMENTS.iter().map(|&(sql, is_required)| (sql.to_owned(), is_required)), &queries(), &async |connection, (sql, is_required)| {
-        let descriptions = described(connection, &sql).await?;
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let database = runtime.block_on(holding(TABLES))?;
+    let judging = async |sql: &str, is_required: bool| {
+        let mut transaction = database.pool.begin().await?;
+        let descriptions = described(&mut transaction, sql).await?;
         let columns = descriptions.statements.iter().flat_map(|description| &description.columns).collect::<Vec<_>>();
-        let rows = sqlx::query(AssertSqlSafe(sql.as_str())).fetch_all(connection).await?;
+        let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut *transaction).await?;
         let has_null = |at: usize| rows.iter().any(|row| row.try_get_raw(at).is_ok_and(|value| value.is_null()));
         let wrong = columns.iter().enumerate().filter(|(at, column)| !column.is_nullable && has_null(*at)).map(|(_, column)| column.name.as_str()).collect::<Vec<_>>();
         prop_assert_eq!(wrong, Vec::<&str>::new(), "columns with a null in their rows, described as required, from {}", sql);
         prop_assert_eq!(columns.first().map(|column| !column.is_nullable), Some(is_required), "the first column of {}", sql);
-        Ok(())
-    })
+        Ok::<_, TestCaseError>(transaction.rollback().await?)
+    };
+    STATEMENTS.iter().try_for_each(|&(sql, is_required)| runtime.block_on(judging(sql, is_required))).map_err(|broken| broken.to_string())?;
+    TestRunner::new(ProptestConfig::with_cases(256)).run(&queries(), |(sql, is_required)| runtime.block_on(judging(&sql, is_required)))?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_number_has_the_precision_of_its_cast_column_or_domain() -> Result<(), Box<dyn Error>> {
     const SALES: &str = "CREATE DOMAIN cost AS numeric(8, 3) NOT NULL; CREATE DOMAIN paid AS cost; CREATE TABLE sale (price numeric(10, 2), total paid, plain numeric)";
-    let server = SharedServer::of_this_run()?;
-    let pool = server.pool("numbers").await?;
-    sqlx::raw_sql(SALES).execute(&pool).await?;
-    let sql = format!("SELECT {} FROM sale", NUMBERS.iter().map(|(expression, _)| *expression).collect::<Vec<_>>().join(", "));
-    let Descriptions { statements, .. } = described(&mut *pool.acquire().await?, &sql).await?;
+    let (database, numeric) = (holding(SALES).await?, |digits: Option<(u16, i16)>| Type::BuiltIn(BuiltIn::Numeric(digits.map(|(precision, scale)| Digits { precision, scale }))));
+    let mut session = database.pool.acquire().await?;
+    let sql = format!("SELECT {} FROM sale", NUMBERS.iter().map(|(expression, _)| expression).format(", "));
+    let Descriptions { statements, .. } = described(&mut session, &sql).await?;
     let types = statements.iter().flat_map(|description| &description.columns).map(|column| column.data_type.clone()).collect::<Vec<_>>();
-    assert_eq!(types, NUMBERS.iter().map(|(_, digits)| Type::BuiltIn(BuiltIn::Numeric(digits.map(|(precision, scale)| Digits { precision, scale })))).collect::<Vec<_>>(), "{sql}");
+    assert_eq!(types, NUMBERS.iter().map(|&(_, digits)| numeric(digits)).collect::<Vec<_>>(), "{sql}");
     assert_eq!(statements.iter().flat_map(|description| &description.parameters).map(Type::is_nullable).collect::<Vec<_>>(), [false], "a domain over one that refuses null");
-    let mut reader = pool.acquire().await?;
-    let mut transaction = reader.begin_with("BEGIN READ ONLY").await?;
+    let mut transaction = session.begin_with("BEGIN READ ONLY").await?;
     let Descriptions { statements, .. } = described(&mut transaction, "SELECT price, total, price IS NULL FROM sale").await?;
     let columns = statements.into_iter().flat_map(|description| description.columns).map(|column| (column.data_type, column.is_nullable)).collect::<Vec<_>>();
-    let numeric = |precision, scale| Type::BuiltIn(BuiltIn::Numeric(Some(Digits { precision, scale })));
-    assert_eq!(columns, [(numeric(10, 2), true), (numeric(8, 3), true), (Type::BuiltIn(BuiltIn::Bool), true)], "columns described where nothing may be written");
-    transaction.commit().await?;
-    drop(reader);
-    Ok(server.drop_database(&pool).await?)
+    assert_eq!(columns, [(numeric(Some((10, 2))), true), (numeric(Some((8, 3))), true), (Type::BuiltIn(BuiltIn::Bool), true)], "columns described where nothing may be written");
+    Ok(transaction.rollback().await?)
 }
 
-#[test]
-fn a_statement_with_an_error_is_rejected_at_its_character_and_the_others_are_described() -> Result<(), Box<dyn Error>> {
-    let errors = (vec("[a-zé🎷\t ]{0,8}", 0..4), "[a-zé🎷 ]{0,8}", select(ERRORS));
-    on_postgresql([], &errors, &async |connection, (comments, text, (term, state))| {
-        let before = format!("SELECT '{text}', ");
-        let position = Position { line: comments.len() + 1, column: before.chars().count() + 1 };
-        let sql = comments.iter().map(|comment| format!("-- {comment}\n")).chain([before, term.to_owned()]).collect::<String>();
-        let statements = [("first", "SELECT 1"), ("wrong", sql.as_str()), ("last", "SELECT 2")].map(|(name, sql)| (name.to_owned(), sql.to_owned()));
-        let Descriptions { statements, rejections } = describe(connection, statements).await?;
-        prop_assert_eq!(statements.iter().map(|description| (&*description.name, &*description.sql)).collect::<Vec<_>>(), [("first", "SELECT 1"), ("last", "SELECT 2")]);
-        let rejections = rejections.into_iter().map(|rejection| (rejection.name.clone(), rejection.position, PostgresError::from(rejection).code().map(str::to_owned))).collect::<Vec<_>>();
-        prop_assert_eq!(rejections, [("wrong".to_owned(), Some(position), Some(state.to_owned()))], "{}", sql);
-        Ok(())
-    })
+#[rstest]
+#[case::a_column_on_the_first_line("SELECT absent", Position { line: 1, column: 8 }, "42703")]
+#[case::a_routine_behind_lines_of_comments("-- a\n-- \u{e9}\u{1f3b7}\nSELECT 'b', absent()", Position { line: 3, column: 13 }, "42883")]
+#[case::syntax_behind_letters_of_many_bytes("SELECT '\u{e9}\u{1f3b7} z', )", Position { line: 1, column: 16 }, "42601")]
+#[case::a_column_behind_a_tab_on_a_later_line("SELECT '\u{e9}',\n\t absent", Position { line: 2, column: 3 }, "42703")]
+#[tokio::test]
+async fn a_statement_with_an_error_is_rejected_at_its_character_and_the_others_are_described(#[case] sql: &str, #[case] position: Position, #[case] state: &str) -> Result<(), Box<dyn Error>> {
+    let mut session = SharedServer::of_this_run()?.login(ADMINISTRATOR).connect().await?;
+    let statements = [("first", "SELECT 1"), ("wrong", sql), ("last", "SELECT 2")].map(|(name, sql)| (name.to_owned(), sql.to_owned()));
+    let Descriptions { statements, rejections } = describe(&mut session, statements).await?;
+    assert_eq!(statements.iter().map(|description| (&*description.name, &*description.sql)).collect::<Vec<_>>(), [("first", "SELECT 1"), ("last", "SELECT 2")], "what is described");
+    let rejections = rejections.into_iter().map(|rejection| (rejection.name.clone(), rejection.position, PostgresError::from(rejection).code().map(str::to_owned))).collect::<Vec<_>>();
+    assert_eq!(rejections, [("wrong".to_owned(), Some(position), Some(state.to_owned()))], "where {sql:?} is wrong, and why");
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_failure_says_whether_to_wait_to_sign_in_or_to_correct_the_statement() -> Result<(), Box<dyn Error>> {
-    let server = SharedServer::of_this_run()?;
-    let pool = server.pool("causes").await?;
+    let database = SharedServer::of_this_run()?.database("causes").await?;
+    let options = database.server.login(&database.name);
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr())?.port();
-    let stopped = PgConnection::connect_with(&pool.connect_options().as_ref().clone().port(closed)).await;
-    let stale = PgConnection::connect_with(&pool.connect_options().as_ref().clone().password("stale")).await;
-    let mut holder = pool.begin().await?;
+    let (stopped, stale) = (options.clone().port(closed).connect().await, options.password("stale").connect().await);
+    let mut holder = database.pool.begin().await?;
     sqlx::raw_sql("CREATE TABLE note (); LOCK TABLE pg_class IN SHARE MODE").execute(&mut *holder).await?;
-    let mut waiting = pool.acquire().await?;
-    let blocked = sqlx::raw_sql("SET lock_timeout = '1ms'; CREATE TABLE late ()").execute(&mut *waiting).await;
-    let misspelled = sqlx::raw_sql("SELEC 1").execute(&mut *waiting).await;
+    let blocked = database.execute("SET lock_timeout = '1ms'; CREATE TABLE late ()").await;
+    let misspelled = database.execute("SELEC 1").await;
     let causes = [stopped.err(), stale.err(), blocked.err(), misspelled.err()].map(|failure| failure.as_ref().map(Cause::from));
     assert_eq!(causes, [Cause::Unreachable, Cause::Forbidden, Cause::Busy, Cause::Refused].map(Some));
-    holder.rollback().await?;
-    Ok(server.drop_database(&pool).await?)
+    Ok(holder.rollback().await?)
 }

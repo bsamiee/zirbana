@@ -53,34 +53,26 @@ impl FromStr for BurnRate {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ObjectiveReport<'objective> {
     pub probe: ProbeIdentity<'objective>,
     pub objective: &'objective ServiceLevelObjective,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub through: Timestamp,
     pub measured: Availability,
-    #[serde(serialize_with = "rust_decimal::serde::float_option::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "Option<f64>"))]
-    pub availability: Option<Decimal>,
+    pub availability: Option<f64>,
     pub state: AlertState,
-    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
-    pub budget_consumed: Decimal,
+    pub budget_consumed: f64,
     pub outages: Vec<Outage>,
     pub alerts: Vec<BurnRateState>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BurnRateState {
     pub rule: Rule<BurnRate>,
-    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
-    pub limit: Decimal,
-    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
-    pub burn_rate: Decimal,
+    pub limit: f64,
+    pub burn_rate: f64,
     pub long: Availability,
     pub short: Availability,
     pub state: AlertState,
@@ -126,7 +118,6 @@ impl ServiceLevelObjective {
         Ok(objective)
     }
 
-    #[must_use]
     pub fn range(&self, through: Timestamp) -> Range<Timestamp> {
         let end = self.interval.start(through);
         end.saturating_sub(self.window).unwrap_or(Timestamp::MIN)..end
@@ -135,7 +126,7 @@ impl ServiceLevelObjective {
     pub fn evaluate<'objective>(&'objective self, probe: ProbeIdentity<'objective>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'objective> {
         let range = self.range(through);
         let mut checks = results.into_iter().map(|check| (self.interval.start(check.started), check)).filter(|(slot, _)| range.contains(slot)).collect::<Vec<_>>();
-        checks.sort_by_key(|(slot, check)| (*slot, check.failure.is_none(), check.started));
+        checks.sort_by_key(|(slot, check)| (*slot, check.is_imported, check.failure.is_none(), check.started));
         checks.dedup_by_key(|(slot, _)| *slot);
         let requests = checks.iter().map(|(_, check)| u128::from(check.requests)).sum::<u128>();
         let average = |missing: u32| match requests {
@@ -164,29 +155,24 @@ impl ServiceLevelObjective {
             })
         });
         let measured = measure(range.end, self.window);
-        let allowed = |budget: Decimal| budget * error_budget * Decimal::from(measured.expected());
-        let rate = |failed: Decimal, expected: u64| failed.checked_div(Decimal::from(expected) * error_budget).unwrap_or_default();
+        let shown = |share: Option<Decimal>| share.and_then(|share| f64::try_from(share).ok());
+        let rate = |failed: Decimal, expected: u64| shown(failed.checked_div(Decimal::from(expected) * error_budget)).unwrap_or_default();
         let burn_rate = |measured: Availability| rate(measured.failed.into(), measured.expected());
+        let whole = error_budget * Decimal::from(measured.expected());
         let alerts = self.rules.iter().map(|rule| {
             let [long, short] = [rule.condition.long, rule.condition.short].map(|window| measure(range.end, window));
-            let allowed = allowed(rule.condition.budget);
+            let allowed = rule.condition.budget * whole;
             let allowed_shortly = (allowed * Decimal::from(short.expected())).checked_div(long.expected().into()).unwrap_or_default();
-            BurnRateState {
-                rule: rule.clone(),
-                limit: rate(allowed, long.expected()),
-                burn_rate: burn_rate(long).min(burn_rate(short)),
-                long,
-                short,
-                state: long.exceeds(allowed).min(short.exceeds(allowed_shortly)),
-            }
+            let state = long.exceeds(allowed).min(short.exceeds(allowed_shortly));
+            BurnRateState { rule: rule.clone(), limit: rate(allowed, long.expected()), burn_rate: burn_rate(long).min(burn_rate(short)), long, short, state }
         });
         ObjectiveReport {
             probe,
             objective: self,
             through,
             measured,
-            availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
-            state: measured.exceeds(allowed(Decimal::ONE)),
+            availability: shown(Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed))),
+            state: measured.exceeds(whole),
             budget_consumed: burn_rate(measured),
             outages: outages.collect(),
             alerts: alerts.collect(),
@@ -195,7 +181,6 @@ impl ServiceLevelObjective {
 }
 
 impl Availability {
-    #[must_use]
     pub const fn expected(self) -> u64 { self.available + self.failed + self.unobserved }
 
     fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
@@ -204,13 +189,10 @@ impl Availability {
 // --- [REPORTS]
 
 impl ObjectiveReport<'_> {
-    #[must_use]
     pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective.name) }
 
-    #[must_use]
     pub fn evaluation(&self) -> Evaluation<&Self> {
-        let ProbeIdentity { namespace, environment, name, .. } = self.probe;
-        let subject = BTreeMap::from([("namespace", namespace), ("environment", environment), ("name", name)].map(|(label, value)| (label.to_owned(), value.to_owned())));
+        let subject = BTreeMap::from(self.probe).into_iter().filter(|(label, _)| label != "location").collect::<BTreeMap<_, _>>();
         let alert =
             |BurnRateState { rule, state, .. }: &BurnRateState| Alert { rule: rule.name.clone(), subject: subject.clone(), state: *state, severity: rule.severity, since: None, evidence: self };
         Evaluation { rules: self.alerts.iter().map(|state| state.rule.name.clone()).collect(), alerts: self.alerts.iter().map(alert).collect(), coverage: Coverage::default() }
@@ -227,7 +209,7 @@ impl fmt::Display for ObjectiveReport<'_> {
         let ServiceLevelObjective { name, target, window, .. } = self.objective;
         writeln!(out, "{} through {} · objective {name} of {}% {result} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), format_duration(*window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved)?;
-        self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
+        self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", 100.0 * availability))?;
         self.outages.iter().try_for_each(|outage| {
             write!(out, "Outage from {}", outage.began)?;
             outage.recovered.iter().try_for_each(|recovered| write!(out, " through {recovered}"))?;

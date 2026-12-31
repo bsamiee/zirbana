@@ -15,14 +15,13 @@ doctest = false
 bench   = false
 
 [dependencies]
-schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 bytesize.workspace = true
-validated.workspace = true
-derive_more = { workspace = true, features = ["display"] }
-itertools = { workspace = true, features = ["use_std"] }
+derive_more = { workspace = true, features = ["deref", "deref_mut"] }
+itertools.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 rust_decimal.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
 secrecy.workspace = true
 serde.workspace = true
 strum.workspace = true
@@ -30,6 +29,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 url = { workspace = true, features = ["serde"] }
+validated.workspace = true
 zirbana.workspace = true
 zirbana-costs.workspace = true
 zirbana-object-storage.workspace = true

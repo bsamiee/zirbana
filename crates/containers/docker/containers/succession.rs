@@ -22,7 +22,6 @@ pub enum Order {
 }
 
 impl Order {
-    #[must_use]
     pub fn between(current: &Container, next: &ContainerCreateBody) -> Option<Self> {
         let can_overlap = || Occupancy::from(next).can_overlap(current);
         current.is_active().then(|| if can_overlap() { Self::StartFirst } else { Self::StopFirst })

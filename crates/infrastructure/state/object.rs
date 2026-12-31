@@ -53,6 +53,19 @@ impl<T: Serialize + DeserializeOwned> Object<T> {
 
     fn written(&self, bytes: &[u8]) -> Result<Written<T>, StateFailure> { decode(&*self.store, &self.path, bytes) }
 
+    pub(crate) async fn require_conditional_writes(&self) -> Result<(), StateFailure> {
+        let Some(Stored { version, bytes, .. }) = self.store.read(&self.path).await? else { return Ok(()) };
+        let [first, second] = [Self::encode(self.decode(&bytes)?)?, Self::encode(self.decode(&bytes)?)?];
+        let store = &*self.store;
+        let recreated = match write_confirmed(store, &self.path, None, &first).await? {
+            Some(_) => write_confirmed(store, &self.path, None, &second).await?,
+            None => None,
+        };
+        write_confirmed(store, &self.path, Some(&version), &first).await?;
+        let stale = write_confirmed(store, &self.path, Some(&version), &second).await?;
+        recreated.or(stale).map_or(Ok(()), |_| Err(StateFailure::Unconditional { store: store.to_string() }))
+    }
+
     pub(crate) async fn read(&self) -> Result<Option<(Stored, T)>, StateFailure> {
         let stored = self.store.read(&self.path).await?;
         stored.map(|stored| self.decode(&stored.bytes).map(|value| (stored, value))).transpose()

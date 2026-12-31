@@ -26,7 +26,7 @@ use zirbana_mesh_networks::tailscale::{Client, Credential, Tailnet};
 use zirbana_mesh_networks::{Enrollment, Membership, Mesh, MeshError};
 
 pub fn tailnet(token: &str) -> Result<Mesh, Box<dyn Error>> {
-    let network: Tailnet = Client::connect(Credential::AccessToken(token))?.tailnet("T1234CNTRL").tagged(BTreeSet::from(["tag:server".to_owned()]));
+    let network: Tailnet = Client::connect(Credential::AccessToken(token))?.tailnet("T1234CNTRL", BTreeSet::from(["tag:server".to_owned()]));
     Ok(network.into())
 }
 
@@ -65,15 +65,16 @@ Devices at Tailscale have the request in their host name, such as `web-1-0f8fad5
 
 `Membership::member` names the member at the control plane, with the request that enrolled it as `owner`. The client on the machine states its login, and the control plane confirms it. Names decide nothing.
 
-`observe` answers how a machine stands to one network. Call `join` for everything but `Attached` and `Elsewhere`:
+`observe` gives the membership of a machine as it is now: the member, its addresses, its interface and the ranges of the network. Compare it with the stored one. A member whose addresses other interfaces still carry, as its tables are missing or changed, is `MeshError::Exposed`. Without an address to bind, `MeshError::Detached` gives the reason. Call `join` for each of these but `Elsewhere`:
 
-| [INDEX] | [PRESENCE]  | [MEANING]                                                                                 |
-| :-----: | :---------- | :---------------------------------------------------------------------------------------- |
-|  [01]   | `Absent`    | No client, one without a login, or one whose member was deleted                           |
-|  [02]   | `Elsewhere` | Client belongs to another tailnet or server, also while it is paused. `join` refuses it   |
-|  [03]   | `Detached`  | No address to bind, as the client starts, stands still or waits for approval              |
-|  [04]   | `Exposed`   | Member whose addresses other interfaces still carry, as its tables are missing or changed |
-|  [05]   | `Attached`  | Member with its addresses, interface and the ranges of the network                        |
+| [INDEX] | [DETACHMENT] | [MEANING]                                                                               |
+| :-----: | :----------- | :-------------------------------------------------------------------------------------- |
+|  [01]   | `Absent`     | No client, one without a login, or one whose member was deleted                         |
+|  [02]   | `Elsewhere`  | Client belongs to another tailnet or server, also while it is paused. `join` refuses it |
+|  [03]   | `Starting`   | Client has not connected yet                                                            |
+|  [04]   | `Stopped`    | Client stands still                                                                     |
+|  [05]   | `Unlisted`   | Client has an address that the network does not list                                    |
+|  [06]   | `Unapproved` | Member waits for approval                                                               |
 
 Machines that somebody else joined are used as they are. Their `owner` is `None`. `leave` with your request then removes what your `join` added to the machine and leaves the membership alone.
 
@@ -144,29 +145,28 @@ pub async fn isolate(machine: &Machine, membership: &Membership, owner: Uuid) ->
 
 ## [04]-[ACCESS]
 
-`access::Policies` takes the connections one owner declares and changes the rules at the control plane to match. It leaves rules of other owners and of your team alone.
+`Mesh::reconcile` takes the connections one owner declares and changes the rules at the control plane to match. It leaves rules of other owners and of your team alone. WireGuard has no control plane and no rules, so nothing is missing there.
 
 ```rust
-use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
-use zirbana_mesh_networks::Membership;
-use zirbana_mesh_networks::access::{Connection, Policies, Protocol, Rules};
+use zirbana_mesh_networks::access::{Connection, Protocol, Rules};
+use zirbana_mesh_networks::{Membership, Mesh};
 
-pub async fn connect(network: &dyn Policies, owner: Uuid, web: &Membership, database: &Membership, ports: RangeInclusive<u16>) -> Result<Rules, ProviderError> {
-    let connection = Connection { from: web.member.identity.clone(), to: database.member.identity.clone(), protocol: Protocol::Tcp, ports };
+pub async fn connect(network: &Mesh, owner: Uuid, web: &Membership, database: &Membership) -> Result<Rules, ProviderError> {
+    let connection = Connection { from: web.member.identity.clone().into(), to: database.member.identity.clone(), protocol: Protocol::Tcp, first_port: 5432, last_port: 5432 };
     network.reconcile(owner, &BTreeSet::from([connection])).await
 }
 ```
 
-One port is a range of itself, as in `5432..=5432`.
-
 `compare` answers the same without a change. At Tailscale it also lets the control plane check the edited policy file with the `tests` your team keeps in it:
-- `missing` and `obsolete` are the rules to add and to remove
+- `missing` and `obsolete` are the rules to add and to remove. Those with a device that somebody deleted stay `missing` until it joins again
 - `wider` lists rules of your team that admit one of these members to another on a port nobody declared here
 - `external` is set when the tailnet keeps its policy file elsewhere, such as in Git. Nothing is written then. Add `additions` to that file
+
+`from` is a member or an address, for a caller whose membership another owner keeps. An address that no device of the network has is left out.
 
 | [INDEX] | [SUBJECT]      | [TAILSCALE]                                               | [NETBIRD]                           |
 | :-----: | :------------- | :-------------------------------------------------------- | :---------------------------------- |
@@ -180,7 +180,7 @@ Declare the remaining connections before a machine leaves. Tailscale can give th
 
 ## [05]-[PEERS]
 
-Both networks are also a `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md), with `discover`, `read`, `change`, `settle` and `remove`. Discovery includes every device of the tailnet or account.
+Both networks are also a `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md), with `discover`, `read`, `change`, `settle` and `remove`. `Mesh::peers` gives it. Discovery includes every device of the tailnet or account.
 
 Peers are ready for private paths when the control plane reports a connection, an address and approval without failures. Expired NetBird logins, expired Tailscale device keys, tailnet lock errors and blocked incoming connections rule out those paths. External Tailscale devices never count as ready, as shared machines can lack outbound access. [Tailscale sharing](https://tailscale.com/docs/features/sharing)
 
@@ -196,7 +196,7 @@ Peers are ready for private paths when the control plane reports a connection, a
 - At NetBird, a peer routes the resources of each network it is a router of, and its older routes. Domains among them are left out
 - `change` switches a NetBird resource or route that this peer alone serves
 - For other ranges, `change` adds a resource to the network named for the peer ID with description `Routes for peer <id>`
-- Networks with the same name and another description block creation
+- Networks with the same name and another description block creation, and so does an own one with a disabled router
 - NetBird changes enable new ranges before withdrawing old ones. A partial change can leave both enabled. Repeat the change to finish
 - Added resources are in no group, so nobody reaches them until your policies admit them
 - `change` refuses to withdraw a NetBird range that other peers route too
@@ -237,7 +237,7 @@ pub async fn join(network: &Network, machines: &BTreeMap<String, (Machine, Uuid)
 ```
 
 1. `Network::new` gives each member an address and keeps what `reserved` holds
-2. Store `Network::addresses` before the first machine joins, and pass it in every later run
+2. Store `Network::addresses` before the first machine joins, and pass it in every later run. `Settings::assign` gives the same from the names alone
 3. `join` gives a machine its key, address and interface, and leaves its connections alone. Store each `Membership`, also when another machine failed
 4. `connect` tells every member about the others and returns those that have not heard, or have not joined
 5. Repeat `connect` until that map is empty, and after each change of members or settings
@@ -263,9 +263,10 @@ Calling `connect` without a change interrupts nothing. It asks each machine for 
 - `relayed` lists which relay reads whose traffic
 - `callers` names the members that a machine cannot dial itself
 - Callers reach the machine only while its UDP port is open to them, so name them before anything joins
-- `admissions` lists who may reach the UDP port of a machine. Open it in the firewalls in front of the machine and on it
+- `wireguard::admissions` lists who may reach the UDP port of each machine, from its members alone
+- Open that port in the firewalls in front of the machine and on it
 - `firewalld` and `ufw` close that port to a machine without an address of its own. They also decide what passes on the interface
-- [`unreached`](#063-evidence) names the machines whose port is still closed
+- [`evidence`](#063-evidence) names the machines whose port is still closed
 - `free_range` finds a range that overlaps nothing you pass
 - Relays forward before the filter rules of the host, so neither Docker nor a firewall drops that traffic, and the machine needs no `ip_forward`
 
@@ -278,18 +279,22 @@ Each request has a key of its own. A machine that replaces a lost one under its 
 ### [06.2]-[NEW_KEY]
 
 ```rust
-use zirbana_mesh_networks::wireguard::{ChangedKey, Network};
+use zirbana_mesh_networks::wireguard::{KeyChange, Network};
 use zirbana_mesh_networks::{Membership, MeshError};
 
-pub async fn change_key(network: &Network, membership: &Membership) -> Result<ChangedKey, MeshError> { network.change_key(membership).await?.complete().await }
+pub async fn change_key<'network>(network: &'network Network, membership: &Membership) -> Result<KeyChange<'network>, MeshError> { network.change_key(membership).await?.complete().await }
 ```
 
 `change_key` makes the next key on the machine and tells the others. `KeyChange::unheard` names those that did not hear of it. `complete` puts the key into use, and these members lose the machine until `connect` reaches them. Drop the `KeyChange` to wait for them first.
 
-Store the membership that `complete` returns. After an interruption anywhere, call `change_key` with the stored membership again. Connections stay open, and the machine is unreachable for less than a second.
+Store the `membership` that `complete` gives. After an interruption anywhere, call `change_key` with the stored membership again. Connections stay open, and the machine is unreachable for less than a second.
 
 ### [06.3]-[EVIDENCE]
 
 `contacts` reads what a machine knows about each key: its addresses, the endpoint in use, the time since the last handshake and the bytes both ways. A key that left no longer stands there. `Contact::is_current` says that packets passed both ways within the last 180 seconds, which holds for every open connection. Only a connection from the network of the caller proves more, as firewalls and listeners lie behind.
 
-`unreached` compares that over all members. It names each machine that others dial without an answer, with those that dial it. It returns at once when everybody hears everybody, and otherwise looks again until the time you give it is over. A first handshake takes up to 5 seconds. Pairs of machines without an address for each other stand in `prerequisites` instead.
+`evidence` compares that over all members:
+- `Evidence::unreached` names each machine that others dial without an answer, with those that dial it
+- `Evidence::outdated` names each machine that knows other keys than it should, or that did not say which. `connect` tells it
+
+It returns at once when everybody hears everybody, and otherwise looks again until the time you give it is over. A first handshake takes up to 5 seconds. Pairs of machines without an address for each other stand in `prerequisites` instead.

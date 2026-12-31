@@ -61,7 +61,6 @@ impl Inputs {
         Self { omitted, ..self }
     }
 
-    #[must_use]
     pub fn select<'path>(&self, files: impl IntoIterator<Item = &'path Path>) -> BTreeSet<PathBuf> {
         let divided = self.omitted.iter().flat_map(|at| Path::new(at).ancestors().skip(1)).collect::<BTreeSet<_>>();
         let is_in = |named: &BTreeSet<String>, at: &Path| at.to_str().is_some_and(|at| named.contains(at));

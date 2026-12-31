@@ -179,7 +179,7 @@ zirbana backup list production
 After losing this SSH machine, follow [manual recovery](docs/design/machines.md#072-manual_recovery) to replace it. Keep writers stopped. Copy the desired archive ID, including any version, from the list. Preview the [restore](docs/design/backup-and-movement.md#05-recovery) with the instance and database names from that entry.
 
 ```sh
-zirbana backup restore production main-app-api-db --database api_db --archive '<archive-id>' --out restore.json
+zirbana backup restore production main-app-api-db/api_db '<archive-id>' --out restore.json
 ```
 
 `zirbana apply --plan restore.json` replaces the database with that copy. Later writes can be lost. If interrupted, resume the same restore before reopening access.

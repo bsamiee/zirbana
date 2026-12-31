@@ -11,7 +11,7 @@ use zirbana_registry::sha256;
 
 use super::{Container, State, specification::ContainerSpec};
 use crate::errors::{DockerError, decode};
-use crate::ownership::{Label, Namespace};
+use crate::ownership::{Label, Namespace, Project};
 use crate::ports::{PublishedPort, requested};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ pub struct Comparison {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ContainerSpec {
-    pub fn compare(&self, container: &Container) -> Result<Comparison, DockerError> {
+    pub fn compare(&self, project: &Project, container: &Container) -> Result<Comparison, DockerError> {
         let unset = HostConfig::default();
         let [wanted, current] = [&self.body.host_config, &container.inspection.host_config].map(|host| host.as_ref().unwrap_or(&unset));
         let (fixed, update) = limit_changes(wanted, current)?;
@@ -58,10 +58,10 @@ impl ContainerSpec {
                 Some(_) => bound.contains(port),
             });
         let changed = self
-            .record_changes(container)?
+            .record_changes(project, container)?
             .into_iter()
-            .chain(self.setting_changes(container)?)
-            .chain(self.changes_environment(container)?.then(|| "Config.Env".to_owned()))
+            .chain(self.setting_changes(&project.namespace, container)?)
+            .chain(self.changes_environment(&project.namespace, container)?.then(|| "Config.Env".to_owned()))
             .chain(ports_changed.then(|| "HostConfig.PortBindings".to_owned()))
             .chain(fixed);
         let dead = matches!(container.state, State::Dead(_)).then_some(Difference::Dead);
@@ -71,10 +71,10 @@ impl ContainerSpec {
 
     // --- [RECORD]
 
-    fn record_changes(&self, container: &Container) -> Result<Vec<String>, DockerError> {
-        const DERIVED: [Label; 6] = [Label::Name, Label::Folder, Label::Readiness, Label::Home, Label::Session, Label::Engine];
-        let namespace = &self.project.namespace;
-        let (wanted, actual) = (self.labels()?, container.labels());
+    fn record_changes(&self, project: &Project, container: &Container) -> Result<Vec<String>, DockerError> {
+        const DERIVED: [Label; 7] = [Label::Name, Label::Folder, Label::Readiness, Label::Liveness, Label::Home, Label::Session, Label::Engine];
+        let namespace = &project.namespace;
+        let (wanted, actual) = (self.labels(project)?, container.labels());
         let deadline = namespace.key(Label::Deadline);
         let declared = self.body.labels.iter().flat_map(HashMap::keys).filter(|key| **key != deadline).cloned();
         let compared = DERIVED.map(|label| namespace.key(label)).into_iter().chain(declared);
@@ -89,7 +89,7 @@ impl ContainerSpec {
 
     // --- [LIVE_SETTINGS]
 
-    fn setting_changes(&self, container: &Container) -> Result<Vec<String>, DockerError> {
+    fn setting_changes(&self, namespace: &Namespace, container: &Container) -> Result<Vec<String>, DockerError> {
         let (stated, inspection) = (self.fields()?, &container.inspection);
         let live = serialized_settings(inspection.image.as_deref(), &inspection.config, inspection.host_config.as_ref())?;
         let inherits_command = self.body.entrypoint.as_ref().is_none_or(Vec::is_empty);
@@ -103,17 +103,17 @@ impl ContainerSpec {
                 "Cmd" | "Entrypoint" | "Shell" => stated != live && !(is_empty_setting(stated) && is_empty_setting(live)),
                 "Healthcheck" => stated.as_object().into_iter().flatten().any(|(key, setting)| !is_empty_setting(setting) && live.get(key) != Some(setting)),
                 "LogConfig" | "Ulimits" | "Volumes" => !agrees(stated, live),
-                _ => !agrees(stated, live) || extends(&self.project.namespace, stated, live),
+                _ => !agrees(stated, live) || extends(namespace, stated, live),
             }
         };
         Ok(stated.keys().chain(live.keys()).unique().filter(|field| differs(field)).cloned().collect())
     }
 
-    fn changes_environment(&self, container: &Container) -> Result<bool, DockerError> {
+    fn changes_environment(&self, namespace: &Namespace, container: &Container) -> Result<bool, DockerError> {
         let (stated, live) = (self.body.env.as_deref(), container.inspection.config.as_ref().and_then(|config| config.env.as_deref()));
         let is_own = |entry: &str| declares_variable(stated, entry) && !self.provenance.variables.contains_key(variable(entry));
         let [wanted, current] = [stated, live].map(|entries| entries.into_iter().flatten().filter(|entry| is_own(entry)).sorted_by_key(|entry| variable(entry)));
-        let supplied = self.project.namespace.value(container.labels(), Label::Inherited);
+        let supplied = namespace.value(container.labels(), Label::Inherited);
         let is_supplied = supplied.map(|supplied| fingerprint(&inherited(live, stated)).map(|digest| supplied == digest)).transpose()?;
         Ok(is_supplied == Some(false) || wanted.ne(current))
     }

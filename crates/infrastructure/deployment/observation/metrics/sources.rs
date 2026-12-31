@@ -1,38 +1,33 @@
 use core::iter;
-use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::path::Path;
 use std::sync::OnceLock;
 
+use futures::StreamExt;
 use futures::future::join;
-use futures::{StreamExt, stream};
 use jiff::Timestamp;
-use reqwest::{Client, Url};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
-use tokio_util::sync::CancellationToken;
-use zirbana::environment::Environment;
+use tokio::time::{Instant, sleep};
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana::telemetry::Scrape;
-use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{Docker, Host, Project};
+use zirbana_docker::hosts::SYSTEM_SOCKET;
+use zirbana_docker::{Docker, Host};
 use zirbana_machine::Machine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::EngineRole;
-use zirbana_telemetry::ServiceIdentity;
 use zirbana_telemetry::prometheus::Scraper;
 
-use super::databases::{self, Hosted, administered, local, logins};
+use super::databases::{Hosted, administered, local, logins};
 use super::routes::Route;
-use super::{Attempt, Daemons, Reading, Sampler, Sampling, USER_AGENT, retain};
+use super::{Collection, Daemons, Reading, Sampler, Source, USER_AGENT};
 use crate::DeploymentError;
-use crate::observation::{Recorder, collection};
-use crate::operator::Operator;
+use crate::observation::collection::{self, Collector};
+use crate::observation::service::Settings;
+use crate::observation::ticks;
+use crate::operator::{Context, Operator};
 use crate::services::hosted::managed;
 use crate::state::Snapshot;
 use crate::state::record::{Location, Record};
@@ -53,29 +48,29 @@ pub(crate) struct Sources {
 impl Sources {
     // --- [SELECTION]
 
-    pub(crate) fn placed((operator, environment): (&Operator<'_>, &Environment), placement: &Placement, state: &Snapshot, machine: &Id<{ Kind::Machine }>, daemons: Daemons) -> Self {
-        let instances = &placement.resources.instances;
+    pub(crate) fn placed(operator: &Operator<'_>, placement: &Placement, state: &Snapshot, machine: &Id<{ Kind::Machine }>, daemons: Daemons) -> Self {
         let (servers, queues) = local(state, Some(machine.name()));
-        let ordered = instances.iter().filter(|instance| managed(instance).is_some()).map(|instance| instance.address().child(Segment::Runtime));
-        let hosted = databases::hosted(environment, state, machine, ordered);
+        let ordered = placement.resources.instances.iter().filter(|instance| managed(instance).is_some()).map(|instance| instance.address().child(Segment::Runtime));
         Self {
             servers,
             queues,
-            hosted,
+            hosted: operator.hosted_servers(state, machine, ordered),
             daemons,
-            routes: placement.entrances.get(machine).map_or_default(|_| Route::declared(environment, &placement.routes)),
-            endpoints: if collection::reads_endpoints(environment, machine) { scrapes(operator.document, environment) } else { Vec::new() },
+            routes: placement.entrances.get(machine).map_or_default(|_| Route::declared(operator.environment, &placement.routes)),
+            endpoints: if collection::reads_endpoints(operator.environment, machine) { operator.scrapes() } else { Vec::new() },
         }
     }
 
-    pub(super) async fn recorded(sampler: &Sampler<'_>, operator: &Operator<'_>, state: &Snapshot, machine: Option<&Id<{ Kind::Machine }>>, home: Option<&Path>) -> (Self, Vec<Reading>) {
-        let (servers, queues) = local(state, machine.map(Id::name));
-        let (daemons, unlisted) = Box::pin(sampler.installed(home)).await;
-        let hosted = operator.environment.zip(machine).map_or_default(|(environment, machine)| databases::hosted(environment, state, machine, []));
-        let deployed = operator.environment.zip(machine).map(|(environment, machine)| published(operator.document, environment, state, machine));
-        let (routes, addressed) = deployed.unwrap_or_else(|| (Vec::new(), Ok(())));
-        let unaddressed = addressed.err().map(|error| sampler.subject([]).failed("route", error));
-        (Self { servers, queues, hosted, daemons, routes, endpoints: Vec::new() }, unlisted.into_iter().chain(unaddressed).collect())
+    pub(super) async fn recorded(sampler: &Sampler<'_>, context: &Context<'_>, state: &Snapshot, on: Option<&Id<{ Kind::Machine }>>) -> (Self, Vec<Reading>) {
+        let (servers, queues) = local(state, on.map(Id::name));
+        let (daemons, unlisted) = Box::pin(sampler.installed(context)).await;
+        let sources = Self { servers, queues, hosted: BTreeMap::new(), daemons, routes: Vec::new(), endpoints: Vec::new() };
+        let Some((operator, machine)) = context.to_operator().zip(on) else { return (sources, unlisted) };
+        let (addressed, refused) = state.entrance(machine).map_or_default(|_| operator.addressed_routes());
+        let addressed = addressed.into_iter().map(|(_, route)| route).collect::<Vec<_>>();
+        let unaddressed = DeploymentError::all(refused.into_iter().map(DeploymentError::from)).err().map(|error| sampler.subject([]).failed(Source::Route, error));
+        let sources = Self { hosted: operator.hosted_servers(state, machine, []), routes: Route::declared(operator.environment, &addressed), ..sources };
+        (sources, unlisted.into_iter().chain(unaddressed).collect())
     }
 
     // --- [CREDENTIALS]
@@ -94,44 +89,38 @@ impl Sources {
         });
         (servers.chain(hosted).count() != 0).then_some(self)
     }
-
-    // --- [COLLECTION]
-
-    pub(crate) async fn measure(&self, project: &Project, identity: &ServiceIdentity, (parallel, period): (NonZero<usize>, Duration), ahead: &[Url], recorder: Recorder<'_>, stop: &CancellationToken) {
-        let (docker, scraper, client, is_first) = (OnceLock::new(), Scraper::new(USER_AGENT), Client::new(), AtomicBool::new(ahead.is_empty()));
-        let mut clock = interval(period);
-        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let ticks = stream::poll_fn(|context| clock.poll_tick(context).map(Some)).take_until(stop.cancelled());
-        let sampled = ticks.for_each(async |_| {
-            let sampler = Sampler { machine: Machine::LOCAL, project, identity: identity.clone(), sampling: Sampling { parallel, until: Some(Instant::now() + period) } };
-            let connecting = async { Ok(docker.get_or_try_init(|| Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref())))?.clone()) };
-            let endpoints = self.endpoints.get(..).filter(|_| is_first.load(Ordering::Relaxed)).unwrap_or_default();
-            let sampling = join(Box::pin(sampler.sample(Timestamp::now(), connecting, self)), sampler.sampling.endpoints(&scraper, identity, endpoints));
-            let Some((machine, endpoints)) = stop.run_until_cancelled(sampling).await else { return };
-            let attempts = iter::once(Attempt::from(&machine)).chain(endpoints.iter().map(Attempt::from));
-            if let Err(error) = retain(attempts, recorder, Timestamp::now()).await {
-                tracing::warn!(error = %Report::new(error), "Could not retain telemetry sample");
-            }
-        });
-        let asking = async {
-            while let Some(answer) = stop.run_until_cancelled(collection::is_first(&client, ahead)).await {
-                is_first.store(answer, Ordering::Relaxed);
-                _ = stop.run_until_cancelled(sleep(period)).await;
-            }
-        };
-        join(asking, sampled).await;
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn scrapes(document: &Document, environment: &Environment) -> Vec<Scrape> {
-    environment.prometheus.iter().map(|scrape| Scrape { timeout: scrape.timeout.or(document.timeout), ..scrape.clone() }).collect()
+impl Operator<'_> {
+    pub(super) fn scrapes(&self) -> Vec<Scrape> { self.environment.prometheus.iter().map(|scrape| Scrape { timeout: scrape.timeout.or(self.document.timeout), ..scrape.clone() }).collect() }
 }
 
-fn published(document: &Document, environment: &Environment, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> (Vec<Route>, Result<(), DeploymentError>) {
-    let is_entrance = state.entrance(machine).is_some();
-    let (addressed, refused) = if is_entrance { environment.addressed_routes(&document.apps) } else { Default::default() };
-    let addressed = addressed.into_iter().map(|(_, route)| route).collect::<Vec<_>>();
-    (Route::declared(environment, &addressed), DeploymentError::all(refused.into_iter().map(DeploymentError::from)))
+impl Collector<'_> {
+    pub(in crate::observation) async fn sample(&self) {
+        let (sources, period, ahead) = (&self.collecting.sources, self.settings.period, self.settings.ahead().map(|store| store.endpoint.as_ref()).collect::<Vec<_>>());
+        let (docker, scraper, client, is_first) = (OnceLock::new(), Scraper::new(USER_AGENT), Client::new(), AtomicBool::new(ahead.is_empty()));
+        let sampled = ticks(period).take_until(self.stop.cancelled()).for_each(async |_| {
+            let (machine, identity) = (Machine::LOCAL, self.identity.clone());
+            let sampler = Sampler { machine, project: &self.project, identity, parallel: self.parallel, until: Some(Instant::now() + period) };
+            let connected =
+                docker.get_or_try_init(|| Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref())).map(|docker| docker.project(&self.project, self.parallel))).cloned().map_err(DeploymentError::from);
+            let endpoints = sources.endpoints.get(..).filter(|_| is_first.load(Ordering::Relaxed)).unwrap_or_default();
+            let sampling = join(Box::pin(sampler.sample(Timestamp::now(), connected, sources)), sampler.endpoints(&scraper, endpoints));
+            let Some((machine, prometheus)) = self.stop.run_until_cancelled(sampling).await else { return };
+            let Settings { backend, environment, host, .. } = self.settings;
+            let collection = Collection { namespace: backend.clone(), environment: environment.clone(), machines: iter::once((host.clone(), machine)).collect(), prometheus };
+            if let Err(error) = collection.retain(self.recorder, Timestamp::now()).await {
+                tracing::warn!(error = %Report::new(error), "Could not retain telemetry sample");
+            }
+        });
+        let asking = async {
+            while let Some(answer) = self.stop.run_until_cancelled(collection::is_first(&client, ahead.iter().copied())).await {
+                is_first.store(answer, Ordering::Relaxed);
+                _ = self.stop.run_until_cancelled(sleep(period)).await;
+            }
+        };
+        join(asking, sampled).await;
+    }
 }

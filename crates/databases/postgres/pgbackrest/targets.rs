@@ -80,22 +80,16 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    #[must_use]
     pub const fn target(&self) -> Target { self.target }
 
-    #[must_use]
     pub const fn backup(&self) -> &BaseBackup { &self.backup }
 
-    #[must_use]
     pub const fn timeline(&self) -> u32 { self.timeline }
 
-    #[must_use]
     pub const fn reaches(&self) -> Lsn { self.reaches }
 
-    #[must_use]
     pub const fn replayed_bytes(&self) -> u64 { self.reaches.bytes_since(self.backup.position.lsn) }
 
-    #[must_use]
     pub fn stop(&self) -> Option<[(&'static str, String); 2]> {
         match self.target {
             Target::Newest => None,
@@ -104,7 +98,6 @@ impl Recovery {
         }
     }
 
-    #[must_use]
     pub fn restore_options(&self, excluded: &[u32]) -> Vec<String> {
         let own = [format!("--set={}", self.backup.label), "--type=default".to_owned(), format!("--target-timeline={}", self.timeline), "--delta".to_owned()];
         own.into_iter().chain(excluded.iter().map(|database| format!("--db-exclude={database}"))).collect()

@@ -1,36 +1,28 @@
-use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator};
-use zirbana::container::Container;
-use zirbana::daemon::{Daemon, HostDuty};
+use nonempty_collections::{NEBTreeSet, NEVec};
 use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject, grouped};
 use zirbana::filesystem::Server;
-use zirbana::hosting::ServiceKind;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::values::SettingValue;
-use zirbana::volume::{Access, Volume};
 use zirbana_postgres::installation::Installation;
-use zirbana_reachability::networks::{Attachment, Links};
+use zirbana_reachability::networks::Attachment;
 
-use self::model::{Model, Solution};
-use self::occupancy::{Fleet, Holding, Occupancy, Pool};
-use self::program::{Range, whole};
+use self::model::Model;
+use self::occupancy::{Fleet, Pool};
+use self::program::{Domain, Range, whole};
 use self::workloads::{Demand, Prerequisite, Workloads};
 use crate::candidates::{Assignment, Candidates};
-use crate::catalog::{ServiceEngine, interface};
-use crate::dependencies::Dependencies;
 use crate::errors::{PlacementConflict, PlanError, require_empty};
 use crate::inventory::{Availability, Compute, Evidence, Resource};
 use crate::links::{Link, Relation};
 use crate::placement::{Intent, Placement};
-use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
-use crate::services::{Hosting, Instance, MessageBinding, ServicePlacement, ShareKind, collisions, reverse_proxy};
+use crate::services::{Hosting, Instance, MessageBinding, ServicePlacement, ShareKind};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -64,147 +56,8 @@ pub struct Reserved {
 
 #[derive(Debug)]
 pub struct Admission {
-    pub links: Links<Address>,
     pub result: Result<(), PlanError>,
     pub memory: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, Size>>,
-}
-
-// --- [ARRANGEMENTS]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Arrangement {
-    fleet: Fleet,
-    workloads: Workloads,
-    evidence: Evidence,
-}
-
-impl Arrangement {
-    fn occupancy(&self, links: Links<Address>) -> Occupancy<'_> { Occupancy::new(&self.fleet, &self.workloads, &self.evidence, links) }
-}
-
-#[derive(Debug)]
-struct Proposal {
-    change: Change,
-    omitted: BTreeSet<Link>,
-    volumes: BTreeSet<Address>,
-    arrangement: Arrangement,
-}
-
-#[derive(Debug)]
-struct Solved {
-    proposal: Proposal,
-    solution: Solution,
-    assigned: BTreeMap<Address, Assignment>,
-    instances: Vec<Instance<Hosting>>,
-}
-
-impl Solved {
-    fn machines(&self, workload: &Address) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
-        let evidence = &self.proposal.arrangement.evidence;
-        self.assigned.get(workload).into_iter().flat_map(move |assigned| evidence.served(assigned))
-    }
-
-    fn places(&self, workload: &Address) -> BTreeSet<ComputeTarget> {
-        let cluster = self.proposal.arrangement.workloads.clustered.get(workload).cloned().map(ComputeTarget::from);
-        self.machines(workload).cloned().map(ComputeTarget::from).chain(cluster).collect()
-    }
-
-    fn mounts(&self, occupancy: &Occupancy<'_>, volume: &Volume<Candidates>, client: &Address) -> BTreeSet<ComputeTarget> {
-        let Arrangement { fleet, workloads, evidence } = &self.proposal.arrangement;
-        let server = volume.shared_filesystem().and_then(|filesystem| fleet.filesystems.get(&Address::from(filesystem)));
-        let is_answering = server.and_then(|server| Id::<{ Kind::Machine }>::try_from(server).ok()).is_none_or(|machine| evidence.availability(&machine).is_usable());
-        let path = workloads.prerequisites.iter().find(|prerequisite| is_answering && prerequisite.link.from == *client && Some(&prerequisite.link.to) == server);
-        let stands = |machine: &Id<{ Kind::Machine }>| self.assigned.get(client).is_some_and(|assigned| assigned.on(machine).is_some());
-        let reaches = |machine: &Id<{ Kind::Machine }>| path.is_none_or(|path| occupancy.joins(path, &machine.into(), &path.link.to));
-        self.places(client).into_iter().filter(|target| target.try_as_machine_ref().is_none_or(|machine| stands(machine) || reaches(machine))).collect()
-    }
-
-    fn resources(
-        &self,
-        occupancy: &Occupancy<'_>,
-        Resources { containers, daemons, volumes, .. }: &Resources<Candidates, Hosting<Candidates>>,
-        dependencies: &Dependencies,
-    ) -> Resources<Id<{ Kind::Machine }>, Hosting, BTreeSet<ComputeTarget>> {
-        let on = |workload: Address| self.machines(&workload).next().cloned();
-        let volumes = volumes.iter().filter_map(|volume| {
-            let id = Address::from(&volume.id);
-            let is_shared = volume.access != Access::SingleMachine && !self.proposal.arrangement.workloads.clustered.contains_key(&id);
-            let clients = dependencies.links().iter().filter(|link| link.to == id).map(|link| &link.from);
-            let on = if is_shared { clients.flat_map(|client| self.mounts(occupancy, volume, client)).collect() } else { self.places(&id) };
-            (!on.is_empty() || is_shared && self.proposal.volumes.contains(&id)).then(|| Volume { on, ..volume.clone() })
-        });
-        Resources {
-            containers: containers.iter().filter_map(|container| Some(Container { on: on((&container.id).into())?, ..container.clone() })).collect(),
-            daemons: daemons.iter().filter_map(|daemon| Some(Daemon { on: on((&daemon.id).into())?, ..daemon.clone() })).collect(),
-            instances: self.instances.clone(),
-            volumes: volumes.collect(),
-        }
-    }
-
-    fn links(&self, relays: &BTreeMap<Address, BTreeSet<Id<{ Kind::Machine }>>>, called: &BTreeMap<Address, BTreeSet<ComputeTarget>>) -> Vec<Link> {
-        let Arrangement { fleet, workloads, .. } = &self.proposal.arrangement;
-        let proxies = self.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
-        let proxies = proxies.flat_map(|proxy| proxy.hosting.machines().map(move |on| (proxy.address(), on))).collect_vec();
-        let storing = self.instances.iter().filter(|instance| interface(instance.category).is_proxied).cartesian_product(&proxies);
-        let storing = storing.filter(|(instance, (_, on))| instance.hosting.runs_on(on.name())).map(|(instance, (proxy, _))| Link::new(instance.address(), Relation::Configures, proxy.clone()));
-        let calling = called.iter().filter(|_| fleet.is_distributed).cartesian_product(&proxies);
-        let calling = calling.filter(|((_, callers), (_, on))| callers.contains(&ComputeTarget::from((*on).clone())));
-        let calling = calling.map(|((process, _), (proxy, _))| Link::new(process.clone(), Relation::Configures, proxy.clone()));
-        let relayed =
-            relays.iter().flat_map(|(database, machines)| machines.iter().map(move |on| Link::new(database.clone(), Relation::Configures, Address::from(on).child(HostDuty::OutboxRelay.into()))));
-        let on_machines = self.assigned.iter().filter(|(workload, _)| workload.kind() != Kind::Machine);
-        let on_machines = on_machines.flat_map(|(workload, assigned)| assigned.machines().map(move |(on, _)| Link::new(workload.clone(), Relation::RunsOn, on)));
-        let in_clusters = workloads.clustered.iter().map(|(workload, cluster)| Link::new(workload.clone(), Relation::RunsOn, cluster));
-        let fronting = proxies.iter().map(|(proxy, on)| Link::new(proxy.clone(), Relation::RunsOn, *on));
-        storing.chain(calling).chain(relayed).chain(on_machines).chain(in_clusters).chain(fronting).collect()
-    }
-
-    fn joined(&self, occupancy: &Occupancy<'_>, links: Links<Address>) -> Links<Address> {
-        let stands = |workload: &Address| match workload.kind() {
-            Kind::SharedFilesystem => vec![workload.clone()],
-            _ if self.assigned.get(workload).is_some_and(|assigned| matches!(assigned, Assignment::Machines(_))) => self.machines(workload).map(Address::from).collect(),
-            _ => occupancy.place(workload).unwrap_or_default().iter().map(Address::from).collect(),
-        };
-        let joined = self.proposal.arrangement.workloads.prerequisites.iter().filter(|prerequisite| !prerequisite.is_local()).flat_map(|prerequisite| {
-            let Link { from, to, .. } = &prerequisite.link;
-            let (dialing, answering) = if prerequisite.is_entry() { (to, from) } else { (from, to) };
-            stands(dialing).into_iter().cartesian_product(stands(answering)).collect_vec()
-        });
-        let joined = joined.collect::<BTreeSet<_>>();
-        links.only(&joined.iter().map(|(dialing, answering)| (dialing, answering)).collect())
-    }
-
-    fn occupied(&self, occupancy: &Occupancy<'_>) -> BTreeMap<Id<{ Kind::Machine }>, BTreeMap<Address, (usize, Compute)>> {
-        let proxies = self.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
-        let front = Compute { memory: ServiceEngine::Traefik.memory(ServiceKind::ReverseProxy), .. };
-        let fronts = proxies.flat_map(|proxy| proxy.hosting.machines().map(move |on| (on.clone(), [(proxy.address(), (1, front))])));
-        let machines = self.assigned.values().flat_map(Assignment::hosts).collect::<BTreeSet<_>>();
-        let placed = machines.into_iter().flat_map(|machine| {
-            let requested = occupancy.requested(machine).filter_map(|holding| Some(Holding { copies: self.assigned.get(holding.workload)?.on(machine)?.get(), ..holding }));
-            let held = requested.chain(occupancy.holdings(machine)).map(|holding| (machine.clone(), [(holding.workload.clone(), (holding.copies, holding.compute))]));
-            held.collect_vec()
-        });
-        grouped(placed.chain(fronts))
-    }
-
-    fn reserved(&self, occupied: &BTreeMap<Id<{ Kind::Machine }>, BTreeMap<Address, (usize, Compute)>>) -> BTreeMap<Id<{ Kind::Machine }>, Reserved> {
-        let Arrangement { workloads, evidence, .. } = &self.proposal.arrangement;
-        let ranges = iter::chain(&workloads.requested, &workloads.others).filter(|(workload, _)| self.assigned.contains_key(*workload) && !workloads.clustered.contains_key(*workload));
-        let ranges = ranges.filter_map(|(workload, demand)| Some((workload, demand, demand.scale?.share))).collect_vec();
-        let shares = ranges.iter().flat_map(|&(workload, demand, share)| {
-            let observed = evidence.compute.get(workload);
-            let largest = observed.and_then(|held| held.values().copied().reduce(Compute::reserve));
-            let compute = move |machine: &Id<{ Kind::Machine }>| demand.running(observed.and_then(|held| held.get(machine.name())).copied().or(largest));
-            demand.machines.keys().map(move |machine| (machine.clone(), [(workload, compute(machine), share)]))
-        });
-        let fixed = occupied.iter().flat_map(|(machine, held)| held.iter().map(move |(workload, &(copies, compute))| (machine, workload, copies, compute)));
-        let fixed = fixed.filter(|(_, workload, ..)| !ranges.iter().any(|(range, ..)| range == workload)).map(|(machine, workload, copies, compute)| {
-            let least = workloads.get(workload).and_then(Demand::elastic).or(compute.memory);
-            (machine.clone(), [(workload, Compute { memory: least, ..compute }, copies)])
-        });
-        let parts = grouped::<_, _, Vec<_>>(shares.chain(fixed));
-        parts.into_iter().map(|(machine, parts)| (machine, Reserved::new(&parts))).collect()
-    }
 }
 
 // --- [SCHEDULES]
@@ -217,7 +70,7 @@ pub struct Schedule {
     within: Subject,
     change: Change,
     evidence: Evidence,
-    links: Links<Address>,
+    joined: BTreeSet<(Address, Address)>,
 }
 
 impl Schedule {
@@ -225,40 +78,46 @@ impl Schedule {
 
     pub fn solve(&self, mut limits: SearchLimits) -> Result<Placement, PlanError> {
         let units = self.intent.dependencies.units(&self.change);
-        match self.assign(self.change.clone(), true, &mut limits) {
-            Ok(solved) => self.placement(&solved, BTreeMap::new()),
+        match self.assign(&self.change, None, &mut limits) {
             Err(PlanError::Conflicts(mut conflicts)) if units.len() > 1 => {
                 let is_assigned = |unit: &Address| self.evidence.assigned.keys().any(|workload| unit.contains(workload));
                 let (assigned, free): (Vec<_>, Vec<_>) = units.into_iter().partition(is_assigned);
-                let (fitting, refused) = self.assign_each(assigned, None, BTreeMap::new(), &mut limits)?;
-                match self.assign_each(free.into_iter().chain(refused.keys().cloned()).collect(), fitting, refused, &mut limits)? {
-                    (Some(fitting), refused) => match self.assign(fitting.proposal.change.clone(), true, &mut limits) {
-                        Err(PlanError::Interrupted(reason)) => self.placement(&Solved { solution: Solution { interruption: Some(reason), ..fitting.solution }, ..fitting }, refused),
-                        best => self.placement(&best?, refused),
-                    },
-                    (None, refused) => {
-                        let further = refused.into_values().flatten().filter(|conflict| !conflicts.contains(conflict)).unique_by(ToString::to_string).collect_vec();
-                        conflicts.extend(further);
-                        Err(PlanError::Conflicts(conflicts))
-                    }
-                }
+                let together = (assigned.len() > 1 && !free.is_empty()).then(|| self.fit(assigned.iter().cloned().collect(), &mut limits));
+                let (fitting, refused) = match together {
+                    Some(Ok(fitting)) => (Some(fitting), BTreeMap::new()),
+                    Some(Err(PlanError::Conflicts(_) | PlanError::Interrupted(_))) | None => self.fit_each(assigned, None, BTreeMap::new(), &mut limits)?,
+                    Some(Err(error)) => return Err(error),
+                };
+                let (fitting, refused) = self.fit_each(free.into_iter().chain(refused.keys().cloned()).collect(), fitting, refused, &mut limits)?;
+                let Some((change, domain)) = fitting else {
+                    let further = refused.into_values().flatten().filter(|conflict| !conflicts.contains(conflict)).unique_by(ToString::to_string).collect_vec();
+                    conflicts.extend(further);
+                    return Err(PlanError::Conflicts(conflicts));
+                };
+                Ok(Placement { refused, ..self.assign(&change, Some(domain), &mut limits)? })
             }
-            Err(error) => Err(error),
+            solved => solved,
         }
     }
 
-    fn assign_each(
+    fn fit(&self, units: BTreeSet<Address>, limits: &mut SearchLimits) -> Result<(Change, Domain), PlanError> {
+        let change = Change { chosen: NEBTreeSet::try_from_set(units), ..self.change };
+        let domain = self.propose(&change).and_then(|(_, occupancy)| Model::new(&occupancy).fit(limits))?;
+        Ok((change, domain))
+    }
+
+    fn fit_each(
         &self,
         units: Vec<Address>,
-        fitting: Option<Solved>,
+        fitting: Option<(Change, Domain)>,
         refused: BTreeMap<Address, NEVec<PlacementConflict>>,
         limits: &mut SearchLimits,
-    ) -> Result<(Option<Solved>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
+    ) -> Result<(Option<(Change, Domain)>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
         let tried = units.len();
         let (fitting, refused) = units.into_iter().try_fold((fitting, refused), |(fitting, mut refused), unit| {
-            let chosen = fitting.iter().flat_map(|solved: &Solved| &solved.proposal.change.chosen).flatten().chain([&unit]).cloned().collect();
+            let chosen = fitting.iter().flat_map(|(change, _): &(Change, Domain)| &change.chosen).flatten().chain([&unit]).cloned().collect();
             let earlier = refused.remove(&unit);
-            match self.assign(Change { chosen: NEBTreeSet::try_from_set(chosen), ..self.change }, false, limits) {
+            match self.fit(chosen, limits) {
                 Ok(together) => Ok::<_, PlanError>((Some(together), refused)),
                 Err(error) => {
                     refused.insert(unit, conflicts(error, earlier)?);
@@ -266,96 +125,93 @@ impl Schedule {
                 }
             }
         })?;
-        if refused.is_empty() || refused.len() == tried { Ok((fitting, refused)) } else { self.assign_each(refused.keys().cloned().collect(), fitting, refused, limits) }
+        if refused.is_empty() || refused.len() == tried { Ok((fitting, refused)) } else { self.fit_each(refused.keys().cloned().collect(), fitting, refused, limits) }
     }
 
-    fn assign(&self, change: Change, is_optimal: bool, limits: &mut SearchLimits) -> Result<Solved, PlanError> {
-        let (proposal, candidates) = self.propose(change)?;
-        let Arrangement { fleet, workloads, evidence } = &proposal.arrangement;
-        let (solution, assigned) = {
-            let occupancy = proposal.arrangement.occupancy(self.links.clone());
+    fn assign(&self, change: &Change, fitting: Option<Domain>, limits: &mut SearchLimits) -> Result<Placement, PlanError> {
+        let (intent, mut occupancy) = self.propose(change)?;
+        let (assigned, choices, unmet, interruption) = {
             let model = Model::new(&occupancy);
-            let solution = model.solve(is_optimal, limits)?;
-            let assigned = model.assignments(&solution.domain);
-            (solution, assigned)
+            let solution = model.solve(fitting, limits)?;
+            (model.assignments(&solution.domain), model.choices(&solution), model.unmet(&solution), solution.interruption)
         };
-        let hosts = |workload: &Address| assigned.get(workload).into_iter().flat_map(|assigned| evidence.served(assigned)).cloned().collect::<BTreeSet<_>>();
-        let mut instances = candidates.into_iter().filter_map(|instance| instance.assigned(hosts)).collect_vec();
-        let storing = instances.iter().filter(|instance| interface(instance.category).is_proxied).flat_map(|instance| instance.hosting.machines().cloned());
-        let calling = workloads.calls.iter().filter(|_| fleet.is_distributed).flat_map(|(_, caller)| hosts(caller));
-        let fronted = storing.chain(calling).collect::<BTreeSet<_>>();
-        instances.extend(fronted.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| Hosting::Machines { engine, on: NEBTreeSet::new(on.clone()) })));
-        require_empty(collisions(&instances, &self.within)).map_err(PlanError::Refused)?;
-        Ok(Solved { proposal, solution, assigned, instances })
+        let relays = occupancy.workloads.relays.iter().map(|(database, relaying)| (database.clone(), relaying.iter().flat_map(|workload| occupancy.hosts(&assigned, workload)).cloned().collect()));
+        let relays = relays.collect();
+        let intent = intent.assigned(&occupancy, &assigned, &relays);
+        let (selection, joined, occupied) = (intent.dependencies.select(change, &self.evidence)?, occupancy.joined(&assigned), occupancy.occupied(&assigned));
+        let (reserved, memory) = (occupancy.reserved(&assigned, &occupied), occupancy.budgets(&intent.resources.instances, &occupied));
+        occupancy.evidence.assigned = assigned;
+        Ok(Placement { intent, relays, selection, refused: BTreeMap::new(), unmet, choices, joined, memory, reserved, interruption, occupancy, occupied })
     }
 
     // --- [PROPOSALS]
 
-    fn propose(&self, change: Change) -> Result<(Proposal, Vec<Instance<Hosting<Candidates>>>), PlanError> {
-        let (intent, observed) = (&self.intent, &self.evidence);
-        let (selection, present) = (intent.dependencies.select(&change, observed)?, intent.dependencies.present(observed));
-        let is_new = |address: &Address| !change.removed && selection.role(address) == Some(Role::Included);
+    fn propose(&self, change: &Change) -> Result<(Intent, Occupancy), PlanError> {
+        let (observed, dependencies) = (&self.evidence, &self.intent.dependencies);
+        let (selection, present) = (dependencies.select(change, observed)?, dependencies.present(observed));
+        let is_kept = |address: &Address| !selection.includes(address);
+        let is_new = |address: &Address| !change.removed && selection.includes(address);
         let is_needed = |address: &Address| !change.removed && selection.role(address) == Some(Role::Required);
-        let is_kept = |address: &Address| selection.role(address) != Some(Role::Included);
         let stays = |address: &Address| match selection.role(address) {
             Some(Role::Included) => !change.removed,
             Some(Role::Required) => true,
             Some(Role::Affected) | None => present.contains(address),
         };
-        let volumes = || intent.resources.volumes.iter().map(|volume| Address::from(&volume.id));
 
-        let mut omitted = BTreeSet::new();
-        let instances = intent.resources.instances.iter().filter(|instance| stays(&instance.address())).cloned().map(|mut instance| {
+        let mut intent = self.intent.retained(stays);
+        for instance in &mut intent.resources.instances {
             instance.shares.retain(|share| stays(&share.owner));
             for share in instance.shares.iter_mut().filter(|share| !is_new(&share.owner)) {
                 if let ShareKind::Database { messages, .. } = &mut share.kind
                     && let Some(recorded) = observed.messages.get(&share.owner)
                 {
                     let absent = |message: &MessageBinding| !(recorded.contains(&message.native_name) || message.delivery.is_stored() && is_new(&message.name));
-                    omitted.extend(messages.extract_if(.., absent).filter_map(|message| Link::message(&share.owner, &message)));
+                    let omitted = messages.extract_if(.., absent).filter_map(|message| Link::message(&share.owner, &message)).collect::<BTreeSet<_>>();
+                    intent.dependencies.links.retain(|link| !omitted.contains(link));
                 }
             }
-            instance
-        });
-        let instances = instances.collect_vec();
+        }
 
-        let kept = observed.clustered.iter().filter(|(workload, _)| is_kept(workload)).map(|(workload, held)| (workload.clone(), held.clone())).collect::<BTreeMap<_, _>>();
-        let entering = intent.clustered().into_iter().filter(|(workload, _)| is_new(workload));
-        let clustered = entering.chain(kept.iter().map(|(workload, (cluster, _))| (workload.clone(), cluster.clone()))).collect::<BTreeMap<_, _>>();
-        let needed = instances.iter().filter(|instance| is_new(&instance.address()) || is_needed(&instance.address()));
-        let moving = volumes().filter(is_new).filter_map(|volume| self.stranded(&volume, clustered.get(&volume)));
-        let mounts = intent.dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.to.kind() == Kind::Volume && stays(&link.from));
+        let entering = intent.places().filter(|(workload, _)| is_new(workload)).filter_map(|(workload, on)| Some((workload, on.places().clusters().next()?.clone())));
+        let staying = observed.running.iter().filter(|(workload, _)| is_kept(workload)).filter_map(|(workload, on)| Some((workload.clone(), on.clusters().next()?.clone())));
+        let clustered = entering.chain(staying).collect::<BTreeMap<_, _>>();
+        let needed = intent.resources.instances.iter().filter(|instance| is_new(&instance.address()) || is_needed(&instance.address()));
+        let moving = intent.resources.volumes.iter().map(|volume| Address::from(&volume.id)).filter(is_new).filter_map(|volume| self.stranded(&volume, clustered.get(&volume)));
+        let mounts = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.to.kind() == Kind::Volume && stays(&link.from));
         let apart = mounts.filter(|link| is_new(&link.from) || is_new(&link.to)).filter_map(|Link { from, to, .. }| {
             let [cluster, held] = [from, to].map(|workload| clustered.get(workload).cloned());
             (cluster != held).then(|| PlacementConflict::Apart { workload: from.clone(), cluster, volume: to.clone(), held })
         });
         require_empty(needed.flat_map(|instance| self.service_conflicts(instance)).chain(moving).chain(apart)).map_err(PlanError::Conflicts)?;
 
-        let demands = intent.demands(observed, stays).into_iter().filter(|(workload, _)| is_kept(workload) || !change.removed);
+        let calls = dependencies.calls().filter(|(called, caller)| stays(called) && stays(caller)).map(|(called, caller)| (called.clone(), caller.clone())).collect::<BTreeSet<_>>();
+        let callers = calls.iter().filter(|_| self.fleet.is_distributed).map(|(_, caller)| caller).collect();
+        let demands = self.intent.demands(observed, &callers, stays).into_iter().filter(|(workload, _)| is_kept(workload) || !change.removed);
         let (requested, others) = demands.partition::<BTreeMap<_, _>, _>(|(workload, _)| is_new(workload));
         let required = others.keys().chain(observed.running.keys()).chain(observed.retained.keys()).filter(|workload| is_needed(workload)).cloned().collect();
-        let calls = intent.dependencies.calls().filter(|(called, caller)| stays(called) && stays(caller)).map(|(called, caller)| (called.clone(), caller.clone())).collect();
-        let relays = intent.relays(&instances, &clustered);
+        let relays = intent.relays(|workload| clustered.contains_key(workload));
         let is_awaited = |Prerequisite { link, .. }: &Prerequisite| {
-            let entrance = Id::<{ Kind::Machine }>::try_from(&link.to).ok().filter(|_| link.relation == Relation::Serves);
+            let entrance = ComputeTarget::try_from(&link.to).ok().filter(|_| link.relation == Relation::Serves);
             entrance.is_some_and(|entrance| observed.availability(&entrance) == Availability::Lost)
         };
-        let prerequisites = intent.prerequisites(stays, is_new, &omitted, &relays, &self.fleet.filesystems);
-        let prerequisites = prerequisites.into_iter().filter(|prerequisite| !is_awaited(prerequisite)).collect();
-        let is_on_machines = |workload: &Address| is_kept(workload) || !change.removed && !clustered.contains_key(workload);
+        let prerequisites = intent.prerequisites(stays, is_new, &relays, &self.fleet.filesystems).into_iter().filter(|prerequisite| !is_awaited(prerequisite)).collect();
+        let workloads = Workloads { requested, others, prerequisites, calls, clients: intent.clients(), relays, required };
+
+        let is_lasting = |workload: &Address| is_kept(workload) || !change.removed && !clustered.contains_key(workload);
+        let running = observed.running.iter().filter(|(workload, _)| is_lasting(workload)).map(|(workload, on)| {
+            let stands = |target: &ComputeTarget| is_kept(workload) || target.try_as_machine_ref().is_some();
+            (workload.clone(), on.0.iter().filter(|(target, _)| stands(target)).map(|(target, &copies)| (target.clone(), copies)).collect())
+        });
         let evidence = Evidence {
-            running: observed.running.iter().filter(|(workload, _)| is_on_machines(workload)).map(|(workload, hosts)| (workload.clone(), hosts.clone())).collect(),
-            clustered: kept,
-            retained: observed.retained.iter().filter(|(workload, _)| is_on_machines(workload)).map(|(workload, stored)| (workload.clone(), stored.clone())).collect(),
+            running: running.collect(),
+            retained: observed.retained.iter().filter(|(workload, _)| is_lasting(workload)).map(|(workload, stored)| (workload.clone(), stored.clone())).collect(),
             ..observed.clone()
         };
-        let volumes = volumes().filter(stays).collect();
-        let workloads = Workloads { requested, others, clustered, prerequisites, calls, clients: intent.clients(), relays, required };
-        Ok((Proposal { change, omitted, volumes, arrangement: Arrangement { fleet: self.fleet.clone(), workloads, evidence } }, instances))
+        Ok((intent, Occupancy::new(self.fleet.clone(), workloads, evidence, self.joined.clone())))
     }
 
     fn stranded(&self, volume: &Address, cluster: Option<&Id<{ Kind::Cluster }>>) -> Option<PlacementConflict> {
-        let held = self.evidence.clustered.get(volume).map(|(held, _)| held);
+        let held = self.evidence.running.get(volume).and_then(|on| on.clusters().next());
         let to = cluster.map_or_else(|| "a machine".to_owned(), ToString::to_string);
         let at = match (held, cluster) {
             (Some(held), Some(cluster)) if held == cluster => None,
@@ -385,41 +241,11 @@ impl Schedule {
         let held = instance.hosting.provider().zip(self.machine_of(&instance.address()));
         invalid.chain(held.map(|(offering, at)| PlacementConflict::Stored { workload: instance.address(), at, to: offering.to_string() })).collect()
     }
-
-    // --- [PLACEMENTS]
-
-    fn placement(&self, solved: &Solved, refused: BTreeMap<Address, NEVec<PlacementConflict>>) -> Result<Placement, PlanError> {
-        let Solved { proposal: Proposal { change, omitted, arrangement, .. }, solution, assigned, instances } = solved;
-        let occupancy = arrangement.occupancy(self.links.clone());
-        let model = Model::new(&occupancy);
-        let (choices, unmet) = (model.choices(solution), model.unmet(solution));
-
-        let mut dependencies = self.intent.dependencies.clone();
-        dependencies.links.retain(|link| !omitted.contains(link));
-        let processes = self.intent.processes.iter().filter_map(|run| Some(Run { on: assigned.get(&Address::from(&run.process))?.clone(), ..run.clone() })).collect_vec();
-        let resources = solved.resources(&occupancy, &self.intent.resources, &dependencies);
-        let running = processes.iter().map(|run| Address::from(&run.process)).chain(resources.containers.iter().map(|container| Address::from(&container.id))).collect::<BTreeSet<_>>();
-        let routes = self.intent.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(|workload| running.contains(workload))).cloned().collect();
-        let called = dependencies.calls().map(|(process, caller)| (process.clone(), solved.places(caller))).filter(|(_, places)| !places.is_empty());
-        let called = grouped::<_, _, BTreeSet<_>>(called);
-        let relays =
-            arrangement.workloads.relays.iter().map(|(database, relaying)| (database.clone(), relaying.iter().flat_map(|workload| solved.machines(workload)).cloned().collect::<BTreeSet<_>>()));
-        let relays = relays.collect::<BTreeMap<_, _>>();
-        dependencies.links.extend(solved.links(&relays, &called));
-
-        let occupied = solved.occupied(&occupancy);
-        let (reserved, memory) = (solved.reserved(&occupied), occupancy.budgets(instances, assigned));
-        let (selection, links) = (dependencies.select(change, &self.evidence)?, solved.joined(&occupancy, self.links.clone()));
-        let (entrances, interruption) = (self.intent.entrances.clone(), solution.interruption);
-        let arrangement = Arrangement { evidence: Evidence { assigned: assigned.clone(), ..arrangement.evidence.clone() }, ..arrangement.clone() };
-        Ok(Placement { resources, processes, routes, entrances, called, relays, dependencies, selection, refused, unmet, choices, links, memory, reserved, interruption, arrangement, occupied })
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Intent {
-    #[must_use]
     pub fn schedule(&self, environment: &Environment, change: Change, evidence: Evidence) -> Schedule {
         let mut intent = self.clone();
         let extending = self.resources.instances.iter().filter_map(|instance| Some((instance, evidence.installed.get(instance.name())?))).flat_map(|(instance, installed)| {
@@ -430,7 +256,7 @@ impl Intent {
         intent.dependencies.links.extend(extending);
         let pools = environment.machine_pools.iter().map(|pool| Pool {
             id: pool.id.clone(),
-            members: environment.machines.iter().filter(|machine| machine.pool.as_ref() == Some(&pool.id)).map(|machine| machine.id.clone()).collect(),
+            members: environment.pool_members(&pool.id).map(|machine| machine.id.clone().into()).collect(),
             least: pool.min.into(),
             spend: pool.spend,
         });
@@ -450,8 +276,8 @@ impl Intent {
             filesystems: filesystems.collect(),
             is_distributed: environment.machines.len() + environment.clusters.len() > 1,
         };
-        let links = evidence.links(|_| true);
-        Schedule { intent, fleet, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, links }
+        let joined = evidence.joined(|_| true);
+        Schedule { intent, fleet, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, joined }
     }
 }
 
@@ -471,31 +297,31 @@ impl Placement {
         held.filter(|allocation| allocation.workload.kind() != Kind::Machine)
     }
 
-    #[must_use]
     pub fn admit(&self, evidence: &Evidence) -> Admission {
-        let Arrangement { fleet, workloads, evidence: planned } = &self.arrangement;
+        let Occupancy { fleet, workloads, evidence: planned, .. } = &self.occupancy;
         let evidence = planned.refreshed(evidence);
-        let links = evidence.links(is_addressed);
-        let occupancy = Occupancy::new(fleet, workloads, &evidence, links.clone());
+        let joined = evidence.joined(is_addressed);
+        let occupancy = Occupancy::new(fleet.clone(), workloads.clone(), evidence, joined);
         let model = Model::new(&occupancy);
-        let result = model.admit(model.program.domain());
-        Admission { links, result, memory: occupancy.budgets(&self.resources.instances, &evidence.assigned) }
+        let domain = model.program.domain();
+        Admission { result: model.admit(domain), memory: occupancy.budgets(&self.resources.instances, &occupancy.occupied(&model.assignments(domain))) }
     }
 
     pub fn surge(&self, process: &Address, most: usize, evidence: &Evidence) -> Result<Option<Assignment>, PlanError> {
-        let Arrangement { fleet, workloads, evidence: planned } = &self.arrangement;
+        let Occupancy { fleet, workloads, evidence: planned, .. } = &self.occupancy;
         let evidence = planned.refreshed(evidence);
         let Some((demand, assigned)) = workloads.get(process).zip(evidence.assigned.get(process)) else { return Ok(None) };
-        let machines = assigned.machines().map(|(machine, copies)| {
-            let is_held = !demand.ports.is_empty() && evidence.copies(process, machine) > 0;
-            (machine.clone(), Range::up_to(whole(copies.get() - usize::from(is_held))))
+        let targets = assigned.0.iter().filter(|(target, copies)| **copies > 0 || target.try_as_cluster_ref().is_some()).map(|(target, &copies)| {
+            let is_held = !demand.ports.is_empty() && evidence.copies(process, target) > 0;
+            (target.clone(), Range::up_to(whole(copies - usize::from(is_held))))
         });
-        let demand = Demand { machines: machines.collect(), copies: Range::up_to(whole(most)), scale: None, ports: BTreeSet::new(), ..demand.clone() };
+        let demand = Demand { targets: targets.collect(), copies: Range::up_to(whole(most)), scale: None, ports: BTreeSet::new(), ..demand.clone() };
         let successor = process.child(Segment::Release);
         let (workloads, evidence) = (workloads.beside(process, &successor, demand), evidence.settled());
-        let occupancy = Occupancy::new(fleet, &workloads, &evidence, evidence.links(is_addressed));
+        let joined = evidence.joined(is_addressed);
+        let occupancy = Occupancy::new(fleet.clone(), workloads, evidence, joined);
         let model = Model::new(&occupancy);
-        match model.solve(true, &mut SearchLimits::default()) {
+        match model.solve(None, &mut SearchLimits::default()) {
             Ok(solution) => Ok(model.assignments(&solution.domain).remove(&successor).filter(|assigned| assigned.copies() > 0)),
             Err(PlanError::Conflicts(_)) => Ok(None),
             Err(error) => Err(error),
@@ -508,13 +334,12 @@ const fn is_addressed(attachment: &Attachment) -> bool { attachment.address.is_s
 fn conflicts(error: PlanError, earlier: Option<NEVec<PlacementConflict>>) -> Result<NEVec<PlacementConflict>, PlanError> {
     match error {
         PlanError::Conflicts(conflicts) => Ok(conflicts),
-        PlanError::Refused(refusals) => Ok(refusals.into_nonempty_iter().map(PlacementConflict::Invalid).collect()),
         PlanError::Interrupted(reason) => {
             let untried = PlacementConflict::Untried(reason);
             let earlier = earlier.into_iter().flatten().filter(|conflict| *conflict != untried).collect();
             Ok(NEVec::from((untried, earlier)))
         }
-        error @ (PlanError::Unbound { .. } | PlanError::Unconnected { .. } | PlanError::Unissued { .. } | PlanError::Solver(_)) => Err(error),
+        error @ (PlanError::Refused(_) | PlanError::Unbound { .. } | PlanError::Unconnected { .. } | PlanError::Unissued { .. } | PlanError::Solver(_)) => Err(error),
     }
 }
 
@@ -522,4 +347,5 @@ fn conflicts(error: PlanError, earlier: Option<NEVec<PlacementConflict>>) -> Res
 
 pub use choices::{Choice, Passed, Unmet};
 pub use model::Goal;
+pub(crate) use occupancy::Occupancy;
 pub use occupancy::proxy;

@@ -16,13 +16,14 @@ name = "kubernetes"
 path = "main.rs"
 
 [dependencies]
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 ipnet.workspace = true
-k8s-openapi = { workspace = true, features = ["latest"] }
-kube = { workspace = true, features = ["client", "runtime"] }
+k8s-openapi.workspace = true
+kube = { workspace = true, features = ["runtime"] }
 nonempty-collections.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
@@ -31,10 +32,11 @@ zirbana-registry.workspace = true
 zirbana-service-manager.workspace = true
 
 [dev-dependencies]
-jiff = { workspace = true, features = ["std"] }
+jiff.workspace = true
 rstest.workspace = true
 tar.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
+tokio-util = { workspace = true, features = ["io"] }
 zirbana-terminal.workspace = true
 
 [lints]

@@ -21,7 +21,7 @@ use uuid::Uuid;
 use zirbana::{literal, names::Name, project::Document, reference::LOCAL};
 use zirbana_deployment::plan::drift;
 use zirbana_deployment::releases::runs::{RunReport, RunState};
-use zirbana_deployment::requests::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, BackupTest};
+use zirbana_deployment::requests::backups::{BackupRemove, BackupRestore, BackupTest};
 use zirbana_deployment::requests::development::Config;
 use zirbana_deployment::requests::releases::Plan;
 use zirbana_deployment::requests::rotation::Rotate;
@@ -113,7 +113,6 @@ async fn a_client_can_apply_nothing_unseen_and_misname_nothing_unnoticed() -> Re
 
     let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
     let client = Client::start(&project).await?;
-    let database = json!({ "instance": "main", "name": "shop" });
     let requests = [
         ("destroy".to_owned(), json!({ "environment": "production", "apply": true })),
         ("plan".to_owned(), json!({ "environment": "production", "directory": "site" })),
@@ -121,16 +120,14 @@ async fn a_client_can_apply_nothing_unseen_and_misname_nothing_unnoticed() -> Re
         ("apply".to_owned(), json!({ "environment": "production", "app": ["app:web"] })),
         known::<Plan>(json!({ "environment": "production", "out": "backend.ts" }))?,
         known::<Plan>(json!({ "environment": LOCAL, "out": "new.json" }))?,
-        known::<BackupRestore>(json!({ "environment": "production", "archive": Uuid::nil() }))?,
-        known::<BackupRestore>(json!({ "environment": "production", "resource": "machine:web/bucket:media" }))?,
-        known::<BackupRestore>(json!({ "environment": "production", "resource": "bucket:product_images" }))?,
-        known::<BackupRestore>(json!({ "environment": "production", "resource": "app:shop/bucket:product-images" }))?,
-        known::<BackupRestore>(json!({ "environment": "production", "instance": "main", "database": "shop", "withdraw": true }))?,
-        known::<BackupCreate>(json!({ "environment": "production", "resource": "volume:uploads", "database": database }))?,
-        known::<BackupList>(json!({ "environment": "production", "sanitized": true, "database": database }))?,
-        known::<BackupList>(json!({ "environment": "production", "resource": "volume:uploads", "database": database }))?,
-        known::<BackupRemove>(json!({ "environment": "production", "resource": "volume:uploads", "archive": Uuid::nil(), "instance": "main" }))?,
-        known::<BackupTest>(json!({ "environment": "production", "resource": "volume:uploads", "instance": "main" }))?,
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "archive": Uuid::nil() })),
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "data": "machine:web/bucket:media" })),
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "data": "bucket:product_images" })),
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "data": "app:shop/bucket:product-images" })),
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "data": "main/shop", "withdraw": true })),
+        (BackupRestore::ID.to_owned(), json!({ "environment": "production", "data": "volume:uploads", "at": "2026-12-24T03:00:00Z" })),
+        (BackupRemove::ID.to_owned(), json!({ "environment": "production", "data": "volume:uploads" })),
+        known::<BackupTest>(json!({ "environment": "production" }))?,
         known::<BackupTest>(json!({ "live": "app:shop/database:db", "archive": Uuid::nil() }))?,
         known::<Rotate>(json!({ "environment": "production", "addresses": ["instance:main"], "withdraw": true }))?,
         known::<Query>(json!({ "shared": "production", "history": "observations.sqlite3" }))?,
@@ -156,7 +153,7 @@ async fn a_saved_plan_replaces_plans_alone_and_is_applied_as_it_was_reviewed() -
     let client = Client::start(&project).await?;
     let saving = |out: &str| json!({ "environment": "production", "out": out });
     fs_err::write(project.path("settings.json"), "{}")?;
-    for (tool, out, other) in [("plan", "release.json", json!({ "apps": ["app:web"] })), ("destroy", "removal.json", json!({ "parallel": 2 }))] {
+    for (tool, out, other) in [("plan", "release.json", json!({ "apps": ["app:web"] })), ("destroy", "removal.json", json!({ "environment": "production" }))] {
         fs_err::File::create(project.path(out))?;
         let (_, overwriting) = client.call::<Value>(tool, &saving("settings.json")).await?;
         assert_matches!(overwriting, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) }, "{tool}");

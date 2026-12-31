@@ -31,7 +31,6 @@ pub enum ProjectError {
 }
 
 impl ProjectError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Inaccessible { source, .. } => source.kind(),

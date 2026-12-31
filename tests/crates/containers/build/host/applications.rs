@@ -208,17 +208,19 @@ async fn an_evaluation_that_does_not_end_in_time_names_its_image() -> Outcome<()
 
 #[tokio::test]
 async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it() -> Outcome<()> {
-    let (docker, project) = (engine()?, Project::new(NAMESPACE, unique("files")));
+    let project = Project::new(NAMESPACE, unique("files"));
+    let docker = engine()?.project(&project, NonZero::<usize>::MIN);
     own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
     let content = Content::Files { folder: SITE.into(), from: None };
     let image = Box::pin(built(&docker, "files", content, &[])).await?;
     let probe = Probe { check: Some(Check::Http { port: const { NonZero::new(80).unwrap() }, path: "/index.html".to_owned() }), .. };
     let body = ContainerCreateBody { env: Some(vec!["SERVER_ROOT=/public".to_owned()]), ..ContainerCreateBody::default() };
-    let spec = ContainerSpec { identity: "files".to_owned(), name: project.container_name("files"), project, image, body: body.into(), probe, .. };
-    let id = docker.converge(&spec).await.map_err(|failures| format!("{failures:?}"))?;
+    let name = project.container_name("files");
+    let spec = ContainerSpec { identity: "files".to_owned(), name: name.clone(), image, body: body.into(), probe, .. };
+    docker.converge(&spec.into()).await?;
     let words = fs_err::read(checkout("files").join(SITE).join("words.bin"))?;
-    assert_eq!(docker.read_file(&NAMESPACE, &id, "/public/words.bin", Limits { .. }).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
-    let mode = async |path: &str| docker.file_status(&id, path).await.map(|held| held.map(|held| (held.file_mode & 0o777, held.link_target.is_empty())));
+    assert_eq!(docker.read_file(&name, "/public/words.bin", Limits { .. }).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
+    let mode = async |path: &str| docker.file_status(&name, path).await.map(|held| held.map(|held| (held.file_mode & 0o777, held.link_target.is_empty())));
     assert_eq!((mode("/public/index.html").await?, mode("/public/words.bin").await?), (Some((0o644, true)), Some((0o755, true))));
     assert_eq!((mode("/public/home.html").await?.map(|(_, plain)| plain), mode("/public/notes.txt").await?), (Some(false), None));
     Ok(())
@@ -260,7 +262,7 @@ async fn nuget_refuses_a_lockfile_without_the_platform_of_a_release() -> Outcome
     let content = Content::Application(application(Ecosystem::Dotnet { project: "apps/api/Api.csproj".into() }));
     let capture = captured(&docker, &home.path().display().to_string(), content, &[], repository.repository()).await?;
     let refused = loaded(&docker, &capture, &repository).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Command { output, .. }) if output.contains("NU1004") && output.contains("linux-"));
+    assert_matches!(refused, Err(BuildError::Command { output, .. }) if output.contains("NU1004") && output.contains("linux-"));
     Ok(())
 }
 
@@ -272,7 +274,7 @@ async fn a_failed_build_returns_what_its_command_said_and_leaves_no_image() -> O
     let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
     let failed = loaded(&docker, &capture, &repository).await;
     assert_matches!(
-        failed.as_ref().map_err(NEVec::first),
+        failed,
         Err(BuildError::Command { code: 17, output, .. }) if output.as_ref() == "fixture refused the build"
     );
     assert_eq!(docker.image(&capture.reference(&repository, &NEVec::new(docker.daemon().await?.platform), None).whole(), None).await?, None);
@@ -294,7 +296,7 @@ async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a
             }
         });
         let image = match select(pin!(loaded(&docker, &capture, &repository)), pruning).await {
-            Either::Left((image, _)) => image.map_err(|failures| format!("{failures:?}"))?,
+            Either::Left((image, _)) => image?,
             Either::Right((failures, _)) => return Err(format!("{failures:?}").into()),
         };
         assert!(docker.image(&image.reference.whole(), None).await?.is_some_and(|held| held.has_digest(&image.digest)), "{image}");

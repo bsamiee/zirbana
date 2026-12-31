@@ -1,62 +1,55 @@
-use core::{assert_matches, error::Error, future::ready, time::Duration};
+use core::future::{pending, ready};
+use core::{assert_matches, error::Error, time::Duration};
 use std::io;
 
+use axum::routing::{MethodRouter, get};
+use axum::{Json, Router};
 use bollard::errors::Error::DockerResponseServerError;
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum};
+use itertools::iproduct;
 use rstest::rstest;
+use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::UnixListener, time::timeout};
+use tokio_util::task::AbortOnDropHandle;
 use zirbana_docker::containers::{Container, StartFailure};
 use zirbana_docker::{ConnectionError, Docker, DockerError, Host};
+use zirbana_docker_tests::serve;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) fn listen() -> Result<(TempDir, UnixListener, Docker), Box<dyn Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    let socket = home.path().join("docker.sock");
-    Ok((home, UnixListener::bind(&socket)?, Docker::connect(Host::socket(&socket))?))
+pub(super) struct Daemon {
+    pub(super) docker: Docker,
+    _home: TempDir,
+    _serving: AbortOnDropHandle<io::Result<()>>,
 }
 
-async fn reply(listener: &UnixListener, id: &str) -> io::Result<()> {
-    let (mut connection, _) = listener.accept().await?;
-    connection.read_buf(&mut Vec::with_capacity(4096)).await?;
-    let body = format!(r#"{{"Id":"{id}","State":{{"Status":"running"}}}}"#);
-    connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await
+pub(super) fn daemon(router: Router) -> Result<Daemon, Box<dyn Error>> {
+    let home = TempDir::new_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let serving = serve(&socket, router)?;
+    Ok(Daemon { docker: Docker::connect(Host::socket(&socket))?, _home: home, _serving: serving })
 }
+
+fn running(id: &'static str) -> MethodRouter { get(async move || Json(json!({ "Id": id, "State": { "Status": "running" } }))) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_timeout_identifies_the_stalled_request_and_allows_the_next_request() -> Result<(), Box<dyn Error>> {
-    let (_home, listener, docker) = listen()?;
-    let serving = async {
-        let (mut stalled, _) = listener.accept().await?;
-        stalled.read_to_end(&mut Vec::new()).await?;
-        reply(&listener, "next").await
-    };
-    let calling = async {
-        let refused = docker.clone().with_request_timeout(Duration::from_millis(200)).container("stalled").await;
-        assert_matches!(refused, Err(DockerError::TimedOut { subject, .. }) if subject.ends_with("/containers/stalled/json"));
-        docker.container("next").await
-    };
-    let (served, answered) = timeout(Duration::from_secs(20), async { tokio::join!(serving, calling) }).await?;
-    served?;
-    assert_eq!(answered?.map(|held| held.id).as_deref(), Some("next"));
+    let served = daemon(Router::new().route("/{version}/containers/stalled/json", get(pending::<String>)).route("/{version}/containers/next/json", running("next")))?;
+    let refused = served.docker.clone().with_request_timeout(Duration::from_millis(200)).container("stalled").await;
+    assert_matches!(refused, Err(DockerError::TimedOut { subject, .. }) if subject.ends_with("/containers/stalled/json"));
+    assert_eq!(served.docker.container("next").await?.map(|held| held.id).as_deref(), Some("next"));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_closed_fence_blocks_writes_and_allows_reads() -> Result<(), Box<dyn Error>> {
-    let (_home, listener, docker) = listen()?;
-    let docker = docker.fenced(|| Box::pin(ready(Err(io::Error::other("the claim ended"))))).with_request_timeout(Duration::from_secs(10));
-    let calling = async {
-        assert_matches!(docker.stop("web").await, Err(DockerError::Fenced(reason)) if reason.to_string() == "the claim ended");
-        docker.container("web").await
-    };
-    let (served, read) = timeout(Duration::from_secs(20), async { tokio::join!(reply(&listener, "web"), calling) }).await?;
-    served?;
-    assert_eq!(read?.map(|held| held.id).as_deref(), Some("web"));
+    let served = daemon(Router::new().route("/{version}/containers/web/json", running("web")))?;
+    let docker = served.docker.clone().fenced(|| Box::pin(ready(Err(io::Error::other("the claim ended")))));
+    assert_matches!(docker.stop("web").await, Err(DockerError::Fenced(reason)) if reason.to_string() == "the claim ended");
+    assert_eq!(docker.container("web").await?.map(|held| held.id).as_deref(), Some("web"));
     Ok(())
 }
 
@@ -65,8 +58,10 @@ async fn a_closed_fence_blocks_writes_and_allows_reads() -> Result<(), Box<dyn E
 #[case::awaited(async |host: Host| host.answer(Duration::from_secs(20)).await)]
 #[tokio::test(start_paused = true)]
 async fn an_engine_that_accepts_and_never_answers_holds_nobody_for_ever(#[case] reach: impl AsyncFnOnce(Host) -> Result<Docker, DockerError>) -> Result<(), Box<dyn Error>> {
-    let (home, _listener, _) = listen()?;
-    let reaching = reach(Host::socket(&home.path().join("docker.sock")));
+    let home = TempDir::new_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let _listener = UnixListener::bind(&socket)?;
+    let reaching = reach(Host::socket(&socket));
     assert_matches!(timeout(Duration::from_mins(1), reaching).await?, Err(DockerError::TimedOut { .. }));
     Ok(())
 }
@@ -76,14 +71,10 @@ async fn stopped_engines_report_the_missing_or_stale_socket() -> Result<(), Box<
     let home = TempDir::new_in("/tmp")?;
     let [stale, missing] = ["stale.sock", "missing.sock"].map(|name| home.path().join(name));
     drop(UnixListener::bind(&stale)?);
-    for socket in [&stale, &missing] {
-        for answer in [Host::socket(socket).answer(Duration::ZERO).await, Host::socket(socket).answer(Duration::from_millis(50)).await] {
-            assert_matches!(answer, Err(refused) if refused.is_stopped() && refused.to_string().contains(&socket.display().to_string()));
-        }
-        assert_matches!(
-            Docker::connect(Host::socket(socket))?.container("any").await,
-            Err(DockerError::Unreachable(ConnectionError::Socket { socket: reported, .. })) if reported == *socket
-        );
+    for (socket, patience) in iproduct!([&stale, &missing], [Duration::ZERO, Duration::from_millis(50)]) {
+        let refused = Host::socket(socket).answer(patience).await.err().ok_or("a stopped engine answered")?;
+        assert!(refused.is_stopped(), "{refused:?}");
+        assert_matches!(refused, DockerError::Unreachable(ConnectionError { socket: reported, .. }) if *reported == **socket);
     }
     Ok(())
 }

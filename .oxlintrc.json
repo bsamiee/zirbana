@@ -11,6 +11,7 @@
     "no-undef": "off",
     "no-underscore-dangle": "off",
     "import/max-dependencies": "off",
+    "import/namespace": "off",
     "import/no-cycle": "error",
     "promise/always-return": ["error", { "ignoreLastCallback": true }],
     "typescript/no-explicit-any": "error",
@@ -29,7 +30,7 @@
     "examples/guestbook/api",
     "sdks/typescript/zirbana/{connections,definition}.ts",
     "sdks/typescript/zirbana/providers",
-    "tests/crates/definition/configuration/queries",
+    "tests/crates/definition/configuration/{clients,queries}",
     "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
   ]
 }

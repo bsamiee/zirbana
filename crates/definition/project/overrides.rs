@@ -4,7 +4,7 @@ use zirbana_rollouts::rollout::Strategy;
 
 use crate::names::{Key, text};
 use crate::quantities::Duration;
-use crate::reference::{Adoption, Id, Kind, Origin, RecordedAddress};
+use crate::reference::{Id, Kind, Origin, RecordedAddress};
 use crate::schema::{builder, record};
 use crate::values::Expression;
 
@@ -28,7 +28,6 @@ pub struct Override {
 }
 
 impl Override {
-    #[must_use]
     pub fn without_rollout(&self) -> Option<Self> { (!self.settings.is_empty() || !self.resources.is_empty()).then(|| Self { rollout: None, ..self.clone() }) }
 }
 
@@ -48,16 +47,14 @@ pub enum Binding {
 }
 
 impl Binding {
-    #[must_use]
     pub fn origin(&self) -> Option<Origin> {
         match self {
             Self::Existing(name) => Some(Origin::Existing(name.to_string())),
-            Self::Adopt(name) => Some(Origin::Adopt(Adoption { id: name.to_string(), .. })),
+            Self::Adopt(name) => Some(Origin::Adopt { id: name.to_string(), mark: None }),
             Self::Granted(_) | Self::Endpoint(_) => None,
         }
     }
 
-    #[must_use]
     pub const fn keeps_schema(&self) -> bool {
         match self {
             Self::Existing(_) | Self::Granted(_) | Self::Endpoint(ExternalEndpoint { schema: SchemaAuthority::Read, .. }) => true,

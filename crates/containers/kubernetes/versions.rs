@@ -245,19 +245,14 @@ impl Version {
     pub const PROGRAM: &str = "app.kubernetes.io/name";
     const ID: &str = "app.kubernetes.io/version";
 
-    #[must_use]
     pub const fn namespace(&self) -> &Namespace { &self.namespace }
 
-    #[must_use]
     pub fn program(&self) -> &str { &self.program }
 
-    #[must_use]
     pub fn id(&self) -> &str { &self.id }
 
-    #[must_use]
     pub fn name(&self) -> &str { &self.name }
 
-    #[must_use]
     pub fn labels(&self) -> BTreeMap<String, String> {
         let own = [(Self::PROGRAM, &self.program), (Self::ID, &self.id)].map(|(key, value)| (key.to_owned(), value.clone()));
         self.namespace.owner.labels().into_iter().chain(own).collect()
@@ -265,7 +260,6 @@ impl Version {
 
     pub(crate) fn selector(&self) -> String { self.labels().into_iter().collect::<Selector>().to_string() }
 
-    #[must_use]
     pub fn workload(&self, program: &Program) -> Workload { program.workload(&self.name, &self.labels()) }
 
     fn metadata(&self) -> ObjectMeta { ObjectMeta { labels: Some(self.labels()), name: Some(self.name.clone()), ..ObjectMeta::default() } }
@@ -316,7 +310,6 @@ impl Version {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Namespace {
-    #[must_use]
     pub fn version(&self, program: impl Into<String>, id: impl Into<String>) -> Version {
         let (program, id) = (program.into(), id.into());
         let name = format!("{program}-{id}");

@@ -11,18 +11,19 @@ use url::Url;
 use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana_deployment::Absence;
 use zirbana_deployment::host::ownership::project;
-use zirbana_deployment::{Absence, MissingImport};
 use zirbana_docker::Project;
 use zirbana_placement::catalog::ServiceEngine;
 
 use super::entrances::{HOST, with_names};
 use super::grants::{office, parameter};
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, internet};
-use crate::support::machines::{Machine, newest_copy};
+use crate::support::containers::Containers;
+use crate::support::deployment::{Deployment, answering, app, internet};
+use crate::support::machines::Machine;
 use crate::support::names::{Names, TTL};
-use crate::support::{Report, unique};
+use crate::support::{Report, WITHIN, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,13 +83,13 @@ impl<'case> Side<'case> {
         let output = self.output(&["plan", "--json", "production"]).await?;
         let plan: Value = read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
         let missing = plan.get("imports").and_then(|imports| imports.get(contract)?.get("missing")).ok_or_else(|| format!("the plan asks for no revision of {contract}: {plan}"))?;
-        match serde_path_to_error::deserialize::<_, MissingImport>(missing)?.reason {
+        match serde_path_to_error::deserialize::<_, Absence>(missing)? {
             Absence::Unpinned { pin } => Ok(pin.to_string()),
             other => Err(format!("{contract} is not granted: {other:?}").into()),
         }
     }
 
-    async fn program(&self) -> Result<Option<String>, Box<dyn Error>> { newest_copy(&self.machine.docker, &self.project, Self::PAGE).await }
+    async fn program(&self) -> Result<Option<String>, Box<dyn Error>> { Containers::of(&self.machine.docker, &self.project).newest(Self::PAGE).await }
 
     fn reads(&self, program: &str, variable: &str) -> io::Result<String> { Ok(self.machine.exec(&["docker", "exec", program, "printenv", variable])?.trim().to_owned()) }
 }

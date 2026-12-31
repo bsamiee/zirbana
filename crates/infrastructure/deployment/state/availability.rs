@@ -14,20 +14,20 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_accounts::ObjectReference;
 use zirbana_postgres::pgbackrest::Recovery;
 use zirbana_provisioning::record::Record;
-use zirbana_state::Holder;
+use zirbana_state::{Holder, StateFailure};
 
 use super::Snapshot;
 use super::work::continuity::Data;
-use super::work::lifecycle::{AdditionStage, ChangeStage, LossStage, MachineChange, MachineLoss, Return, Successor};
-use super::work::machines::MachineOrder;
-use super::work::{Receipt, Rewrite, Work};
+use super::work::lifecycle::{MachineChange, MachineLoss, MachineOperation, MachineStage, OpenOperation, Successor};
+use super::work::{Rewrite, Work};
+use crate::DeploymentError;
 use crate::definition::disclosure::Withheld;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Availability {
     #[display("absent")]
@@ -59,14 +59,14 @@ pub enum Availability {
 }
 
 impl Availability {
-    #[must_use]
     pub const fn accepts_work(&self) -> bool { matches!(self, Self::Active) }
 
-    #[must_use]
     pub const fn retains_work(&self) -> bool { matches!(self, Self::Active | Self::Cordoned { .. }) }
+
+    pub const fn is_returning(&self) -> bool { matches!(self, Self::Cordoned { cause: Cause::Return, .. }) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "lowercase")]
 pub enum Cause {
@@ -104,6 +104,15 @@ impl FromIterator<Self> for Vacancy {
         });
         let reason = reasons.unique().join(", ");
         if reason.is_empty() { Self::Ready } else { Self::Waiting { reason } }
+    }
+}
+
+impl Vacancy {
+    pub(crate) fn unless_held(vacated: Result<Self, DeploymentError>) -> Result<Self, DeploymentError> {
+        vacated.or_else(|failure| match failure.find() {
+            Some(held @ StateFailure::Held { .. }) => Ok(Self::Waiting { reason: held.to_string() }),
+            _ => Err(failure),
+        })
     }
 }
 
@@ -201,6 +210,15 @@ pub enum Evidence {
     Excluded { filesystem: Id<{ Kind::SharedFilesystem }> },
 }
 
+impl Evidence {
+    pub(crate) const fn is_of_machine(&self) -> bool {
+        match self {
+            Self::Off { .. } | Self::Suspended { .. } | Self::Gone { .. } | Self::Attested { .. } => true,
+            Self::Halted | Self::Excluded { .. } => false,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl From<MachineChange> for Cause {
@@ -218,57 +236,47 @@ impl From<MachineChange> for Cause {
 pub(crate) fn guards_itself(writer: &Address) -> bool { matches!(writer.segments(), [Segment::Instance(_) | Segment::Cluster(_), Segment::Machine(_), ..]) }
 
 impl Snapshot {
-    #[must_use]
+    pub(crate) fn machine_operation(&self, machine: &Name) -> Option<OpenOperation<'_>> { OpenOperation::of(self.record(&Address::from(Segment::Machine(machine.clone())).operation())?) }
+
+    // --- [AVAILABILITY]
+
     pub fn availability(&self, machine: &Machine) -> Availability {
-        let has_server = || self.outputs::<MachineOrder>(&Address::from(&machine.id)).is_some();
-        self.in_transition(machine.id.name()).unwrap_or_else(|| match (self.work(&Address::from(&machine.id).operation()), self.resumed(&machine.id)) {
-            (Some(Work::MachineLoss(MachineLoss { since, .. })), Some(change)) => Availability::Cordoned { cause: change.into(), since: *since },
-            (Some(Work::MachineChange(MachineChange::Retirement)), _) if !has_server() => Availability::Absent,
+        let has_server = || self.server(&machine.id).is_some();
+        self.in_transition(machine.id.name()).unwrap_or_else(|| match (self.work_of::<MachineOperation>(&Address::from(&machine.id).operation()), self.resumed(&machine.id)) {
+            (Some(MachineOperation::Loss(MachineLoss { since, .. })), Some(change)) => Availability::Cordoned { cause: change.into(), since: *since },
+            (Some(MachineOperation::Change(MachineChange::Retirement)), _) if !has_server() => Availability::Absent,
             (None, _) if !machine.is_permanent() && !has_server() => Availability::Absent,
             (Some(_) | None, _) => Availability::Active,
         })
     }
 
-    pub(crate) fn resumed(&self, machine: &Id<{ Kind::Machine }>) -> Option<MachineChange> {
-        let record = self.record(&Address::from(machine).operation()).filter(|record| record.open().is_none())?;
-        self.resumption(machine, &record.current.as_ref()?.work)
+    pub(crate) fn in_transition(&self, machine: &Name) -> Option<Availability> {
+        let OpenOperation { request, operation, stage } = self.machine_operation(machine)?;
+        let since = request.at;
+        match (operation, stage) {
+            (
+                MachineOperation::Change(MachineChange::Replacement),
+                None | Some(MachineStage::Ordering { drained: false } | MachineStage::Connecting { drained: false, .. } | MachineStage::Dismissing { next: None, .. }),
+            ) => None,
+            (_, Some(MachineStage::Serving { .. })) => Some(Availability::Active),
+            (_, Some(&MachineStage::Returning { since, .. })) => Some(Availability::Cordoned { cause: Cause::Return, since }),
+            (_, Some(MachineStage::Removing { .. })) => Some(Availability::Cordoned { cause: Cause::Retirement, since }),
+            (MachineOperation::Addition(_), _) | (_, Some(MachineStage::Replacing { .. })) => Some(Availability::Ordered { since }),
+            (MachineOperation::Loss(MachineLoss { since, confirmation, .. }), _) => Some(Availability::Lost { since: *since, confirmation: confirmation.clone() }),
+            (MachineOperation::Change(MachineChange::Drain { off: true }), Some(MachineStage::Drained)) => Some(Availability::Off { since }),
+            (&MachineOperation::Change(change), _) => Some(Availability::Cordoned { cause: change.into(), since }),
+        }
     }
 
-    pub(crate) fn replaced(&self) -> impl Iterator<Item = Address> {
-        let is_replaced = |receipt: &Receipt| matches!(receipt, Receipt::MachineChange(stage) if stage.successor().is_some() || matches!(stage, ChangeStage::Ordering { .. }));
-        self.operations.iter().filter(move |(_, record)| record.open().and_then(|request| request.receipt.as_ref()).is_some_and(is_replaced)).map(|(machine, _)| machine.clone())
-    }
-
-    pub(crate) fn successors(&self) -> impl Iterator<Item = &Successor> {
-        self.operations.values().filter_map(|record| if let Receipt::MachineChange(stage) = record.open()?.receipt.as_ref()? { stage.successor() } else { None })
-    }
-
-    pub(crate) fn takes_work_again(&self, machine: &Id<{ Kind::Machine }>) -> bool {
-        let request = self.record(&Address::from(machine).operation()).and_then(Record::open);
-        let receipt = request.filter(|request| self.resumption(machine, &request.work).is_none()).and_then(|request| request.receipt.as_ref());
-        matches!(
-            receipt,
-            Some(
-                Receipt::MachineAddition(AdditionStage::Placing)
-                    | Receipt::MachineLoss(LossStage::Returning { .. } | LossStage::Returned { .. })
-                    | Receipt::MachineChange(ChangeStage::Returning(_) | ChangeStage::Returned { .. })
-            )
-        )
-    }
-
-    pub(crate) fn is_given_back(&self, machine: &Id<{ Kind::Machine }>) -> bool {
-        let open = self.record(&Address::from(machine).operation()).and_then(Record::open);
-        open.is_some_and(|request| match (&request.work, request.receipt.as_ref()) {
-            (_, Some(Receipt::MachineAddition(AdditionStage::Removing { .. }) | Receipt::MachineChange(ChangeStage::Retiring))) => true,
-            (Work::MachineAddition(_), _) => request.withdrawal.is_some(),
-            _ => false,
+    pub(crate) fn out_of_service(&self, machine: &Name) -> Option<Availability> {
+        self.in_transition(machine).filter(|availability| match availability {
+            Availability::Off { .. } | Availability::Lost { .. } | Availability::Ordered { .. } | Availability::Cordoned { cause: Cause::Return, .. } => true,
+            Availability::Absent | Availability::Active | Availability::Cordoned { .. } => false,
         })
     }
 
-    fn resumption(&self, machine: &Id<{ Kind::Machine }>, work: &Work) -> Option<MachineChange> {
-        let Work::MachineLoss(MachineLoss { since, resumes: Some(change), .. }) = work else { return None };
-        let is_replaced = self.record(&Address::from(machine)).and_then(|record| record.current.as_ref()).is_some_and(|request| request.at > *since);
-        Some(*change).filter(|change| !(is_replaced && *change == MachineChange::Replacement))
+    pub(crate) fn returning_since(&self, machine: &Name) -> Option<Timestamp> {
+        if let Some(Availability::Cordoned { cause: Cause::Return, since }) = self.in_transition(machine) { Some(since) } else { None }
     }
 
     pub(crate) fn retains_work(&self, machine: &Name) -> bool { self.in_transition(machine).is_none_or(|availability| availability.retains_work()) }
@@ -282,51 +290,64 @@ impl Snapshot {
     pub(crate) fn is_down(&self, machine: &Name) -> bool { matches!(self.in_transition(machine), Some(Availability::Lost { .. } | Availability::Off { .. })) }
 
     pub(crate) fn was_down(&self, machine: &Name, at: Timestamp) -> bool {
-        let operation = self.record(&Address::from(Segment::Machine(machine.clone())).operation()).and_then(Record::last);
-        operation.is_some_and(|request| {
-            matches!(request.work, Work::MachineLoss(_) | Work::MachineChange(MachineChange::Drain { off: true }))
+        let last = self.record(&Address::from(Segment::Machine(machine.clone())).operation()).and_then(Record::last);
+        last.is_some_and(|request| {
+            matches!(request.work_of::<MachineOperation>(), Some(MachineOperation::Loss(_) | MachineOperation::Change(MachineChange::Drain { off: true })))
                 && request.at <= at
                 && request.outcome.as_ref().is_none_or(|outcome| at <= outcome.at)
         })
     }
 
-    pub(crate) fn is_departing(&self, machine: &Name) -> bool {
-        let address = Address::from(Segment::Machine(machine.clone()));
-        let is_recorded = |former: &ObjectReference| self.outputs::<MachineOrder>(&address).is_some_and(|order| order.object == *former);
-        match self.record(&address.operation()).and_then(Record::open).and_then(|request| request.receipt.as_ref()) {
-            Some(Receipt::MachineChange(ChangeStage::Retiring) | Receipt::MachineAddition(AdditionStage::Removing { .. })) => true,
-            Some(Receipt::MachineChange(ChangeStage::Replacing { former, .. }) | Receipt::MachineLoss(LossStage::Replacing { former })) => is_recorded(former),
-            Some(_) | None => false,
-        }
-    }
-
     pub(crate) fn is_off(&self, machine: &Name) -> bool {
         let Some(Availability::Lost { since, confirmation }) = self.in_transition(machine) else { return false };
-        let is_proof = |fenced: &Fenced| fenced.at >= since && matches!(fenced.evidence, Evidence::Off { .. } | Evidence::Suspended { .. } | Evidence::Gone { .. } | Evidence::Attested { .. });
+        let is_proof = |fenced: &Fenced| fenced.at >= since && fenced.evidence.is_of_machine();
         let is_ordered = self.work(&Segment::Machine(machine.clone()).into()).is_some_and(|work| matches!(work, Work::Machine(_)));
         !is_ordered && matches!(confirmation, Confirmation::Operator { is_off: true, .. })
             || self.condition(machine).and_then(|condition| condition.fences.get(&Address::from(Segment::Machine(machine.clone())))).is_some_and(is_proof)
     }
 
-    pub(crate) fn in_transition(&self, machine: &Name) -> Option<Availability> {
-        let request = self.record(&Address::from(Segment::Machine(machine.clone())).operation())?.open()?;
-        match (request.at, &request.work, request.receipt.as_ref()) {
-            (
-                _,
-                Work::MachineChange(MachineChange::Replacement),
-                None | Some(Receipt::MachineChange(ChangeStage::Ordering { drained: false } | ChangeStage::Starting { drained: false, .. } | ChangeStage::Dismissing { next: None, .. })),
-            ) => None,
-            (_, _, Some(Receipt::MachineAddition(AdditionStage::Placing) | Receipt::MachineLoss(LossStage::Returned { .. }) | Receipt::MachineChange(ChangeStage::Returned { .. }))) =>
-                Some(Availability::Active),
-            (_, _, Some(Receipt::MachineLoss(LossStage::Returning { since }) | Receipt::MachineChange(ChangeStage::Returning(Return { since, .. })))) =>
-                Some(Availability::Cordoned { cause: Cause::Return, since: *since }),
-            (since, _, Some(Receipt::MachineAddition(AdditionStage::Removing { .. }))) => Some(Availability::Cordoned { cause: Cause::Retirement, since }),
-            (since, Work::MachineAddition(_), _) | (since, _, Some(Receipt::MachineLoss(LossStage::Replacing { .. }) | Receipt::MachineChange(ChangeStage::Replacing { .. }))) =>
-                Some(Availability::Ordered { since }),
-            (_, Work::MachineLoss(MachineLoss { since, confirmation, .. }), _) => Some(Availability::Lost { since: *since, confirmation: confirmation.clone() }),
-            (since, Work::MachineChange(MachineChange::Drain { off: true }), Some(Receipt::MachineChange(ChangeStage::Drained))) => Some(Availability::Off { since }),
-            (since, &Work::MachineChange(change), _) => Some(Availability::Cordoned { cause: change.into(), since }),
-            _ => None,
+    // --- [RESUMPTION]
+
+    pub(crate) fn resumed(&self, machine: &Id<{ Kind::Machine }>) -> Option<MachineChange> {
+        let record = self.record(&Address::from(machine).operation()).filter(|record| record.open().is_none())?;
+        self.resumption(machine, record.work_of::<MachineOperation>()?)
+    }
+
+    pub(crate) fn takes_work_again(&self, machine: &Id<{ Kind::Machine }>) -> bool {
+        let is_back = |open: OpenOperation<'_>| matches!(open.stage, Some(MachineStage::Returning { .. } | MachineStage::Serving { .. })) && self.resumption(machine, open.operation).is_none();
+        self.machine_operation(machine.name()).is_some_and(is_back)
+    }
+
+    fn resumption(&self, machine: &Id<{ Kind::Machine }>, operation: &MachineOperation) -> Option<MachineChange> {
+        let MachineOperation::Loss(MachineLoss { since, resumes: Some(change), .. }) = operation else { return None };
+        let is_replaced = self.record(&Address::from(machine)).and_then(|record| record.current.as_ref()).is_some_and(|request| request.at > *since);
+        Some(*change).filter(|change| !(is_replaced && *change == MachineChange::Replacement))
+    }
+
+    // --- [SERVERS]
+
+    pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>) -> Option<&ObjectReference> { self.object(&machine.into()) }
+
+    pub(crate) fn is_given_back(&self, machine: &Id<{ Kind::Machine }>) -> bool {
+        self.machine_operation(machine.name()).is_some_and(|OpenOperation { request, operation, stage }| match (operation, stage) {
+            (_, Some(MachineStage::Removing { .. })) => true,
+            (MachineOperation::Addition(_), None | Some(MachineStage::Installing)) => request.withdrawal.is_some(),
+            (MachineOperation::Addition(_) | MachineOperation::Loss(_) | MachineOperation::Change(_), _) => false,
+        })
+    }
+
+    pub(crate) fn is_departing(&self, machine: &Name) -> bool {
+        match self.machine_operation(machine).and_then(|open| open.stage) {
+            Some(MachineStage::Removing { .. }) => true,
+            Some(MachineStage::Replacing { former, .. }) => self.object(&Segment::Machine(machine.clone()).into()) == Some(former),
+            Some(_) | None => false,
         }
     }
+
+    pub(crate) fn replaced(&self) -> impl Iterator<Item = Address> {
+        let is_replaced = |stage: &MachineStage| stage.properties().successor.is_some() || matches!(stage, MachineStage::Ordering { .. });
+        self.operations.iter().filter(move |(_, record)| OpenOperation::of(record).and_then(|open| open.stage).is_some_and(is_replaced)).map(|(machine, _)| machine.clone())
+    }
+
+    pub(crate) fn successors(&self) -> impl Iterator<Item = &Successor> { self.operations.values().filter_map(|record| OpenOperation::of(record)?.stage?.properties().successor) }
 }

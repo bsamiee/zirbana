@@ -3,24 +3,23 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::join3, stream};
-use ipnet::IpNet;
-use itertools::Itertools;
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-use zirbana_accounts::{Discovery, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Discovery, ProviderError, Supplier};
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use zirbana_accounts::{Observation, Refusal};
 
-use crate::resources::{
-    Firewall, IngressRule, IpForwarding, Ipv6Access, Ipv6Ranges, NatGateway, NatGatewayCapabilities, Network, NetworkCapabilities, Occupant, Peering, Resource, RouteTable, Subnet,
-};
-use crate::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
+use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
 mod aws;
 #[cfg(feature = "azure")]
+#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
 mod azure;
 #[cfg(feature = "digitalocean")]
+#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
 mod digitalocean;
 #[cfg(feature = "google")]
 mod google;
@@ -32,26 +31,8 @@ const NAME: &str = "network";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub enum Claim<'spec> {
-    #[display("a new network of {}", _0.iter().format(", "))]
-    Network(&'spec BTreeSet<IpNet>),
-    #[display("the new subnet {_0}")]
-    Subnet(IpNet, &'spec SubnetSpec),
-    #[display("the {access} IPv6 range of {subnet}")]
-    Ipv6 { subnet: IpNet, access: Ipv6Access },
-    #[display("the NAT gateway of {_0}")]
-    NatGateway(IpNet, &'spec NatSpec),
-    #[display("the route of {subnet} to {destination}")]
-    Route { subnet: IpNet, destination: IpNet, via: Option<&'spec str> },
-    #[display("{_0}")]
-    Ingress(&'spec IngressRule),
-}
-
 #[async_trait]
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<NatGateway> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
-    fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal>;
-
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
 
     async fn check_gateway_zone(&self, _: Option<&str>) -> Result<(), ProviderError> { Ok(()) }
@@ -60,29 +41,6 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Networks + '_ {
-    pub fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let subnet_claims = spec.subnets.iter().flat_map(|(range, subnet)| {
-            let made = (subnet.source == Source::Create).then_some(Claim::Subnet(*range, subnet));
-            let routes = subnet.routes.iter().map(move |(destination, via)| Claim::Route { subnet: *range, destination: *destination, via: via.as_deref() });
-            let ipv6 = subnet.ipv6.map(|access| Claim::Ipv6 { subnet: *range, access });
-            made.into_iter().chain(ipv6).chain(subnet.nat.as_ref().map(|nat| Claim::NatGateway(*range, nat))).chain(routes)
-        });
-        let made = (spec.source == Source::Create).then_some(Claim::Network(&spec.prefixes));
-        let mut claims = made.into_iter().chain(subnet_claims).chain(spec.ingress.iter().flatten().map(Claim::Ingress));
-        let NetworkCapabilities { exempts_next_hops, ipv6, .. } = Supplier::<Network>::capabilities(self);
-        let NatGatewayCapabilities { takes_uplink, .. } = Supplier::<NatGateway>::capabilities(self);
-        let invalid = |claim: Claim<'_>| match claim {
-            Claim::Route { subnet, destination, via: Some(machine) } if !exempts_next_hops && destination.prefix_len() == 0 => {
-                let is_inside = spec.subnets.get(&subnet).is_some_and(|held| held.machines.contains(machine));
-                is_inside.then_some(Refusal::Invalid("it leads to a machine inside the subnet, whose own traffic would come back to it"))
-            }
-            Claim::Ipv6 { access, .. } => Ipv6Ranges::fault(ipv6, access, spec.ipv6),
-            Claim::NatGateway(_, nat) if nat.uplink.is_some() && !takes_uplink => Some(Refusal::Unsupported("the provider puts no NAT gateway into a subnet. Leave out its uplink")),
-            _ => None,
-        };
-        claims.find_map(|claim| Some(self.provider().refuse(claim, self.fault(spec, claim).or_else(|| invalid(claim))?))).map_or(Ok(()), Err)
-    }
-
     pub fn discover(&self) -> Discovery<'_, Resource> {
         let held = stream::select_all([
             listed::<Network>(self),
@@ -93,7 +51,7 @@ impl dyn Networks + '_ {
             listed::<RouteTable>(self),
             listed::<IpForwarding>(self),
         ]);
-        held.try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed()
+        held.try_filter(|found| ready(self.location().contains(&found.location))).boxed()
     }
 
     pub async fn contents(&self, network: &str) -> Result<Vec<Occupant>, ProviderError> {
@@ -115,6 +73,14 @@ impl dyn Networks + '_ {
 fn listed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
 where Resource: From<T> {
     supplier.list().map_ok(|found| found.map(Resource::from)).boxed()
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+async fn check_unused(tables: &dyn Supplier<RouteTable>, forwarding: &Observation<IpForwarding>) -> Result<(), ProviderError> {
+    let IpForwarding { network, next_hops, .. } = &forwarding.observed;
+    let leads = |table: &RouteTable| table.network == *network && table.routes.iter().chain(&table.inherited).filter_map(|route| route.next_hop.as_ref()).any(|hop| next_hops.contains(hop));
+    let is_used = tables.list().try_any(|table| ready(leads(&table.observed))).await?;
+    (!is_used).ok_or_else(|| tables.provider().refuse(&forwarding.identity.id, Refusal::State("a route still leads to the machine")))
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]

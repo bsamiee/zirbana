@@ -10,15 +10,14 @@ use aws_sdk_s3::types::{
 use aws_sdk_s3::{config::retry::RetryConfig, error::ProvideErrorMetadata, primitives::ByteStream};
 use aws_types::SdkConfig;
 use rstest::rstest;
-use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::policies::{Policy, Statement};
 use zirbana_accounts::{Refusal, aws_sdk::AccessKey};
-use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, Fault};
 use zirbana_object_storage::buckets::{BucketSpec, Versions};
 use zirbana_object_storage::servers::{Access, CREATE_ONLY, Desired, Engine, Grant, Management, Server};
 
-use super::{Failure, config, intact, s3, swept};
+use super::{Failure, config, intact, s3, start, swept};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,6 +45,21 @@ impl Key {
     fn server(&self, engine: Engine, endpoint: &str, point: &Arc<Failpoint>) -> Server { Server::new(engine, &self.config(endpoint, point)) }
 }
 
+struct Started {
+    administrator: Key,
+    endpoint: String,
+    server: Server,
+}
+
+impl Started {
+    fn on(engine: Engine) -> io::Result<Self> {
+        let administrator = Key::new();
+        let endpoint = start(engine, &administrator.id, &administrator.secret)?;
+        let server = administrator.server(engine, &endpoint, &intact());
+        Ok(Self { administrator, endpoint, server })
+    }
+}
+
 fn bucket_name() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
 
 fn user_of(bucket: &str) -> &str { bucket.split_once('.').map_or(bucket, |(_, user)| user) }
@@ -58,10 +72,7 @@ fn owned<'request>(bucket: &'request str, spec: &BucketSpec, key: &'request Key)
 
 fn left(bucket: &str) -> Desired<'_> { Desired { buckets: [(bucket, Management::Relinquish)].into(), users: [(user_of(bucket), None)].into() } }
 
-async fn reconcile(server: &Server, desired: &Desired<'_>) -> Result<(), Failure> {
-    let refused = server.apply(server.plan(desired, ONE).await?, ONE).await.into_errors().next();
-    refused.map_or(Ok(()), |error| Err(error.into()))
-}
+async fn reconcile(server: &Server, desired: &Desired<'_>) -> Result<(), Failure> { Ok(server.converge(desired, ONE).await?) }
 
 async fn is_settled(server: &Server, desired: &Desired<'_>) -> Result<bool, Failure> { Ok(server.plan(desired, ONE).await?.is_empty()) }
 
@@ -90,17 +101,12 @@ fn code<T>(reply: Result<T, impl ProvideErrorMetadata>) -> Option<String> { repl
 // --- [USERS]
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
 #[tokio::test]
 async fn a_change_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_it_states(
-    #[case] engine: Engine,
-    #[case] start: fn(&str, &str) -> io::Result<Service>,
+    #[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine,
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
 ) -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let server = administrator.server(engine, &endpoint, &intact());
+    let Started { administrator, endpoint, server } = Started::on(engine)?;
     let locked = BucketSpec { versions: Versions::Locked, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let open = BucketSpec { public: true, origins: [PAGE.to_owned()].into(), ..locked.clone() };
     let changing = swept(fault, 4, async |point| {
@@ -133,19 +139,16 @@ async fn a_change_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_i
 }
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
 #[tokio::test]
-async fn a_former_key_ends_once_the_next_one_has_listed_the_bucket(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let server = administrator.server(engine, &endpoint, &intact());
+async fn a_former_key_ends_once_the_next_one_has_listed_the_bucket(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let Started { endpoint, server, .. } = Started::on(engine)?;
     let (name, [old, blind, new]) = (bucket_name(), [Key::new(), Key::new(), Key::new()]);
     let user = user_of(&name);
     store_report(&server, &name, &old, &old.client(&endpoint)).await?;
-    let reading = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": [format!("arn:aws:s3:::{name}/*")] }] });
+    let reading = Policy::from(vec![Statement { action: vec!["s3:GetObject".to_owned()], resource: vec![format!("arn:aws:s3:::{name}/*")], ..Statement::default() }]);
     let unlisted = granted(&name, &BucketSpec::default(), Grant { bucket: &name, access: Access::Policy(&reading), key: blind.access(), .. });
-    assert!(reconcile(&server, &unlisted).await.is_err(), "a key that cannot list its bucket was never seen to work");
+    let refused = server.converge(&unlisted, ONE).await.err().and_then(|error| error.status());
+    assert_eq!(refused, Some(reqwest::StatusCode::FORBIDDEN), "a key that cannot list its bucket was never seen to work");
     assert!(can_read_report(&old.client(&endpoint), &name).await, "the former key stays until then");
     reconcile(&server, &owned(&name, &BucketSpec::default(), &old)).await?;
 
@@ -168,23 +171,22 @@ async fn a_former_key_ends_once_the_next_one_has_listed_the_bucket(#[case] engin
 }
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
 #[tokio::test]
-async fn a_user_reaches_the_objects_of_its_own_bucket_alone(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let server = administrator.server(engine, &endpoint, &intact());
+async fn a_user_reaches_the_objects_of_its_own_bucket_alone(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let Started { endpoint, server, .. } = Started::on(engine)?;
     let ([own, foreign], [key, neighbor]) = ([bucket_name(), bucket_name()], [Key::new(), Key::new()]);
-    let client = key.client(&endpoint);
+    let [client, adding] = [&key, &neighbor].map(|key| key.client(&endpoint));
+    let (_, create_only) = CREATE_ONLY;
     store_report(&server, &own, &key, &client).await?;
-    store_report(&server, &foreign, &neighbor, &neighbor.client(&endpoint)).await?;
+    reconcile(&server, &granted(&foreign, &BucketSpec::default(), Grant { bucket: &foreign, access: Access::Append, key: neighbor.access(), .. })).await?;
+    adding.put_object().bucket(&foreign).key("report").if_none_match(create_only).body(ByteStream::from_static(b"report")).send().await?;
     let refused = [
         code(client.get_object().bucket(&foreign).key("report").send().await),
         code(client.put_object().bucket(&foreign).key("report").body(ByteStream::from_static(b"changed")).send().await),
         code(client.delete_bucket().bucket(&own).send().await),
+        code(adding.delete_object().bucket(&foreign).key("report").send().await),
     ];
-    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 3], "a read and a write in another bucket, and the removal of its own");
+    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 4], "a read and a write in another bucket, the removal of its own, and a deletion by a user who only adds");
     let intrusion = Desired { users: [("intruder", Some(Grant { bucket: &own, key: key.access(), .. }))].into(), ..Desired::default() };
     let intruder = key.server(engine, &endpoint, &intact());
     let intruded = match intruder.plan(&intrusion, ONE).await {
@@ -199,9 +201,8 @@ async fn a_user_reaches_the_objects_of_its_own_bucket_alone(#[case] engine: Engi
 
 #[tokio::test]
 async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_say() -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = Service::seaweedfs(&administrator.id, &administrator.secret)?.url();
-    let (server, s3, name) = (administrator.server(Engine::Seaweedfs, &endpoint, &intact()), administrator.client(&endpoint), bucket_name());
+    let Started { administrator, endpoint, server } = Started::on(Engine::Seaweedfs)?;
+    let (s3, name) = (administrator.client(&endpoint), bucket_name());
     s3.create_bucket().bucket(&name).object_ownership(ObjectOwnership::ObjectWriter).acl(BucketCannedAcl::PublicRead).send().await?;
     let put = |object: &str| s3.put_object().bucket(&name).key(object).body(ByteStream::from_static(b"report"));
     put("private").send().await?;
@@ -223,13 +224,10 @@ async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_s
 // --- [SHARED_BUCKETS]
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
 #[tokio::test]
-async fn two_apps_and_a_stranger_share_a_bucket_whose_owner_changes_and_leaves(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let ([administrator, owner, peer, stranger], name) = ([Key::new(), Key::new(), Key::new(), Key::new()], bucket_name());
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let server = administrator.server(engine, &endpoint, &intact());
+async fn two_apps_and_a_stranger_share_a_bucket_whose_owner_changes_and_leaves(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let Started { endpoint, server, .. } = Started::on(engine)?;
+    let ([owner, peer, stranger], name) = ([Key::new(), Key::new(), Key::new()], bucket_name());
     let [by_owner, by_peer, by_stranger] = [&owner, &peer, &stranger].map(|key| key.client(&endpoint));
     let shared = |days| {
         let spec = BucketSpec { versions: Versions::Locked, expiration_days: NonZero::new(days), ..BucketSpec::default() };
@@ -246,6 +244,9 @@ async fn two_apps_and_a_stranger_share_a_bucket_whose_owner_changes_and_leaves(#
 
     let outside = Desired { users: [("stranger", Some(Grant { bucket: &name, access: Access::Read, key: stranger.access(), .. }))].into(), ..Desired::default() };
     reconcile(&server, &outside).await?;
+    let refused =
+        [code(by_stranger.put_object().bucket(&name).key("report").body(ByteStream::from_static(b"changed")).send().await), code(by_stranger.delete_object().bucket(&name).key("report").send().await)];
+    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 2], "a reader neither writes nor deletes");
     if engine == Engine::Rustfs {
         attach_policy(server.storage().s3(), user_of(&name), "stranger").await?;
     }
@@ -271,33 +272,10 @@ async fn two_apps_and_a_stranger_share_a_bucket_whose_owner_changes_and_leaves(#
 }
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
 #[tokio::test]
-async fn a_reader_beside_the_owner_changes_nothing_and_keeps_reading_once_the_owner_is_gone(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let ([administrator, owner, consumer], name) = ([Key::new(), Key::new(), Key::new()], bucket_name());
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let server = administrator.server(engine, &endpoint, &intact());
-    store_report(&server, &name, &owner, &owner.client(&endpoint)).await?;
-    let client = consumer.client(&endpoint);
-    let reading = Desired { users: [("consumer", Some(Grant { bucket: &name, access: Access::Read, key: consumer.access(), .. }))].into(), ..Desired::default() };
-    reconcile(&server, &reading).await?;
-    let refused = [code(client.put_object().bucket(&name).key("report").body(ByteStream::from_static(b"changed")).send().await), code(client.delete_object().bucket(&name).key("report").send().await)];
-    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 2], "a write and a deletion");
-    reconcile(&server, &left(&name)).await?;
-    let listed = client.list_objects_v2().bucket(&name).send().await?.key_count;
-    assert_eq!((listed, can_read_report(&client, &name).await, can_read_report(&owner.client(&endpoint), &name).await), (Some(1), true, false), "the bucket outlives its owner");
-    Ok(())
-}
-
-#[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs)]
-#[tokio::test]
-async fn a_rule_somebody_else_set_outlasts_the_expiration_of_a_bucket(#[case] engine: Engine, #[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
-    let (administrator, key, name) = (Key::new(), Key::new(), bucket_name());
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let (server, s3) = (administrator.server(engine, &endpoint, &intact()), administrator.client(&endpoint));
+async fn a_rule_somebody_else_set_outlasts_the_expiration_of_a_bucket(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let Started { administrator, endpoint, server } = Started::on(engine)?;
+    let (s3, key, name) = (administrator.client(&endpoint), Key::new(), bucket_name());
     let [former, next] = [11, 12].map(|days| BucketSpec { expiration_days: NonZero::new(days), ..BucketSpec::default() });
     let rules = async || Ok::<_, Failure>(s3.get_bucket_lifecycle_configuration().bucket(&name).send().await?.rules().to_vec());
     reconcile(&server, &owned(&name, &former, &key)).await?;
@@ -319,17 +297,29 @@ async fn a_rule_somebody_else_set_outlasts_the_expiration_of_a_bucket(#[case] en
 }
 
 #[rstest]
-#[case::seaweedfs(Engine::Seaweedfs, Service::seaweedfs, None)]
-#[case::rustfs(Engine::Rustfs, Service::rustfs, Some("AccessDenied"))]
 #[tokio::test]
-async fn a_locked_bucket_takes_new_keys_and_keeps_the_objects_it_has(
-    #[case] engine: Engine,
-    #[case] start: fn(&str, &str) -> io::Result<Service>,
-    #[case] unconditional: Option<&str>,
-) -> Result<(), Failure> {
-    let (administrator, key, name) = (Key::new(), Key::new(), bucket_name());
-    let endpoint = start(&administrator.id, &administrator.secret)?.url();
-    let (server, s3) = (administrator.server(engine, &endpoint, &intact()), key.client(&endpoint));
+async fn unfinished_uploads_end_by_a_rule_that_its_server_keeps_until_the_bucket_is_given_up(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let Started { administrator, endpoint, server } = Started::on(engine)?;
+    let (s3, key, name) = (administrator.client(&endpoint), Key::new(), bucket_name());
+    let spec = BucketSpec { unfinished_upload_days: Some(BucketSpec::UNFINISHED_UPLOAD_DAYS), ..BucketSpec::default() };
+    let desired = owned(&name, &spec, &key);
+    reconcile(&server, &desired).await?;
+    let rules = s3.get_bucket_lifecycle_configuration().bucket(&name).send().await?;
+    let days = rules.rules().iter().filter_map(|rule| rule.abort_incomplete_multipart_upload()?.days_after_initiation()).collect::<Vec<_>>();
+    assert_eq!((days, is_settled(&server, &desired).await?), (vec![7], true), "the server shows the rule as it was written");
+    reconcile(&server, &left(&name)).await?;
+    assert_eq!(code(s3.get_bucket_lifecycle_configuration().bucket(&name).send().await).as_deref(), Some("NoSuchLifecycleConfiguration"));
+    Ok(())
+}
+
+#[rstest]
+#[case::seaweedfs(Engine::Seaweedfs, None)]
+#[case::rustfs(Engine::Rustfs, Some("AccessDenied"))]
+#[tokio::test]
+async fn a_locked_bucket_takes_new_keys_and_keeps_the_objects_it_has(#[case] engine: Engine, #[case] unconditional: Option<&str>) -> Result<(), Failure> {
+    let Started { endpoint, server, .. } = Started::on(engine)?;
+    let (key, name) = (Key::new(), bucket_name());
+    let s3 = key.client(&endpoint);
     reconcile(&server, &owned(&name, &BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }, &key)).await?;
     let put = |object: &str| s3.put_object().bucket(&name).key(object).body(ByteStream::from_static(b"first"));
     let (_, create_only) = CREATE_ONLY;

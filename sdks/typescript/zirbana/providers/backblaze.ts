@@ -2,7 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type B2Options = {
     /** Credential variable prefix for the bucket's account. */
@@ -10,7 +11,7 @@ export type B2Options = {
 };
 
 /** Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials. */
-export interface B2 extends Declared<"backblaze.b2"> {}
+export interface B2 extends values.Declared<"backblaze.b2"> {}
 
 /**
  * Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.

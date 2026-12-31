@@ -64,13 +64,10 @@ impl<Time: PartialOrd> Bake<Time> {
 }
 
 impl<Time> Bake<Time> {
-    #[must_use]
     pub const fn time(&self) -> &Time { &self.time }
 
-    #[must_use]
     pub fn within(&self) -> &Time { self.within.as_ref().unwrap_or(&self.time) }
 
-    #[must_use]
     pub const fn limits(&self) -> &Limits { &self.limits }
 }
 
@@ -116,10 +113,8 @@ impl<Time> Default for Strategy<Time> {
 }
 
 impl<Time> Strategy<Time> {
-    #[must_use]
     pub const fn is_gradual(&self) -> bool { self.bake.is_some() || !self.steps.is_empty() }
 
-    #[must_use]
     pub fn surge(&self, desired: usize) -> usize { self.surge.map_or(desired, |surge| Weight::try_from(f64::from(surge)).map_or(0, |weight| weight.of(desired))) }
 
     pub fn weights<Key: Ord, Id: Ord>(&self, fleet: &[Workload<Key, Id>]) -> impl Iterator<Item = Weight> {

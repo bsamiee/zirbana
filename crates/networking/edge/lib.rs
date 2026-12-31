@@ -4,10 +4,9 @@ use zirbana_accounts::Provider;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod cache_rules;
-mod certificates;
-mod hostnames;
+#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
 mod tunnels;
+mod zones;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -15,8 +14,7 @@ const PROVIDER: Provider = Provider::Cloudflare;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use cache_rules::CacheRules;
-pub use certificates::check_certificate;
-pub use tunnels::connectors::{Connector, Replica, RunParameters};
-pub use tunnels::routes::{PathRoute, Routes};
+pub use tunnels::connectors::{Connection, Connector, Replica, RunParameters};
+pub use tunnels::routes::{Route, Routes};
 pub use tunnels::{Tunnel, Tunnels};
+pub use zones::Zone;

@@ -42,7 +42,6 @@ impl From<InvalidValue> for PlanError {
 }
 
 impl PlanError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Refused(_) | Self::Unbound { .. } | Self::Unconnected { .. } | Self::Conflicts(_) => ErrorKind::InvalidInput,
@@ -54,7 +53,6 @@ impl PlanError {
 
     pub(crate) fn unconnected(subject: Subject, reason: UnconnectedReason) -> Self { Self::Unconnected { subject: Box::new(subject), reason } }
 
-    #[must_use]
     pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
 
     pub(crate) fn both<Left, Right>(left: Result<Left, Self>, right: Result<Right, Self>) -> Result<(Left, Right), Self> {
@@ -65,10 +63,8 @@ impl PlanError {
         }
     }
 
-    #[must_use]
     pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unrecorded) }
 
-    #[must_use]
     pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unpublished(ports.to_vec())) }
 }
 
@@ -161,7 +157,6 @@ pub enum PlacementConflict {
 }
 
 impl PlacementConflict {
-    #[must_use]
     pub const fn machine(&self) -> Option<&Name> {
         match self {
             Self::Unknown(_)

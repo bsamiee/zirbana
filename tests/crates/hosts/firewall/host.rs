@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -8,7 +9,7 @@ use std::path::Path;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_docker_tests::SystemContainer;
-use zirbana_firewall::{Admission, Change, Difference, Family, Firewall, FirewallError, Forwarding, HostPolicy, Manager, Policy, Protocol, Published, Ruleset, Source, Table};
+use zirbana_firewall::{Admission, Change, Difference, Family, Firewall, FirewallError, Forwarding, HostPolicy, Manager, Policy, Protocol, Ruleset, Source, Table};
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
@@ -27,21 +28,20 @@ async fn policy(machine: &Machine, public: NonZero<u16>) -> Result<Policy, Box<d
     let (source, target) = machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
     let source = source.ip().into();
     let callers = BTreeSet::from([Source { range: source, interface: Some("eth0".to_owned()) }]);
-    let published = [port::<15432>(), port::<16379>()].map(|port| Published { address: target.ip(), port, sources: callers.clone() });
-    let admissions = [(Protocol::Tcp, 8081..=8081), (Protocol::Udp, 51820..=51830)].map(|(protocol, ports)| Admission { source, protocol, ports });
+    let published = [15432, 16379].map(|port| (SocketAddr::new(target.ip(), port), callers.clone()));
+    let (ssh, ports) = (NonZero::try_from(target.port())?, Admission { source, protocol: Protocol::Udp, first_port: 51820, last_port: 51830 });
     let host = HostPolicy {
-        ssh: NonZero::try_from(target.port())?,
-        operators: [source].into(),
+        ssh: [ssh].into(),
         public: [public].into(),
-        admissions: admissions.into(),
+        admissions: [Admission::new(source, Protocol::Tcp, ssh), Admission::new(source, Protocol::Tcp, port::<8081>()), ports].into(),
         forwarded: [Forwarding { source, destination: "10.96.0.0/16".parse()? }].into(),
     };
     Ok(Policy { published: published.into(), host: Some(host) })
 }
 
-async fn installed(Firewall { machine, owner }: Firewall<'_>) -> Result<Option<(BTreeSet<Policy>, bool)>, FirewallError> {
+async fn installed(Firewall { machine, owner }: Firewall<'_>) -> Result<Option<(Policy, bool)>, FirewallError> {
     let installed = Firewall::observe(machine).await?;
-    Ok(installed.and_then(|installed| Some((installed.owners.policies(owner)?.clone(), installed.ruleset.is_current()))))
+    Ok(installed.and_then(|installed| Some((installed.owners.policy(owner)?.clone(), installed.ruleset.is_current()))))
 }
 
 struct Network {
@@ -104,23 +104,23 @@ async fn rules_return_at_boot_and_no_caller_shuts_itself_out(#[values("ubuntu_22
     let machine = Machine::from(client);
     let [first, second] = [1, 2].map(|owner| Firewall { machine: &machine, owner: Uuid::from_u128(owner) });
     let admitting = policy(&machine, port::<443>()).await?;
-    let operators = BTreeSet::from(["192.0.2.0/24".parse()?]);
-    let elsewhere = Policy { host: admitting.host.clone().map(|host| HostPolicy { operators, ..host }), ..admitting.clone() };
+    let admissions = BTreeSet::from([Admission::new("192.0.2.0/24".parse()?, Protocol::Tcp, port::<22>())]);
+    let elsewhere = Policy { host: admitting.host.clone().map(|host| HostPolicy { admissions, ..host }), ..admitting.clone() };
     let options = ClientConfig { timeout: Duration::from_secs(2), ..container.options.clone() };
-    let refused = first.reconcile(Change::Set(&elsewhere), WITHIN).await;
-    first.reconcile(Change::Set(&admitting), WITHIN).await?;
-    second.reconcile(Change::Set(&elsewhere), WITHIN).await?;
+    let refused = first.reconcile(Change::Set, &elsewhere, WITHIN).await;
+    first.reconcile(Change::Set, &admitting, WITHIN).await?;
+    second.reconcile(Change::Set, &elsewhere, WITHIN).await?;
     let admitted = Client::open(options.clone()).await;
-    first.reconcile(Change::Remove, WITHIN).await?;
+    first.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
     let (open, excluded) = (machine.exec(["true"]).await, Client::open(options).await);
     assert_matches!((refused, admitted), (Err(FirewallError::Excluded { .. }), Ok(_)), "its own rules alone, and beside an owner who admits it");
     assert_matches!((open, excluded), (Ok(_), Err(_)), "the open session and a new one, once that owner has left");
-    first.reconcile(Change::Set(&admitting), WITHIN).await?;
+    first.reconcile(Change::Set, &admitting, WITHIN).await?;
     let machine = Machine::from(container.reboot().await?);
     let [first, second] = [first, second].map(|firewall| Firewall { machine: &machine, ..firewall });
-    assert_eq!(installed(first).await?, Some(([admitting].into(), true)), "after a boot");
-    first.reconcile(Change::Remove, WITHIN).await?;
-    second.reconcile(Change::Remove, WITHIN).await?;
+    assert_eq!(installed(first).await?, Some((admitting, true)), "after a boot");
+    first.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
+    second.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
     assert_eq!(String::from_utf8(machine.root().exec(shell(LEFT)).await?)?, "");
     Ok(())
 }
@@ -130,14 +130,14 @@ async fn rules_return_at_boot_and_no_caller_shuts_itself_out(#[values("ubuntu_22
 #[tokio::test]
 async fn a_published_port_admits_the_callers_of_all_its_policies_and_no_other_port_changes() -> Result<(), Box<dyn Error>> {
     let network = Network::start().await?;
-    let published = |address: &str, port, source: &str| {
+    let published = |address: &str, source: &str| {
         let sources = [Source { range: source.parse()?, interface: None }].into();
-        Ok::<_, Box<dyn Error>>(Policy { published: [Published { address: address.parse()?, port, sources }].into(), host: None })
+        Ok::<_, Box<dyn Error>>(Policy { published: [(address.parse()?, sources)].into(), ..Policy::NONE })
     };
-    let translated = ["10.1.0.0/24", "10.2.0.0/24"].map(|source| published("10.1.0.1", port::<15432>(), source));
-    let proxied = published("::", port::<16379>(), "fd01::/64");
+    let translated = ["10.1.0.0/24", "10.2.0.0/24"].map(|source| published("10.1.0.1:15432", source));
+    let proxied = published("[::]:16379", "fd01::/64");
     for (owner, policy) in (1..).map(Uuid::from_u128).zip(translated.into_iter().chain([proxied])) {
-        Firewall { machine: &network.machine, owner }.reconcile(Change::Set(&policy?), WITHIN).await?;
+        Firewall { machine: &network.machine, owner }.reconcile(Change::Set, &policy?, WITHIN).await?;
     }
     let connected = network.connected(&["10.1.0.1/15432", "10.1.0.1/18080", "10.1.0.1/16379", "fd01::1/16379"]).await?;
     let want = [
@@ -160,9 +160,10 @@ async fn a_host_policy_opens_public_ports_to_all_and_translated_services_to_thei
     let network = Network::start().await?;
     let (operator, target) = network.machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
     let forwarded = [Forwarding { source: "10.2.0.0/24".parse()?, destination: "10.96.0.0/16".parse()? }].into();
-    let host = HostPolicy { ssh: NonZero::try_from(target.port())?, operators: [operator.ip().into()].into(), public: [port::<18080>()].into(), admissions: BTreeSet::new(), forwarded };
-    let policy = Policy { published: BTreeSet::new(), host: Some(host) };
-    Firewall { machine: &network.machine, owner: Uuid::from_u128(1) }.reconcile(Change::Set(&policy), WITHIN).await?;
+    let ssh = NonZero::try_from(target.port())?;
+    let host = HostPolicy { ssh: [ssh].into(), public: [port::<18080>()].into(), admissions: [Admission::new(operator.ip().into(), Protocol::Tcp, ssh)].into(), forwarded };
+    let policy = Policy { host: Some(host), ..Policy::NONE };
+    Firewall { machine: &network.machine, owner: Uuid::from_u128(1) }.reconcile(Change::Set, &policy, WITHIN).await?;
     let connected = network.connected(&["10.1.0.1/15432", "10.1.0.1/18080", "10.1.0.1/16379", "10.96.0.1/443"]).await?;
     let want = ["first 10.1.0.1/18080", "second 10.1.0.1/18080", "second 10.96.0.1/443", "stranger 10.1.0.1/18080"];
     assert_eq!(connected, want.map(str::to_owned).into());
@@ -181,14 +182,14 @@ async fn a_host_that_another_firewall_manages_is_refused_before_a_rule_changes()
     let published = Policy { host: None, ..admitting.clone() };
     for (manager, begin, end) in [(Manager::Firewalld, FIREWALLD, &["systemctl", "stop", "firewalld"][..]), (Manager::Ufw, UFW, &["rm", "/usr/sbin/ufw"])] {
         machine.root().exec(begin).await?;
-        firewall.reconcile(Change::Set(&published), WITHIN).await?;
-        let refused = firewall.reconcile(Change::Set(&admitting), WITHIN).await;
+        firewall.reconcile(Change::Set, &published, WITHIN).await?;
+        let refused = firewall.reconcile(Change::Set, &admitting, WITHIN).await;
         assert_matches!(refused, Err(FirewallError::Managed { manager: found, .. }) if found == manager);
-        assert_eq!(installed(firewall).await?, Some(([published.clone()].into(), true)), "rules of published ports stand beside {manager}, and nothing else changed");
-        firewall.reconcile(Change::Remove, WITHIN).await?;
+        assert_eq!(installed(firewall).await?, Some((published.clone(), true)), "rules of published ports stand beside {manager}, and nothing else changed");
+        firewall.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
         machine.root().exec(end).await?;
     }
-    firewall.reconcile(Change::Set(&admitting), WITHIN).await?;
+    firewall.reconcile(Change::Set, &admitting, WITHIN).await?;
     Ok(())
 }
 
@@ -202,12 +203,12 @@ async fn drift_names_the_rules_of_others_and_no_job_of_nftables_leaves_the_host_
     let machine = Machine::from(client);
     let firewall = Firewall { machine: &machine, owner: Uuid::from_u128(1) };
     let observed = async || Ok::<_, FirewallError>(Firewall::observe(&machine).await?.map(|installed| installed.ruleset));
-    firewall.reconcile(Change::Set(&policy(&machine, port::<443>()).await?), WITHIN).await?;
+    firewall.reconcile(Change::Set, &policy(&machine, port::<443>()).await?, WITHIN).await?;
     load(&machine, FOREIGN).await?;
     let changed = observed().await?.ok_or("the firewall has lost its owner")?;
     let foreign = vec!["table inet host-firewall: chain input: tcp dport 443 drop".to_owned()];
     assert_eq!((changed.is_saved, changed.is_enabled), (true, true));
-    assert_eq!((changed.difference, changed.admitted), (Difference { missing: Vec::new(), foreign }, ["wt0".to_owned()].into()));
+    assert_eq!(changed.difference, Difference { missing: Vec::new(), foreign, admitted: ["wt0".to_owned()].into() });
     for job in ["start", "reload", "restart", "stop", "start"] {
         machine.root().exec(["systemctl", job, "nftables.service"]).await?;
         let flushed = observed().await?.ok_or("the firewall has lost its owner")?;
@@ -232,7 +233,7 @@ async fn rules_another_program_adds_while_they_are_loaded_are_not_taken_over() -
     let (firewall, request) = (Firewall { machine: &machine, owner: Uuid::from_u128(1) }, policy(&machine, port::<443>()).await?);
     program(&machine, "/usr/local/bin/nft", CONTENDER).await?;
     machine.root().ensure_packages(&["nftables"], WITHIN).await?;
-    let changed = firewall.reconcile(Change::Set(&request), WITHIN).await;
+    let changed = firewall.reconcile(Change::Set, &request, WITHIN).await;
     assert_matches!(changed, Err(FirewallError::Contested { difference, .. }) if difference.missing.is_empty() && difference.foreign.len() == 1);
     Ok(())
 }
@@ -248,23 +249,24 @@ async fn owners_share_one_table_and_neither_a_failed_removal_nor_a_lost_file_tak
     let machine = Machine::from(client);
     let [first, second] = [1, 2].map(|owner| Firewall { machine: &machine, owner: Uuid::from_u128(owner) });
     let (old, new, neighbor) = (policy(&machine, port::<80>()).await?, policy(&machine, port::<443>()).await?, policy(&machine, port::<8443>()).await?);
-    first.reconcile(Change::Set(&old), WITHIN).await?;
-    second.reconcile(Change::Set(&neighbor), WITHIN).await?;
-    let opened = first.reconcile(Change::Open(&new), WITHIN).await?;
-    let settled = first.reconcile(Change::Set(&new), WITHIN).await?;
-    assert_eq!((opened, settled), ([old, new.clone()].into(), [new.clone()].into()), "each phase of a rollout");
-    assert_eq!((installed(first).await?, installed(second).await?), (Some(([new].into(), true)), Some(([neighbor.clone()].into(), true))));
-    first.reconcile(Change::Remove, WITHIN).await?;
-    assert_eq!((installed(first).await?, installed(second).await?), (None, Some(([neighbor.clone()].into(), true))));
+    first.reconcile(Change::Set, &old, WITHIN).await?;
+    second.reconcile(Change::Set, &neighbor, WITHIN).await?;
+    let opened = first.reconcile(Change::Open, &new, WITHIN).await?;
+    let public = [port::<80>(), port::<443>()].into();
+    assert_eq!(opened, Policy { host: new.host.clone().map(|host| HostPolicy { public, ..host }), ..new.clone() }, "both releases of a rollout are reached");
+    assert_eq!(first.reconcile(Change::Set, &new, WITHIN).await?, new);
+    assert_eq!((installed(first).await?, installed(second).await?), (Some((new, true)), Some((neighbor.clone(), true))));
+    first.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
+    assert_eq!((installed(first).await?, installed(second).await?), (None, Some((neighbor.clone(), true))));
     program(&machine, "/usr/local/sbin/nft", KEEPS_TABLES).await?;
-    assert_matches!(second.reconcile(Change::Remove, WITHIN).await, Err(FirewallError::Machine(MachineError::Command { .. })));
+    assert_matches!(second.reconcile(Change::Set, &Policy::NONE, WITHIN).await, Err(FirewallError::Machine(MachineError::Command { .. })));
     machine.root().place([(Path::new("/usr/local/sbin/nft"), Content::Absent)]).await?;
-    assert_eq!(installed(second).await?, Some(([neighbor.clone()].into(), true)), "a removal that failed leaves its owner to repeat it");
+    assert_eq!(installed(second).await?, Some((neighbor.clone(), true)), "a removal that failed leaves its owner to repeat it");
     let saved = machine.root().read(Path::new(SAVED)).await?.ok_or("the host has no saved rules")?;
     machine.root().place([(Path::new(SAVED), Content::Absent)]).await?;
-    assert_matches!(first.reconcile(Change::Set(&neighbor), WITHIN).await, Err(FirewallError::Unattributed { .. }), "the rules of the second owner are still there");
+    assert_matches!(first.reconcile(Change::Set, &neighbor, WITHIN).await, Err(FirewallError::Unattributed { .. }), "the rules of the second owner are still there");
     machine.root().place([(Path::new(SAVED), Content::file(saved, 0o644))]).await?;
-    second.reconcile(Change::Remove, WITHIN).await?;
+    second.reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
     assert_eq!((installed(second).await?, machine.root().read(Path::new(SAVED)).await?), (None, None));
     Ok(())
 }

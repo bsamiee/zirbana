@@ -3,21 +3,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use itertools::Itertools;
-use jiff::{Timestamp, fmt::friendly::Direction};
-use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use jiff::Timestamp;
+use opentelemetry_proto::tonic::{common::v1::KeyValue, logs::v1::LogRecord};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, PickFirst, json::JsonString, serde_as};
-use sqlx::{Row, Transaction, types::Json};
+use sqlx::{Row, Transaction, types::Json, types::Text};
 use sqlx_sqlite::{Sqlite, SqliteRow};
 use uuid::Uuid;
 
-use super::errors::is_failed;
-use super::{Filter, Omitted, Page, Query, QueryKind, Scope, Selection, elapsed, field, label_list, list, literal, quantity, severity_name};
+use super::traces::{TraceEvent, TraceSpan};
+use super::{Filter, Line, Omitted, Page, Query, Selection, label_list, quantity};
 use crate::metrics::{Point, families, points};
-use crate::signals::attributes::{json, labels};
 use crate::signals::{Severity, timestamp};
 use crate::storage::database::UnixNanos;
-use crate::storage::records::{attribute_key, attribute_text, hex_identifier, name_key, record_time, span_extent};
+use crate::storage::records::{attribute_key, attribute_text, hex_identifier, name_key};
 use crate::storage::{StoreError, TelemetryStore, decode_stored_batch};
 use crate::{Batch, ServiceIdentity, Signal};
 
@@ -51,67 +50,55 @@ pub struct StoredBatch {
 
 impl fmt::Display for StoredBatch {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let logs = self.batch.log_records().map(|(resource, log)| {
-            let body = log.body.as_ref().map_or_default(|body| json(body).to_string());
-            let said = list(" ", [body, label_list(&labels(&log.attributes))]);
-            let line = list(" · ", [level(log).unwrap_or_default().to_owned(), log.event_name.clone(), said, field("trace", hex_identifier::<16>(&log.trace_id))]);
-            (record_time(log, self.received), resource, line)
-        });
-        let spans = self.batch.spans().map(|(resource, span)| {
-            let [start, end] = span_extent(span, self.received);
-            let took = if start < end { elapsed(end.duration_since(start), Direction::Auto) } else { String::new() };
-            let failed = if is_failed(span) { "failed".to_owned() } else { String::new() };
-            let message = literal(span.status.as_ref().map(|status| status.message.as_str()).filter(|message| !message.is_empty()));
-            (start, resource, list(" · ", [span.name.clone(), took, failed, message, field("trace", hex_identifier::<16>(&span.trace_id))]))
-        });
-        let readings = self.batch.metrics().flat_map(|(resource, metric)| points(metric).flat_map(Point::readings).map(move |reading| (resource, reading)));
-        let readings = readings.map(|(resource, reading)| {
-            let line = list(" · ", [list(" ", [reading.name.to_string(), label_list(&reading.labels())]), quantity(reading.value, reading.unit)]);
-            (timestamp(reading.point.time_unix_nano).unwrap_or(self.received), resource, line)
-        });
         write!(out, "{} · {} · {}", self.sequence, self.received, self.batch.signal())?;
-        logs.chain(spans).chain(readings).try_for_each(|(at, resource, line)| write!(out, "\n    {}", list(" · ", [at.to_string(), ServiceIdentity::read(resource).to_string(), line])))
+        self.batch.log_records().try_for_each(|(resource, log)| TraceEvent::new(resource, log, self.received).write(out, 4, hex_identifier::<16>(&log.trace_id)))?;
+        self.batch.spans().try_for_each(|(resource, span)| TraceSpan::new(resource, span, self.received).write(out, hex_identifier::<16>(&span.trace_id)))?;
+        let mut readings = self.batch.metrics().flat_map(|(resource, metric)| points(metric).flat_map(Point::readings).map(move |reading| (resource, reading)));
+        readings.try_for_each(|(resource, reading)| {
+            out.write_str("\n    ")?;
+            let line = Line::new(out).with([timestamp(reading.point.time_unix_nano).unwrap_or(self.received)]).with([&reading.name]).with([label_list(&reading.labels())]);
+            line.with([quantity(reading.value, reading.unit)]).with([ServiceIdentity::read(resource)]).end()
+        })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Filter for BatchFilter {
-    type Record = StoredBatch;
+impl Page<StoredBatch> {
+    pub fn log_records(&self) -> impl Iterator<Item = (&[KeyValue], &LogRecord)> { self.records.iter().flat_map(|stored| stored.batch.log_records()) }
+}
 
-    const KIND: QueryKind = QueryKind::Batches;
-
-    async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<StoredBatch>, StoreError> {
-        let (mut snapshot, selection) = store.select(query, now, Scope { after: query.after, trace: query.filter.trace, .. }).await?;
-        let (limit, metrics) = (query.limit().get() as usize, query.filter.metric.as_deref().into_iter().flat_map(families).collect::<Vec<_>>());
-        let mut records = selection.batches(&mut snapshot, &query.filter, &metrics)?.take(limit.saturating_add(1)).try_collect::<Vec<_>>().await?;
-        let has_earlier = records.len() > limit;
-        records.truncate(limit);
-        let omitted = records.last().filter(|_| has_earlier).map(|earliest| Omitted::Before(earliest.sequence));
-        Ok(Page { omitted, ..selection.page(records, 0) })
+impl BatchFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<StoredBatch>, StoreError> {
+        let (mut snapshot, selection) = store.select(query, now, query.after).await?;
+        let metrics = query.filter.metric.as_deref().into_iter().flat_map(families).collect::<Vec<_>>();
+        let page_and_next = (selection.limit.get() as usize).saturating_add(1);
+        let page = selection.page(selection.batches(&mut snapshot, &query.filter, &metrics).take(page_and_next).try_collect().await?, 0);
+        let omitted = page.omitted.and(page.records.last()).map(|earliest| Omitted::Before(earliest.sequence));
+        Ok(Page { omitted, ..page })
     }
 }
 
-impl Selection<'_> {
+impl<F: Filter> Selection<'_, F> {
     pub(super) fn batches<'selection>(
         &'selection self,
         snapshot: &'selection mut Transaction<'static, Sqlite>,
         filter: &'selection BatchFilter,
         metrics: &'selection [&'selection str],
-    ) -> Result<impl Stream<Item = Result<StoredBatch, StoreError>> + Send + 'selection, StoreError> {
+    ) -> impl Stream<Item = Result<StoredBatch, StoreError>> + Send + 'selection {
         let trace = filter.trace.iter().map(|trace| trace.simple().to_string()).collect::<Vec<_>>();
         let events = filter.event.iter().flat_map(|event| iter::once(name_key(event)).chain(filter.attributes.iter().filter_map(|(name, value)| attribute_key(name, value))));
         let alternatives = [trace, metrics.iter().map(|metric| name_key(metric)).collect()].into_iter().filter(|keys| !keys.is_empty());
         let keys = alternatives.chain(events.map(|key| vec![key])).map(|keys| format!("(\"{}\")", keys.join("\" OR \""))).join(" AND ");
-        let rows = sqlx::query(include_str!("batches.sql")).bind(self.parameters(filter)?);
-        let rows = rows.bind((!keys.is_empty()).then(|| format!("keys : ({keys})"))).bind(filter.severity.map(|least| least as i32));
-        Ok(rows.fetch(&mut **snapshot).err_into::<StoreError>().try_filter_map(move |row| ready(filter.matching(self, metrics, &row))))
+        let rows = sqlx::query(include_str!("batches.sql")).bind(Json(self)).bind((!keys.is_empty()).then(|| format!("keys : ({keys})")));
+        let rows = rows.bind(filter.severity.map(|least| least as i32)).bind(filter.signal.map(Text));
+        rows.fetch(&mut **snapshot).err_into::<StoreError>().try_filter_map(move |row| ready(filter.matching(self, metrics, &row)))
     }
 }
 
 impl BatchFilter {
-    fn matching(&self, selection: &Selection<'_>, metrics: &[&str], stored: &SqliteRow) -> Result<Option<StoredBatch>, StoreError> {
-        let (mut batch, received) = (decode_stored_batch(stored)?, stored.try_get::<UnixNanos, _>("received")?.into());
+    fn matching<F>(&self, selection: &Selection<'_, F>, metrics: &[&str], stored: &SqliteRow) -> Result<Option<StoredBatch>, StoreError> {
+        let (batch, received) = (decode_stored_batch(stored)?, stored.try_get::<UnixNanos, _>("received")?.into());
         let (Json(sources), Json(spoken)) = (stored.try_get::<Json<BTreeSet<usize>>, _>("sources")?, stored.try_get::<Json<BTreeSet<usize>>, _>("positions")?);
         let trace = self.trace.map(|trace| trace.simple().to_string());
         let rows = batch.rows(received);
@@ -129,10 +116,7 @@ impl BatchFilter {
         });
         let (positions, traces) = selected.map(|(position, row)| (position, &row.traces)).unzip::<_, _, BTreeSet<_>, Vec<_>>();
         let traces = traces.into_iter().flatten().cloned().collect();
-        let mut position = 0..;
-        batch.retain(|| position.next().is_some_and(|position| positions.contains(&position)));
+        let batch = batch.with_records(&positions);
         Ok((!positions.is_empty()).then_some(StoredBatch { sequence: stored.try_get("sequence")?, received, batch, traces }))
     }
 }
-
-fn level(log: &LogRecord) -> Option<&str> { Some(log.severity_text.as_str()).filter(|name| !name.is_empty()).or_else(|| severity_name(log.severity_number)) }

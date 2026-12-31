@@ -1,26 +1,25 @@
-use reqwest::{Method, StatusCode};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
-use uuid::Uuid;
-use zirbana_accounts::{Lookup, Supplier};
-use zirbana_accounts_tests::{Answers, Outcome, Shelf, google_key};
-use zirbana_compute::logins::{KeyAuthority, KeyChange, LoginKey, Logins};
-use zirbana_compute::machines::{self, BootDisk, Machine, Size};
+use zirbana_accounts::http::parse;
+use zirbana_accounts_tests::{Cloud, Outcome, Shelf, bought, online, reply};
+use zirbana_compute::machines::{self, Machine};
+use zirbana_compute::{Compute, KeyAuthority, KeyChange, LoginKey};
 
-use crate::google::project;
+use crate::accounts::{OWNER, OwnedRequest, ZONE, found, google};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn a_key_comes_and_goes_in_the_metadata_of_an_instance_and_leaves_all_others_there() -> Outcome {
-    const KEYS: [&str; 3] = ["ssh-ed25519 AAAA", "ssh-ed25519 BBBB", "ssh-ed25519 CCCC web"];
     let shelf = Shelf::google(|objects| {
         let keys = "deploy:ssh-ed25519 AAAA google-ssh-workstation\ndeploy:ssh-ed25519 BBBB google-ssh {\"userName\":\"deploy\",\"expireOn\":\"2030-04-01T00:00:00+0000\"}";
         let items = json!([{ "key": "enable-oslogin", "value": "false" }, { "key": "block-project-ssh-keys", "value": "true" }, { "key": "ssh-keys", "value": keys }]);
-        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "metadata": { "items": items } }));
+        objects.stock("instances", &format!("{ZONE}/instances/web"), &json!({ "name": "web", "id": "7000", "metadata": { "items": items } }));
     });
-    project(shelf, &google_key("shop")?, async |project| {
-        let web = Supplier::<Machine>::find(project, Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let [commented, expiring, new] = KEYS.map(|public| LoginKey { user: "deploy", public });
+    online(shelf, async |_| {
+        let project = &google()?;
+        let web = found::<Machine>(project, "web").await?;
+        let [commented, expiring, new] = ["ssh-ed25519 AAAA", "ssh-ed25519 BBBB", "ssh-ed25519 CCCC web"].map(|public| LoginKey { user: "deploy", public });
         let authorities = async || Outcome::Ok([project.key_authority(&web, commented).await?, project.key_authority(&web, expiring).await?, project.key_authority(&web, new).await?]);
         let before = authorities().await?;
         project.change_key(&web, KeyChange::Authorize(new)).await?;
@@ -35,14 +34,26 @@ fn a_key_comes_and_goes_in_the_metadata_of_an_instance_and_leaves_all_others_the
 }
 
 #[test]
-fn a_missing_project_leaves_ssh_key_authority_unresolved() -> Outcome {
+fn a_key_is_sent_again_when_somebody_else_wrote_the_metadata_first() -> Outcome {
     let shelf = Shelf::google(|objects| {
-        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "zone": "zones/us-central1-a" }));
+        let items = json!([{ "key": "enable-oslogin", "value": "false" }, { "key": "block-project-ssh-keys", "value": "true" }]);
+        objects.stock("instances", &format!("{ZONE}/instances/web"), &json!({ "name": "web", "id": "7000", "metadata": { "items": items } }));
     });
-    project(shelf, &google_key("shop")?, async |project| {
-        let machines: &dyn Supplier<Machine> = project;
-        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
-        let authority = project.key_authority(&web, LoginKey { user: "deploy", public: "ssh-ed25519 AAAA" }).await;
+    let raced = shelf.answering(1, |request| request.uri().path().ends_with("/setMetadata").then(|| reply(StatusCode::PRECONDITION_FAILED, "{}")));
+    online(raced, async |_| {
+        let (project, key) = (&google()?, LoginKey { user: "deploy", public: "ssh-ed25519 AAAA" });
+        let web = found::<Machine>(project, "web").await?;
+        project.change_key(&web, KeyChange::Authorize(key)).await?;
+        assert_eq!(project.key_authority(&web, key).await?, KeyAuthority::Machine);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_missing_project_leaves_ssh_key_authority_unresolved() -> Outcome {
+    online(Shelf::google(|objects| objects.stock("instances", &format!("{ZONE}/instances/web"), &json!({ "name": "web", "id": "7000" }))), async |_| {
+        let project = &google()?;
+        let authority = project.key_authority(&found::<Machine>(project, "web").await?, LoginKey { user: "deploy", public: "ssh-ed25519 AAAA" }).await;
         assert!(authority.is_err_and(|error| error.status() == Some(StatusCode::NOT_FOUND)), "nobody knows whether the project governs its logins");
         Ok(())
     })
@@ -50,32 +61,25 @@ fn a_missing_project_leaves_ssh_key_authority_unresolved() -> Outcome {
 
 #[test]
 fn a_project_with_os_login_takes_the_key_into_the_account_and_names_its_user() -> Outcome {
-    const GOVERNED: Answers = Answers(|request| {
-        const SERVER: &str = "/compute/v1/projects/shop/zones/us-central1-a/instances";
-        let governed = || json!({ "items": [{ "key": "enable-oslogin", "value": "TRUE" }] });
-        let body = str::from_utf8(request.body()).ok().and_then(|body| body.parse::<Value>().ok()).unwrap_or_default();
-        match (request.method(), request.uri().path()) {
-            (&Method::GET, "/compute/v1/projects/shop") => Some(json!({ "commonInstanceMetadata": governed() })),
-            (&Method::GET, "/compute/v1/projects/shop/zones/us-central1-a/machineTypes/e2-small") => Some(json!({ "name": "e2-small", "guestCpus": 2, "memoryMb": 2_048 })),
-            (&Method::POST, "/v1/users/deploy@shop.iam.gserviceaccount.com:importSshPublicKey") => (body == json!({ "key": "ssh-ed25519 AAAA web" })).then(|| json!({})),
-            (&Method::GET, "/v1/users/deploy@shop.iam.gserviceaccount.com/loginProfile") => Some(json!({
-                "name": "7",
-                "posixAccounts": [{ "username": "windows", "primary": true, "systemId": "1" }, { "username": "sa_7", "primary": true }, { "username": "former" }],
-                "sshPublicKeys": { "1": { "key": "ssh-ed25519 AAAA" } }
-            })),
-            (&Method::POST, SERVER) => (body.get("metadata") == Some(&governed())).then(|| json!({ "name": "operation-1" })),
-            (&Method::GET, path) if path.strip_prefix(SERVER) == Some("/web") =>
-                Some(json!({ "name": "web", "id": "7000", "status": "RUNNING", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "metadata": governed() })),
-            _ => None,
-        }
+    let shelf = Shelf::google(|objects| {
+        let governed = json!({ "items": [{ "key": "enable-oslogin", "value": "TRUE" }] });
+        objects.stock("projects", "compute/v1/projects/shop", &json!({ "name": "shop", "commonInstanceMetadata": governed }));
     });
-    project(GOVERNED, &google_key("shop")?, async |project| {
-        let launch = machines::google::Launch { image: "debian".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true, user: "deploy".to_owned() };
-        let size = Size::Named("e2-small".to_owned());
-        let order = machines::Request { name: "web", size: &size, boot: BootDisk::default(), network: None, public_key: "ssh-ed25519 AAAA web", port: None, launch: &launch };
-        let machines: &dyn Supplier<Machine> = project;
-        machines.create(order, Uuid::new_v4()).await?;
-        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+    let governed = shelf.answering(usize::MAX, |request| match request.uri().path() {
+        "/v1/users/deploy@shop.iam.gserviceaccount.com:importSshPublicKey" => {
+            let is_ours = parse::<Value>(request.body()).is_ok_and(|key| key == json!({ "key": "ssh-ed25519 AAAA web" }));
+            Some(reply(if is_ours { StatusCode::OK } else { StatusCode::BAD_REQUEST }, "{}"))
+        }
+        "/v1/users/deploy@shop.iam.gserviceaccount.com/loginProfile" => {
+            let accounts = json!([{ "username": "windows", "primary": true, "systemId": "1" }, { "username": "sa_7", "primary": true }, { "username": "former" }]);
+            Some(reply(StatusCode::OK, json!({ "name": "7", "posixAccounts": accounts, "sshPublicKeys": { "1": { "key": "ssh-ed25519 AAAA" } } }).to_string()))
+        }
+        _ => None,
+    });
+    online(governed, async |_| {
+        let launch = machines::google::Launch { image: "debian".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true };
+        let project = &google()?;
+        let web = bought::<Machine>(project, OwnedRequest::new("e2-small", launch).request(), OWNER).await?;
         let users = (project.user(&web, "ssh-ed25519 AAAA another-comment").await?, project.user(&web, "ssh-ed25519 BBBB web").await?);
         assert_eq!(users, (Some("sa_7".to_owned()), None), "the user of a key the account holds, and of one it does not");
         Ok(())

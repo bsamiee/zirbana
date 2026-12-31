@@ -1,9 +1,10 @@
 #![feature(default_field_values, exit_status_error)]
 
-use core::{num::NonZero, time::Duration};
+use core::{error::Error, num::NonZero, time::Duration};
 
+use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_jobs::{MemoryQueue, NewJob, PositiveDuration, RetryPolicy, WorkerConfig};
+use zirbana_jobs::{Delivery, IntoOutcome, MemoryQueue, NewJob, PositiveDuration, RetryPolicy, Worker, WorkerConfig};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,6 +39,12 @@ fn queued_job() -> Result<(MemoryQueue, Uuid), serde_json::Error> {
     let queue = MemoryQueue::new(PositiveDuration::week());
     let id = queue.send(NewJob::new(&1)?);
     Ok((queue, id))
+}
+
+async fn settle<R: IntoOutcome>(worker: Worker, attempts: u64, process: impl AsyncFn(Delivery<'_>) -> R) -> Result<(), Box<dyn Error>> {
+    let mut activity = worker.activity();
+    let settled = async { drop(activity.wait_for(|activity| activity.settled >= attempts).await) };
+    Ok(timeout(Duration::from_mins(5), worker.run(ONE_SLOT, settled, process)).await??)
 }
 
 fn decode<'text, T: serde::Deserialize<'text>>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {

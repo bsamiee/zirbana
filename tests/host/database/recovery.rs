@@ -16,7 +16,6 @@ use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::{Query, SeriesFilter};
 
 use crate::support::checkout::{Checkout, with};
-use crate::support::endpoint::local_docker;
 use crate::support::services::{database_server, postgres};
 use crate::support::stores::{Answer, Tenant, call, login};
 use crate::support::succeeded;
@@ -82,7 +81,7 @@ fn held(mark: &str) -> [Answer; 3] { [Answer::Holds(mark.to_owned()), Answer::Ho
 #[case::redis_and_rustfs(json!(["redis", "rustfs"]))]
 #[tokio::test]
 async fn acknowledged_writes_survive_a_crash_and_new_containers_and_a_cache_brings_no_old_snapshot_back(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "durable")?;
+    let backend = Checkout::new("durable").await?;
     define(&backend, &with(Tenant::resources(&json!({})), &json!({ "pages": { "cache": {} } })), &self_hosted)?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -91,12 +90,12 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_a_cache_brin
     cache.forget_after_a_snapshot().await?;
 
     let docker = &backend.docker;
-    let crashed = backend.running().await?;
+    let crashed = backend.docker.components().await?;
     let restarted = join_all(crashed.values().map(async |id| {
         docker.kill(id).await?;
         docker.launch(id).await?;
         let server = docker.container(id).await?.ok_or("a container left with its crash")?;
-        Ok::<_, Box<dyn Error>>(docker.wait_ready_as_recorded(&backend.project, &server).await?)
+        Ok::<_, Box<dyn Error>>(docker.wait_ready_as_recorded(&server).await?)
     }));
     restarted.await.into_iter().collect::<Result<(), _>>()?;
     assert_eq!(shop.read().await?, held("first"), "row, key and object after every server crashed");
@@ -105,7 +104,7 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_a_cache_brin
     shop.write("second").await?;
     join_all(crashed.values().map(|id| docker.remove(id))).await.into_iter().collect::<Result<(), _>>()?;
     backend.converge().await?;
-    let replaced = backend.running().await?;
+    let replaced = backend.docker.components().await?;
     assert_eq!(replaced.keys().collect::<Vec<_>>(), crashed.keys().collect::<Vec<_>>(), "servers after their containers were removed");
     assert_eq!(shop.read().await?, held("second"), "row, key and object in the containers made again, through the logins from before");
     assert_eq!(cache.reservation().await?, None, "that key in the cache made again");
@@ -117,7 +116,7 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_a_cache_brin
 #[case::redis(json!(["redis"]))]
 #[tokio::test]
 async fn a_rehearsal_loads_the_live_rows_and_keys_of_one_app_into_another_server(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "rehearsed")?;
+    let backend = Checkout::new("rehearsed").await?;
     define(&backend, &Tenant::resources(&json!({})), &self_hosted)?;
     backend.converge().await?;
     let shop = Tenant::recorded(&backend.state().await?, "shop")?;
@@ -127,7 +126,7 @@ async fn a_rehearsal_loads_the_live_rows_and_keys_of_one_app_into_another_server
     }
     let mut rehearsed = Vec::new();
     for source in ["app:shop/database:db", "app:shop/kv:cart"] {
-        let copy = backend.engine(&["backup", "test", "--live", source, "--json"])?.output().await?;
+        let copy = backend.engine(&["backup", "test", "--live", source, "--json"]).output().await?;
         rehearsed.push(read::<Rehearsal>(succeeded(copy)?.as_bytes())?.checked);
     }
     assert_eq!(rehearsed, [Restored::Postgres { restored: Contents { rows: 1 } }, Restored::KeyValue { keys: 3 }], "what another server loaded");
@@ -136,14 +135,14 @@ async fn a_rehearsal_loads_the_live_rows_and_keys_of_one_app_into_another_server
 
 #[tokio::test]
 async fn a_server_that_admits_nobody_is_down_though_its_health_check_passes() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "refusing")?;
+    let backend = Checkout::new("refusing").await?;
     define(&backend, &json!({ "db": { "postgres": {} } }), &json!([]))?;
     backend.converge().await?;
     let state = backend.state().await?;
     let server = postgres(database_server(&state)?)?;
     let history = backend.home.path().join("observations.sqlite3");
     let sampled = async || {
-        let output = backend.engine(&["metrics", "--retain", "--history"])?.arg(&history).output().await?;
+        let output = backend.engine(&["metrics", "--retain", "--history"]).arg(&history).output().await?;
         let up = Query { filter: SeriesFilter { metric: Some("postgres.up".to_owned()), ..SeriesFilter::default() }, ..Query::default() };
         let series = TelemetryStore::new(&history).read(&up, Timestamp::now()).await.map_err(|error| format!("{error}: {output:?}"))?.records;
         Ok::<_, Box<dyn Error>>(series.iter().map(|series| series.samples.last().and_then(|sample| sample.value)).collect::<Vec<_>>())
@@ -159,7 +158,7 @@ async fn a_server_that_admits_nobody_is_down_though_its_health_check_passes() ->
 #[case::redis_and_rustfs(json!(["redis", "rustfs"]))]
 #[tokio::test]
 async fn servers_whose_volumes_are_gone_start_empty_at_their_ports_and_keep_what_comes_after(#[case] self_hosted: Value) -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "lost")?;
+    let backend = Checkout::new("lost").await?;
     define(&backend, &Tenant::resources(&json!({})), &self_hosted)?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -170,7 +169,7 @@ async fn servers_whose_volumes_are_gone_start_empty_at_their_ports_and_keep_what
     };
 
     let docker = &backend.docker;
-    join_all(backend.running().await?.values().map(|id| docker.remove(id))).await.into_iter().collect::<Result<(), _>>()?;
+    join_all(backend.docker.components().await?.values().map(|id| docker.remove(id))).await.into_iter().collect::<Result<(), _>>()?;
     join_all(state.volumes.anonymous.values().map(|recorded| docker.remove_volume(&recorded.volume))).await.into_iter().collect::<Result<(), _>>()?;
     backend.converge().await?;
     let next = backend.state().await?;

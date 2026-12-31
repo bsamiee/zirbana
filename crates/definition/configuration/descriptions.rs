@@ -120,7 +120,6 @@ impl Workspace<'_> {
 }
 
 impl Interface {
-    #[must_use]
     pub fn omissions(&self) -> &[Omission] {
         match &self.calls {
             Calls::OpenApi(description) => &description.omissions,

@@ -55,16 +55,16 @@ async fn a_new_version_inherits_the_deadline(
     let (project, folder, time) = (Project::new(Namespace::new("expiry"), "shop"), TempDir::new()?, SignedDuration::from_hours(48));
     let at = |hours| NOW + SignedDuration::from_hours(hours);
     let service = |name| ContainerSpec::service(&project, name, IMAGES.curl.clone(), &[], ContainerCreateBody::default());
-    let created = service(former).expiring(Lifetime::new(time, false)?, at(18));
+    let created = service(former).expiring(&project.namespace, Lifetime::new(time, false)?, at(18));
     let key = project.namespace.key(Label::Deadline);
-    let mut labels = created.labels()?;
+    let mut labels = created.labels(&project)?;
     labels.extend(label.map(|text| (key.clone(), text.to_owned())));
     let held = json!({ "Id": "held", "Name": created.name, "State": { "Status": "running" }, "Config": { "Labels": labels } });
     let observed = Observation { containers: vec![serde_path_to_error::deserialize::<_, ContainerInspectResponse>(held)?.try_into()?], project: project.clone(), .. };
     recorded.map_or(Ok(()), |hours| fs_err::write(folder.path().join("held"), json!({ "at": at(hours), "accepted": 0 }).to_string()))?;
     let deadlines = Deadlines::read(&Machine::LOCAL, folder.path(), &observed, [("web".to_owned(), Lifetime::new(time, renews)?)].into()).await?;
     let next = ContainerSpec { replaces: replaces.map(|name| project.container_name(name)), ..service("web") };
-    let deadline = deadlines.limit(next, NOW).labels()?.get(&key).map(|deadline| deadline.parse::<Timestamp>()).transpose()?;
+    let deadline = deadlines.limit(next, NOW).labels(&project)?.get(&key).map(|deadline| deadline.parse::<Timestamp>()).transpose()?;
     assert_eq!(deadline, Some(at(want)));
     Ok(())
 }

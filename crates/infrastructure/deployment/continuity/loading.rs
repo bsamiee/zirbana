@@ -1,6 +1,5 @@
 use core::fmt;
 use std::error::Report;
-use std::path::Path;
 
 use bollard::models::Volume;
 use bytesize::ByteSize;
@@ -10,14 +9,14 @@ use tempfile::NamedTempFile;
 use tokio::fs::File;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Docker, DockerError, ProjectClient};
 use zirbana_jobs::postgres::restoration::RelayProgress;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_kubernetes::files::Folder;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_object_storage::{BucketArchive, BucketRestore};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::docker::{Admission, ArchivedDatabase, Installed, Restoration};
+use zirbana_postgres::docker::{Admission, ArchivedDatabase, Installed, Instance, Restoration};
 use zirbana_valkey::{Engine, ValkeyError, container};
 use zirbana_volumes::Summary;
 
@@ -58,39 +57,22 @@ impl DataChange {
 // --- [DESTINATIONS]
 
 pub(super) enum Destination<'opened> {
-    Postgres { target: ServiceTarget<'opened>, name: &'opened str, restoration: &'opened Restoration },
-    KeyValue { target: ServiceTarget<'opened>, state: &'opened Snapshot, restoration: container::Restoration, engine: Engine, volume: PlannedVolume<'opened> },
+    Postgres { target: ServiceTarget<'opened>, server: Box<Instance<'opened>>, name: &'opened str, restoration: &'opened Restoration },
+    KeyValue { target: ServiceTarget<'opened>, state: &'opened Snapshot, restoration: container::Restoration, engine: Engine, planned: (&'opened str, Option<Timestamp>) },
     Bucket { target: ServiceTarget<'opened>, restore: &'opened BucketRestore },
-    Volume { docker: &'opened Docker, project: &'opened Project, observed: Box<Volume>, subpath: Option<String>, disk: Option<Box<VolumeOnDisk>>, restore: Uuid, volume: PlannedVolume<'opened> },
+    Volume { docker: &'opened ProjectClient, observed: Box<Volume>, subpath: Option<String>, disk: Option<Box<VolumeOnDisk>>, restore: Uuid, planned: (&'opened str, Option<Timestamp>) },
     Claim { volume: Box<ClaimedVolume>, uid: &'opened str, copy: Folder },
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PlannedVolume<'opened> {
-    name: &'opened str,
-    created: Option<Timestamp>,
-}
-
-impl PlannedVolume<'_> {
-    fn require(self, current: &Volume) -> Result<(), DeploymentError> {
-        let Self { name, created: made } = self;
-        (name == current.name).ok_or_else(|| refused(name, format_args!("held the data in the plan, and {} holds it now", current.name)))?;
-        (made == created(current)).ok_or_else(|| refused(name, "was made again after the plan"))
-    }
 }
 
 #[derive(Debug)]
 pub(super) struct Room {
+    pub(super) filesystem: Filesystem,
+    bytes: u64,
     needed: u64,
     replaced: Option<u64>,
-    filesystem: Filesystem,
 }
 
 impl Room {
-    pub(super) const fn free(&self) -> u64 { self.filesystem.writable_bytes() }
-
-    pub(super) fn mount(&self) -> &Path { &self.filesystem.mount }
-
     pub(super) fn left(&self, data: impl fmt::Display, free: u64) -> Result<u64, DeploymentError> {
         let room = free.saturating_add(self.replaced.unwrap_or_default());
         let when = if self.replaced.is_some() { "once the present ones are gone" } else { "beside the present ones, which stay until then" };
@@ -135,7 +117,7 @@ impl<'opened> Opened<'opened> {
                 })
             }
             (Self::Bucket { target, name }, Contents::Bucket(_)) => {
-                let planning = object_storage::connected(*target, async |server| server.storage().stage_bucket(name, file.path(), target.bound).await.map_err(bucket_error));
+                let planning = object_storage::connected(*target, async |server| server.storage().stage_bucket(name, file.path(), target.docker.concurrency).await.map_err(bucket_error));
                 Ok(DataChange::Bucket { restore: planning.await? })
             }
             (Self::Volume { observed, .. }, Contents::Volume(_)) => Ok(DataChange::Volume { volume: observed.name.clone(), created: created(observed) }),
@@ -145,30 +127,31 @@ impl<'opened> Opened<'opened> {
     }
 
     pub(super) async fn space(&self, contents: &Contents) -> Result<Option<RequiredSpace>, DeploymentError> {
-        let (docker, volume, bytes) = match (self, contents) {
-            (Self::Volume { docker, observed, .. }, Contents::Volume(Summary { bytes, .. })) => (*docker, Some(Volume::clone(observed)), *bytes),
-            (Self::Bucket { target, .. }, Contents::Bucket(BucketArchive { bytes, .. })) => (target.docker, target.docker.volume(&target.volume()).await?, *bytes),
+        if let Some(room) = self.replacing(contents).await? {
+            let available = room.filesystem.writable_bytes();
+            return room.left(self, available).map(|_| Some(RequiredSpace { bytes: room.bytes, available: Some(available) }));
+        }
+        match (self, contents) {
+            (Self::Bucket { target, .. }, Contents::Bucket(BucketArchive { bytes, .. })) => {
+                let volume = target.docker.volume(&target.volume()).await?;
+                self.room(target.docker, volume.as_ref(), *bytes).await.map(Some)
+            }
             (Self::Claim(volume), Contents::Volume(summary)) => {
-                let (bytes, available) = (needed(summary), volume.room().await?.free);
+                let (bytes, available) = (needed(summary), volume.opened(async |files| Ok(files.room().await?)).await?.free);
                 let reason = || format!("needs {} beside its present files until these are replaced, and has {} free. Raise its `size`", ByteSize(bytes), ByteSize(available));
                 (bytes <= available).ok_or_else(|| refused(self, reason()))?;
-                return Ok(Some(RequiredSpace { bytes, available: Some(available) }));
+                Ok(Some(RequiredSpace { bytes, available: Some(available) }))
             }
-            (Self::Postgres { .. } | Self::KeyValue { .. } | Self::Keys { .. } | Self::Bucket { .. } | Self::Volume { .. } | Self::Claim(_), _) => return Ok(None),
-        };
-        let space = self.room(docker, volume.as_ref(), bytes).await?;
-        if let Some(room) = self.replacing(contents).await? {
-            room.left(self, room.free())?;
+            (Self::Postgres { .. } | Self::KeyValue { .. } | Self::Keys { .. } | Self::Bucket { .. } | Self::Volume { .. } | Self::Claim(_), _) => Ok(None),
         }
-        Ok(Some(space))
     }
 
     pub(super) async fn replacing(&self, contents: &Contents) -> Result<Option<Room>, DeploymentError> {
-        let (Self::Volume { docker, project, observed, subpath, disk }, Contents::Volume(summary)) = (self, contents) else { return Ok(None) };
-        let cleared = OptionFuture::from(disk.is_none().then(|| docker.volume_bytes(project, observed, subpath.as_deref())));
+        let (Self::Volume { docker, observed, subpath, disk }, Contents::Volume(summary)) = (self, contents) else { return Ok(None) };
+        let cleared = OptionFuture::from(disk.is_none().then(|| docker.volume_bytes(observed, subpath.as_deref())));
         let (filesystem, replaced) = tokio::join!(volumes::filesystem(docker, observed), cleared);
         let (filesystem, replaced) = both(filesystem, replaced.transpose().map_err(DeploymentError::from))?;
-        Ok(Some(Room { needed: needed(summary), replaced, filesystem }))
+        Ok(Some(Room { filesystem, bytes: summary.bytes, needed: needed(summary), replaced }))
     }
 
     pub(super) async fn room(&self, docker: &Docker, volume: Option<&Volume>, bytes: u64) -> Result<RequiredSpace, DeploymentError> {
@@ -181,14 +164,13 @@ impl<'opened> Opened<'opened> {
 
     pub(super) fn destination(self, restore: Uuid, change: &'opened DataChange) -> Result<Destination<'opened>, DeploymentError> {
         match (self, change) {
-            (Self::Postgres { target, name }, DataChange::Postgres { restoration, .. } | DataChange::Recovery { restoration }) => Ok(Destination::Postgres { target, name, restoration }),
-            (Self::KeyValue { target, state }, DataChange::KeyValue { engine, volume, created, .. }) => {
-                let volume = PlannedVolume { name: volume, created: *created };
-                Ok(Destination::KeyValue { target, state, restoration: container::Restoration { id: restore }, engine: *engine, volume })
-            }
+            (Self::Postgres { target, name }, DataChange::Postgres { restoration, .. } | DataChange::Recovery { restoration }) =>
+                Ok(Destination::Postgres { target, server: Box::new(target.postgres()?), name, restoration }),
+            (Self::KeyValue { target, state }, DataChange::KeyValue { engine, volume, created, .. }) =>
+                Ok(Destination::KeyValue { target, state, restoration: container::Restoration { id: restore }, engine: *engine, planned: (volume, *created) }),
             (Self::Bucket { target, .. }, DataChange::Bucket { restore }) => Ok(Destination::Bucket { target, restore }),
-            (Self::Volume { docker, project, observed, subpath, disk }, DataChange::Volume { volume, created }) =>
-                Ok(Destination::Volume { docker, project, observed, subpath, disk, restore, volume: PlannedVolume { name: volume, created: *created } }),
+            (Self::Volume { docker, observed, subpath, disk }, DataChange::Volume { volume, created }) =>
+                Ok(Destination::Volume { docker, observed, subpath, disk, restore, planned: (volume, *created) }),
             (Self::Claim(volume), DataChange::Claim { uid, .. }) => Ok(Destination::Claim { volume, uid, copy: Folder::new(restore.to_string())? }),
             (opened, DataChange::Postgres { .. } | DataChange::Recovery { .. } | DataChange::KeyValue { .. } | DataChange::Bucket { .. } | DataChange::Volume { .. } | DataChange::Claim { .. }) =>
                 Err(refused(opened, "the plan restores another kind of data to it")),
@@ -205,14 +187,19 @@ fn needed(Summary { files, bytes, .. }: &Summary) -> u64 {
 async fn key_value_volume(target: ServiceTarget<'_>, state: &Snapshot) -> Result<Volume, DeploymentError> {
     let instance: &Name = target.stored.name;
     let recorded = RecordedVolume::of(state, state.member_volume(target.stored).ok_or_else(|| refused(instance, "has no recorded data volume"))?)?;
-    let volume = recorded.observe(target.project, target.docker, EngineHome::System).await?.ok_or_else(|| refused(instance, "its durable data volume is unavailable"))?;
+    let volume = recorded.observe(target.docker, EngineHome::System).await?.ok_or_else(|| refused(instance, "its durable data volume is unavailable"))?;
     let name = target.container();
     let current = target.docker.container(&name).await?.ok_or(DockerError::Missing { subject: name })?;
     let data = current.inspection.mounts.iter().flatten().find(|mount| mount.destination.as_deref() == Some(container::DATA));
     let (labels, engine) = (current.labels(), ServiceEngine::from(&target.stored.ownership()?.engine));
-    (target.project.owns(labels) && service_engine(labels) == Some(engine) && data.and_then(|mount| mount.name.as_ref()) == Some(&volume.name))
+    (target.docker.project.owns(labels) && service_engine(labels) == Some(engine) && data.and_then(|mount| mount.name.as_ref()) == Some(&volume.name))
         .ok_or_else(|| refused(instance, "its container does not mount the recorded data volume"))?;
     Ok(volume)
+}
+
+fn require_planned((name, made): (&str, Option<Timestamp>), current: &Volume) -> Result<(), DeploymentError> {
+    (name == current.name).ok_or_else(|| refused(name, format_args!("held the data in the plan, and {} holds it now", current.name)))?;
+    (made == created(current)).ok_or_else(|| refused(name, "was made again after the plan"))
 }
 
 // --- [LOADING]
@@ -220,24 +207,21 @@ async fn key_value_volume(target: ServiceTarget<'_>, state: &Snapshot) -> Result
 impl Destination<'_> {
     pub(super) async fn admit(&self) -> Result<(), DeploymentError> {
         match self {
-            Self::Postgres { target, restoration, .. } => Ok(restoration.admit(&target.postgres()?).await?),
-            Self::KeyValue { target, state, engine, volume, .. } => {
+            Self::Postgres { server, restoration, .. } => Ok(restoration.admit(server).await?),
+            Self::KeyValue { target, state, engine, planned, .. } => {
                 let current = &target.stored.ownership()?.engine;
                 (*current == record::Engine::KeyValue(*engine)).ok_or_else(|| refused(target.stored.name, format_args!("ran {engine} in the plan, and runs {current}")))?;
-                volume.require(&key_value_volume(*target, state).await?)
+                require_planned(*planned, &key_value_volume(*target, state).await?)
             }
             Self::Bucket { .. } => Ok(()),
-            Self::Volume { observed, volume, .. } => volume.require(observed),
+            Self::Volume { observed, planned, .. } => require_planned(*planned, observed),
             Self::Claim { volume, uid, .. } => (volume.uid == *uid).ok_or_else(|| refused(&volume.claim.name, format_args!("was made again in {} after the plan", volume.cluster))),
         }
     }
 
     pub(super) async fn admit_staged(&self) -> Result<(), DeploymentError> {
         match self {
-            Self::Postgres { target, restoration, .. } => {
-                let server = target.postgres()?;
-                Ok(restoration.staged(&server).await?.admit(&server).await?)
-            }
+            Self::Postgres { server, restoration, .. } => Ok(restoration.staged(server).await?.admit(server).await?),
             Self::KeyValue { target, restoration, .. } => {
                 self.admit().await?;
                 let stage = restoration.admit(valkey::server(*target, &target.container())?).await?;
@@ -250,9 +234,9 @@ impl Destination<'_> {
     pub(super) async fn stage(&self, archive: impl AsyncFnOnce() -> Result<(Contents, NamedTempFile), DeploymentError>) -> Result<(), DeploymentError> {
         self.admit().await?;
         match self {
-            Self::Postgres { target, restoration, .. } => {
+            Self::Postgres { server, restoration, .. } => {
                 let (_, file) = archive().await?;
-                Ok(Box::pin(restoration.stage(&target.postgres()?, File::from_std(file.reopen()?), None)).await.map(drop)?)
+                Ok(Box::pin(restoration.stage(server, File::from_std(file.reopen()?), None)).await.map(drop)?)
             }
             Self::KeyValue { target, restoration, .. } => {
                 let (_, file) = archive().await?;
@@ -261,7 +245,7 @@ impl Destination<'_> {
             Self::Claim { volume, copy, .. } => {
                 let (contents, file) = archive().await?;
                 let Contents::Volume(summary) = &contents else { return Err(refused(&volume.claim.name, "the archive holds another kind of data")) };
-                volume.stage(copy, needed(summary), file.reopen()?).await
+                volume.opened(async |files| Ok(files.stage(copy, needed(summary), File::from_std(file.reopen()?)).await?)).await
             }
             Self::Bucket { .. } | Self::Volume { .. } => Ok(()),
         }
@@ -270,31 +254,27 @@ impl Destination<'_> {
     // --- [EXCHANGE]
 
     pub(super) async fn close(&self) -> Result<(), DeploymentError> {
-        let Self::Postgres { target, restoration, .. } = self else { return Ok(()) };
-        let server = target.postgres()?;
-        Ok(restoration.staged(&server).await?.close(&server).await?)
+        let Self::Postgres { server, restoration, .. } = self else { return Ok(()) };
+        Ok(restoration.staged(server).await?.close(server).await?)
     }
 
     pub(super) async fn install(&self, archive: impl AsyncFnOnce() -> Result<(Contents, NamedTempFile), DeploymentError>) -> Result<Option<Restoration<Installed>>, DeploymentError> {
         match self {
-            Self::Postgres { target, restoration, .. } => {
-                let server = target.postgres()?;
-                Ok(restoration.staged(&server).await?.install(&server).await.map(Some)?)
-            }
+            Self::Postgres { server, restoration, .. } => Ok(restoration.staged(server).await?.install(server).await.map(Some)?),
             Self::KeyValue { target, restoration, .. } => {
                 self.admit().await?;
                 Ok(restoration.install(valkey::server(*target, &target.container())?).await.map(|()| None)?)
             }
             Self::Bucket { target, restore } => {
                 let (_, file) = archive().await?;
-                object_storage::connected(*target, async |server| server.storage().install_bucket(file.path(), restore, target.bound).await.map(|_| None).map_err(bucket_error)).await
+                object_storage::connected(*target, async |server| server.storage().install_bucket(file.path(), restore, target.docker.concurrency).await.map(|_| None).map_err(bucket_error)).await
             }
-            Self::Volume { docker, project, observed, subpath, disk, restore, .. } => {
+            Self::Volume { docker, observed, subpath, disk, restore, .. } => {
                 self.admit().await?;
                 let (_, file) = archive().await?;
                 match disk {
                     Some(volume) => volume.replace(docker, *restore, File::from_std(file.reopen()?)).await?,
-                    None => docker.extract_volume(project, observed, subpath.as_deref(), file.reopen()?).await?,
+                    None => docker.extract_volume(observed, subpath.as_deref(), file.reopen()?).await?,
                 }
                 Ok(None)
             }
@@ -306,15 +286,15 @@ impl Destination<'_> {
     }
 
     pub(super) async fn serve(&self, installed: &Restoration<Installed>) -> Result<(), DeploymentError> {
-        let Self::Postgres { target, .. } = self else { return Ok(()) };
-        Ok(installed.reopen(&target.postgres()?).await?)
+        let Self::Postgres { server, .. } = self else { return Ok(()) };
+        Ok(installed.reopen(server).await?)
     }
 
     pub(super) async fn relays(&self, is_installed: bool) -> Result<Option<Relays>, DeploymentError> {
-        let Self::Postgres { target, name, restoration } = self else { return Ok(None) };
-        let (server, schema, name) = (target.postgres()?, Schema::default(), (*name).to_owned());
+        let Self::Postgres { server, name, restoration, .. } = self else { return Ok(None) };
+        let (schema, name) = (Schema::default(), (*name).to_owned());
         let (former, copy) = if is_installed { (restoration.former_name(), name) } else { (name, restoration.copy_name()) };
-        let read = async |database: String| session(&server, &database, None, async |connection| schema.relay_progress(connection, None).await).await;
+        let read = async |database: String| session(server, &database, async |connection| schema.relay_progress(connection, None).await).await;
         let (former, copy) = tokio::join!(read(former), read(copy));
         both(former, copy).map(|(former, copy)| Some(Relays { former, copy }))
     }
@@ -322,14 +302,13 @@ impl Destination<'_> {
     // --- [REMOVAL]
 
     pub(super) async fn return_former(&self) -> Result<(), DeploymentError> {
-        let Self::Postgres { target, restoration, .. } = self else { return Ok(()) };
-        let server = target.postgres()?;
-        Ok(restoration.staged(&server).await?.reopen(&server).await?)
+        let Self::Postgres { server, restoration, .. } = self else { return Ok(()) };
+        Ok(restoration.staged(server).await?.reopen(server).await?)
     }
 
     pub(super) async fn undo(&self) -> Result<(), DeploymentError> {
         match self {
-            Self::Postgres { target, restoration, .. } => Ok(restoration.undo(&target.postgres()?).await?),
+            Self::Postgres { server, restoration, .. } => Ok(restoration.undo(server).await?),
             Self::KeyValue { target, restoration, .. } => Ok(restoration.undo(valkey::server(*target, &target.container())?).await?),
             Self::Claim { volume, copy, .. } => volume.discard(copy).await?.ok_or_else(|| refused(&volume.claim.name, "has the files of the archive already")),
             Self::Bucket { .. } | Self::Volume { .. } => Ok(()),
@@ -338,8 +317,8 @@ impl Destination<'_> {
 
     pub(super) async fn decide(&self) -> Result<(RestoreOutcome, Option<Restoration<Installed>>), DeploymentError> {
         match self {
-            Self::Postgres { target, restoration, .. } => {
-                let installed = restoration.settle(&target.postgres()?).await?;
+            Self::Postgres { server, restoration, .. } => {
+                let installed = restoration.settle(server).await?;
                 Ok((if installed.is_some() { RestoreOutcome::Restored } else { RestoreOutcome::Undone }, installed))
             }
             Self::KeyValue { target, restoration, .. } => {
@@ -362,7 +341,7 @@ impl Destination<'_> {
 
     pub(super) async fn forget(&self, installed: Option<&Restoration<Installed>>) -> Result<(), DeploymentError> {
         match (self, installed) {
-            (Self::Postgres { target, .. }, Some(installed)) => Ok(installed.forget(&target.postgres()?).await?),
+            (Self::Postgres { server, .. }, Some(installed)) => Ok(installed.forget(server).await?),
             (Self::KeyValue { target, restoration, .. }, _) => Ok(restoration.forget(valkey::server(*target, &target.container())?).await?),
             (Self::Postgres { target, .. }, None) => Err(refused(target.stored.name, "has no record of the database the restore replaced")),
             (Self::Bucket { .. } | Self::Volume { .. } | Self::Claim { .. }, _) => Ok(()),

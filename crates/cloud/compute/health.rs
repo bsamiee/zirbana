@@ -1,14 +1,7 @@
-use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::Serialize;
-use zirbana_accounts::{Observation, ProviderError, Resource, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[async_trait]
-pub trait Monitor<T: Resource>: Scope {
-    async fn health(&self, _: &Observation<T>) -> Result<Report, ProviderError> { Ok(Report::default()) }
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Report {

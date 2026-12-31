@@ -2,10 +2,14 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use itertools::Itertools;
 use jiff::{Timestamp, civil::Date};
+use reqwest::Method;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use zirbana_accounts::azure::{self, location_name};
-use zirbana_accounts::{Cache, Provider, ProviderError, http};
+use zirbana_accounts::{
+    Cache, Provider, ProviderError,
+    http::{self, pages},
+};
 
 use super::{Measure, Price, PriceList, Product, Query, Tier, lists::day};
 
@@ -65,7 +69,11 @@ impl PriceList for RetailPrices {
         let filter = [equal("serviceName", query.service), equal("priceType", "Consumption")].into_iter().chain(region).chain(terms).join(" and ");
         let mut first = self.api.url(["prices"])?;
         first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
-        let meters = self.api.follow(first, |page: Page| (page.items, page.next_page_link)).try_collect::<Vec<_>>().await?;
+        let meters = pages(Provider::Azure, String::from(first), async |link| {
+            let Page { items, next_page_link } = self.api.send(self.api.to(Method::GET, &link)?).await?.decode()?;
+            Ok((items, Ok(next_page_link.filter(|link| !link.is_empty()))))
+        });
+        let meters = meters.try_collect::<Vec<_>>().await?;
         let effective = meters.into_iter().filter(|meter| meter.effective_start_date.is_none_or(|start| day(start) <= on));
         let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date))).collect_vec();
         let versions = effective.chunk_by(|left, right| left.identity() == right.identity());

@@ -5,16 +5,16 @@ use futures::StreamExt;
 use tokio::time::Instant;
 use zirbana_docker::{DockerError, statistics::ContainerUsage};
 
-use super::{ENDING, Outcome, echoing, engine, project, shown};
+use super::{ENDING, Outcome, echoing, project};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn statistics_report_usage_while_running_and_exit_state_until_removal() -> Outcome<()> {
-    let (engine, project) = (engine()?, project("statistics")?);
-    let mut spec = echoing(&project, "web");
+    let engine = project("statistics")?;
+    let mut spec = echoing(&engine.project, "web");
     spec.body.host_config.get_or_insert_default().memory = Some(64 << 20);
-    let id = engine.converge(&spec).await.map_err(shown)?;
+    let id = engine.install(&spec).await?;
     let mut usage = pin!(engine.usage(&id, Duration::from_secs(2)));
     let first = usage.next().await.ok_or("the samples ended")?.sample?.ok_or("Docker sent no sample")?;
     let ContainerUsage { container, sample } = engine.statistics(&id, Some(&first), Instant::now() + ENDING).await;

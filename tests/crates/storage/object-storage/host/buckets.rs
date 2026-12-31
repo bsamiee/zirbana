@@ -5,13 +5,13 @@ use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use uuid::Uuid;
-use zirbana_accounts::{Location, Lookup, ObjectReference, Supplier};
+use zirbana_accounts::{Lookup, ObjectReference, Provider, Supplier};
 use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, wire};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec, Versions};
 
-use super::{Failure, REGION, config, every_fault, intact};
+use super::{Failure, config, every_fault, intact};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,12 +46,12 @@ fn account(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage {
     let client = aws_smithy_http_client::Builder::new().build_http();
     let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(ConcurrentBucketWriter(client.http_connector(settings, components))));
     let config = config(endpoint, "testing", "testing", point).http_client(wire::sdk(shared, point)).build();
-    ObjectStorage::aws(&config, Location { region: Some(REGION.to_owned()), zone: None })
+    ObjectStorage::open(Provider::Aws, &config)
 }
 
 async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<ObjectReference, Failure> {
     buckets.create((name, spec), owner).await?;
-    let bucket = buckets.recover(&(name, spec), owner).await?.object(buckets.provider())?.ok_or("the bucket was not made")?;
+    let bucket = buckets.recover(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
     let reference = ObjectReference::new::<Bucket>(bucket.identity, Some(owner));
     buckets.change(&reference, spec, Uuid::new_v4()).await?;
     Ok(reference)

@@ -2,20 +2,12 @@ use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use secrecy::SecretString;
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::PgConnection;
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres::roles::{ClientLogin, Login, ValidLogins};
 use zirbana_postgres_tests::{OwnServer, image, login, sqlstate};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn execute(own: &OwnServer, statements: &[&str]) -> Result<(), sqlx::Error> {
-    let mut session = own.login(own.ports[0], ADMINISTRATOR, ADMINISTRATOR).await?;
-    for statement in statements {
-        sqlx::raw_sql(AssertSqlSafe((*statement).to_owned())).execute(&mut session).await?;
-    }
-    Ok(())
-}
 
 async fn acts_as(session: &mut PgConnection, principal: &str) -> Result<(String, bool, bool), sqlx::Error> {
     sqlx::query_as("SELECT current_user::text, pg_has_role($1, 'USAGE'), pg_has_role($1, 'SET')").bind(principal).fetch_one(session).await
@@ -27,7 +19,7 @@ async fn acts_as(session: &mut PgConnection, principal: &str) -> Result<(String,
 async fn a_promoted_server_ends_with_the_valid_logins_and_leaves_those_somebody_made_by_hand() -> Result<(), Box<dyn Error>> {
     let own = OwnServer::start(image("postgres")?, &BTreeMap::new()).await?;
     let (server, port) = (own.server(), own.ports[0]);
-    execute(&own, &["CREATE DATABASE shop", "CREATE ROLE writer", "CREATE ROLE reader", "CREATE ROLE visitor LOGIN PASSWORD 'visitor'"]).await?;
+    own.execute(ADMINISTRATOR, &["CREATE DATABASE shop", "CREATE ROLE writer", "CREATE ROLE reader", "CREATE ROLE visitor LOGIN PASSWORD 'visitor'"]).await?;
     let [first, second] = ["first", "second"].map(SecretString::from);
     let of = |user, password| Login { user, password };
     let client = |user, password, principal: &str| ClientLogin { login: of(user, password), principal: principal.to_owned().into(), acts_as_principal: principal == "writer" };
@@ -44,7 +36,7 @@ async fn a_promoted_server_ends_with_the_valid_logins_and_leaves_those_somebody_
     let mut app = login(port, "app", &first, "shop").await?;
     assert_eq!(acts_as(&mut app, "writer").await?, ("writer".to_owned(), true, true), "a login of the same app, although another client was withheld");
 
-    execute(&own, &["CREATE ROLE viewer"]).await?;
+    own.execute(ADMINISTRATOR, &["CREATE ROLE viewer"]).await?;
     let after = ValidLogins {
         administrator: of("operator", &second),
         roles: vec![of("writer", &second)],

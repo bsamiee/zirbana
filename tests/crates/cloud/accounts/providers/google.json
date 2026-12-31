@@ -10,5 +10,5 @@
     "routers": {},
     "routes": {"routeStatus": "ACTIVE"},
     "managedZones": {"nameServers": ["ns-cloud-a1.googledomains.com."]},
-    "machineTypes": {"name": "e2-small", "guestCpus": 2, "memoryMb": 2048}
+    "machineTypes": {"name": "e2-small", "selfLink": "projects/shop/zones/europe-west1-b/machineTypes/e2-small", "guestCpus": 2, "memoryMb": 2048}
 }

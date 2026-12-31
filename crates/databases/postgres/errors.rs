@@ -9,11 +9,12 @@ use sqlx::postgres::PgDatabaseError;
 #[cfg(feature = "docker")]
 use zirbana_docker::DockerError;
 
+use crate::databases::{Refusal, Subject};
 use crate::replication::ElectionError;
 use crate::schema::backfill::Obstruction;
 use crate::schema::changes::{Conflict, Step};
 use crate::statistics::Session;
-use crate::{backup::InventoryDifference, databases::DatabaseRefusal, hazards::Hazard, pgbackrest::ArchiveError, pgbackrest::Unrecoverable, statements::DescribeError};
+use crate::{backup::InventoryDifference, hazards::Hazard, pgbackrest::ArchiveError, pgbackrest::Unrecoverable, statements::DescribeError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,8 +33,8 @@ pub enum PostgresError {
     Unrecoverable(#[from] Unrecoverable),
     #[error(transparent)]
     Election(#[from] ElectionError),
-    #[error(transparent)]
-    Database(#[from] DatabaseRefusal),
+    #[error("{subject} {reason}")]
+    Refusal { subject: Subject, reason: Refusal },
     #[error(transparent)]
     Statement(#[from] DescribeError),
     #[error("{subject} {conflict}")]
@@ -138,7 +139,6 @@ impl PostgresError {
         }
     }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         let is_lasting = |kind: &ErrorKind| {
             matches!(
@@ -163,10 +163,10 @@ impl PostgresError {
             Self::Election(ElectionError::Held(_) | ElectionError::Outdated { .. }) => ErrorKind::ResourceBusy,
             Self::ClusterMismatch { .. }
             | Self::Conflict { .. }
-            | Self::Database(_)
             | Self::Election(_)
             | Self::Extensions(_)
             | Self::Hazards { .. }
+            | Self::Refusal { .. }
             | Self::Refused { .. }
             | Self::Restore(_)
             | Self::SchemaChanged { .. } => ErrorKind::InvalidInput,
@@ -181,7 +181,6 @@ impl PostgresError {
         }
     }
 
-    #[must_use]
     pub fn query(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Independent(failures) => failures.first().query(),
@@ -200,7 +199,6 @@ impl PostgresError {
 
     pub(crate) fn database_error(&self) -> Option<&PgDatabaseError> { postgres_error(self.query()?) }
 
-    #[must_use]
     pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
 
     pub(crate) fn cleaned<T>(outcome: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
@@ -217,11 +215,6 @@ impl From<DockerError> for PostgresError {
     fn from(source: DockerError) -> Self { Self::Docker(Box::new(source)) }
 }
 
-#[cfg(feature = "docker")]
-impl From<NEVec<DockerError>> for PostgresError {
-    fn from(failures: NEVec<DockerError>) -> Self { Self::independent(failures.into_nonempty_iter().map(Self::from).collect()) }
-}
-
 impl From<sqlx::Error> for PostgresError {
     fn from(source: sqlx::Error) -> Self { Self::Query(Box::new(source)) }
 }
@@ -230,10 +223,9 @@ impl From<sqlx::Error> for PostgresError {
 
 pub(crate) fn postgres_error(failure: &sqlx::Error) -> Option<&PgDatabaseError> { failure.as_database_error()?.try_downcast_ref() }
 
-pub(crate) fn format_query_error(failure: &sqlx::Error) -> String { postgres_error(failure).map_or_else(|| failure.to_string(), format_postgres_error) }
-
-fn format_postgres_error(database_error: &PgDatabaseError) -> String {
-    [Some(format!("{} (SQLSTATE {})", database_error.message(), database_error.code()).as_str()), database_error.detail(), database_error.hint()].into_iter().flatten().join("\n")
+pub(crate) fn format_query_error(failure: &sqlx::Error) -> String {
+    let Some(refusal) = postgres_error(failure) else { return failure.to_string() };
+    [Some(format!("{} (SQLSTATE {})", refusal.message(), refusal.code()).as_str()), refusal.detail(), refusal.hint()].into_iter().flatten().join("\n")
 }
 
 fn listed(introduction: &str, items: &[impl Display]) -> String { items.first().map_or_default(|_| format!("{introduction}{}", items.iter().format("; "))) }

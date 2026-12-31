@@ -5,13 +5,13 @@ use futures::stream;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sqlx::{PgExecutor, types::Json};
+use sqlx::PgExecutor;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::queue::Stream;
-use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, retry_transient, with_connection};
+use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask, retry_transient, with_connection};
 use crate::errors::JobsError;
 use crate::job::InitialPosition;
 
@@ -45,7 +45,6 @@ pub enum StreamPage {
 }
 
 impl StreamPage {
-    #[must_use]
     pub fn next(&self, after: Cursor) -> Cursor {
         match self {
             Self::Records(records) => records.last().map_or(after, |record| record.cursor.clone()),
@@ -75,18 +74,15 @@ impl Changes {
 impl<M> Stream<'_, M> {
     pub async fn cursor(self, executor: impl PgExecutor<'_>, from: InitialPosition) -> Result<Cursor, JobsError> {
         let (from_start, position) = from.parameters();
-        Ok(sqlx::query_scalar(self.schema.sql("SELECT jobs.stream_cursor($1, $2, $3)")).bind(self.name).bind(from_start).bind(position).fetch_one(executor).await?)
+        Ok(ask!(self.schema, executor, "jobs.stream_cursor($1, $2, $3)", self.name, from_start, position))
     }
 
     pub async fn records(self, executor: impl PgExecutor<'_>, after: &Cursor, limit: NonZero<u16>) -> Result<StreamPage, JobsError> {
-        let reading = sqlx::query_scalar(self.schema.sql("SELECT jobs.records($1, $2, $3)")).bind(self.name).bind(after).bind(NonZero::<i32>::from(limit));
-        let Json(page) = reading.fetch_one(executor).await?;
-        Ok(page)
+        Ok(ask!(self.schema, executor, "jobs.records($1, $2, $3)", self.name, after, NonZero::<i32>::from(limit)))
     }
 }
 
 impl Postgres {
-    #[must_use]
     pub fn changes(&self, queue: &str) -> Changes { Changes { heard: self.subscribe(queue), _listening: self.clone() } }
 
     pub fn follow(&self, stream: String, after: Cursor, limit: NonZero<u16>) -> impl futures::Stream<Item = Result<StreamPage, JobsError>> + Send + use<> {

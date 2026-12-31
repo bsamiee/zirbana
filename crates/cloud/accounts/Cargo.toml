@@ -17,80 +17,71 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "doppler", "google", "neon", "object-store"]
+required-features = ["aws", "azure", "google-filestore", "google-sql", "object-store"]
 
 [features]
-aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-route53", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
-aws-pricing = ["aws", "dep:aws-sdk-pricing"]
-aws-compute = ["aws", "derive_more/deref", "dep:aws-sdk-ec2"]
-aws-dns = ["aws", "dep:aws-sdk-route53"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-route53", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert"]
+aws-compute = ["aws", "dep:aws-sdk-ec2"]
 aws-quotas = ["aws", "dep:aws-sdk-servicequotas"]
-aws-secrets = ["aws", "dep:aws-sdk-secretsmanager", "dep:secrecy"]
-aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "object_store?/aws"]
+aws-secrets = ["aws", "dep:aws-sdk-secretsmanager"]
+aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:aws-types", "dep:serde_with"]
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "object_store?/azure"]
-azure-key-vault = ["azure", "dep:azure_security_keyvault_secrets", "dep:secrecy"]
-cloudflare = ["derive_more/deref"]
-digitalocean = ["derive_more/deref"]
-doppler = ["dep:secrecy"]
+azure-key-vault = ["azure", "dep:azure_security_keyvault_secrets"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "object_store?/gcp"]
 google-compute = ["dep:google-cloud-compute-v1", "google", "uuid/std"]
 google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-filestore = ["dep:google-cloud-filestore-v1", "google"]
 google-quotas = ["dep:google-cloud-api-cloudquotas-v1", "google"]
-google-secrets = ["dep:google-cloud-secretmanager-v1", "dep:secrecy", "google"]
+google-secrets = ["dep:google-cloud-secretmanager-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
-hostinger = ["derive_more/deref", "dep:iso_currency", "dep:rust_decimal", "schemars/rust_decimal1"]
-incus = []
-neon = ["derive_more/deref"]
-object-store = ["dep:object_store", "object_store/reqwest"]
-openbao = ["dep:secrecy"]
+object-store = ["aws-sdk", "dep:object_store", "object_store/aws"]
 
 [dependencies]
-schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
-aws-config = { workspace = true, features = ["default-https-client"], optional = true }
+async-trait.workspace = true
+aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 aws-runtime = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
-aws-sdk-pricing = { workspace = true, optional = true }
 aws-sdk-route53 = { workspace = true, optional = true }
 aws-sdk-secretsmanager = { workspace = true, optional = true }
 aws-sdk-servicequotas = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
-aws-smithy-runtime-api = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
 aws-smithy-async = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 azure_security_keyvault_secrets = { workspace = true, optional = true }
+backon.workspace = true
+bytes.workspace = true
+derive_more = { workspace = true, features = ["debug", "deref", "from"] }
+futures.workspace = true
 google-cloud-api-cloudquotas-v1 = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "firewalls", "global-addresses", "global-operations", "images", "instances", "networks", "region-disks", "region-operations", "routers", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["disks", "firewalls", "global-addresses", "global-operations", "images", "networks", "region-disks", "region-operations", "routers", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
 google-cloud-dns-v1 = { workspace = true, optional = true }
 google-cloud-filestore-v1 = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-secretmanager-v1 = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
-
-async-trait.workspace = true
-backon.workspace = true
-bytes.workspace = true
-derive_more = { workspace = true, features = ["debug", "display", "from"] }
-futures = { workspace = true, features = ["alloc"] }
 http = { workspace = true, optional = true }
-hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
-iso_currency = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+hyper-util = { workspace = true, features = ["client-legacy"] }
+iso_currency.workspace = true
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 object_store = { workspace = true, optional = true }
-rust_decimal = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["gzip", "http2", "json", "query", "rustls"] }
-secrecy = { workspace = true, features = ["serde"], optional = true }
-serde.workspace = true
-serde_json.workspace = true
+rust_decimal.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
+secrecy = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["unstable"] }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
+serde_with = { workspace = true, optional = true }
+strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
@@ -100,7 +91,7 @@ fs-err.workspace = true
 rstest.workspace = true
 temp-env.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 zirbana-accounts-tests.workspace = true
 
 [lints]

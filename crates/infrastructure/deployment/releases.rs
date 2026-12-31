@@ -1,19 +1,18 @@
-use core::net::SocketAddr;
+use core::fmt;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
-use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::OptionFuture;
-use serde::Serialize;
-use serde_with::{DisplayFromStr, serde_as};
+use itertools::{Itertools, chain};
+use oci_spec::image::Digest;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, Producer, Segment};
 use zirbana_code_hosts::Commit;
 use zirbana_provisioning::execution;
@@ -21,27 +20,23 @@ use zirbana_provisioning::graph::{Wait, waiting};
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
 
+use self::fleet::Selection;
 use self::rollouts::{OpenRollout, Paused};
-use self::standing::{Selection, Standing};
 use crate::DeploymentError;
-use crate::application::copies::{self, Converged, Waiting};
-use crate::application::runtime::{Launch, Platform};
-use crate::definition::target::Apps;
-use crate::errors::{ErrorReport, refused};
-use crate::host::{Host, Run, boxed};
-use crate::machines::configuration::unopened;
-use crate::network::ingress;
-use crate::operator::Operator;
+use crate::application::Platform;
+use crate::application::copies::{Converged, Waiting};
+use crate::continuity::writers;
+use crate::definition::target::{Apps, placement};
+use crate::host::boxed;
+use crate::operator::{Claimed, Operator};
 use crate::plan::notes::Note;
 use crate::plan::report::Plan;
-use crate::plan::{Cut, Intended, Proposal, Review};
-use crate::state::availability::{Availability, Cause, Vacancy};
+use crate::plan::{Cut, Extent, Purpose, Review};
+use crate::state::availability::{Availability, Vacancy};
 use crate::state::replicas::{Member, Replicas, Service};
 use crate::state::volumes::VolumeEntry;
-use crate::state::work::Work;
-use crate::state::work::filesystems::{DiskExport, FilesystemMount, Unexport, Unmount};
-use crate::state::work::storage::{Attachment, Filesystem};
-use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, environment_address};
+use crate::state::work::steps::StepKind;
+use crate::state::{DeploymentIdentity, Snapshot, claimed, environment_address};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -49,14 +44,14 @@ pub(crate) mod addresses;
 pub(crate) mod apply;
 mod candidates;
 pub mod delivery;
+pub(crate) mod fleet;
 pub mod machines;
-pub mod promotion;
+pub mod redeployment;
 mod retention;
-pub mod rollback;
+pub mod reviews;
 pub mod rollouts;
 pub mod runs;
-pub(crate) mod standing;
-pub(crate) mod steps;
+pub(crate) mod versions;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,8 +63,7 @@ pub struct Applied {
     pub outcome: Outcome,
 }
 
-#[serde_as]
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
     pub release: Option<DeploymentIdentity>,
@@ -77,10 +71,7 @@ pub struct Outcome {
     pub removed: BTreeSet<Name>,
     pub machines: BTreeMap<Name, MachineApplied>,
     pub notes: Vec<Note>,
-    #[serde_as(serialize_as = "BTreeMap<DisplayFromStr, _>")]
     pub unfinished: BTreeMap<Address, Unfinished>,
-    #[serde_as(serialize_as = "Vec<ErrorReport>")]
-    #[schemars(with = "Vec<String>")]
     pub failures: Vec<DeploymentError>,
 }
 
@@ -89,7 +80,6 @@ impl Outcome {
         Self { unfinished: unfinished.into_iter().map(|(address, unfinished)| (address, unfinished.into())).collect(), failures: ended.into_iter().collect(), ..Self::default() }
     }
 
-    #[must_use]
     pub const fn is_complete(&self) -> bool { self.unfinished.is_empty() && self.failures.is_empty() }
 
     pub fn withheld(&self) -> impl Iterator<Item = (&Address, &BTreeMap<Producer, Wait>)> {
@@ -121,20 +111,11 @@ impl Outcome {
     }
 }
 
-#[serde_as]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Unfinished {
-    Pending(
-        #[serde_as(as = "ErrorReport")]
-        #[schemars(with = "String")]
-        DeploymentError,
-    ),
-    Failed(
-        #[serde_as(as = "ErrorReport")]
-        #[schemars(with = "String")]
-        DeploymentError,
-    ),
+    Pending(DeploymentError),
+    Failed(DeploymentError),
     Withheld(BTreeMap<Producer, Wait>),
     Rolling(Box<OpenRollout>),
 }
@@ -149,7 +130,7 @@ impl From<execution::Unfinished<Address, DeploymentError>> for Unfinished {
     }
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineApplied {
     pub host: String,
@@ -157,7 +138,34 @@ pub struct MachineApplied {
     pub processes: Vec<Launch>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Launch {
+    pub reference: ProcessReference,
+    pub target: Option<ComputeTarget>,
+    pub replica: Option<NonZero<usize>>,
+    pub copies: NonZero<usize>,
+    pub id: String,
+    pub release: Option<Uuid>,
+    pub port: Option<NonZero<u16>>,
+    #[schemars(with = "String")]
+    pub image: Digest,
+    #[schemars(with = "Option<String>")]
+    pub endpoint: Option<SocketAddr>,
+}
+
+impl fmt::Display for Launch {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { reference, replica, image, endpoint, .. } = self;
+        write!(out, "{reference}")?;
+        replica.iter().try_for_each(|replica| write!(out, " replica {replica}"))?;
+        write!(out, " ready")?;
+        endpoint.iter().try_for_each(|endpoint| write!(out, " at {endpoint}"))?;
+        write!(out, " ({image})")
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PublishedService {
     pub instance: Name,
@@ -165,15 +173,15 @@ pub struct PublishedService {
     pub endpoint: SocketAddr,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Promotion {
-    pub source: Option<Commit>,
-    pub restores: Option<Uuid>,
-    pub expected: Option<Fingerprint> = None,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terms {
+    pub source: Option<Commit> = None,
+    pub restores: Option<Uuid> = None,
     pub publication: Option<Uuid> = None,
+    pub expected: Option<Fingerprint> = None,
 }
 
-impl Promotion {
+impl Terms {
     pub(crate) const fn delivers(&self) -> bool { self.source.is_some() && self.restores.is_none() }
 }
 
@@ -194,7 +202,7 @@ impl fmt::Display for Applied {
         }
         released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
         removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
-        notes.iter().filter(|note| !plan.notes().contains(note)).try_for_each(|note| writeln!(out, "note: {note}"))?;
+        notes.iter().filter(|note| !plan.inventory.notes.contains(note)).try_for_each(|note| writeln!(out, "note: {note}"))?;
         outcome.rolling().try_for_each(|(address, rollout)| writeln!(out, "{address}: {rollout}"))?;
         outcome.withheld().filter(|(address, _)| !plan.awaiting_restore.contains_key(*address)).try_for_each(|(address, needs)| match needs.first_key_value() {
             Some(_) => writeln!(out, "{address} {}", waiting(needs)),
@@ -205,165 +213,160 @@ impl fmt::Display for Applied {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Name, &Apps), host: &Host) -> Result<Applied, DeploymentError> {
-    let mut outdated = None;
-    loop {
-        let intended = boxed(|| Intended::read(run, document, environment, host)).await?;
-        let proposal = boxed(|| Proposal::prepare(run, &intended, apps, host)).await?;
-        let failure = match boxed(|| proposal.apply(run)).await {
-            Err(failure @ (DeploymentError::Store(StateFailure::Changed { .. }) | DeploymentError::Stale { .. })) => failure,
-            applied => break applied,
-        };
-        let operator = Operator::connecting(run, document, Some(crate::definition::target::environment(document, environment)?), host);
-        let lease = run.bounded(async || Ok::<_, DeploymentError>(operator.store().await?.environment(environment).lease)).await?;
-        if outdated.get_or_insert_with(Instant::now).elapsed() >= lease {
-            break Err(failure);
+impl Operator<'_> {
+    pub async fn apply(&self, apps: &Apps) -> Result<Applied, DeploymentError> {
+        let mut outdated = None;
+        loop {
+            let intended = boxed(|| self.intended()).await?;
+            let proposal = boxed(|| self.plan(&intended, apps)).await?;
+            let failure = match boxed(|| proposal.apply()).await {
+                Err(failure @ (DeploymentError::Store(StateFailure::Changed { .. }) | DeploymentError::Stale { .. })) => failure,
+                applied => break applied,
+            };
+            if outdated.get_or_insert_with(Instant::now).elapsed() >= self.partition().await?.lease {
+                break Err(failure);
+            }
+            tracing::info!(environment = %self.name(), reason = %failure, "plans again, as nothing of the outdated plan has begun");
         }
-        tracing::info!(%environment, reason = %failure, "plans again, as nothing of the outdated plan has begun");
     }
-}
 
-pub(crate) async fn converge_machine(run: &Run, operator: &Operator<'_>, claim: &Claim, machine: &Machine) -> Result<Outcome, DeploymentError> {
-    let (state, named) = (claim.state(), operator.environment.ok_or_else(|| refused(&Address::from(&machine.id), "belongs to no named environment"))?);
-    let retains = match state.availability(machine) {
-        Availability::Absent | Availability::Off { .. } | Availability::Lost { .. } => return Ok(Outcome::default()),
-        Availability::Ordered { .. } => false,
-        Availability::Active | Availability::Cordoned { .. } => true,
-    };
-    let (environment, running) = (named.id.name(), state.running());
-    let restored = (!running.is_empty()).then(|| rollback::declared(operator.document, environment, &state, &running, None)).transpose()?;
-    let (mut document, contents) = restored.unwrap_or_else(|| (operator.document.clone(), BTreeMap::new()));
-    let restored = document.environments.iter_mut().find(|declared| declared.id == named.id).ok_or_else(|| rollback::RestoreError::Changed(environment.clone()))?;
-    rollback::pin_containers(&state, restored)?;
-    let waiting = crate::continuity::replacement::waiting(operator, &state)?;
-    let declared = crate::definition::target::placement(&document, crate::definition::target::environment(&document, environment)?, &state.native())?.dependencies;
-    let awaited = state.condition(machine.id.name()).into_iter().flat_map(|condition| &condition.awaiting).filter_map(|(data, archive)| Some((data.instance()?, &archive.owners)));
-    let restoring = awaited.flat_map(|(instance, owners)| owners.iter().cloned().chain([state.services.address(instance)])).filter(|part| declared.declares(part));
-    let workloads = standing(&state, &machine.id).filter(|workload| retains && declared.declares(workload) && !waiting.contains(workload)).chain(restoring).collect();
-    let proposal =
-        Box::pin(Proposal::restoring(run, &document, environment, operator.host, &contents, &Apps::new(), Review::Machine(Cut { machine: &machine.id, workloads: &workloads, scope: claim.scope() })))
-            .await?;
-    let outcome = Box::pin(proposal.apply_claimed(run, claim)).await?.outcome;
-    let unfetched = Box::pin(candidates::fetch(run, operator, claim, machine)).await?.into_iter().map(|(artifacts, error)| (artifacts, Unfinished::Failed(error)));
-    Ok(Outcome { unfinished: outcome.unfinished.into_iter().chain(unfetched).collect(), ..outcome })
-}
+    // --- [MACHINES]
 
-pub(crate) async fn converge(run: &Run, operator: &Operator<'_>, machine: &Machine) -> Result<Vacancy, DeploymentError> {
-    let (on, state) = (ComputeTarget::from(machine.id.clone()), run.bounded(async || operator.state().await).await?);
-    let is_returning = matches!(state.availability(machine), Availability::Cordoned { cause: Cause::Return, .. });
-    let is_incomplete = !state.incomplete().is_empty();
-    let takes_work_again = state.takes_work_again(&machine.id);
-    let (is_arriving, is_lost) = (is_returning || takes_work_again, state.is_lost(machine.id.name()));
-    if !is_incomplete && !state.replicas.values().any(|replicas| takes_work_again || is_returning || replicas.stands_on(&on)) {
-        return Ok(Vacancy::Ready);
-    }
-    let converging = Standing::during(run, operator, &state, Selection::Machine(machine), async |operator, standing| {
-        let unended = OptionFuture::from(is_returning.then(|| standing.end_unrecorded(&state, &on))).await.transpose()?.flatten();
-        if let Some(waiting) = unended {
-            return Ok((vec![format!("{on} {waiting}")], BTreeMap::new(), None));
+    pub(crate) async fn converge_copies_on(&self, machine: &Machine) -> Result<Vacancy, DeploymentError> {
+        let (on, state) = (ComputeTarget::from(machine.id.clone()), self.state().await?);
+        let is_returning = state.availability(machine).is_returning();
+        let (is_arriving, is_lost) = (is_returning || state.takes_work_again(&machine.id), state.is_lost(machine.id.name()));
+        let is_incomplete = !state.incomplete().is_empty();
+        if !is_incomplete && !state.replicas.values().any(|replicas| is_arriving || replicas.stands_on(&on)) {
+            return Ok(Vacancy::Ready);
         }
-        let Standing { processes, moves, unmet, .. } = standing;
-        let connectivity = standing.connectivity(&state);
-        let addresses = connectivity.current_addresses(state.replicas.values().flat_map(|replicas| replicas.members.values()), |machine| standing.running(&machine.clone().into()).is_some());
-        let has_moved = |replicas: &Replicas| replicas.members.values().any(|member| addresses.differ_for(member));
-        let is_shut_out = |(process, replicas): &(&Address, &Replicas)| is_arriving && (has_moved(replicas) || !unopened(&connectivity, process).is_empty());
-        let shut_out = state.replicas.iter().filter(is_shut_out).filter_map(|(process, _)| ProcessReference::try_from(process).ok());
-        let processes = &processes.iter().cloned().chain(shut_out).collect::<BTreeSet<_>>();
-        if let Some(claimed) = OptionFuture::from((!moves.is_empty()).then(|| copies::place(run, operator, moves))).await.transpose()?.flatten() {
-            return Ok((vec![claimed.to_string()], BTreeMap::new(), None));
-        }
-        let Converged { waiting, failed, .. } = copies::converge(run, operator, standing, processes).await?;
-        let Converged { failed: unreaped, .. } = copies::reap(run, operator, standing, processes).await?;
-        let is_named = operator.environment.is_some_and(|environment| !environment.clusters.is_empty());
-        let incomplete = if is_incomplete || is_named { Box::pin(ingress::complete(run, operator, None, &connectivity, |_| true)).await.err() } else { None };
-        let mut clusters = operator.environment.into_iter().flat_map(|environment| &environment.clusters).filter(|_| is_arriving);
-        let joined = clusters.find(|cluster| cluster.members().any(|member| *member == machine.id));
-        let renewed = OptionFuture::from(joined.map(|cluster| Box::pin(ingress::republish(run, operator, &connectivity, &cluster.id)))).await.and_then(Result::err);
-        let resolves = |waiting: &Waiting| match waiting {
-            Waiting::Claimed(_) | Waiting::Starting { .. } | Waiting::Former { source: None, .. } | Waiting::Running(_) | Waiting::Silent(_) => true,
-            Waiting::Unavailable { .. } | Waiting::Former { source: Some(_), .. } => !is_arriving,
-            Waiting::Unprepared { .. } => is_lost,
-            Waiting::Short { .. } | Waiting::Outdated { .. } => false,
-        };
-        let waiting = waiting.iter().filter(|(_, waiting)| resolves(waiting)).map(|(process, waiting)| format!("{process} {waiting}"));
-        let unplaced = unmet.iter().filter(|_| is_lost).map(|(process, short)| {
-            let limits = short.limits.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-            format!("{process} has a place for {} of {} copies: {limits}", short.placed, short.desired)
+        let converging = self.fleet(&state, Selection::Machine(machine), async |fleet| {
+            let unended = OptionFuture::from(is_returning.then(|| fleet.end_unrecorded(&state, &on))).await.transpose()?.flatten();
+            if let Some(waiting) = unended {
+                return Ok((vec![format!("{on} {waiting}")], Vec::new(), None));
+            }
+            let connectivity = fleet.connectivity(&state);
+            let is_reported = |machine: &Id<{ Kind::Machine }>| fleet.running(&machine.clone().into()).is_some();
+            let has_moved = |replicas: &Replicas| replicas.members.values().any(|member| connectivity.relocation(member, is_reported).is_some());
+            let is_shut_out = |(process, replicas): &(&Address, &Replicas)| is_arriving && (has_moved(replicas) || !connectivity.unruled(process, zirbana_firewall::Change::Open).is_empty());
+            let shut_out = state.replicas.iter().filter(is_shut_out).filter_map(|(process, _)| ProcessReference::try_from(process).ok());
+            let Converged { waiting, failures, .. } = fleet.settle(&fleet.processes.iter().cloned().chain(shut_out).collect()).await?;
+            let clusters = &fleet.environment.clusters;
+            let completing = (is_incomplete || !clusters.is_empty()).then(|| Box::pin(fleet.complete_routes(&connectivity)));
+            let incomplete = OptionFuture::from(completing).await.and_then(Result::err);
+            let joined = clusters.iter().find(|cluster| is_arriving && cluster.members().any(|member| *member == machine.id));
+            let renewed = OptionFuture::from(joined.map(|cluster| Box::pin(fleet.republish(&connectivity, &cluster.id)))).await.and_then(Result::err);
+            let resolves = |waiting: &Waiting| match waiting {
+                Waiting::Claimed(_) | Waiting::Starting { .. } | Waiting::Former { source: None, .. } | Waiting::Running(_) | Waiting::Silent(_) => true,
+                Waiting::Unavailable { .. } | Waiting::Former { source: Some(_), .. } => !is_arriving,
+                Waiting::Unprepared { .. } => is_lost,
+                Waiting::Short { .. } | Waiting::Outdated { .. } => false,
+            };
+            let waiting = waiting.iter().filter(|(_, waiting)| resolves(waiting)).map(|(process, waiting)| format!("{process} {waiting}"));
+            let unplaced = fleet.unmet.iter().filter(|_| is_lost);
+            let unplaced = unplaced.map(|(process, short)| format!("{process} has a place for {} of {} copies: {}", short.placed, short.desired, short.limits.iter().format("; ")));
+            Ok((waiting.chain(unplaced).collect(), failures, incomplete.or(renewed)))
         });
-        Ok((waiting.chain(unplaced).collect(), failed.into_iter().chain(unreaped).collect(), incomplete.or(renewed)))
-    });
-    let (waiting, failed, incomplete) = Box::pin(converging).await?;
-    match rollouts::failures(failed) {
-        Err(failure) if is_arriving => tracing::warn!(machine = %machine.id, error = %Report::new(failure), "copies do not start on a machine that takes work again"),
-        failed => failed?,
+        let (waiting, failures, unled) = Box::pin(converging).await?;
+        match DeploymentError::all(failures) {
+            Err(failure) if is_arriving => tracing::warn!(machine = %machine.id, error = %Report::new(failure), "copies do not start on a machine that takes work again"),
+            failed => failed?,
+        }
+        let state = self.state().await?;
+        let is_awaited = state.is_open_to_visitors(&machine.id) && !state.lacking(&machine.id).is_empty();
+        let unled = unled.map(|error| Report::new(error).to_string());
+        unled.iter().filter(|_| !is_awaited).for_each(|error| tracing::warn!(machine = %machine.id, %error, "another entrance does not carry every route yet"));
+        let staying = state.replicas.iter().filter(|_| state.availability(machine).retains_work() && !is_returning).filter_map(|(process, replicas)| {
+            let stays = |member: &Member| match member.service {
+                Service::Leaving { until } => Some(format!("a copy of {process} drains until {until}")),
+                Service::Serving if !replicas.places.contains_key(&on) => Some(format!("a copy of {process} still serves there")),
+                Service::Starting { .. } | Service::Serving | Service::Stopped => None,
+            };
+            replicas.members.values().filter(|member| member.on == on).find_map(stays)
+        });
+        Ok(waiting.into_iter().chain(unled.filter(|_| is_awaited)).chain(staying).map(|reason| Vacancy::Waiting { reason }).collect())
     }
-    let state = run.bounded(async || operator.state().await).await?;
-    let is_awaited = state.is_open_to_visitors(&machine.id) && !state.lacking(&machine.id).is_empty();
-    let unrouted = incomplete.map(|error| Report::new(error).to_string());
-    unrouted.iter().filter(|_| !is_awaited).for_each(|error| tracing::warn!(machine = %machine.id, %error, "another entrance does not carry every route yet"));
-    let staying = state.replicas.iter().filter(|_| state.availability(machine).retains_work() && !is_returning).filter_map(|(process, replicas)| {
-        let stays = |member: &Member| match member.service {
-            Service::Leaving { until } => Some(format!("a copy of {process} drains until {until}")),
-            Service::Serving if !replicas.places.contains_key(&on) => Some(format!("a copy of {process} still serves there")),
-            Service::Starting { .. } | Service::Serving | Service::Stopped => None,
-        };
-        replicas.members.values().filter(|member| member.on == on).find_map(stays)
-    });
-    Ok(waiting.into_iter().chain(unrouted.filter(|_| is_awaited)).chain(staying).map(|reason| Vacancy::Waiting { reason }).collect())
+
+    pub(crate) fn scope_of(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Scope {
+        let recorded = state.records.keys().filter(|address| matches!(StepKind::of(address), Some(StepKind::Mesh(_))) || state.stands_on(address, machine)).map(claimed);
+        let attached = self.environment.assets().filter(|asset| asset.attachment() == Some(machine)).map(Asset::address);
+        let instances = state.stored().filter(|(_, home)| *home == machine.name()).map(|(instance, _)| state.services.address(instance));
+        let volumes = state.volumes.stored_on(machine.name()).map(VolumeEntry::owner);
+        let written = chain!([Address::from(machine)], recorded, attached, instances, volumes);
+        Scope::write(written).reading([environment_address(), Segment::Artifacts.into()])
+    }
 }
 
-pub(crate) fn claimed_by(state: &Snapshot, named: &Environment, machine: &Id<{ Kind::Machine }>) -> Scope {
-    let is_attached = |work: &Work| match work {
-        Work::Attachment(Attachment { machine: on, .. })
-        | Work::Filesystem(Filesystem { on, .. })
-        | Work::Export(DiskExport { on, .. })
-        | Work::Unexport(Unexport { from: on, .. })
-        | Work::Mount(FilesystemMount { on, .. })
-        | Work::Unmount(Unmount { on }) => on == machine,
-        _ => false,
-    };
-    let recorded = state.records.iter().filter(|(address, record)| matches!(address.segments(), [Segment::Mesh(_)]) || record.current.as_ref().is_some_and(|request| is_attached(&request.work)));
-    let attached = named.assets().filter(|asset| asset.attachment() == Some(machine)).map(Asset::address);
-    let instances = state.stored().filter(|(_, home)| *home == machine.name()).map(|(instance, _)| state.services.address(instance));
-    let volumes = state.volumes.stored_on(machine.name()).map(VolumeEntry::owner);
-    let held = recorded.map(|(address, _)| claimed(address)).chain(attached).chain(instances).chain(volumes);
-    Scope::write(iter::once(Address::from(machine)).chain(held).chain(standing(state, machine))).reading([environment_address(), Segment::Artifacts.into()])
-}
-
-pub(crate) fn standing<'state>(state: &'state Snapshot, machine: &'state Id<{ Kind::Machine }>) -> impl Iterator<Item = Address> + 'state {
-    let stands_here = move |work: &Work| match work {
-        Work::Container(container) => container.on.as_ref().and_then(ComputeTarget::try_as_machine_ref) == Some(machine),
-        Work::Daemon(daemon) => daemon.on.as_ref() == Some(machine),
-        Work::Server(server) => server.on.contains(machine),
-        _ => false,
-    };
-    let recorded = state.records.iter().filter(move |(_, record)| record.current.as_ref().is_some_and(|request| stands_here(&request.work)));
-    recorded.map(|(address, _)| match address.segments() {
-        [instance @ Segment::Instance(_), Segment::Runtime] => instance.clone().into(),
-        _ => address.clone(),
-    })
-}
-
-pub(crate) async fn recover(run: &Run, document: &Document, environment: &Name, host: &Host, claim: &Claim, owners: &BTreeSet<Address>) -> Result<Option<Applied>, DeploymentError> {
-    let (named, state) = (crate::definition::target::environment(document, environment)?, claim.state());
-    let intent = crate::definition::target::placement(document, named, &state.native())?;
-    let waiting = crate::continuity::replacement::writers(&state, &intent.dependencies);
-    let rolling = state.rolling_apps().map(|app| Address::from(&app)).collect::<BTreeSet<_>>();
-    let is_released = |owner: &Address| owner.kind() != Kind::App || !rolling.contains(owner) && state.work(&owner.child(Segment::Release)).is_some();
-    let owners = owners
-        .iter()
-        .filter(|owner| !waiting.contains_key(*owner) && is_released(owner))
-        .filter(|owner| match owner.segments() {
-            [Segment::Machine(machine), Segment::Daemons] => named.machines.iter().any(|on| on.id.name() == machine),
-            _ => intent.dependencies.declares(owner),
+impl Snapshot {
+    pub(crate) fn programs_on<'state>(&'state self, machine: &'state Id<{ Kind::Machine }>) -> impl Iterator<Item = Address> + 'state {
+        self.records.keys().filter(move |address| self.stands_on(address, machine)).filter_map(|address| match StepKind::of(address)? {
+            StepKind::ServerRuntime(server) => Some(StepKind::Server(server).into()),
+            StepKind::Container(_) | StepKind::Daemon(_) => Some(address.clone()),
+            _ => None,
         })
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    if owners.is_empty() {
-        return Ok(None);
     }
-    let apps = owners.iter().filter_map(|owner| Id::try_from(owner).ok()).collect::<Apps>();
-    let (document, images) = rollback::recovery(document, named, &state, &apps)?;
-    let proposal = Box::pin(Proposal::restoring(run, &document, environment, host, &images, &apps, Review::Recovery(&owners))).await?;
-    Box::pin(proposal.apply_claimed(run, claim)).await.map(Some)
+
+    fn launches(&self, app: &Id<{ Kind::App }>) -> Vec<Launch> {
+        let images = self.versions(app).1.stable;
+        let own = self.replicas.iter().filter_map(|(process, replicas)| Some((ProcessReference::try_from(process).ok().filter(|process| process.app == *app)?, replicas)));
+        let copies = own.flat_map(|(process, replicas)| replicas.serving().map(move |(name, member)| (process.clone(), name, member)));
+        let launched = copies.filter_map(|(reference, name, member)| {
+            let (port, published) = member.ports.iter().next().map(|(port, published)| (*port, *published)).unzip();
+            Some(Launch {
+                reference,
+                target: Some(member.on.clone()),
+                replica: member.copies.number(),
+                copies: NonZero::new(member.copies.count())?,
+                id: member.container(name).to_owned(),
+                release: Some(member.release),
+                port,
+                image: images?.images.get(&member.on)?.clone(),
+                endpoint: published.map(|published: NonZero<u16>| (Ipv4Addr::LOCALHOST, published.get()).into()),
+            })
+        });
+        launched.collect()
+    }
+}
+
+impl Claimed<'_> {
+    pub(crate) async fn converge_machine(&self, machine: &Machine) -> Result<Outcome, DeploymentError> {
+        let state = self.state();
+        let retains = match state.availability(machine) {
+            Availability::Absent | Availability::Off { .. } | Availability::Lost { .. } => return Ok(Outcome::default()),
+            Availability::Ordered { .. } => false,
+            Availability::Active | Availability::Cordoned { .. } => true,
+        };
+        let intended = self.restored(&state)?;
+        let waiting = self.waiting_writers(&state)?;
+        let recorded = self.with_document(&intended.document)?;
+        let declared = placement(recorded.document, recorded.environment, &state.native())?.dependencies;
+        let awaited = state.condition(machine.id.name()).into_iter().flat_map(|condition| &condition.awaiting).filter_map(|(data, archive)| Some((data.instance()?, &archive.owners)));
+        let restoring = awaited.flat_map(|(instance, owners)| owners.iter().cloned().chain([state.services.address(instance)])).filter(|part| declared.declares(part));
+        let programs = state.programs_on(&machine.id).filter(|program| retains && declared.declares(program) && !waiting.contains(program));
+        let workloads = programs.chain(restoring).collect();
+        let cut = Cut { machine: &machine.id, workloads: &workloads, scope: self.claim.scope() };
+        let proposal = Box::pin(self.plan(&intended, Review { extent: Extent::Machine(cut), purpose: Purpose::Restore(None), .. })).await?;
+        let outcome = Box::pin(proposal.apply_claimed(self)).await?.outcome;
+        let unfetched = Box::pin(self.fetch_candidates(machine)).await?.into_iter().map(|(artifacts, error)| (artifacts, Unfinished::Failed(error)));
+        Ok(Outcome { unfinished: outcome.unfinished.into_iter().chain(unfetched).collect(), ..outcome })
+    }
+
+    pub(crate) async fn recover(&self, owners: &BTreeSet<Address>) -> Result<Option<Applied>, DeploymentError> {
+        let state = self.state();
+        let declared = placement(self.document, self.environment, &state.native())?.dependencies;
+        let waiting = writers::waiting(&state, &declared);
+        let rolling = state.rolling_apps().map(|app| Address::from(&app)).collect::<BTreeSet<_>>();
+        let is_released = |owner: &Address| owner.kind() != Kind::App || !rolling.contains(owner) && state.work(&owner.child(Segment::Release)).is_some();
+        let is_declared = |owner: &Address| match StepKind::of(owner) {
+            Some(StepKind::Daemons(machine)) => self.environment.machines.iter().any(|on| on.id.name() == machine),
+            _ => declared.declares(owner),
+        };
+        let owners = owners.iter().filter(|owner| !waiting.contains_key(*owner) && is_released(owner) && is_declared(owner)).cloned().collect::<BTreeSet<_>>();
+        if owners.is_empty() {
+            return Ok(None);
+        }
+        let intended = self.restored_apps(&state, &owners.iter().filter_map(|owner| Id::try_from(owner).ok()).collect())?;
+        let proposal = Box::pin(self.plan(&intended, Review { extent: Extent::Workloads(&owners), purpose: Purpose::Restore(None), .. })).await?;
+        Box::pin(proposal.apply_claimed(self)).await.map(Some)
+    }
 }

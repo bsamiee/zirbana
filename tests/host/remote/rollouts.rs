@@ -2,7 +2,7 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::process::Stdio;
 
@@ -11,7 +11,6 @@ use http::StatusCode;
 use http::header::{CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
 use reqwest::Upgraded;
 use rustix::process::Signal;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -26,13 +25,15 @@ use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::host::progress::Progress;
+use zirbana_deployment::releases::rollouts::{self, AppStatus, OpenRollout};
 use zirbana_deployment::releases::runs::{RunReport, RunState};
-use zirbana_rollouts::rollout::Rollout;
+use zirbana_deployment::state::replicas::Service;
+use zirbana_rollouts::rollout::Analysis;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, eventually, internet, undisturbed};
+use crate::support::deployment::{Deployment, eventually, internet, undisturbed};
 use crate::support::machines::{Machine, private_url};
-use crate::support::{Report, signal_worker};
+use crate::support::{Report, WITHIN, signal_worker};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -73,34 +74,18 @@ server.listen(8080);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct Answer {
-    apps: BTreeMap<String, App>,
-    hosts: BTreeMap<String, BTreeMap<String, BTreeSet<Uuid>>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct App {
-    release: Option<Uuid>,
-    rollout: Option<Open>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Open {
-    release: Uuid,
-    stage: Option<Rollout>,
-}
-
 #[derive(Debug)]
 struct Status {
-    app: App,
+    app: AppStatus,
     serving: BTreeSet<Uuid>,
 }
 
 impl Status {
-    const fn is_compared(&self) -> bool { matches!(self.app.rollout, Some(Open { stage: Some(Rollout::Analysis(_)), .. })) }
+    fn analysis(&self) -> Option<&Analysis> { self.app.rollout.as_ref()?.stage.as_ref()?.analysis() }
 
-    const fn is_paused(&self) -> bool { matches!(&self.app.rollout, Some(Open { stage: Some(Rollout::Analysis(analysis)), .. }) if analysis.pause().is_some()) }
+    fn is_compared(&self) -> bool { self.analysis().is_some() }
+
+    fn is_paused(&self) -> bool { self.app.rollout.as_ref().is_some_and(OpenRollout::is_paused) }
 
     const fn is_settled(&self) -> bool { self.app.rollout.is_none() }
 }
@@ -110,10 +95,9 @@ impl Status {
 // --- [RELEASES]
 
 async fn release(shop: &Deployment, action: &str) -> Outcome<Status> {
-    let Answer { mut apps, mut hosts } = shop.answer(&["release", action, "production", "app:web"]).await?;
-    let app = apps.remove("web").ok_or("the answer lacks the app")?;
-    let serving = hosts.remove("machine:web").and_then(|mut processes| processes.remove(SERVE)).unwrap_or_default();
-    Ok(Status { app, serving })
+    let rollouts::Status { apps, places, .. } = shop.answer(&["release", action, "production", "app:web"]).await?;
+    let serving = places.into_values().flatten().filter(|copy| copy.service == Service::Serving).map(|copy| copy.release).collect();
+    Ok(Status { app: apps.into_values().next().ok_or("the answer lacks the app")?, serving })
 }
 
 async fn until(shop: &Deployment, is_reached: impl Fn(&Status) -> bool) -> Outcome<Status> {
@@ -209,7 +193,7 @@ async fn an_unattended_release_above_its_error_limit_returns_for_good_while_an_o
         let Progress::Run { id, .. } = read(first.as_bytes())? else { return Err(first.into()) };
         let socket = connected(web, BROKEN).await?;
         until(&shop, Status::is_compared).await?;
-        signal_worker(&command, Signal::KILL)?;
+        signal_worker(command.id(), Signal::KILL)?;
         command.kill().await?;
 
         let (ended, returned) = tokio::join!(closed(socket), until(&shop, Status::is_settled));
@@ -270,6 +254,12 @@ async fn a_person_takes_a_watched_release_back_or_passes_one_that_waits_and_a_sc
     let passed = release(&shop, "continue").await?;
     let current = passed.app.release.filter(|release| *release != former).ok_or_else(|| format!("the former release is still the current one: {passed:?}"))?;
     assert_eq!((passed.is_settled(), passed.serving), (true, BTreeSet::from([current])));
+    assert_eq!(pages(web).await?, third);
+
+    define(&shop, "fourth", HEALTHY, &undecided)?;
+    shop.apply().await?;
+    let aborted = release(&shop, "abort").await?;
+    assert_eq!((aborted.is_settled(), aborted.app.release, aborted.serving), (true, Some(current), BTreeSet::from([current])), "a release that waits for a person goes back without a controller too");
     assert_eq!(pages(web).await?, third);
     let repeated = timeout(WITHIN, shop.engine(&["release", "continue", "production", "app:web"]).envs(internet()).output()).await??;
     assert_eq!(ExitCode::try_from(repeated.status), Ok(ExitCode::DataErr), "no release waits any more: {repeated:?}");

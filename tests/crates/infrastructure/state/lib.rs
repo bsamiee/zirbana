@@ -6,4 +6,4 @@ mod memory;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use memory::{Memory, holder, over};
+pub use memory::{Access, Memory, holder, over};

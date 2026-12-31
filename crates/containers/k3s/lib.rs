@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, error_reporter, mut_restriction)]
+#![feature(default_field_values, error_reporter, impl_restriction, mut_restriction)]
 #![recursion_limit = "256"]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -17,5 +17,5 @@ pub mod snapshots;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use connection::connect;
-pub use convergence::{Members, Policy};
+pub use convergence::{Approval, Members, Policy};
 pub use errors::{K3sError, Unsuitable};

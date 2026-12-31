@@ -34,11 +34,11 @@ Use `scrape` for other services that publish metrics. Native histograms of Prome
 |  [01]   | `http.server.request.duration` | All that visitors sent, with those the proxy answered itself because no backend was up     |
 |  [02]   | `http.client.request.duration` | Those the proxy forwarded, by `deployment.id`, also while releases share a route by weight |
 
-Neighbouring buckets lie 19% apart. `route.requests` and `route.errors` count the requests of visitors and their failures for `alert`: HTTP 5xx, and the gRPC statuses `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` and `DATA_LOSS`. gRPC requests carry `rpc.status_code` in place of the HTTP status, where the proxy saw one. The proxy is read and does not push, as its OTLP exporter keeps the series of every former release until it restarts and merges what exceeds 2,000.
+Neighbouring buckets lie 19% apart. `route.requests` and `route.errors` count the requests of visitors and their failures for `alert`: HTTP 5xx, and the gRPC statuses `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` and `DATA_LOSS`. gRPC requests carry `rpc.response.status_code` in place of the HTTP status, where the proxy saw one. The proxy is read and does not push, as its OTLP exporter keeps the series of every former release until it restarts and merges what exceeds 2,000.
 
 ### [01.1]-[ABSENT_SAMPLES]
 
-`metrics` reports failed reads and rejected metric families, keeps successful readings and exits with status 69 for a partial sample. The retained `collection.success` series records 1 for success and 0 for a failed or partial attempt. `collection.source` names the source. Failure logs use `collection.failed`.
+`metrics` reports failed reads and rejected metric families, keeps successful readings and exits with status 69 for a partial sample. The retained `collection.success` series records 1 for success and 0 for a failed or partial attempt. `collection.source` names the source. Readings of a database server also carry `db.system.name`, which is `postgresql`, `valkey` or `redis`. Failure logs use `collection.failed`.
 
 Each machine has one `host` reading at the time of the attempt, also when nobody reached the machine. When the history refuses a sample, it stores that reading as failed in place of the sample.
 
@@ -70,7 +70,7 @@ Use `zirbana state history production` for release IDs. Compare `--deployment` w
 - `releases` shows requests, latencies and restarts of each release by period
 - `copies` shows the latest value and rate of a metric for each container, and the containers without one
 
-`routes` reads the client histogram when you name a `--deployment`, and the server histogram otherwise. Set `--route` to an exact path or a host and path such as `shop.example.com/`. A percentile shows its estimate with the bounds of its bucket. Use `batches --metric http.server.request.duration --json` for the buckets. gRPC calls whose status the proxy did not see count as unknown, beside those that failed.
+`routes` reads the client histogram when you name a `--deployment`, and the server histogram otherwise. Set `--route` to an exact path or a host and path such as `shop.example.com/`. A percentile shows its estimate with the bounds of its bucket. Use `batches --metric http.server.request.duration --json` for the buckets. gRPC calls whose status the proxy did not see count as unknown, beside those that failed. Traefik states them as `UNKNOWN`, so a call that ended with this status counts as unknown when the proxy reports it, and as failed when the app does.
 
 When samples of the same series share a timestamp, `routes` uses the latest receipt time, then the highest batch sequence. For a cumulative histogram already running at the start of the range, include at least 2 readings to measure growth. A series that appears beside others of its route starts at zero, so the first failure of a release counts. `routes` treats a new start time between readings or a decrease in any bucket count as a reset. Correcting the start time to an instant before both readings preserves the increase.
 
@@ -78,7 +78,7 @@ When samples of the same series share a timestamp, `routes` uses the latest rece
 
 `--event` and `--attribute` find log records by their event name and attributes through an index, so they are quick over any range.
 
-Metrics, logs and traces default to seven days from receipt. Probe results default to 90 days from their start. Change the limits in the selected file with `telemetry retention logs --age 30d` or `telemetry retention --checks 180d`. Expiry removes batches even when export is pending.
+Metrics, logs and traces default to seven days from receipt. Probe results default to 90 days from their start. Change the limits in the selected file with `telemetry retention --keep logs=30d --keep checks=180d`. Expiry removes batches even when export is pending.
 
 `zirbana telemetry serve` opens a receiver at `127.0.0.1:4318` by default. It accepts OTLP over HTTP and gRPC, serves the dashboard at `/`, exposes receiver metrics at `/metrics` and answers `/query/{kind}`. Keep the listener private when changing `--bind`. Anyone who can reach it can submit and read signals.
 
@@ -177,7 +177,7 @@ Temporary failures leave batches for the next export to that name, oldest first 
 zirbana telemetry query exports --shared production --signal logs
 ```
 
-`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. Collectors have a queue for each store. The report gives pending batches and bytes, how many of them are history, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` filters the report.
+`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues, whoever sent the batches. Each sending machine keeps its own queues. Collectors have a queue for each store. The report gives pending batches and bytes, how many of them are history, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. `--signal`, the origin and the period choose the batches that count, and `--follow` reports a queue whenever something new waits in it.
 
 ### [03.3]-[CONTINUOUS_COLLECTION]
 
@@ -209,6 +209,7 @@ collection(observationStore(east, '10.20.0.4:4318', 'http://10.20.0.4:4318'), ob
 - Apps send to the store on their own machine, else to the first one, which passes their signals on to the others
 - While that store is away, the exporter of the app decides what is kept
 - `telemetry` gets each batch from one store: the first that was in service when the batch was sent
+- When no store answered for a time, those that come back together can each pass on what waited, so `telemetry` gets it twice
 - Declared Prometheus endpoints are read by the first store in service
 - If the port of a store is taken, it tries again every five seconds. Its machine collects, evaluates and delivers alerts meanwhile
 - What the first store took and had not passed on to `telemetry` when it was lost stays on its disk until it is back. The other stores have it
@@ -392,7 +393,7 @@ Temporary failures retry with the same delivery ID, after a second at first and 
 
 HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, are refusals. The monitor offers a refused notification again every 15 minutes while the alert fires, and after the alert ended if no receiver accepted it. An alert therefore arrives once the receiver works again.
 
-Slack notifications split into parts of up to 4,000 characters. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
+Slack notifications split into parts of up to 4,000 characters. The monitor waits a second after each message, as Slack takes no more. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
 
 After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part, which a retry sends again. Slack may then show it twice. Other receivers take one part with a key by which they can recognize the repeat. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"inDoubt": true` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the doubt. Refusal on retry leaves the earlier outcome unknown.
 
@@ -412,13 +413,13 @@ These commands reach deployed monitors over SSH. Each machine keeps probe result
 
 `alert list` shows active silences, up to 100 occurrences per machine by default and the evidence for each occurrence. Drift alerts show recorded, observed and declared values. Omit `--active` to include alerts that recovered after repair. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. A partial response names unread machines.
 
-For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, sending, refused or suppressed. With `--json`, `recipients` of each alert has a `firing` and a `recovery` delivery with attempt counts, provider receipts and the next retry time in `state.retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
+For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, sending, refused or suppressed. With `--json`, `recipients` of an alert has an entry for each, with the name in `receiver`, the delivery of the `firing` and that of the `recovery` once there is one. Each delivery has its `state`, its `attempts`, the receipt or failure of the last one in `outcome`, and in `at` the time of the next attempt while it is pending or refused. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
 
 Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.keep` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog quotes for machines, disks, snapshots, images, reserved addresses, shared filesystems of a supplier and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. Snapshots and images show the rate of their supplier per gigabyte, as their size is unknown until they exist. The report adds up what all of them cost per hour however much they are used, one total for each currency, and names what costs by use beside that, such as the files stored on Amazon EFS. Members of a [machine pool](machines.md) count once they are ordered. Hostinger is paid ahead, so its rate is the renewal amount over the hours of the term. DigitalOcean caps a month, which the line of a server shows.
+`zirbana cost production` lists catalog quotes for machines, disks, snapshots, images, reserved addresses, shared filesystems of a supplier and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. Resources declared as existing stand in the report without a price. A line groups identical machines at the price of one. Snapshots and images show the rate of their supplier per gigabyte, as their size is unknown until they exist. The report adds up what all of them cost per hour however much they are used, one total for each currency, and names what costs by use beside that, such as the files stored on Amazon EFS. Members of a [machine pool](machines.md) count once they are ordered. Hostinger is paid ahead, so its rate is the renewal amount over the hours of the term. DigitalOcean caps a month, which the line of a server shows.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01

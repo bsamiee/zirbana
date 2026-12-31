@@ -19,12 +19,13 @@ name = "paths"
 path = "../../../tests/crates/networking/reachability/paths.rs"
 
 [dependencies]
-derive_more = { workspace = true, features = ["display", "from"] }
+derive_more.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_std"] }
+itertools.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-schemars = { workspace = true, features = ["derive", "std"] }
+schemars.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]

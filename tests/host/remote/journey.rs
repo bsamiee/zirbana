@@ -1,26 +1,24 @@
-use core::error::Error;
 use core::net::Ipv4Addr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use futures::future::join_all;
-use itertools::Itertools;
-use serde_json::json;
 use zirbana::reference::Address;
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{App, Environment, Process, ProcessRun, Ready, app, daemon, image, place, postgres};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::Failpoint;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, answering, app, eventually, unrouted};
+use crate::support::BUSYBOX;
+use crate::support::deployment::{Deployment, eventually};
 use crate::support::machines::Machine;
+use crate::support::programs::{httpd, kill_on_stop};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const HOST: &str = "example.org";
-
-const SERVE: &str = "app:web/process:serve";
 
 const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'migrated' as word""#;
 
@@ -34,7 +32,7 @@ const READER: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::IN
         close $client;
     }'"#;
 
-async fn answers(web: &Machine, copies: [Ipv4Addr; 2]) -> Result<(), Box<dyn Error>> {
+async fn answers(web: &Machine, copies: [Ipv4Addr; 2]) -> Outcome {
     let expected = BTreeSet::from(copies.map(|address| format!("{address} migrated\n")));
     let pages = eventually(async || {
         let pages = join_all([web.served(HOST), web.served(HOST)]).await.into_iter().collect::<Result<BTreeSet<_>, _>>()?;
@@ -44,39 +42,34 @@ async fn answers(web: &Machine, copies: [Ipv4Addr; 2]) -> Result<(), Box<dyn Err
     Ok(())
 }
 
-fn first_of(running: BTreeMap<Address, String>) -> Result<BTreeMap<Address, String>, Box<dyn Error>> {
-    let first = format!("{SERVE}/replica:1").parse::<Address>()?;
-    Ok(running.into_iter().filter(|(address, _)| *address == first).collect())
-}
+fn copy(app: &App, number: u8) -> Outcome<Address> { Ok(format!("{}/replica:{number}", app.select("serve").address()).parse()?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answers_from_new_addresses() -> Result<(), Box<dyn Error>> {
+async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answers_from_new_addresses() -> Outcome {
     let shop = Deployment::bare("journey").await?;
     let [web] = &shop.machines;
-    let processes = json!({
-        "serve": { "entry": ["sh", "-c", READER], "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } },
-        "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
-    });
-    let reader = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
-    let apps = json!([reader, app("notes", &json!({}), &json!({ "serve": unrouted("notes") }))]);
-    let daemon = json!({ "daemons": [{ "id": "daemon:agent", "command": ["tail", "-f", "/dev/null"] }] });
-    shop.define(&apps, &with(shop.routed(SERVE), &daemon))?;
+    let reader = app("web", image(ServiceEngine::Postgres.image().to_string()))
+        .resources("db", postgres())
+        .processes("serve", Process::new().entry(["sh", "-c", READER]).port(8080).keep(kill_on_stop().ready(Ready::http("/"))))
+        .processes("migrate", Process::new().entry(["sh", "-c", MIGRATION]).run(ProcessRun::release()));
+    let notes = app("notes", image(BUSYBOX)).processes("serve", httpd("notes"));
+    let production = shop.serving(reader.select("serve"), web).daemons(daemon("agent", ["tail", "-f", "/dev/null"]));
+    shop.declare(&shop.backend().apps([&reader, &notes]).environments(production))?;
     shop.converge().await?;
 
     let agent = || web.exec(&["systemctl", "show", "--property=ActiveState,MainPID", &format!("{}agent.service", service_prefix(&shop.project))]);
     let (running, supervised) = (web.components().await?, agent()?);
     assert!(supervised.contains("ActiveState=active"), "{supervised}");
-    let copies = ["app:web/process:serve/replica:1", "app:web/process:serve/replica:2", "app:notes/process:serve/replica:1"].iter();
-    let copies = copies.filter_map(|copy| running.get(&copy.parse::<Address>().ok()?).cloned()).collect_array();
-    let [first, second, notes] = copies.ok_or_else(|| format!("a copy is missing: {running:?}"))?;
+    let copies = [copy(&reader, 1)?, copy(&reader, 2)?, copy(&notes, 1)?];
+    let [first, second, notes] = copies.try_map(|copy| running.get(&copy).cloned().ok_or_else(|| format!("{copy} is missing: {running:?}")))?;
     let network = shop.project.network().name;
-    let address = async |copy: &str| -> Result<Ipv4Addr, Box<dyn Error>> {
+    let address = async |copy: &str| -> Outcome<Ipv4Addr> {
         let attached = web.docker.api().inspect_container(copy, None).await?.network_settings.and_then(|settings| settings.networks?.remove(&network)?.ip_address);
         Ok(attached.ok_or_else(|| format!("{copy} has no address on {network}"))?.parse()?)
     };
-    let addresses = async || -> Result<[Ipv4Addr; 3], Box<dyn Error>> { Ok([address(&first).await?, address(&second).await?, address(&notes).await?]) };
+    let addresses = async || -> Outcome<[Ipv4Addr; 3]> { Ok([address(&first).await?, address(&second).await?, address(&notes).await?]) };
     let [one, other, beside] = addresses().await?;
     answers(web, [one, other]).await?;
 
@@ -109,40 +102,31 @@ async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answ
 }
 
 #[tokio::test]
-async fn the_proxy_and_its_certificates_leave_with_the_last_route() -> Result<(), Box<dyn Error>> {
-    let shop = Deployment::start("unrouted").await?;
+async fn the_proxy_leaves_with_the_last_route_and_the_port_of_an_app_still_answers_when_its_count_falls() -> Outcome {
+    let (shop, page) = (Deployment::start("fewer").await?, app("web", image(BUSYBOX)).processes("serve", httpd("page").port(8080)));
     let [web] = &shop.machines;
-    let define = |environment| shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]), &environment);
-    define(shop.routed(SERVE))?;
-    shop.converge().await?;
-    let running = web.components().await?;
-    let is_proxied = running.contains_key(&"ingress".parse::<Address>()?);
-    assert_eq!((is_proxied, web.volumes().await?.len()), (true, 1), "a proxy with a volume of its own serves the route");
-
-    define(json!({}))?;
-    shop.converge().await?;
-    let left = web.components().await?;
-    assert_eq!((left, web.volumes().await?), (first_of(running)?, BTreeSet::new()), "the first of both copies runs on alone, in the container it had");
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_port_of_an_app_still_answers_when_its_count_falls() -> Result<(), Box<dyn Error>> {
-    let shop = Deployment::start("fewer").await?;
-    let [web] = &shop.machines;
-    let define = |replicas: usize| {
-        let place = json!([{ "workload": SERVE, "on": "machine:web", "replicas": replicas }]);
-        shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]), &json!({ "place": place }))
+    let deploy = async |environment: Environment| -> Outcome {
+        shop.declare(&shop.backend().apps(&page).environments(environment))?;
+        shop.converge().await
     };
+    let placed = |replicas: u16| shop.production().place(place(&page).on(web).replicas(replicas));
     let dial = || web.exec(&["timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]);
-    define(2)?;
-    shop.converge().await?;
-    let running = web.components().await?;
+    deploy(placed(2)).await?;
+    let mut copies = web.components().await?;
     dial()?;
 
-    define(1)?;
-    shop.converge().await?;
-    assert_eq!(web.components().await?, first_of(running)?, "the first of both copies runs on alone, in the container it had");
+    deploy(placed(1)).await?;
+    let first = copy(&page, 1)?;
+    copies.retain(|address, _| *address == first);
+    assert_eq!(web.components().await?, copies, "the first of both copies runs on alone, in the container it had");
     dial()?;
+
+    deploy(shop.serving(&page, web)).await?;
+    let mut routed = web.components().await?;
+    let proxy = routed.remove(&"ingress".parse()?);
+    assert_eq!((proxy.is_some(), web.volumes().await?.len()), (true, 1), "a proxy with a volume of its own serves the route");
+
+    deploy(placed(2)).await?;
+    assert_eq!((web.components().await?, web.volumes().await?), (routed, BTreeSet::new()), "both copies run on without the proxy, in the containers they had");
     Ok(())
 }

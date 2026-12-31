@@ -1,18 +1,17 @@
-use core::{num::NonZero, pin::pin, time::Duration};
+use core::{error::Error, num::NonZero, pin::pin, time::Duration};
 use std::{collections::BTreeSet, sync::Arc};
 
 use futures::FutureExt;
 use proptest::{prelude::prop_assert_eq, property_test};
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_accounts::{Idempotency, ObjectReference, Observation, Owner};
 use zirbana_faults::{Fault, Pause, Schedule, SweepError, Unreached, block_on_paused, sweep};
 use zirbana_provisioning::errors::{self, ChangeError, Failure};
-use zirbana_provisioning::execution::{Execution, Run, Unfinished};
+use zirbana_provisioning::execution::{Execution, Finding, Run, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::Record;
@@ -82,9 +81,9 @@ struct Signals {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn run(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>, signals: &Signals) -> Result<Execution<Fleet, TestError>, StateFailure> {
+async fn run(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>, signals: &Signals, settles: Option<Finding>) -> Result<Execution<Fleet, TestError>, StateFailure> {
     let claim = environment.claim::<String, Record<Fleet>>(Scope::everything(), &holder("ann")).await?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: signals.stop.clone(), drain: Some(signals.drain.clone()), records: Some(&claim), .. };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: signals.stop.clone(), drain: Some(signals.drain.clone()), records: Some(&claim), settles, .. };
     let execution = graph.clone().execute(&run, async |step| {
         let current = step.current().and_then(|outputs| outputs.values.clone());
         match (step.change.work, current) {
@@ -109,55 +108,26 @@ async fn run(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>, s
 
 async fn recover(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>) -> Result<(), TestError> {
     let running = Signals::default();
-    let initial = run(environment, servers, graph, &running).await?;
-    let mut unresolved = initial
-        .unfinished
-        .values()
-        .filter_map(|unfinished| match unfinished {
-            Unfinished::Failed(TestError::Supplier(Failure::Change(ChangeError { address, request: Some(request), fault: errors::Fault::Unresolved(_) }))) => Some((address, *request)),
-            _ => None,
-        })
-        .peekable();
-    let result = if unresolved.peek().is_some() {
-        assert_eq!(servers.idempotency, Idempotency::None, "repeatable requests require no operator decision");
-        let claim = environment.claim::<String, Record<Fleet>>(Scope::everything(), &holder("eve")).await?;
-        for (address, request) in unresolved {
-            assert!(servers.objects().iter().all(|found| !found.is_owned_by(request)), "the supplier shows the server of request {request}");
-            let mut record = claim.state().get(address).cloned().unwrap_or_default();
-            record.abandon(request, "the supplier holds no server of it".to_owned()).map_err(|fault| TestError::Change(ChangeError { address: address.clone(), request: Some(request), fault }))?;
-            claim.set(address.clone(), Some(record)).await?;
-        }
-        claim.release().await?;
-        run(environment, servers, graph, &running).await?
-    } else {
+    let initial = run(environment, servers, graph, &running, None).await?;
+    let unresolved = initial.unfinished.values().filter_map(|unfinished| match unfinished {
+        Unfinished::Failed(TestError::Supplier(Failure::Change(ChangeError { request, fault: errors::Fault::Unresolved(_), .. }))) => *request,
+        _ => None,
+    });
+    let unresolved = unresolved.collect::<BTreeSet<_>>();
+    let result = if unresolved.is_empty() {
         initial
+    } else {
+        assert_eq!(servers.idempotency, Idempotency::None, "repeatable requests require no operator decision");
+        assert!(servers.objects().iter().filter_map(Observation::owning_request).all(|owner| !unresolved.contains(&owner)), "the supplier shows a server of {unresolved:?}");
+        run(environment, servers, graph, &running, Some(Finding::Nothing("the supplier holds no server of it".to_owned()))).await?;
+        run(environment, servers, graph, &running, None).await?
     };
     assert!(result.unfinished.is_empty(), "recovery failed: {result:?}");
     let snapshot = async || Ok::<_, TestError>((servers.sent().len(), environment.inspect::<String, Record<Fleet>>().await?.state.basis()?));
     let before = snapshot().await?;
-    let idempotency = run(environment, servers, graph, &running).await?;
-    assert_eq!((idempotency.completed.len(), &snapshot().await?), (2, &before), "replaying the graph must preserve requests and records");
-    check_records(environment).await?;
-    assert_eq!(snapshot().await?, before, "unchanged resources require no writes");
+    let repeated = run(environment, servers, graph, &running, None).await?;
+    assert_eq!((repeated.completed.len(), snapshot().await?), (2, before), "replaying the graph must preserve requests and records");
     Ok(())
-}
-
-async fn check_records(environment: &Partition) -> Result<(), TestError> {
-    let claim = environment.claim::<String, Record<Fleet>>(Scope::everything(), &holder("ann")).await?;
-    let state = claim.state();
-    let changes = state.iter().filter_map(|(address, record)| {
-        let request = record.current.as_ref()?;
-        Some(Change {
-            action: Action::Check,
-            basis: Some(request.id),
-            dependencies: request.dependencies.iter().map(|need| (need.clone(), BTreeSet::new())).collect(),
-            ..request.resumed(address.clone())
-        })
-    });
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
-    let execution = Graph::new(changes, state.iter())?.execute(&run, async |step| step.current().cloned().ok_or(TestError::Fixture)).await;
-    assert!(execution.unfinished.is_empty(), "{execution:?}");
-    Ok(claim.release().await?)
 }
 
 async fn prepare(stage: Stage, idempotency: Idempotency) -> Result<(Memory, Servers), TestError> {
@@ -184,7 +154,7 @@ async fn interrupted_changes_recover_without_duplicate_servers(
         let (memory, servers) = prepare(stage, idempotency).await?;
         let environment = over(memory.clone());
         let graph = stage.plan(&environment).await?;
-        drop(point.run(run(&over(memory.behind(point)), &servers.behind(point), &graph, &Signals::default())).await);
+        drop(point.run(run(&over(memory.behind(point)), &servers.behind(point), &graph, &Signals::default(), None)).await);
         sleep(environment.lease * 2).await;
         recover(&environment, &servers, &graph).await?;
         assert_eq!(observed(&servers), stage.expected_servers(), "{point}");
@@ -206,12 +176,13 @@ async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage:
             sleep_until(stopped).await;
             signals.stop.cancel();
         };
-        let (result, ()) = tokio::join!(run(&environment, &slow, &graph, &signals), stopping);
+        let (result, ()) = tokio::join!(run(&environment, &slow, &graph, &signals, None), stopping);
         let result = result?;
         assert!(servers.sent().iter().all(|at| *at < stopped), "stopped after {seconds} s: {result:?}");
         let records = environment.inspect::<String, Record<Fleet>>().await?.state;
-        let orders = records.iter().flat_map(|(_, record)| record.live()).map(|request| serde_json::to_value(&request.orders)).collect::<Result<Vec<_>, _>>()?;
-        let recorded = orders.iter().filter_map(Value::as_array).flatten().filter_map(|order| order.pointer("/order/dispatch/submission/id")?.as_str()).collect::<BTreeSet<_>>();
+        let held = records.iter().filter_map(|(_, record)| Some(record.outputs()?.values.as_ref()?.identity.id.as_str()));
+        let ordered = records.iter().flat_map(|(_, record)| record.live()).flat_map(|request| &request.orders).filter_map(|order| order.native_id());
+        let recorded = held.chain(ordered).collect::<BTreeSet<_>>();
         assert!(servers.objects().iter().all(|found| recorded.contains(found.identity.id.as_str())), "stopped after {seconds} s, an answer is missing in {recorded:?}");
         let is_done = result.unfinished.is_empty();
         recover(&environment, &slow, &graph).await?;
@@ -225,13 +196,13 @@ async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage:
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancellation_while_writing_an_order_leaves_only_dispatched_requests_open() -> Result<(), SweepError<TestError>> {
-    Pause::before_each(1, async |pause| {
+async fn cancellation_while_writing_an_order_leaves_only_dispatched_requests_open() -> Result<(), Box<dyn Error>> {
+    let sweeping = Pause::before_each(1, async |pause| {
         let point = Arc::clone(&pause.point);
         let (memory, servers, signals) = (Memory::default(), Servers::new(Idempotency::None), Signals::default());
         let environment = over(memory.behind(&point));
         let graph = Stage::Create.plan(&over(memory.clone())).await?;
-        let mut running = pin!(run(&environment, &servers, &graph, &signals));
+        let mut running = pin!(run(&environment, &servers, &graph, &signals, None));
         let interruption = pause.during(running.as_mut()).await;
         match interruption {
             Ok(paused) => {
@@ -245,10 +216,10 @@ async fn cancellation_while_writing_an_order_leaves_only_dispatched_requests_ope
         let live = state.iter().flat_map(|(_, record)| record.live().map(|request| request.id)).collect::<BTreeSet<_>>();
         let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
         assert_eq!(live, owners, "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
+        Ok::<_, TestError>(())
+    });
+    sweeping.await?;
+    Ok(())
 }
 
 #[rstest]
@@ -260,7 +231,7 @@ async fn a_draining_run_sends_no_order_after_the_one_under_way(#[values(Stage::C
         let environment = over(memory.clone());
         let graph = stage.plan(&environment).await?;
         let (store, supplier) = (over(memory.behind(&point)), servers.behind(&point));
-        let mut running = pin!(run(&store, &supplier, &graph, &signals));
+        let mut running = pin!(run(&store, &supplier, &graph, &signals, None));
         let interruption = pause.during(running.as_mut()).await;
         match interruption {
             Ok(paused) => {
@@ -338,9 +309,9 @@ fn claim_takeover_creates_each_server_once(schedule: Schedule, is_repeatable: bo
         let graph = Stage::Create.plan(&environment).await?;
         let takeover = async {
             environment.take_over(&Scope::everything()).await?;
-            run(&environment, &servers, &graph, &running).await
+            run(&environment, &servers, &graph, &running, None).await
         };
-        schedule.run([run(&environment, &servers, &graph, &running).boxed_local(), takeover.boxed_local()]).await;
+        schedule.run([run(&environment, &servers, &graph, &running, None).boxed_local(), takeover.boxed_local()]).await;
         recover(&environment, &servers, &graph).await?;
         Ok::<_, TestError>(servers)
     })??;

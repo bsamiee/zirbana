@@ -7,16 +7,15 @@ use std::path::Path;
 use heck::AsShoutySnakeCase;
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::machine::Capacity;
+use zirbana::hosting::HostedService;
 use zirbana::names::VariableName;
-use zirbana::provider::Store;
+use zirbana::provider::{ProviderLocation, ProviderScope, Store, incus::Endpoint};
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{ProviderError, aws, azure, cloudflare, digitalocean, github, google, hostinger, neon};
+use zirbana_accounts::{Provider, ProviderError, aws, azure, cloudflare, digitalocean, github, google, hostinger, neon};
 use zirbana_mesh_networks::tailscale;
 
 use super::Secrets;
-use super::providers::Place;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -128,11 +127,6 @@ logins! {
         [source = "GOOGLE_EXTERNAL_ACCOUNT_JSON"] => google::Client::connect(google::Credential::ExternalAccount(source));
         [] => google::Client::connect(google::Credential::ApplicationDefault);
     }
-    GoogleCredential for<'source> google::Credential<'source> {
-        [key = "GOOGLE_SERVICE_ACCOUNT_JSON"] => Ok(google::Credential::ServiceAccount(key));
-        [source = "GOOGLE_EXTERNAL_ACCOUNT_JSON"] => Ok(google::Credential::ExternalAccount(source));
-        [] => Ok(google::Credential::ApplicationDefault);
-    }
     Hostinger for<'source> hostinger::Client {
         [token = "HOSTINGER_API_TOKEN"] => hostinger::Client::connect(token);
     }
@@ -179,7 +173,21 @@ pub enum Secret {
 impl Secret {
     pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
-    pub(crate) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> { Place::of_capacity(capacity, None)?.secret(scope.or_else(|| capacity.credential_scope())) }
+    pub(crate) fn of(scope: ProviderScope<'_>) -> Option<Self> { supplier(scope.location).1.map(|sets| Self::credential(scope.credential, sets)) }
+
+    pub(crate) fn of_service(service: &HostedService) -> Option<Self> {
+        let scope = service.provider_scope();
+        match service {
+            HostedService::CloudflareR2 {} => Some(Self::credential(scope.credential, R2Buckets::SETS)),
+            HostedService::DigitaloceanSpaces(_) => Some(Self::credential(scope.credential, Spaces::SETS)),
+            HostedService::AwsObjectStorage(_)
+            | HostedService::AwsRds(_)
+            | HostedService::AzurePostgres(_)
+            | HostedService::DigitaloceanPostgres(_)
+            | HostedService::GoogleCloudSql(_)
+            | HostedService::NeonPostgres(_) => Self::of(scope),
+        }
+    }
 
     pub(crate) fn for_store(store: &Store, scope: Option<&VariableName>) -> Self {
         let sets = match store {
@@ -256,6 +264,22 @@ impl fmt::Display for Secret {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) const fn supplier(location: ProviderLocation<'_>) -> (Provider, Option<CredentialSets>) {
+    match location {
+        ProviderLocation::Aws { .. } => (Provider::Aws, Some(Aws::SETS)),
+        ProviderLocation::Azure { .. } => (Provider::Azure, Some(Azure::SETS)),
+        ProviderLocation::Cloudflare { .. } => (Provider::Cloudflare, Some(Cloudflare::SETS)),
+        ProviderLocation::Digitalocean { .. } => (Provider::Digitalocean, Some(Digitalocean::SETS)),
+        ProviderLocation::Google { .. } => (Provider::Google, Some(Google::SETS)),
+        ProviderLocation::Hostinger { .. } => (Provider::Hostinger, Some(Hostinger::SETS)),
+        ProviderLocation::Incus { endpoint: Endpoint::Unix(_), .. } => (Provider::Incus, None),
+        ProviderLocation::Incus { endpoint: Endpoint::Https(_), .. } => (Provider::Incus, Some(Incus::SETS)),
+        ProviderLocation::Neon { .. } => (Provider::Neon, Some(Neon::SETS)),
+        ProviderLocation::Netbird { .. } => (Provider::Netbird, Some(Netbird::SETS)),
+        ProviderLocation::Tailscale { .. } => (Provider::Tailscale, Some(Tailscale::SETS)),
+    }
+}
 
 fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> { scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}"))) }
 

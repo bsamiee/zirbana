@@ -33,6 +33,11 @@ impl<Files> ImageDefinition<Files> {
     pub(crate) fn try_map<Other, E>(&self, mut map: impl FnMut(&Files) -> Result<Other, E>) -> Result<ImageDefinition<Other>, E> {
         Ok(ImageDefinition { build: self.build.try_map(&mut map)?, labels: self.labels.clone() })
     }
+
+    pub(crate) fn map<Other>(&self, map: impl Fn(&Files) -> Other) -> ImageDefinition<Other> {
+        let Ok(mapped) = self.try_map(|files| Ok::<_, !>(map(files)));
+        mapped
+    }
 }
 
 impl ImageDefinition {
@@ -42,7 +47,7 @@ impl ImageDefinition {
 
     pub(crate) fn record(&self) -> (String, String) { (Self::KEY.to_owned(), self.digest().to_string()) }
 
-    pub(crate) fn stored(&self) -> ImageDefinition<Tree> { self.try_map(|files| Ok::<_, !>(Tree(files.tree()))).into_ok() }
+    pub(crate) fn stored(&self) -> ImageDefinition<Tree> { self.map(|files| Tree(files.tree())) }
 
     pub(crate) fn digest(&self) -> Digest { self.stored().digest() }
 }

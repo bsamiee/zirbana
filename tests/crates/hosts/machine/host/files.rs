@@ -16,7 +16,8 @@ use zirbana_machine::commands::shell;
 use zirbana_machine::files::{Content, Node, Placement, Source};
 use zirbana_machine::{Machine, MachineError, Privilege};
 use zirbana_ssh::{Client, ClientConfig};
-use zirbana_ssh_tests::Container;
+
+use super::start;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -60,14 +61,14 @@ async fn listed(machine: &Machine, roots: &[PathBuf]) -> Result<Vec<String>, Mac
 
 #[tokio::test]
 async fn a_batch_over_ssh_ends_and_reads_back_as_it_does_here() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
+    let (_container, there) = start().await?;
+    let home = TempDir::new_in("/tmp")?;
     let crowd = (0..500).map(|index| format!("{index:0>248}\n\u{1}\u{7f}Á\"'")).collect::<Vec<_>>();
     let crowded = crowd.iter().map(|name| (name.as_str(), Content::file(name.clone().into_bytes(), 0o755))).collect::<Vec<_>>();
     let drawn = vec(batches(), 32).new_tree(&mut TestRunner::deterministic()).map_err(|reason| reason.to_string())?.current();
     let through = |content| vec![("way", Content::Link("kept".into())), ("way/file", content)];
     let own = [("unit", "unit"), ("kept/deep/in", "kept")].map(|(path, source)| vec![(path, Content::Copy(source.into()))]);
-    let drawn = drawn.into_iter().chain(own).chain([through(Content::file(b"leak", 0o600)), through(Content::Absent), crowded]).collect::<Vec<_>>();
+    let drawn = drawn.into_iter().chain(own).chain([vec![("circle", Content::Link("circle".into()))], through(Content::file(b"leak", 0o600)), through(Content::Absent), crowded]).collect::<Vec<_>>();
     for privilege in [Privilege::User, Privilege::Root] {
         let roots = (0..drawn.len()).map(|case| home.path().join(format!("{privilege:?} {case}"))).collect::<Vec<_>>();
         let outcome = async |machine: &Machine| {
@@ -92,10 +93,10 @@ async fn a_batch_over_ssh_ends_and_reads_back_as_it_does_here() -> Result<(), Bo
 async fn a_placed_file_has_its_owner_and_a_path_is_observed_as_what_stands_there() -> Result<(), Box<dyn Error>> {
     const NUMBERS: &str = r#"printf '%s' "$(id -u games):$(getent group adm | cut -d: -f3)""#;
     const OTHERS: &str = r#"cd "$1" && mkdir folder && ln -s key link && ln -s never dangling && mkfifo pipe"#;
-    const MOVED: &str = r#"cd "$1" && mkdir kept && ln -s kept way && printf moved >one"#;
+    const MOVED: &str = r#"cd "$1" && mkdir box kept spare && ln -s kept way && printf moved >one && printf replaced >box/file"#;
     const READ_ONLY: &str = "mkdir /srv/read-only && mount -t tmpfs tmpfs /srv/read-only && echo earlier >/srv/read-only/file && mount -o remount,ro /srv/read-only";
-    let (_container, client) = Container::start().await?;
-    let (there, root) = (Machine::from(client), Path::new("/srv/owned"));
+    let (_container, there) = start().await?;
+    let root = Path::new("/srv/owned");
     let numbers = String::from_utf8(there.exec(shell(NUMBERS)).await?)?;
     let owned = |owner: &str| Ok::<_, io::Error>(Content::File { source: Source::Bytes(b"key".to_vec().into()), mode: 0o4640, owner: Some(owner.parse()?) });
     let place = async |content| there.root().place(vec![Placement { path: root.join("key"), content }]).await;
@@ -132,10 +133,15 @@ async fn a_placed_file_has_its_owner_and_a_path_is_observed_as_what_stands_there
             if target == Path::new("key") && key.content == b"key" && **linked == Node::File(key.clone()),
         "{nodes:?}"
     );
+    let empty = root.join("folder");
+    there.root().remove_empty([empty.as_path(), root]).await?;
+    assert_eq!(there.root().observe::<()>([empty.as_path(), root]).await?, [(root.to_owned(), Node::Folder)].into(), "a folder that holds something stays");
     there.root().exec(shell(MOVED).args([root])).await?;
-    let moved = [("kept", Content::Absent), ("one", Content::Absent), ("way/one", Content::Copy("one".into()))];
+    let moved = [("kept", Content::Absent), ("box", Content::Copy("spare".into())), ("one", Content::Absent), ("way/one", Content::Copy("one".into()))];
     assert_matches!(there.root().place(rooted(root, &moved)).await, Err(lost) if lost.kind() == ErrorKind::NotFound);
-    there.root().exec([OsStr::new("grep"), OsStr::new("-rqx"), OsStr::new("moved"), root.as_os_str()]).await?;
+    for content in ["moved", "replaced"] {
+        there.root().exec([OsStr::new("grep"), OsStr::new("-rqx"), OsStr::new(content), root.as_os_str()]).await?;
+    }
     let pipe = TempDir::new()?;
     Command::new("mkfifo").arg(pipe.path().join("pipe")).status()?;
     for machine in [&Machine::LOCAL, &there] {
@@ -168,8 +174,8 @@ async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_
             'test "$(/usr/bin/stat -c %s "$HOME/taken")" != "$(/usr/bin/cat "$HOME/cut")" || exit 1' 'exec "/usr/bin/${0##*/}" "$@"' >step
         chmod 755 step
         for program in $(dpkg -L coreutils findutils | sed -n 's|^/usr/bin/||p' | grep -vx rm); do ln -s step "$program"; done"#;
-    let (_container, client) = Container::start().await?;
-    let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
+    let (_container, there) = start().await?;
+    let home = TempDir::new_in("/tmp")?;
     let copied = Content::Copy("kept".into());
     let batch = [("unit", Content::file(b"later", 0o604)), ("link", Content::Link("there".into())), ("box", copied), ("kept", Content::Absent)];
     let prefixes = (0..=batch.len()).map(|end| home.path().join(end.to_string())).collect::<Vec<_>>();
@@ -186,8 +192,10 @@ async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_
         let is_placed = there.place(roots.iter().flat_map(|root| rooted(root, &batch))).await.is_ok();
         let taken = there.exec(["/usr/bin/cat", "taken"]).await?.len();
         let state = listed(&there, &roots).await?.concat();
-        let reached = stages.iter().position(|stage| *stage == state);
-        let is_whole = if is_placed { reached == Some(batch.len()) } else { reached.is_some() && taken >= cut };
+        let (hidden, shown): (Vec<_>, Vec<_>) = state.lines().partition(|entry| entry.starts_with("./."));
+        let reached = stages.iter().position(|stage| stage.lines().eq(shown.iter().copied()));
+        let is_former = hidden.iter().all(|entry| entry.contains(".gone"));
+        let is_whole = if is_placed { reached == Some(batch.len()) && hidden.is_empty() } else { reached.is_some() && is_former && taken >= cut };
         assert!(is_whole, "cut at step {cut} of {taken}, placed: {is_placed}, left\n{state}");
         if taken < cut {
             assert_ne!(taken, 0, "no step of the script is cut");
@@ -203,8 +211,8 @@ async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Resu
         while find . -mindepth 1 -name '.*' | grep -q .; do sleep 0.01; done"#;
     const SLOW: &str = r#"printf '%s\n' '#!/bin/sh' 'sleep 1' 'exec /usr/bin/rm "$@"' >/usr/local/bin/rm; chmod 755 /usr/local/bin/rm
         until test "$(stat -c %s "$1/unit")" = 200000; do sleep 0.01; done; echo placed"#;
-    let (container, connected) = Container::start().await?;
-    let (observer, home, endless) = (Machine::from(connected), TempDir::new_in("/tmp")?, NamedTempFile::new()?);
+    let (container, observer) = start().await?;
+    let (home, endless) = (TempDir::new_in("/tmp")?, NamedTempFile::new()?);
     let (here, bytes) = (Machine::LOCAL, vec![b'n'; 200_000]);
     endless.as_file().set_len(1 << 40)?;
     for privilege in [Privilege::User, Privilege::Root] {
@@ -258,8 +266,7 @@ async fn a_batch_that_has_begun_to_appear_is_placed_whole_when_its_connection_br
         until grep -q '^sshd' "/proc/$parent/comm"; do parent=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$parent/status"); done
         sudo kill -KILL "$parent"
         sleep 0.5"#;
-    let (container, client) = Container::start().await?;
-    let observer = Machine::from(client);
+    let (container, observer) = start().await?;
     observer.root().place([("/usr/local/bin/mv", Content::file(SEVERS_AFTER_THE_FIRST, 0o755))]).await?;
     for privilege in [Privilege::User, Privilege::Root] {
         let writer = Machine::from(container.connect().await?).with_privilege(privilege);

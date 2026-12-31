@@ -11,12 +11,13 @@ use rcgen::{
     BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
     date_time_ymd,
 };
-use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use x509_cert::der::asn1::{Any, ObjectIdentifier};
-use x509_cert::der::{self, Decode, Encode, Tag};
+use x509_cert::attr::AttributeTypeAndValue;
+use x509_cert::der::asn1::Any;
+use x509_cert::der::{self, Decode, Encode, Tag, oid::db::rfc4519::COMMON_NAME};
+use x509_cert::name::RelativeDistinguishedName;
 
 use crate::certificate::{Certificate, CertificateError};
 use crate::names::{Domain, SubjectName};
@@ -32,30 +33,27 @@ pub enum Scope {
     Range(IpNet),
 }
 
+impl From<&SubjectName> for Scope {
+    fn from(name: &SubjectName) -> Self {
+        match name {
+            SubjectName::Dns(domain) => Self::Domain(domain.clone()),
+            SubjectName::Ip(address) => Self::Range((*address).into()),
+        }
+    }
+}
+
 impl Scope {
-    #[must_use]
     pub fn private() -> NEBTreeSet<Self> {
         let [ten, twelve, sixteen, shared] =
             [([10, 0, 0, 0], 8), ([172, 16, 0, 0], 12), ([192, 168, 0, 0], 16), ([100, 64, 0, 0], 10)].map(|(network, length)| Self::Range(IpNet::new_assert(network.into(), length)));
         nebts![ten, twelve, sixteen, shared, Self::Range(IpNet::new_assert(Ipv6Addr::new(0xFC00, 0, 0, 0, 0, 0, 0, 0).into(), 7))]
     }
 
-    fn covers(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Domain(_), Self::Domain(domain)) => self.holds(&SubjectName::Dns(domain.clone())),
+    fn covers(&self, part: &Self) -> bool {
+        match (self, part) {
+            (Self::Domain(zone), Self::Domain(domain)) => AsRef::<str>::as_ref(domain).strip_suffix(zone.base()).is_some_and(|below| below.is_empty() || below.ends_with('.')),
             (Self::Range(range), Self::Range(part)) => range.contains(part),
             (Self::Domain(_), Self::Range(_)) | (Self::Range(_), Self::Domain(_)) => false,
-        }
-    }
-
-    fn holds(&self, name: &SubjectName) -> bool {
-        match (self, name) {
-            (Self::Domain(zone), SubjectName::Dns(domain)) => {
-                let domain: &str = domain.as_ref();
-                domain.strip_suffix(zone.base()).is_some_and(|below| below.is_empty() || below.ends_with('.'))
-            }
-            (Self::Range(range), SubjectName::Ip(address)) => range.contains(address),
-            (Self::Domain(_), SubjectName::Ip(_)) | (Self::Range(_), SubjectName::Dns(_)) => false,
         }
     }
 
@@ -78,7 +76,9 @@ impl Authority {
     pub fn new(name: &str, scope: NEBTreeSet<Scope>, validity: &RangeInclusive<Timestamp>) -> Result<Self, AuthorityError> {
         let key = KeyPair::generate()?;
         let name = format!("{name} {:.16}", hex::encode(Sha256::digest(key.public_key_raw())));
-        let mut contents = issuing(&name, validity);
+        let mut contents = signed(validity);
+        contents.distinguished_name.push(DnType::CommonName, name.as_str());
+        contents.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         contents.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         let everything = [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)].map(|address| GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(address, 0)));
         let (domains, ranges): (Vec<_>, Vec<_>) = scope.iter().partition(|scope| matches!(scope, Scope::Domain(_)));
@@ -88,25 +88,22 @@ impl Authority {
         Ok(Self { name, scope, certificate })
     }
 
-    #[must_use]
     pub fn certificate(&self) -> &str { &self.certificate.chain }
 
     fn subject_hash(&self) -> Result<String, der::Error> {
-        const COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
-        let encoded = |tag: Tag, contents: &[u8]| Any::new(tag, contents)?.to_der();
         let name = self.name.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        let attribute = [COMMON_NAME.to_der()?, encoded(Tag::Utf8String, name.as_bytes())?].concat();
-        let subject = encoded(Tag::Set, &encoded(Tag::Sequence, &attribute)?)?;
-        let [first, second, third, fourth, ..] = <[u8; 20]>::from(Sha1::digest(subject));
+        let subject = RelativeDistinguishedName::try_from(vec![AttributeTypeAndValue { oid: COMMON_NAME, value: Any::new(Tag::Utf8String, name.into_bytes())? }])?;
+        let [first, second, third, fourth, ..] = <[u8; 20]>::from(Sha1::digest(subject.to_der()?));
         Ok(format!("{:08x}", u32::from_le_bytes([first, second, third, fourth])))
     }
 
-    fn refused<'name>(&self, names: &'name NEBTreeSet<SubjectName>) -> Option<&'name SubjectName> { names.iter().find(|name| !self.scope.iter().any(|scope| scope.holds(name))) }
+    fn covers(&self, part: &Scope) -> bool { self.scope.iter().any(|scope| scope.covers(part)) }
 
-    fn permits(&self, names: &NEBTreeSet<SubjectName>, at: Timestamp) -> bool { self.refused(names).is_none() && at < *self.certificate.validity.end() }
+    fn permits(&self, names: &NEBTreeSet<SubjectName>, at: Timestamp) -> bool { names.iter().all(|name| self.covers(&name.into())) && at < *self.certificate.validity.end() }
 
     pub fn issue(&self, names: &NEBTreeSet<SubjectName>, validity: &RangeInclusive<Timestamp>) -> Result<Certificate, AuthorityError> {
-        self.refused(names).map_or(Ok(()), |name| Err(AuthorityError::OutOfScope { authority: self.name.clone(), name: name.clone() }))?;
+        let refused = names.iter().find(|name| !self.covers(&(*name).into()));
+        refused.map_or(Ok(()), |name| Err(AuthorityError::OutOfScope { authority: self.name.clone(), name: name.clone() }))?;
         let end = *self.certificate.validity.end();
         let validity = Some(*validity.start()..=end.min(*validity.end())).filter(|validity| !validity.is_empty()).ok_or_else(|| AuthorityError::Expired { authority: self.name.clone(), end })?;
         let key = KeyPair::generate()?;
@@ -120,89 +117,65 @@ impl Authority {
         leaf.is_ca = IsCa::ExplicitNoCa;
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-        let issuer = Issuer::new(issuing(&self.name, &self.certificate.validity), KeyPair::from_pem(self.certificate.key.expose_secret())?);
+        let issuer = Issuer::from_ca_cert_der(&self.certificate.leaf, self.certificate.key.pair()?)?;
         Ok([leaf.signed_by(&key, &issuer)?.pem(), key.serialize_pem()].concat().parse()?)
     }
 
-    fn has_issued(&self, certificate: &Certificate) -> Result<bool, der::Error> {
+    fn has_issued(&self, certificate: &Certificate) -> bool {
         let [issued, own] = [&certificate.leaf, &self.certificate.leaf].map(|leaf| x509_cert::Certificate::from_der(leaf));
-        Ok(issued?.tbs_certificate().issuer() == own?.tbs_certificate().subject())
+        issued.is_ok_and(|issued| own.is_ok_and(|own| issued.tbs_certificate().issuer() == own.tbs_certificate().subject()))
     }
 }
 
 // --- [REPLACEMENT]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Trust {
-    Settled(Authority),
-    Introducing { current: Authority, next: Authority },
-    Retiring { former: Authority, current: Authority },
+#[serde(deny_unknown_fields)]
+pub struct Trust {
+    pub former: Option<Authority> = None,
+    pub current: Authority,
+    pub next: Option<Authority> = None,
 }
 
 impl Trust {
-    #[must_use]
-    pub const fn current(&self) -> &Authority {
-        match self {
-            Self::Settled(current) | Self::Introducing { current, .. } | Self::Retiring { current, .. } => current,
-        }
-    }
+    pub const fn is_settled(&self) -> bool { self.former.is_none() && self.next.is_none() }
 
-    fn issuer(&self, names: &NEBTreeSet<SubjectName>, at: Timestamp) -> &Authority {
-        match self {
-            Self::Introducing { current, next } if !current.permits(names, at) => next,
-            Self::Settled(current) | Self::Introducing { current, .. } | Self::Retiring { current, .. } => current,
-        }
-    }
+    fn authorities(&self) -> impl Iterator<Item = &Authority> { self.former.iter().chain(iter::once(&self.current)).chain(&self.next) }
 
-    #[must_use]
+    // --- [ISSUANCE]
+
+    fn issuer(&self, names: &NEBTreeSet<SubjectName>, at: Timestamp) -> &Authority { self.next.as_ref().filter(|_| !self.current.permits(names, at)).unwrap_or(&self.current) }
+
     pub fn permits(&self, names: &NEBTreeSet<SubjectName>, at: Timestamp) -> bool { self.issuer(names, at).permits(names, at) }
 
     pub fn issue(&self, names: &NEBTreeSet<SubjectName>, validity: &RangeInclusive<Timestamp>) -> Result<Certificate, AuthorityError> { self.issuer(names, *validity.start()).issue(names, validity) }
 
-    #[must_use]
+    pub fn has_issued(&self, certificate: &Certificate, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> bool { self.issuer(names, now).has_issued(certificate) }
+
+    pub fn is_current(&self, certificate: &Certificate, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> bool {
+        names.iter().all(|name| certificate.answers_for(name)) && now < certificate.renew_at() && self.has_issued(certificate, names, now)
+    }
+
+    // --- [CLIENTS]
+
     pub fn bundle(&self) -> String { self.authorities().map(Authority::certificate).collect() }
 
     pub fn directory(&self) -> Result<BTreeMap<String, &str>, CertificateError> {
         self.authorities().map(|authority| Ok((format!("{}.0", authority.subject_hash()?), authority.certificate()))).collect()
     }
 
-    fn authorities(&self) -> impl Iterator<Item = &Authority> {
-        let (first, second) = match self {
-            Self::Settled(current) => (current, None),
-            Self::Introducing { current: first, next: second } | Self::Retiring { former: first, current: second } => (first, Some(second)),
-        };
-        iter::once(first).chain(second)
-    }
+    // --- [CHANGE]
 
-    #[must_use]
-    pub fn has_issued(&self, certificate: &Certificate, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> bool { self.issuer(names, now).has_issued(certificate).is_ok_and(|is_own| is_own) }
-
-    #[must_use]
-    pub fn is_current(&self, certificate: &Certificate, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> bool {
-        names.iter().all(|name| certificate.answers_for(name)) && now < certificate.renew_at() && self.has_issued(certificate, names, now)
-    }
-
-    #[must_use]
     pub fn needs_next(&self, scope: &NEBTreeSet<Scope>, now: Timestamp) -> bool {
-        match self {
-            Self::Settled(current) => now >= current.certificate.renew_at() || !scope.iter().all(|asked| current.scope.iter().any(|own| own.covers(asked))),
-            Self::Introducing { .. } | Self::Retiring { .. } => false,
-        }
+        self.is_settled() && (now >= self.current.certificate.renew_at() || !scope.iter().all(|part| self.current.covers(part)))
     }
 
-    pub fn introduce(self, next: Authority) -> Result<Self, Box<Self>> {
-        match self {
-            Self::Settled(current) => Ok(Self::Introducing { current, next }),
-            Self::Introducing { .. } | Self::Retiring { .. } => Err(Box::new(self)),
-        }
-    }
+    pub fn introduce(self, next: Authority) -> Self { if self.is_settled() { Self { next: Some(next), ..self } } else { self } }
 
-    #[must_use]
     pub fn advance(self) -> Self {
-        match self {
-            Self::Introducing { current: former, next: current } => Self::Retiring { former, current },
-            Self::Settled(current) | Self::Retiring { current, .. } => Self::Settled(current),
+        match self.next {
+            Some(next) => Self { former: Some(self.current), current: next, next: None },
+            None => Self { former: None, ..self },
         }
     }
 }
@@ -222,7 +195,6 @@ pub enum AuthorityError {
 }
 
 impl AuthorityError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::OutOfScope { .. } | Self::Expired { .. } => ErrorKind::InvalidInput,
@@ -239,12 +211,5 @@ fn signed(validity: &RangeInclusive<Timestamp>) -> CertificateParams {
     (contents.not_before, contents.not_after) = (at(validity.start()), at(validity.end()));
     contents.distinguished_name = DistinguishedName::new();
     contents.use_authority_key_identifier_extension = true;
-    contents
-}
-
-fn issuing(name: &str, validity: &RangeInclusive<Timestamp>) -> CertificateParams {
-    let mut contents = signed(validity);
-    contents.distinguished_name.push(DnType::CommonName, name);
-    contents.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     contents
 }

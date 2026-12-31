@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Itertools, chain};
 
 use super::columns::Renaming;
-use super::pairs::Opening;
+use super::pairs::Arrival;
 use super::tables::Table;
 use super::{Due, FormerView, Limitation, Located, Lookup, Transition, definitions};
 use crate::hazards::{Renamed, split_path};
-use crate::schema::catalog::{Catalog, Detail, Id, Kind, Object};
+use crate::schema::catalog::{Catalog, Detail, Id, Kind, Object, Rights};
 use crate::schema::versions::SCHEMA;
 use crate::{errors::PostgresError, server::literal};
 
@@ -134,10 +134,14 @@ impl<'schema> Transition<'schema> {
         let columns = tables.values().flat_map(|table| table.in_place.iter().map(|(former, current)| format!("ALTER TABLE {} RENAME COLUMN {former} TO {current}", table.id.path)));
         let statements = |moved: &Move<'schema>| moved.statements(|| self.copied(moved, tables.get(moved.former)));
         let (copied, viewed): (Vec<_>, Vec<_>) = moves.iter().sorted_by_cached_key(|moved| moved.depth(moves)).partition(|moved| moved.is_copied());
-        let added = tables.values().flat_map(|table| &table.pairs).filter_map(|pair| pair.opening).filter(Opening::is_added).map(|opening| opening.id);
+        let added = tables.values().flat_map(|table| {
+            let added = table.pairs.iter().filter(|pair| pair.arrival.is_some_and(Arrival::is_added));
+            added.filter_map(move |pair| self.declared.held_column(table.path, pair.current.name())).map(|(id, _)| id)
+        });
         let is_present = |id: &Id| self.live.get(id).is_some() || moves.iter().any(|moved| moved.current == id);
         let required = self.declared.prerequisites(added, is_present).map_err(|conflict| PostgresError::Conflict { subject: "the declared schema".to_owned(), conflict: Box::new(conflict) })?;
-        let kept = self.former_views().filter(|view| !moves.iter().any(|moved| moved.replaced == Some(view.id)) && !view.view.security.is_invoker);
+        let has_own_rights = |view: &FormerView<'_>| self.live.get(view.id).is_some_and(|object| object.rights == Some(Rights::Owner));
+        let kept = self.former_views().filter(|view| !moves.iter().any(|moved| moved.replaced == Some(view.id)) && has_own_rights(view));
         let protected = kept.map(|view| (view.id, current_path(moves, view.base), view.base)).filter(|(_, path, base)| self.is_protected(base, path)).collect_vec();
         let invokers = protected.iter().map(|(view, ..)| format!("ALTER VIEW {} SET (security_invoker = true)", view.path));
         let lost = moves.iter().filter(|moved| moved.is_named).flat_map(|moved| self.lost_by_view(moved));

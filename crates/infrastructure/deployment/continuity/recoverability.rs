@@ -4,15 +4,11 @@ use std::error::Report;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::chain;
 use jiff::Timestamp;
-use zirbana::environment::Environment;
-use zirbana::project::Document;
 use zirbana_backup::{Listing, Versions};
 
-use super::archiving::{self, Examined, recoverable_since};
+use super::archiving::{Examined, recoverable_since};
 use super::{Archives, listed, refused};
 use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
-use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::services::postgres::queues::{exchange::messaging, record_recoverable_since};
 use crate::services::{Administration, RecordSource};
@@ -20,36 +16,36 @@ use crate::state::work::continuity::Database;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn review(run: &Run, document: &Document, named: &Environment, host: &Host) -> Result<(), DeploymentError> {
-    let operator = Operator::connecting(run, document, Some(named), host).access(run).await?;
-    let state = run.bounded(async || operator.state().await).await?;
-    let is_here = |database: &Database| state.writer(&database.instance).is_ok_and(|server| server.machine.is_some_and(|machine| !state.is_down(machine.name())));
-    let databases = messaging(&state.services).filter(is_here).collect::<BTreeSet<_>>();
-    if databases.is_empty() {
-        return Ok(());
+impl Operator<'_> {
+    pub(crate) async fn record_recoverability(&self) -> Result<(), DeploymentError> {
+        let (named, state) = (self.environment, self.state().await?);
+        let is_here = |database: &Database| state.writer(&database.instance).is_ok_and(|server| server.machine.is_some_and(|machine| !state.is_down(machine.name())));
+        let databases = messaging(&state.services).filter(is_here).collect::<BTreeSet<_>>();
+        if databases.is_empty() {
+            return Ok(());
+        }
+        let stores = Archives::all(self, &state).collect::<Vec<_>>();
+        let listing = stream::iter(&stores).then(async |archives| self.run.bounded(async || listed(archives, None, Versions::Current).await).await);
+        let listings = listing.try_collect::<Vec<_>>().await?;
+        let examined = self.examined(|instance| databases.iter().any(|database| *database.instance == *instance)).await?;
+        let coming = named.backup.as_ref().and_then(|backup| {
+            let begun = backup.schedule.map(|schedule| Timestamp::now().saturating_sub(core::time::Duration::from(schedule.limit())).unwrap_or(Timestamp::MIN));
+            begun.or_else(|| backup.continuous.map(|_| Timestamp::now()))
+        });
+        let recording = stream::iter(&databases).map(async |database| {
+            let kept = oldest(database, &listings, &examined)?;
+            let since = chain!(kept, coming).min();
+            let writing = async |server: Administration<'_>| record_recoverable_since(&server, &database.name, since).await;
+            self.administer(RecordSource::Plan(&state), &database.instance, writing).await.map_err(|failure| failure.during(format!("record how far back {database} can return")))
+        });
+        let recorded = recording.buffered(self.run.parallel.get()).collect::<Vec<_>>().await;
+        DeploymentError::all(recorded.into_iter().filter_map(Result::err))
     }
-    let is_archived = named.backup.is_some() || !state.former_policies(named).is_empty();
-    let stores = if is_archived { Archives::every(run, document, named.id.name(), host, &Scope::Backup).await? } else { Vec::new() };
-    let listing = stream::iter(&stores).then(async |archives| run.bounded(async || listed(archives, None, Versions::Current).await).await);
-    let listings = listing.try_collect::<Vec<_>>().await?;
-    let examined = archiving::examined(run, &operator, named, |instance| databases.iter().any(|database| *database.instance == *instance)).await?;
-    let coming = named.backup.as_ref().and_then(|backup| {
-        let begun = backup.schedule.map(|schedule| Timestamp::now().saturating_sub(core::time::Duration::from(schedule.limit())).unwrap_or(Timestamp::MIN));
-        begun.or_else(|| backup.continuous.map(|_| Timestamp::now()))
-    });
-    let recording = stream::iter(&databases).map(async |database| {
-        let kept = oldest(database, &listings, &examined)?;
-        let since = chain!(kept, coming).min();
-        let writing = async |server: Administration<'_>| record_recoverable_since(&server, &database.name, since).await;
-        operator.administer(run, RecordSource::Plan(&state), &database.instance, writing).await.map_err(|failure| failure.during(format!("record how far back {database} can return")))
-    });
-    let recorded = recording.buffered(run.parallel.get()).collect::<Vec<_>>().await;
-    DeploymentError::all(recorded.into_iter().filter_map(Result::err))
-}
 
-pub(crate) async fn follow(run: &Run, document: &Document, named: &Environment, host: &Host) {
-    if let Err(failure) = Box::pin(review(run, document, named, host)).await {
-        tracing::warn!(error = %Report::new(failure), "could not record how far back every database can return, so messages between them stay as long as before");
+    pub(crate) async fn follow_recoverability(&self) {
+        if let Err(failure) = Box::pin(self.record_recoverability()).await {
+            tracing::warn!(error = %Report::new(failure), "could not record how far back every database can return, so messages between them stay as long as before");
+        }
     }
 }
 

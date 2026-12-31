@@ -2,7 +2,7 @@ WITH matching AS MATERIALIZED (
     SELECT 'text : "' || replace(?1 ->> 'contains', '"', '""') || '" *' AS words
 ), period AS MATERIALIZED (
     SELECT sequence FROM telemetry_batch INDEXED BY telemetry_batch_period
-    WHERE last >= ?1 ->> 'since' AND first <= ?1 ->> 'until' AND ifnull(signal = ?1 ->> 'signal', TRUE) AND sequence > ?1 ->> 'after' AND ifnull(sequence < ?1 ->> 'before', TRUE)
+    WHERE last >= ?1 ->> 'since' AND first <= ?1 ->> 'until' AND ifnull(signal = ?4, ?4 IS NULL) AND sequence > ?1 ->> 'after' AND ifnull(sequence < ?1 ->> 'before', TRUE)
         AND (?2 IS NULL OR sequence IN (SELECT rowid >> 28 FROM telemetry_text WHERE telemetry_text MATCH ?2))
         AND (?1 ->> 'contains' IS NULL OR sequence IN (SELECT rowid >> 28 FROM telemetry_text WHERE telemetry_text MATCH (SELECT words FROM matching)))
 )

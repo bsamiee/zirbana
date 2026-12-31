@@ -4,25 +4,19 @@ use std::ffi::OsString;
 use nix::sys::signal::Signal;
 use russh::Pty;
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
-use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_terminal::{console::Console, process::ExitStatus, raw_mode::Terminal};
 
-use crate::connection::Connection;
+use crate::client::Client;
 use crate::errors::SshError;
 use crate::sessions::Program;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Connection {
-    pub async fn attach<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin>(
-        &self,
-        command: Option<&[OsString]>,
-        console: Console<Stdin, Stdout, Stderr>,
-        terminal_name: &str,
-    ) -> Result<ExitStatus, SshError> {
+impl Client {
+    pub async fn attach(&self, command: Option<&[OsString]>, console: Console<'_>, terminal_name: &str) -> Result<ExitStatus, SshError> {
         let program = command.map_or(Ok(Program::Shell), Program::command)?;
-        let failed = |source| SshError::ShellIo { host: self.host().to_owned(), source };
-        let terminal = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose().map_err(failed)?;
+        let failed = |source| SshError::ShellIo { host: self.config().host.to_string(), source };
+        let terminal = console.terminal.as_ref().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose().map_err(failed)?;
         let mut session = self.session().await?;
         if let Some((size, modes)) = terminal {
             session.request_terminal(terminal_name, size, &modes).await.map_err(|reason| session.failure(&program, reason, &[]))?;
@@ -33,7 +27,7 @@ impl Connection {
         console
             .interact(
                 write.make_writer(),
-                async |output| session.relay(output, broken_pipe).await.map_err(failed)?.map_err(|reason| session.failure(&program, reason, &[])),
+                async |console| session.relay(console, broken_pipe).await.map_err(failed)?.map_err(|reason| session.failure(&program, reason, &[])),
                 async |window| {
                     let [columns, rows, width, height] = dimensions(window);
                     drop(write.window_change(columns, rows, width, height).await);
@@ -53,7 +47,7 @@ fn terminal_modes(terminal: &Terminal) -> Vec<(Pty, u32)> {
             [$((Pty::$name, $value($modes::$name))),+]
         };
     }
-    let settings = terminal.settings();
+    let settings = &terminal.settings;
     let special = modes!(
         |index| u32::from(terminal.special_code(index).unwrap_or(u8::MAX)), SpecialCodeIndex: VINTR VQUIT VERASE VKILL VEOF VEOL VEOL2 VSTART VSTOP VSUSP VREPRINT VWERASE VLNEXT VDISCARD
     );

@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_jobs::PositiveDuration;
-use zirbana_jobs::postgres::moves::{Obstacle, Retreat, Step};
-use zirbana_jobs::postgres::schema::{Contents, Installation, QueueStorage, Residence, StoredQueue, StreamStorage};
+use zirbana_jobs::postgres::moves::{Obstacle, Step};
+use zirbana_jobs::postgres::schema::{Contents, Installation, OpenMove, QueueDefinition, QueueLocation, QueueStorage, Receiver, StoredQueue, StreamStorage};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -16,30 +16,35 @@ const MOVE: Uuid = Uuid::from_u128(4);
 const FORMER: Uuid = Uuid::from_u128(5);
 
 const STORAGE: QueueStorage = QueueStorage { retention: PositiveDuration::week(), stream: None };
-const STORED: Residence = Residence::Stored { storage: STORAGE };
-const CLOSING: Residence = Residence::Closing { storage: STORAGE, id: MOVE, target: TARGET };
-const FROZEN: Residence = frozen(MOVE, TARGET);
-const RESERVED: Residence = reserved(SOURCE);
-const COPIED: Residence = copied(SOURCE);
-const UNMET: Residence = Residence::Remote { destination: None, is_stream: false, receiver: None };
+const HOME: QueueLocation = QueueLocation::Local(STORAGE);
+const SENDER: QueueLocation = QueueLocation::Remote { destination: None, receiver: None, is_stream: false };
+const STORED: Place = (HOME, None);
+const CLOSING: Place = (HOME, Some(OpenMove::Departing { id: MOVE, target: TARGET }));
+const FROZEN: Place = frozen(MOVE, TARGET);
+const RESERVED: Place = reserved(SOURCE);
+const COPIED: Place = copied(SOURCE);
+const UNMET: Place = (SENDER, None);
 
-const fn frozen(id: Uuid, target: Uuid) -> Residence { Residence::Frozen { destination: None, is_stream: false, id, target } }
+type Place = (QueueLocation, Option<OpenMove>);
 
-const fn reserved(source: Uuid) -> Residence { Residence::Reserved { destination: None, is_stream: false, id: MOVE, source } }
+const fn frozen(id: Uuid, target: Uuid) -> Place { (SENDER, Some(OpenMove::Departing { id, target })) }
 
-const fn copied(source: Uuid) -> Residence { Residence::Copied { storage: STORAGE, id: MOVE, source } }
+const fn reserved(source: Uuid) -> Place { (SENDER, Some(OpenMove::Arriving { id: MOVE, source })) }
 
-const fn sends_to(receiver: Uuid) -> Residence { Residence::Remote { destination: None, is_stream: false, receiver: Some(receiver) } }
+const fn copied(source: Uuid) -> Place { (HOME, Some(OpenMove::Arriving { id: MOVE, source })) }
 
-fn holding(residence: Residence, contents: &[Contents]) -> StoredQueue {
-    StoredQueue { name: ORDERS.to_owned(), address: None, senders: Vec::new(), residence, former: BTreeMap::new(), is_retired: false, contents: contents.iter().copied().collect() }
+const fn sends_to(origin: Uuid) -> Place { (QueueLocation::Remote { destination: None, receiver: Some(Receiver { origin, former: BTreeSet::new() }), is_stream: false }, None) }
+
+fn holding((location, moving): Place, contents: &[Contents]) -> StoredQueue {
+    let definition = QueueDefinition { name: ORDERS.to_owned(), address: None, senders: Vec::new(), location };
+    StoredQueue { definition, moving, former: BTreeMap::new(), route: Uuid::nil(), is_retired: false, contents: contents.iter().copied().collect() }
 }
 
-fn taken_over(residence: Residence, moves: &[(Uuid, Uuid)]) -> StoredQueue { StoredQueue { former: moves.iter().copied().collect(), ..holding(residence, &[Contents::Work, Contents::Records]) } }
+fn taken_over(place: Place, moves: &[(Uuid, Uuid)]) -> StoredQueue { StoredQueue { former: moves.iter().copied().collect(), ..holding(place, &[Contents::Work, Contents::Records]) } }
 
-fn full(residence: Residence) -> StoredQueue { holding(residence, &[Contents::Work, Contents::Records]) }
+fn full(place: Place) -> StoredQueue { holding(place, &[Contents::Work, Contents::Records]) }
 
-fn empty(residence: Residence) -> StoredQueue { holding(residence, &[]) }
+fn empty(place: Place) -> StoredQueue { holding(place, &[]) }
 
 fn installation(origin: Uuid, queue: Option<StoredQueue>) -> Installation {
     Installation { origin, queues: queue.map(|queue| (ORDERS.to_owned(), queue)).into_iter().collect(), ..Installation::default() }
@@ -82,21 +87,21 @@ fn the_next_step_follows_from_what_both_databases_hold(#[case(opt)] source: Opti
 }
 
 #[rstest]
-#[case::reserved(full(STORED), full(RESERVED), Ok(Retreat::Withdraw(MOVE)))]
-#[case::frozen(full(FROZEN), full(RESERVED), Ok(Retreat::Withdraw(MOVE)))]
-#[case::withdrawn(full(FROZEN), _, Ok(Retreat::Thaw(MOVE)))]
-#[case::withdrawn_while_it_closed(full(CLOSING), _, Ok(Retreat::Thaw(MOVE)))]
+#[case::reserved(full(STORED), full(RESERVED), Ok(Step::Withdraw(MOVE)))]
+#[case::frozen(full(FROZEN), full(RESERVED), Ok(Step::Withdraw(MOVE)))]
+#[case::withdrawn(full(FROZEN), _, Ok(Step::Thaw(MOVE)))]
+#[case::withdrawn_while_it_closed(full(CLOSING), _, Ok(Step::Thaw(MOVE)))]
 #[case::withdrawn_and_used_since(full(FROZEN), full(STORED), Err(Obstacle::Taken))]
 #[case::copied(full(FROZEN), taken_over(COPIED, &[(SOURCE, MOVE)]), Err(Obstacle::Arrived))]
 #[case::open_before_a_failover_of_the_source(full(FROZEN), taken_over(STORED, &[(SOURCE, MOVE)]), Err(Obstacle::Arrived))]
-#[case::a_reservation_from_another_source(full(STORED), full(reserved(THIRD)), Ok(Retreat::Settled))]
-#[case::nothing_begun(full(STORED), _, Ok(Retreat::Settled))]
+#[case::a_reservation_from_another_source(full(STORED), full(reserved(THIRD)), Ok(Step::Settled))]
+#[case::nothing_begun(full(STORED), _, Ok(Step::Settled))]
 fn a_move_is_given_up_at_the_target_first_and_never_after_its_contents_arrived(
     #[case(opt)] source: Option<StoredQueue>,
     #[case(opt)] target: Option<StoredQueue>,
-    #[case] next: Result<Retreat, Obstacle>,
+    #[case] next: Result<Step, Obstacle>,
 ) {
-    assert_eq!(Retreat::next(ORDERS, &installation(SOURCE, source), &installation(TARGET, target)), next);
+    assert_eq!(Step::back(ORDERS, &installation(SOURCE, source), &installation(TARGET, target)), next);
 }
 
 #[rstest]
@@ -109,7 +114,7 @@ fn schedules_never_stop_silently_at_a_target_that_runs_none(#[case] contents: &[
 
 #[test]
 fn a_sender_of_the_other_kind_keeps_its_messages() {
-    let records = holding(Residence::Stored { storage: QueueStorage { stream: Some(StreamStorage::default()), ..STORAGE } }, &[Contents::Records]);
+    let records = holding((QueueLocation::Local(QueueStorage { stream: Some(StreamStorage::default()), ..STORAGE }), None), &[Contents::Records]);
     let next = Step::next(ORDERS, &installation(SOURCE, Some(records)), &installation(TARGET, Some(full(sends_to(SOURCE)))));
     assert_eq!(next, Err(Obstacle::Taken), "a stream over the outbox of a queue");
 }

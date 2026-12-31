@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type TunnelOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
@@ -23,7 +24,7 @@ export type TunnelOptions = {
 };
 
 /** Publish the route through a Cloudflare tunnel. */
-export interface Tunnel extends Declared<"cloudflare.tunnel"> {}
+export interface Tunnel extends values.Declared<"cloudflare.tunnel"> {}
 
 /** Publish the route through a Cloudflare tunnel. */
 function tunnel(options?: TunnelOptions): Tunnel;
@@ -32,7 +33,7 @@ function tunnel(...stated: unknown[]): unknown {
 }
 
 /** Cloudflare R2 for app object storage. Provisioning is unavailable. */
-export interface ObjectStorage extends Declared<"cloudflare.objectStorage"> {}
+export interface ObjectStorage extends values.Declared<"cloudflare.objectStorage"> {}
 
 /** Cloudflare R2 for app object storage. Provisioning is unavailable. */
 function objectStorage(): ObjectStorage;
@@ -46,7 +47,7 @@ export type R2Options = {
 };
 
 /** Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials. */
-export interface R2 extends Declared<"cloudflare.r2"> {}
+export interface R2 extends values.Declared<"cloudflare.r2"> {}
 
 /**
  * Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.
@@ -75,7 +76,7 @@ export type ZoneOptions = {
 };
 
 /** Cloudflare zone located by exact domain and optional account. */
-export interface Zone extends Declared<"cloudflare.zone"> {}
+export interface Zone extends values.Declared<"cloudflare.zone"> {}
 
 /**
  * Cloudflare zone located by exact domain and optional account.

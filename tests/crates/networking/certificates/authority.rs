@@ -24,6 +24,8 @@ fn authority_for(domain: &str, hours: i32) -> Result<Authority, Box<dyn Error>> 
     Ok(Authority::new("shop/production", scope, &(now()?..=now()? + Span::new().hours(hours)))?)
 }
 
+const fn settled(current: Authority) -> Trust { Trust { current, .. } }
+
 fn names(name: &str) -> Result<NEBTreeSet<SubjectName>, Box<dyn Error>> { Ok(nebts![name.parse()?]) }
 
 fn issue(trust: &Trust, name: &str) -> Result<Certificate, Box<dyn Error>> { Ok(trust.issue(&names(name)?, &(now()?..=now()? + Span::new().hours(90)))?) }
@@ -43,19 +45,19 @@ fn accepts(bundle: &str, certificate: &Certificate, name: &str, at: Timestamp) -
 #[case::name(DATABASE)]
 #[case::address("10.77.0.4")]
 fn a_client_with_the_bundle_accepts_what_the_authority_issued_until_it_ends(#[case] name: &str) -> Result<(), Box<dyn Error>> {
-    let trust = Trust::Settled(authority()?);
+    let trust = settled(authority()?);
     let certificate = issue(&trust, name)?;
     let end = now()? + Span::new().hours(90);
     let within = [now()?, end - Duration::from_secs(1), end + Duration::from_secs(1)].map(|at| accepts(&trust.bundle(), &certificate, name, at));
     let [first, last, after] = within;
     assert_eq!((first?, last?, after?), (true, true, false), "{name}");
-    assert!(!accepts(&Trust::Settled(authority()?).bundle(), &certificate, name, now()?)?, "another authority of the same name");
+    assert!(!accepts(&settled(authority()?).bundle(), &certificate, name, now()?)?, "another authority of the same name");
     Ok(())
 }
 
 #[test]
 fn a_certificate_has_a_subject_for_linux_and_no_common_name_that_openssl_takes_for_a_host() -> Result<(), Box<dyn Error>> {
-    let certificate = issue(&Trust::Settled(authority()?), "10.77.0.4")?;
+    let certificate = issue(&settled(authority()?), "10.77.0.4")?;
     let subject = x509_cert::Certificate::from_der(&certificate.leaf)?.tbs_certificate().subject().to_string();
     assert_matches!(subject.strip_prefix("O=shop/production "), Some(digest) if digest.len() == 16, "{subject}");
     Ok(())
@@ -76,7 +78,7 @@ fn a_name_outside_the_scope_gets_no_certificate(#[case] name: &str) -> Result<()
 #[case::deeper_name("a.b.shop.internal")]
 #[case::address("10.77.0.4")]
 fn a_wildcard_in_the_scope_stands_for_its_whole_domain(#[case] name: &str) -> Result<(), Box<dyn Error>> {
-    let trust = Trust::Settled(authority_for("*.shop.internal", 1000)?);
+    let trust = settled(authority_for("*.shop.internal", 1000)?);
     assert!(accepts(&trust.bundle(), &issue(&trust, name)?, name, now()?)?);
     assert!(!trust.needs_next(&nebts![Scope::from("*.shop.internal".parse::<Domain>()?), Scope::from("shop.internal".parse::<Domain>()?)], now()?));
     Ok(())
@@ -86,7 +88,7 @@ fn a_wildcard_in_the_scope_stands_for_its_whole_domain(#[case] name: &str) -> Re
 fn a_folder_of_authorities_has_the_name_under_which_openssl_looks_for_the_subject() -> Result<(), Box<dyn Error>> {
     let mut stored = serde_json::to_value(authority()?)?;
     *stored.pointer_mut("/name").ok_or("a stored authority holds its name")? = "Shop/production  ABCDEF0123456789".into();
-    let trust = Trust::Settled(serde_path_to_error::deserialize(stored)?);
+    let trust = settled(serde_path_to_error::deserialize(stored)?);
     assert_eq!(trust.directory()?.into_iter().collect::<Vec<_>>(), [("ee4311b7.0".to_owned(), trust.bundle().as_str())], "`openssl x509 -subject_hash` of a certificate for that name");
     Ok(())
 }
@@ -97,9 +99,9 @@ fn an_authority_that_ended_issues_nothing_and_its_successor_does() -> Result<(),
     let validity = ended..=ended + Span::new().hours(90);
     let refused = authority()?.issue(&names(DATABASE)?, &validity);
     assert_matches!(refused, Err(AuthorityError::Expired { end, .. }) if end < ended);
-    let trust = Trust::Settled(authority()?);
+    let trust = settled(authority()?);
     assert_eq!([trust.permits(&names(DATABASE)?, now()?), trust.permits(&names(DATABASE)?, ended)], [true, false]);
-    let trust = trust.introduce(authority_for("shop.internal", 3000)?).map_err(|_| "a settled authority takes a next one")?;
+    let trust = trust.introduce(authority_for("shop.internal", 3000)?);
     assert!(accepts(&trust.bundle(), &trust.issue(&names(DATABASE)?, &validity)?, DATABASE, ended)?);
     Ok(())
 }
@@ -123,10 +125,10 @@ fn a_scope_of_addresses_permits_no_domain_with_a_stolen_key() -> Result<(), Box<
 
 #[test]
 fn clients_and_servers_change_to_the_next_authority_in_any_order() -> Result<(), Box<dyn Error>> {
-    let settled = Trust::Settled(authority()?);
-    let introducing = settled.clone().introduce(authority()?).map_err(|_| "a settled authority takes a next one")?;
+    let trust = settled(authority()?);
+    let introducing = trust.clone().introduce(authority()?);
     let retiring = introducing.clone().advance();
-    let phases = [settled, introducing, retiring.clone(), retiring.advance()];
+    let phases = [trust, introducing, retiring.clone(), retiring.advance()];
     for [before, after] in phases.array_windows() {
         for (client, server) in [(before, after), (after, before)] {
             assert!(accepts(&client.bundle(), &issue(server, DATABASE)?, DATABASE, now()?)?, "client of {client:?} at a server of {server:?}");
@@ -138,10 +140,10 @@ fn clients_and_servers_change_to_the_next_authority_in_any_order() -> Result<(),
 #[test]
 fn a_name_new_to_the_scope_is_answered_while_the_next_authority_is_introduced() -> Result<(), Box<dyn Error>> {
     let wider = nebts![Scope::from("shop.internal".parse::<Domain>()?), Scope::from("mail.internal".parse::<Domain>()?), Scope::Range("10.77.0.0/24".parse()?)];
-    let settled = Trust::Settled(authority()?);
-    assert_eq!([settled.needs_next(&wider, now()?), settled.needs_next(&nebts![Scope::from("db.shop.internal".parse::<Domain>()?)], now()?)], [true, false]);
+    let trust = settled(authority()?);
+    assert_eq!([trust.needs_next(&wider, now()?), trust.needs_next(&nebts![Scope::from("db.shop.internal".parse::<Domain>()?)], now()?)], [true, false]);
     let next = Authority::new("shop/production", wider, &(now()?..=now()? + Span::new().hours(1000)))?;
-    let trust = settled.introduce(next).map_err(|_| "a settled authority takes a next one")?;
+    let trust = trust.introduce(next);
     for name in ["mail.internal", DATABASE] {
         assert!(accepts(&trust.bundle(), &issue(&trust, name)?, name, now()?)?, "{name}");
     }
@@ -150,9 +152,9 @@ fn a_name_new_to_the_scope_is_answered_while_the_next_authority_is_introduced() 
 
 #[test]
 fn a_certificate_is_renewed_for_a_new_name_a_new_authority_or_its_age() -> Result<(), Box<dyn Error>> {
-    let trust = Trust::Settled(authority()?);
+    let trust = settled(authority()?);
     let (certificate, database) = (issue(&trust, DATABASE)?, names(DATABASE)?);
-    let next = trust.clone().introduce(authority()?).map_err(|_| "a settled authority takes a next one")?.advance();
+    let next = trust.clone().introduce(authority()?).advance();
     let current = [
         trust.is_current(&certificate, &database, now()?),
         trust.is_current(&certificate, &names("10.77.0.4")?, now()?),
@@ -165,7 +167,7 @@ fn a_certificate_is_renewed_for_a_new_name_a_new_authority_or_its_age() -> Resul
 
 #[test]
 fn a_stored_trust_issues_for_the_clients_it_had() -> Result<(), Box<dyn Error>> {
-    let trust = Trust::Settled(authority()?);
+    let trust = settled(authority()?);
     let stored = serde_json::to_string(&trust)?;
     let restored = serde_path_to_error::deserialize::<_, Trust>(&mut serde_json::Deserializer::from_str(&stored))?;
     assert!(accepts(&trust.bundle(), &issue(&restored, DATABASE)?, DATABASE, now()?)?);

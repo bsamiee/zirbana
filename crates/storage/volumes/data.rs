@@ -32,19 +32,14 @@ pub struct Data {
 }
 
 impl Data {
-    #[must_use]
     pub const fn folder(&self) -> Uuid { self.folder }
 
-    #[must_use]
     pub fn path(&self) -> PathBuf { self.directory.files(self.folder) }
 
-    #[must_use]
     pub fn tree(&self) -> Tree { Tree::new(self.directory.machine.clone(), self.path()) }
 
-    #[must_use]
     pub const fn restoration(&self, id: Uuid) -> Restoration<'_, Self> { Restoration { id, volume: self } }
 
-    #[must_use]
     pub fn snapshots(&self) -> Snapshots<'_> { Snapshots { data: self, site: self.directory.clone() } }
 
     pub async fn empty(&self) -> Result<Self, VolumeError> {
@@ -72,14 +67,22 @@ impl Data {
 
     // --- [MACHINE]
 
-    pub async fn assign(&self) -> Result<(), VolumeError> { self.give(Some(identity(&self.directory.machine).await?)).await }
+    pub async fn assign(&self) -> Result<(), VolumeError> {
+        let own = identity(&self.directory.machine).await?;
+        self.give(|_| Some(own)).await.map(drop)
+    }
 
-    pub async fn unassign(&self) -> Result<(), VolumeError> { self.give(None).await }
+    pub async fn claim(&self) -> Result<bool, VolumeError> {
+        let own = identity(&self.directory.machine).await?;
+        self.give(|assigned| assigned.or(Some(own))).await.map(|assigned| assigned == Some(own))
+    }
 
-    async fn give(&self, machine: Option<Uuid>) -> Result<(), VolumeError> {
+    pub async fn unassign(&self) -> Result<(), VolumeError> { self.give(|_| None).await.map(drop) }
+
+    async fn give(&self, choose: impl FnOnce(Option<Uuid>) -> Option<Uuid>) -> Result<Option<Uuid>, VolumeError> {
         let giving = async |folders: &mut DataFolders| {
-            folders.machine = machine;
-            Ok(())
+            folders.machine = choose(folders.machine);
+            Ok(folders.machine)
         };
         self.directory.change(Folders::try_as_data_mut, giving).await
     }
@@ -94,7 +97,6 @@ pub struct Snapshots<'data> {
 }
 
 impl Snapshots<'_> {
-    #[must_use]
     pub fn at_server(self, server: &Machine, export: &Path) -> Self { Self { site: Directory { machine: server.root(), mount: export.to_owned(), ..self.site }, ..self } }
 
     // --- [CAPTURE]

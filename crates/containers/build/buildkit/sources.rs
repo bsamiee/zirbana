@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use core::slice;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use bollard_buildkit_proto::moby::buildkit::v1::frontend::{self, ResolveSourceMetaResponse, result};
@@ -18,7 +19,7 @@ use super::{gateway::Gateway, llb};
 use crate::definition::BuildDefinition;
 use crate::dockerfile::BUILD_CONTEXT;
 use crate::errors::BuildError;
-use crate::stages::ExternalInputs;
+use crate::stages;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -65,15 +66,11 @@ impl Sources {
     pub(super) fn record(&self) -> Option<(String, String)> { (!self.is_empty()).then(|| (Self::KEY.to_owned(), json!(self).to_string())) }
 
     pub(crate) async fn named(registry: &Client, definition: &BuildDefinition) -> Result<Self, BuildError> {
+        let is_foreign = |syntax: &&str| syntax.parse::<Reference>().is_ok_and(|reference| !reference.repository().starts_with("docker/dockerfile"));
         let declared = definition.with_apps().into_iter().filter_map(|app| Some((app, app.declared()?)));
-        let images = declared.map(|(app, declared)| {
-            let ExternalInputs { images, remotes, .. } = ExternalInputs::read(app, declared)?;
-            let images = images.into_iter().map(|(_, image)| image.known().map(str::to_owned).ok_or_else(|| image.to_string())).collect::<Result<Vec<_>, _>>();
-            match (remotes.into_iter().next(), images) {
-                (Some(remote), _) => Err(BuildError::Unresolved { input: remote.to_string() }),
-                (None, Err(input)) => Err(BuildError::Unresolved { input }),
-                (None, Ok(images)) => Ok(images.into_iter().chain(syntax(app).map(str::to_owned)).collect::<Vec<_>>()),
-            }
+        let images = declared.map(|(app, declared)| match syntax(app).filter(is_foreign) {
+            Some(syntax) => Err(BuildError::Unresolved { input: syntax.to_owned() }),
+            None => Ok(stages::images(app, declared)?.into_iter().chain(syntax(app).map(str::to_owned)).collect::<Vec<_>>()),
         });
         let images = images.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().unique().map(async |image| {
             let reference = image.parse::<Reference>().map_err(|source| RegistryError::Reference { image, source })?;
@@ -85,7 +82,6 @@ impl Sources {
         Ok(Self(future::join_all(images).await.into_iter().filter_map(Result::transpose).collect::<Result<_, RegistryError>>()?))
     }
 
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Pin)> { self.0.iter().map(|(input, pin)| (input.as_str(), pin)) }
@@ -134,6 +130,12 @@ impl Gateway {
         let resolving = files.into_iter().chain(ambiguous).map(async |(source, platform)| pinned(gateway.resolve(source, platform).await?));
         let resolved = future::join_all(resolving).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(Sources(frontends.into_values().chain(settled).chain(resolved).collect()))
+    }
+
+    pub(super) async fn paths(self, definition: &BuildDefinition, platform: &Platform) -> Result<BTreeSet<String>, Status> {
+        let graphs = graphs(self.solve(self.frontend(definition, BUILD_CONTEXT, slice::from_ref(platform)).await?.request(None)).await?);
+        let read = graphs.iter().map(|graph| llb::paths(graph, BUILD_CONTEXT)).collect::<Result<Vec<_>, _>>();
+        Ok(read.map_err(|source| Status::internal(source.to_string()))?.into_iter().flatten().collect())
     }
 }
 

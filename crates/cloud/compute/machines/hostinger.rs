@@ -1,33 +1,28 @@
-use core::{future::ready, net::IpAddr, num::NonZero};
-use std::{error::Report, sync::Arc};
+use core::{net::IpAddr, num::NonZero};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::stream::BoxStream;
 use itertools::Itertools;
+use jiff::Timestamp;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::hostinger::Client;
-use zirbana_accounts::http::omit_nulls;
+use zirbana_accounts::hostinger::{Client, Subscription};
 use zirbana_accounts::{
-    Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Scope, Submission, observed_with,
+    Condition, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Scope, Submission, http::omit_nulls,
 };
 
-use self::orders::Purchase;
+use self::orders::{Order, Purchased, Setup};
 use self::plans::{Plan, plans};
-use self::subscriptions::{Ending, Upgrade};
 use super::{Change, DiskRetention, Lifecycle, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
-use crate::health::Monitor;
-use crate::logins::Logins;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod backups;
 mod orders;
 pub(crate) mod plans;
-mod subscriptions;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,8 +34,8 @@ const SERVERS: [&str; 3] = ["vps", "v1", "virtual-machines"];
 
 // --- [SERVERS]
 
-#[derive(Deserialize)]
-struct VirtualMachine {
+#[derive(Debug, Clone, Deserialize)]
+pub struct VirtualMachine {
     id: NonZero<u64>,
     state: State,
     actions_lock: Option<ActionsLock>,
@@ -57,45 +52,25 @@ struct VirtualMachine {
 impl VirtualMachine {
     fn owner(&self) -> Option<Owner> { Owner::named("vm", self.hostname.as_ref()?.to_ascii_lowercase().split('.').next()?) }
 
+    fn location(&self) -> Location { Location { region: self.data_center_id.map(|center| center.to_string()), zone: None } }
+
     fn is_named(&self, hostname: &str) -> bool { self.hostname.as_ref().is_some_and(|current| current.eq_ignore_ascii_case(hostname)) }
 
-    fn is_unclaimed(&self) -> bool { self.owner().is_none() && matches!(self.state, State::Initial | State::Creating | State::Error) }
+    fn is_locked(&self) -> bool { self.actions_lock == Some(ActionsLock::Locked) }
 
-    const fn is_locked(&self) -> bool { matches!(self.actions_lock, Some(ActionsLock::Locked)) }
-
-    const fn is_ready(&self) -> bool { self.state.power().is_settled() && !self.is_locked() }
-
-    fn identified(&self) -> Observation<()> {
-        let id = self.id.to_string();
-        let location = Location { region: self.data_center_id.map(|center| center.to_string()), zone: None };
-        Observation { name: self.hostname.clone(), location, ..Observation::new(id.clone(), id, self.owner(), self.is_ready(), ()) }
+    fn condition(&self) -> Condition {
+        match &self.state {
+            State::Error => Condition::Failed(format!("VPS {} is in state error. Finish its setup or restore it in hPanel", self.id)),
+            State::Suspended => Condition::Failed(format!("Hostinger suspended VPS {} after an abuse report. Its support alone lifts that", self.id)),
+            _ if self.is_locked() => Condition::Pending,
+            state => state.power().into(),
+        }
     }
 
     fn subscription(&self) -> Result<&str, ProviderError> { self.subscription_id.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("VPS {}", self.id))) }
-
-    fn observed(self, catalog: Result<&[Plan], String>) -> Observation<Machine> {
-        let (identified, power) = (self.identified(), self.state.power());
-        let failure = self.state.remedy().map(|remedy| format!("VPS {} is in state {}. {remedy}", self.id, self.state));
-        let item = |plans: &[Plan]| {
-            let sold = plans.iter().filter(|plan| self.plan.as_deref().is_some_and(|name| plan.is_named(name)));
-            sold.filter_map(|plan| plan.id.clone()).unique().exactly_one().ok().or_else(|| self.plan.clone())
-        };
-        let (size, warning) = catalog.map_or_else(|unread| (None, Some(unread)), |plans| (item(plans), None));
-        let machine = Machine {
-            state: self.state.to_string(),
-            power,
-            lifecycle: Lifecycle::Prepaid,
-            size,
-            hardware: Hardware { warning, ..Hardware::sized(self.cpus, self.memory) },
-            disks: vec![MachineDisk { retention: DiskRetention::Delete, boot: true, .. }],
-            public: self.ipv4.into_iter().chain(self.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
-            ..
-        };
-        Observation { failure, ..identified.map(|()| machine) }
-    }
 }
 
-#[derive(Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, derive_more::Display)]
 #[serde(rename_all = "snake_case")]
 #[display(rename_all = "snake_case")]
 enum State {
@@ -132,17 +107,9 @@ impl State {
             Self::Error | Self::Suspended | Self::Recovery | Self::Other(_) => PowerState::Unknown,
         }
     }
-
-    const fn remedy(&self) -> Option<&'static str> {
-        match self {
-            Self::Error => Some("Finish its setup or restore it in hPanel"),
-            Self::Suspended => Some("Hostinger blocks it after an abuse report. Its support alone lifts that"),
-            _ => None,
-        }
-    }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ActionsLock {
     Locked,
@@ -150,10 +117,13 @@ enum ActionsLock {
     Unlocked,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Address {
     address: Option<IpAddr>,
 }
+
+#[derive(Debug, Default)]
+pub struct Plans(Option<Result<Arc<[Plan]>, ProviderError>>);
 
 // --- [ACTIONS]
 
@@ -161,19 +131,19 @@ struct Address {
 #[serde(rename_all = "kebab-case")]
 enum Receipt {
     Action { machine: String, action: NonZero<u64>, hostname: Option<String> },
-    Purchase(Purchase),
-    Upgrade(Upgrade),
-    Ending(Ending),
+    Delivery { order: Option<Order>, machine: Option<NonZero<u64>>, setup: Setup },
+    Upgrade { order: Order, machine: String, from: Option<String> },
+    Ending { machine: String, subscription: String },
 }
 
 impl From<Receipt> for Operation {
-    fn from(receipt: Receipt) -> Self { Self::new(PROVIDER, json!(receipt)) }
+    fn from(receipt: Receipt) -> Self { Self::new(json!(receipt)) }
 }
 
 #[derive(Deserialize)]
 struct Action {
     id: NonZero<u64>,
-    state: ActionState,
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -187,20 +157,34 @@ struct RunningAction {
     name: String,
 }
 
-#[derive(Deserialize, derive_more::Display)]
-#[serde(rename_all = "snake_case")]
-#[display(rename_all = "snake_case")]
-enum ActionState {
-    Cancelled,
-    Created,
-    Delayed,
-    Error,
-    Sent,
-    Started,
-    Success,
-    #[serde(untagged)]
-    #[display("{_0}")]
-    Other(String),
+// --- [RESTORE_POINTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum RestorePoint {
+    #[display("snapshot")]
+    Snapshot,
+    #[display("backups/{_0}")]
+    Backup(NonZero<u64>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Snapshot {
+    pub id: NonZero<u64>,
+    #[serde(rename(deserialize = "restore_time"))]
+    pub restore_seconds: Option<u64>,
+    pub created_at: Option<Timestamp>,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Backup {
+    pub id: NonZero<u64>,
+    pub location: Option<String>,
+    #[serde(rename(deserialize = "size"))]
+    pub kilobytes: Option<u64>,
+    #[serde(rename(deserialize = "restore_time"))]
+    pub restore_seconds: Option<u64>,
+    pub created_at: Option<Timestamp>,
 }
 
 // --- [ACCOUNTS]
@@ -212,65 +196,48 @@ pub struct Account {
 }
 
 impl Account {
-    #[must_use]
     pub fn new(client: Client, data_center: Option<NonZero<u64>>) -> Self { Self { client, location: Location { region: data_center.map(|id| id.to_string()), zone: None } } }
-
-    pub async fn rebuild(&self, machine: &Observation<Machine>, template: NonZero<u64>, post_install_script: Option<NonZero<u64>>, public_key: &str) -> Result<Operation, ProviderError> {
-        let body = omit_nulls(json!({ "template_id": template, "post_install_script_id": post_install_script, "ssh_keys": [public_key] }));
-        self.act(machine, Method::POST, "recreate", &body, machine.name.clone()).await
-    }
-
-    async fn servers(&self) -> Result<Vec<VirtualMachine>, ProviderError> { self.client.get(SERVERS, &[]).await }
 
     async fn server(&self, id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.client.find(SERVERS.into_iter().chain([id])).await }
 
-    async fn current(&self, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
-        let current = self.server(&machine.identity.id).await?.map(|server| server.identified().map(|()| server));
-        machine.confirm(PROVIDER, current).map(|current| current.observed)
-    }
-
-    async fn rename(&self, server: &VirtualMachine, hostname: &str) -> Result<Progress, ProviderError> {
-        match (server.is_ready(), server.is_named(hostname)) {
-            (true, true) => Ok(Progress::Finished),
-            (true, false) => self.client.submit(Method::PUT, path(&server.id.to_string(), "hostname"), Some(&json!({ "hostname": hostname }))).await.map(|()| Progress::Pending { after: None }),
-            (false, _) => Ok(Progress::Pending { after: None }),
-        }
-    }
-
-    async fn submit(&self, machine: &Observation<Machine>, method: Method, action: &str) -> Result<Operation, ProviderError> { self.act(machine, method, action, &json!({}), None).await }
-
-    async fn act(&self, machine: &Observation<Machine>, method: Method, action: &str, body: &Value, hostname: Option<String>) -> Result<Operation, ProviderError> {
-        let machine = &machine.identity.id;
-        match self.client.write::<Action>(method, path(machine, action), body).await {
-            Ok(Action { id, .. }) => Ok(Receipt::Action { machine: machine.clone(), action: id, hostname }.into()),
-            Err(error) if error.status().is_some_and(|status| status.is_client_error()) => Err(self.occupied(machine).await.unwrap_or(error)),
+    async fn act(&self, server: &Observation<Machine>, method: Method, action: &str, body: Value) -> Result<Operation, ProviderError> {
+        let machine = &server.identity.id;
+        match self.client.write::<Action>(method, path(machine, action), &omit_nulls(body)).await {
+            Ok(Action { id, .. }) => Ok(Receipt::Action { machine: machine.clone(), action: id, hostname: server.name.clone() }.into()),
+            Err(error) if error.status().is_some_and(|status| status.is_client_error()) => {
+                let ongoing = self.client.get::<OngoingAction>(path(machine, "ongoing-action"), &[]).await;
+                let holder = match ongoing {
+                    Ok(OngoingAction { data: Some(RunningAction { name }), .. }) => format!("VPS {machine}, on which the action {name} runs"),
+                    Ok(OngoingAction { data: None, actions_lock: ActionsLock::Locked }) => format!("VPS {machine}, which is locked"),
+                    Ok(OngoingAction { data: None, actions_lock: ActionsLock::Unlocked }) | Err(_) => return Err(error),
+                };
+                Err(PROVIDER.refuse(holder, Refusal::State("Hostinger changes it once its present action ends")))
+            }
             Err(error) => Err(error),
         }
     }
 
-    async fn occupied(&self, machine: &str) -> Option<ProviderError> {
-        let OngoingAction { data, actions_lock } = self.client.get(path(machine, "ongoing-action"), &[]).await.ok()?;
-        let resource = match (data, actions_lock) {
-            (Some(RunningAction { name }), _) => Some(format!("VPS {machine}, on which the action {name} runs")),
-            (None, ActionsLock::Locked) => Some(format!("VPS {machine}, which is locked")),
-            (None, ActionsLock::Unlocked) => None,
-        }?;
-        Some(PROVIDER.refuse(resource, Refusal::State("Hostinger changes it once its present action ends")))
+    // --- [SYSTEMS]
+
+    pub async fn rebuild(&self, machine: &Observation<Machine>, template: NonZero<u64>, post_install_script: Option<NonZero<u64>>, public_key: &str) -> Result<Operation, ProviderError> {
+        self.act(machine, Method::POST, "recreate", json!({ "template_id": template, "post_install_script_id": post_install_script, "ssh_keys": [public_key] })).await
     }
 
-    async fn follow(&self, machine: &str, action: NonZero<u64>, hostname: Option<&str>) -> Result<Progress, ProviderError> {
-        let Some(Action { state, .. }) = self.client.find(path(machine, &format!("actions/{action}"))).await? else { return Ok(Progress::Expired) };
-        match (state, hostname) {
-            (ActionState::Success, None) => Ok(Progress::Finished),
-            (ActionState::Success, Some(hostname)) => match self.server(machine).await? {
-                None => Ok(gone(machine)),
-                Some(server) => self.rename(&server, hostname).await,
-            },
-            (state @ (ActionState::Error | ActionState::Cancelled), _) => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} ended with {state}") }),
-            (ActionState::Created | ActionState::Delayed | ActionState::Sent | ActionState::Started, _) => Ok(Progress::Pending { after: None }),
-            (ActionState::Other(state), _) => Ok(Progress::unrecognized(PROVIDER, format_args!("action {action} on VPS {machine}"), state)),
-        }
+    pub async fn snapshot(&self, machine: &Observation<Machine>) -> Result<Option<Snapshot>, ProviderError> { self.client.find(path(&machine.identity.id, "snapshot")).await }
+
+    pub async fn take_snapshot(&self, machine: &Observation<Machine>, replaced: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
+        let is_free = self.snapshot(machine).await?.is_none_or(|snapshot| Some(snapshot.id) == replaced);
+        is_free.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("a VPS keeps one snapshot. Name the one it holds to replace it")))?;
+        self.act(machine, Method::POST, "snapshot", json!({})).await
     }
+
+    pub async fn backups(&self, machine: &Observation<Machine>) -> Result<Vec<Backup>, ProviderError> { self.client.list(path(&machine.identity.id, "backups"), []).await }
+
+    pub async fn restore(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> {
+        self.act(machine, Method::POST, &format!("{point}/restore"), json!({})).await
+    }
+
+    pub async fn discard(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> { self.act(machine, Method::DELETE, &point.to_string(), json!({})).await }
 }
 
 #[async_trait]
@@ -281,31 +248,44 @@ impl Scope for Account {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 
-    async fn progress(&self, receipt: &zirbana_accounts::OperationReceipt) -> Result<Progress, ProviderError> {
-        match receipt.decode(PROVIDER)? {
-            Receipt::Action { machine, action, hostname } => self.follow(&machine, action, hostname.as_deref()).await,
-            Receipt::Purchase(purchase) => purchase.advance(self).await,
-            Receipt::Upgrade(upgrade) => upgrade.progress(self).await,
-            Receipt::Ending(ending) => ending.progress(self).await,
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
+        match PROVIDER.decode(receipt)? {
+            Receipt::Action { machine, action, hostname } => {
+                let Some(Action { state, .. }) = self.client.find(path(&machine, &format!("actions/{action}"))).await? else { return Ok(Progress::Expired) };
+                match state.as_str() {
+                    "success" if hostname.is_none() => Ok(Progress::Finished),
+                    "success" => self.advance(self.server(&machine).await?, hostname.as_deref(), None).await,
+                    "error" | "cancelled" => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} ended with {state}") }),
+                    "created" | "delayed" | "sent" | "started" => Ok(Progress::Pending { after: None }),
+                    _ => Ok(Progress::unrecognized(PROVIDER, format_args!("action {action} on VPS {machine}"), state)),
+                }
+            }
+            Receipt::Delivery { order, machine, setup } => self.deliver(order.as_ref(), machine, &setup).await,
+            Receipt::Upgrade { order, machine, from } => match self.server(&machine).await? {
+                Some(server) if server.plan == from => Ok(order.payment(&format!("VPS {machine} keeps its plan until then"))),
+                server => self.advance(server, None, None).await,
+            },
+            Receipt::Ending { machine, subscription } => Ok(match self.server(&machine).await?.map(|server| server.state.power()) {
+                None | Some(PowerState::Deleted) => Progress::Finished,
+                Some(_) => match self.client.subscription(&subscription).await? {
+                    Some(Subscription { is_auto_renewed: Some(true), .. }) => Progress::Failed { reason: format!("VPS {machine} stays, as subscription {subscription} still renews") },
+                    Some(_) | None => Progress::Ending,
+                },
+            }),
         }
     }
 }
 
 #[async_trait]
-impl Natives<Value> for Account {
+impl Natives<VirtualMachine> for Account {
     type Endpoint = ();
 
-    fn rows(&self, (): (), lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Value, ProviderError>> {
-        let owner = lookup.and_then(|lookup| if let Lookup::Owner(owner) = lookup { Some(Owner::Request(owner)) } else { None });
-        let servers = stream::once(self.client.get::<Vec<Value>>(SERVERS, &[])).map_ok(|servers| stream::iter(servers).map(Ok)).try_flatten();
-        let matching = move |native: Value| Ok((owner.is_none() || PROVIDER.decode::<VirtualMachine>(&native)?.owner() == owner).then_some(native));
-        servers.try_filter_map(move |native| ready(matching(native))).boxed()
-    }
+    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<VirtualMachine, ProviderError>> { self.client.rows(SERVERS, []) }
 
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<Value>, ProviderError> { self.client.find(SERVERS.into_iter().chain([id])).await }
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.server(id).await }
 
-    async fn erase<T: Sync>(&self, (): (), machine: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Some(server) = self.server(&machine.identity.id).await? else { return Ok(None) };
+    async fn erase<T: Sync>(&self, (): (), machine: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
+        let Some(server) = self.server(&machine.identity.id).await? else { return Ok(Operation::default()) };
         self.end_renewal(server.subscription()?, Some(&machine.identity)).await
     }
 }
@@ -314,58 +294,62 @@ impl Natives<Value> for Account {
 
 #[async_trait]
 impl Kind<Account> for Machine {
-    type Native = Value;
+    type Native = VirtualMachine;
+    type Related = Plans;
 
     const ENDPOINT: () = ();
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::None };
 
-    async fn observe(account: &Account, native: Value) -> Result<Observation<Self>, ProviderError> {
-        let server = PROVIDER.decode::<VirtualMachine>(native)?;
-        Ok(server.observed(plans(&account.client).await.as_deref().map_err(|unread| Report::new(unread).to_string())))
-    }
+    async fn related(account: &Account, _: &[VirtualMachine]) -> Result<Plans, ProviderError> { Ok(Plans(Some(plans(&account.client).await))) }
 
-    fn discover<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        let servers = Self::rows(account, lookup);
-        match lookup {
-            Some(_) => zirbana_accounts::observed(account.limits(), servers, |native| <Self as Kind<Account>>::observe(account, native)),
-            None => observed_with(
-                account.limits(),
-                servers,
-                |_| catalog(account),
-                |native, plans| {
-                    let catalog = plans.as_ref().map(|plans| &***plans).ok_or_else(|| "the VPS catalog was not read".to_owned());
-                    ready(PROVIDER.decode::<VirtualMachine>(native).map(|server| server.observed(catalog)))
-                },
-            ),
-        }
-    }
-
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { account.purchase(&request, owner).await }
-
-    async fn apply(account: &Account, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let unsupported = |reason| Err(PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported(reason)));
-        let action = match change {
-            Change::Power(Power::On) => "start",
-            Change::Power(Power::Off | Power::Cut) => "stop",
-            Change::Resize(_) => return unsupported("a larger plan is bought and none is smaller. Estimate the upgrade of its subscription, then order it"),
-            Change::Retain(_) => return unsupported("a VPS's disk goes with it"),
+    fn observe(_: &Account, server: VirtualMachine, Plans(listed): &Plans) -> Result<Observation<Self>, ProviderError> {
+        let (id, owner, location, condition) = (server.id.to_string(), server.owner(), server.location(), server.condition());
+        let plans = listed.as_ref().map(Result::as_ref);
+        let size = plans.and_then(Result::ok).and_then(|plans| {
+            let sold = plans.iter().filter(|plan| server.plan.as_deref().is_some_and(|name| plan.is_named(name)));
+            sold.filter_map(|plan| plan.id.clone()).unique().exactly_one().ok().or_else(|| server.plan.clone())
+        });
+        let unread = plans.and_then(Result::err).map_or_default(Hardware::unknown);
+        let machine = Self {
+            state: server.state.to_string(),
+            power: server.state.power(),
+            lifecycle: Lifecycle::Prepaid,
+            size,
+            hardware: Hardware { warning: unread.warning, ..Hardware::sized(server.cpus, server.memory) },
+            disks: vec![MachineDisk { retention: DiskRetention::Delete, boot: true, .. }],
+            public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
+            ..
         };
-        account.submit(machine, Method::POST, action).await.map(Some)
+        Ok(Observation { name: server.hostname, location, ..Observation::new(id.clone(), id, owner, condition, machine) })
+    }
+
+    fn check(account: &Account, request: &Request<'_>) -> Result<(), ProviderError> { Setup::new(account, request, Owner::NOBODY).and(request.size.name(PROVIDER)).map(drop) }
+
+    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (launch, setup) = (request.launch::<Launch>(PROVIDER)?, Setup::new(account, &request, owner)?);
+        account.quote(request.size.name(PROVIDER)?, &launch.price).await?;
+        let body = omit_nulls(json!({ "item_id": launch.price, "setup": setup, "payment_method_id": launch.payment_method }));
+        let (order, machine) = match account.client.write(Method::POST, SERVERS, &body).await? {
+            Purchased::Ordered { order, virtual_machine } => (order, virtual_machine.map(|assigned| assigned.id)),
+            Purchased::Paying(order) => (order, None),
+        };
+        Ok(Submission { id: machine.map(|id| id.to_string()), operation: Receipt::Delivery { order: Some(order.accepted()?), machine, setup }.into() })
+    }
+
+    async fn apply(account: &Account, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let action = match change {
+            Change::Power(Power::On) => Ok("start"),
+            Change::Power(Power::Off | Power::Cut) => Ok("stop"),
+            Change::Resize(_) => Err("a larger plan is bought and none is smaller. Estimate the upgrade of its subscription, then order it"),
+            Change::Retain(_) => Err("a VPS's disk goes with it"),
+        };
+        let action = action.map_err(|reason| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported(reason)))?;
+        account.act(machine, Method::POST, action, json!({})).await
     }
 }
 
-impl Logins<Machine> for Account {}
-
-impl Monitor<Machine> for Account {}
-
-async fn catalog(account: &Account) -> Result<Arc<[Plan]>, ProviderError> { plans(&account.client).await.map_err(ProviderError::unread("the VPS catalog")) }
-
 fn path<'path>(machine: &'path str, rest: &'path str) -> impl Iterator<Item = &'path str> { SERVERS.into_iter().chain([machine]).chain(rest.split('/')) }
-
-fn gone(machine: &str) -> Progress { Progress::Failed { reason: format!("VPS {machine} no longer exists") } }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::backups::{Backup, Snapshot};
-pub use self::orders::Launch;
-pub use self::subscriptions::UpgradeEstimate;
+pub use self::orders::{Launch, UpgradeEstimate};

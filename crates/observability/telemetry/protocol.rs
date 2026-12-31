@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod encoding;
 #[cfg(any(feature = "export", feature = "receive"))]
 pub(crate) mod exchange;
-#[cfg(any(feature = "export", feature = "receive"))]
-pub(crate) mod messages;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,7 +32,6 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    #[must_use]
     pub const fn content_type(self) -> &'static str {
         match self {
             Self::Grpc => "application/grpc",
@@ -43,7 +40,6 @@ impl Protocol {
         }
     }
 
-    #[must_use]
     pub const fn port(self) -> NonZero<u16> {
         match self {
             Self::Grpc => const { NonZero::new(4317).unwrap() },

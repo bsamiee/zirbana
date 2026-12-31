@@ -1,22 +1,165 @@
 use core::num::NonZero;
 use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
+use futures::future::{join, join_all};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
+use tokio::time::sleep;
 use zirbana_machine::files::Entry;
 
-use crate::bus::{install_target, wants_link};
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
 use crate::schedule::{Recurrence, Timing};
 use crate::service::{Activation, Readiness, Service, ServiceId, Trigger};
+use crate::status::{LoadState, ServiceStatus};
 use crate::supervision::{Attempts, Field, Limits, Reload, Restart, Scope, ServiceReload};
-use crate::units::{EnvironmentFile, Exec, IoSchedulingClass, Limit, Percent, ServiceType, ServiceUnit, StandardOutput, TimerUnit, Unit, UnitFile, UnitName, UnitOptions, UnitType, command_line};
+use crate::supervisor::{Control, Ending, Supervisor};
+use crate::units::{
+    EnvironmentFile, Exec, IoSchedulingClass, Job, JobMode, Limit, Percent, ServiceType, ServiceUnit, StandardOutput, TimerUnit, Unit, UnitFile, UnitName, UnitOptions, UnitProperties, UnitType,
+    Units, bus_error, command_line, ignore_absence, install_target, wants_link,
+};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SERVICES]
+
+impl Units {
+    async fn read_status(&self, name: &str) -> Result<Option<ServiceStatus>, ServiceError> {
+        let [service, timer] = units(name);
+        let (service, timer) = join(self.unit_status(&service), self.unit_status(&timer)).await;
+        Ok(match (service?, timer?) {
+            (Some(service), timer) => Some(self.scheduled(name, service, timer)),
+            (None, timer) => timer,
+        })
+    }
+
+    fn scheduled(&self, name: &str, service: ServiceStatus, timer: Option<ServiceStatus>) -> ServiceStatus {
+        let Some(timer) = timer else { return service };
+        ServiceStatus {
+            process: service.process,
+            exited_at: service.exited_at,
+            restarts: service.restarts,
+            memory_bytes: service.memory_bytes,
+            result: service.result,
+            needs_reload: service.needs_reload || timer.needs_reload,
+            masked: service.masked || timer.masked,
+            fragment: service.fragment.filter(|path| *path != self.path(&UnitName::new(name, UnitType::Service))).or(timer.fragment),
+            drop_ins: iter::chain(service.drop_ins, timer.drop_ins).collect(),
+            ..timer
+        }
+    }
+
+    async fn activation_unit(&self, name: &str) -> Result<UnitName, ServiceError> {
+        let [service, timer] = units(name);
+        let (known, scheduled) = join(self.unit_status(&service), self.unit_status(&timer)).await;
+        match (known?, scheduled?) {
+            (_, Some(_)) => Ok(timer),
+            (Some(_), None) => Ok(service),
+            (None, None) => Err(ServiceError::NotLoaded { unit: service.to_string(), state: LoadState::NotFound, overrides: Vec::new() }),
+        }
+    }
+}
+
+#[async_trait]
+impl Supervisor for Units {
+    async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
+        let patterns = || units(&format!("{prefix}*")).map(|unit| unit.to_string()).into();
+        let (loaded, files) = join(self.manager.list_units_by_patterns(Vec::new(), patterns()), self.manager.list_unit_files_by_patterns(Vec::new(), patterns())).await;
+        let (loaded, files) = (loaded.map_err(bus_error("list its services"))?, files.map_err(bus_error("list its unit files"))?);
+        let files = files.iter().filter_map(|(path, _)| Path::new(path).file_name()?.to_str());
+        let names = loaded.iter().map(|(unit, ..)| unit.as_str()).chain(files).filter_map(|unit| Some(unit.rsplit_once('.')?.0)).collect::<BTreeSet<_>>();
+        let reading = names.into_iter().map(async |name| self.read_status(name).await.map(|status| Some((name.to_owned(), status?))));
+        join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(self.read_status(name).await?.unwrap_or_default()) }
+
+    async fn processes(&self, name: &str) -> Result<BTreeSet<u32>, ServiceError> {
+        let [service, _] = units(name);
+        let listed = self.manager.get_unit_processes(service.to_string()).await.map_err(bus_error(format!("list the processes of {service}")))?;
+        Ok(listed.into_iter().map(|(_, pid, _)| pid).collect())
+    }
+
+    async fn ended(&self, name: &str) {
+        let [service, _] = units(name);
+        while self.wait(&service, UnitProperties::is_down).await.is_err() {
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn wait_until_ended(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
+        let [service, _] = units(name);
+        self.wait(&service, |unit| unit.is_down() || unit.is_exited()).await?;
+        self.observe(name).await
+    }
+
+    async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> {
+        let files = self.manager.default_limit_nofile().await.map_err(bus_error("read its limits"))?;
+        Ok(Some(files).filter(|&files| files < u64::MAX))
+    }
+
+    async fn release(&self) -> Result<Option<u32>, ServiceError> {
+        let version = self.manager.version().await.map_err(bus_error("tell its version"))?;
+        Ok(version.split(|character: char| !character.is_ascii_digit()).find_map(|digits| digits.parse().ok()))
+    }
+
+    async fn reload_units(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(bus_error("reload its units")) }
+
+    async fn reload(&self, name: &str, reload: &ServiceReload, _: Duration) -> Result<(), ServiceError> {
+        match reload {
+            ServiceReload::Program(Reload::Signal(signal)) => self.control(name, Control::Signal(*signal)).await,
+            ServiceReload::Program(Reload::Command(_)) | ServiceReload::Notify => {
+                let [service, _] = units(name);
+                self.run_job(Job::ReloadOrTryRestart, &service, JobMode::Replace).await
+            }
+        }
+    }
+
+    async fn relaunch(&self, name: &str) -> Result<(), ServiceError> { self.activate(Job::Restart, &self.activation_unit(name).await?).await }
+
+    async fn end(&self, name: &str, ending: Ending) -> Result<ServiceStatus, ServiceError> {
+        let [service, timer] = units(name);
+        let schedule = self.unit_status(&timer).await?;
+        let ended = self.end_unit(&service, &timer).await?;
+        if ending == Ending::Retire {
+            let (scheduled, running) = join(self.reset_failed(&timer), self.reset_failed(&service)).await;
+            scheduled.and(running)?;
+            ignore_absence(self.manager.clean_unit(timer.to_string(), vec!["state".to_owned()]).await.map_err(bus_error(format!("clean {timer}"))))?;
+        }
+        let schedule = schedule.map(|timer| ServiceStatus { active: ended.active, next: None, ..timer });
+        Ok(self.scheduled(name, ended, schedule))
+    }
+
+    async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
+        let [service, _] = units(name);
+        match action {
+            Control::Start => self.activate(Job::Start, &service).await,
+            Control::Restart => self.activate(Job::Restart, &service).await,
+            Control::TryRestart => self.run_job(Job::TryRestart, &service, JobMode::Fail).await,
+            Control::Resume => self.activate(Job::Start, &self.activation_unit(name).await?).await,
+            Control::Stop => {
+                self.activation_unit(name).await?;
+                self.end(name, Ending::Stop).await.map(drop)
+            }
+            Control::Signal(signal) => self.manager.kill_unit(service.to_string(), "main".to_owned(), signal as i32).await.map_err(bus_error(format!("signal {service}"))),
+            Control::Freeze => self.manager.freeze_unit(service.to_string()).await.map_err(bus_error(format!("freeze {service}"))),
+            Control::Thaw => self.manager.thaw_unit(service.to_string()).await.map_err(bus_error(format!("thaw {service}"))),
+            Control::Enable => {
+                let unit = self.activation_unit(name).await?;
+                let target = format!("{}.target", install_target(Path::new(&unit.to_string()), self.scope));
+                self.manager.add_dependency_unit_files(vec![unit.to_string()], target, "Wants".to_owned(), false, true).await.map_err(bus_error(format!("enable {unit}")))?;
+                self.reload_units().await
+            }
+            Control::Disable => self.disable([self.activation_unit(name).await?]).await,
+        }
+    }
+}
+
+fn units(name: &str) -> [UnitName; 2] { [UnitType::Service, UnitType::Timer].map(|unit_type| UnitName::new(name, unit_type)) }
 
 // --- [UNITS]
 

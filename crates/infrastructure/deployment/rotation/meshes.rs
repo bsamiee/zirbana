@@ -5,21 +5,21 @@ use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::machine::Machine;
+use zirbana::names::Name;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_mesh_networks::Membership;
-use zirbana_mesh_networks::wireguard::{ChangedKey, Network};
+use zirbana_mesh_networks::wireguard::{KeyChange, Network};
 
-use super::{OpenRotation, OutOfService, selects};
+use super::{OpenRotation, Selection, exemption, keeps};
 use crate::DeploymentError;
-use crate::changes::machine_address;
-use crate::host::Run;
-use crate::machines::connections::Connections;
-use crate::operator::Operator;
+use crate::network::meshes::Peers;
+use crate::operator::{Claimed, Operator};
+use crate::state::Snapshot;
 use crate::state::work::Outputs;
 use crate::state::work::meshes::MembershipRequest;
-use crate::state::{Claim, Snapshot};
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,28 +31,27 @@ struct Audience {
 }
 
 impl Audience {
-    async fn open(connections: &Connections<'_>, mesh: Uuid, state: &Snapshot) -> Self {
-        let connected = state.wireguard(mesh).into_iter().flat_map(|(network, _)| network.members.keys());
-        let members = connected.filter(|member| state.membership(member.name(), mesh).is_some()).cloned().collect::<BTreeSet<_>>();
-        let machines = connections.reach(&members, state).await;
-        let down = members.iter().filter(|member| state.is_down(member.name())).filter_map(|member| connections.declared(member, state));
-        let returning = join_all(down.map(async |machine| connections.answers_outside_meshes(machine, state).await.then(|| machine.id.clone()))).await;
+    async fn open(operator: &Operator<'_>, mesh: Uuid, state: &Snapshot) -> Self {
+        let connected = state.mesh(mesh).wireguard().into_iter().flat_map(|peers| peers.declared.members.into_keys());
+        let members = connected.filter(|member| state.mesh(mesh).member(member.name()).is_some()).collect::<BTreeSet<_>>();
+        let machines = operator.reach(&members, state).await;
+        let down = members.iter().filter(|member| state.is_down(member.name())).filter_map(|member| operator.declared_machine(member, state));
+        let returning = join_all(down.map(async |machine| operator.answers_outside_meshes(machine, state).await.then(|| machine.id.clone()))).await;
         Self { mesh, members, machines, reachable_later: returning.into_iter().flatten().collect() }
     }
 
-    fn address(&self, member: &Id<{ Kind::Machine }>) -> Address { machine_address(member.name(), Some(Segment::Mesh(self.mesh))) }
+    fn address(&self, member: &Id<{ Kind::Machine }>) -> Address { membership(member.name(), self.mesh) }
 
     fn network(&self, state: &Snapshot) -> Result<Network, DeploymentError> {
-        let (declared, hosts) = state.wireguard(self.mesh).ok_or(DeploymentError::Unresolved("the WireGuard network is absent from the deployment record"))?;
-        declared.among(|member| self.members.contains(member)).network((self.mesh, declared.ranges(self.mesh, state)), hosts, state, &self.machines)
+        let peers = state.mesh(self.mesh).wireguard().ok_or(DeploymentError::Unresolved("the WireGuard network is absent from the deployment record"))?;
+        Peers { machines: self.machines.clone(), ..peers.among(|member| self.members.contains(member)) }.network()
     }
 
     // --- [REFUSALS]
 
-    fn exemption(&self, machine: &Id<{ Kind::Machine }>, away: &OutOfService) -> Option<String> {
-        let unconnected = || (!self.members.contains(machine)).then(|| "its mesh does not connect it yet, which the next `apply` does".to_owned());
-        let silent = || (!self.machines.contains_key(machine)).then(|| OutOfService::reason("silent"));
-        away.exemption(machine.name()).or_else(unconnected).or_else(silent)
+    fn unreached(&self, machine: &Id<{ Kind::Machine }>) -> Option<String> {
+        let unconnected = (!self.members.contains(machine)).then(|| "its mesh does not connect it yet, which the next `apply` does".to_owned());
+        unconnected.or_else(|| (!self.machines.contains_key(machine)).then(|| keeps("silent")))
     }
 
     fn cut_off(&self, is_unheard: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Option<String> {
@@ -62,20 +61,20 @@ impl Audience {
 
     // --- [KEYS]
 
-    fn has_changed(&self, state: &Snapshot, (machine, former): (&Id<{ Kind::Machine }>, &Membership)) -> bool {
-        state.membership(machine.name(), self.mesh).is_none_or(|joined| joined.membership.member != former.member)
+    fn has_changed(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>, former: &Membership) -> bool {
+        state.mesh(self.mesh).member(machine.name()).is_none_or(|joined| joined.membership.member != former.member)
     }
 
-    async fn change_key(&self, (claim, away): (&Claim, &OutOfService), (machine, former): (&Id<{ Kind::Machine }>, &Membership)) -> Result<Option<String>, DeploymentError> {
-        let state = claim.state();
-        if self.has_changed(&state, (machine, former)) {
+    async fn change_key(&self, claimed: &Claimed<'_>, machine: &Id<{ Kind::Machine }>, former: &Membership) -> Result<Option<String>, DeploymentError> {
+        let state = claimed.state();
+        if self.has_changed(&state, machine, former) {
             return Ok(None);
         }
-        if let Some(reason) = self.exemption(machine, away) {
+        if let Some(reason) = exemption(&state, machine).or_else(|| self.unreached(machine)) {
             return Ok(Some(reason));
         }
         let network = self.network(&state)?;
-        claim.admit().await?;
+        claimed.claim.admit().await?;
         let change = match network.change_key(former).await {
             Ok(change) => change,
             Err(error) => return Ok(Some(format!("its next key is not ready: {}", Report::new(error)))),
@@ -84,9 +83,9 @@ impl Audience {
             return Ok(Some(reason));
         }
         let changed = change.complete().await;
-        let ChangedKey { membership, .. } = changed.map_err(|error| DeploymentError::from(error).during("put the next key of its mesh into use").at(machine))?;
+        let KeyChange { membership, .. } = changed.map_err(|error| DeploymentError::from(error).during("put the next key of its mesh into use").at(machine))?;
         let address = self.address(machine);
-        let recording = claim.record(&address, |record| {
+        let recording = claimed.claim.record(&address, |record| {
             if let Some(Outputs::Membership(joined)) = record.outputs_mut().map(|outputs| &mut outputs.values) {
                 joined.membership = membership;
             }
@@ -95,70 +94,62 @@ impl Audience {
         Ok(None)
     }
 
-    async fn change_keys(&self, claimed: (&Claim, &OutOfService), members: &BTreeMap<Id<{ Kind::Machine }>, Membership>) -> Result<KeptKeys, DeploymentError> {
-        let changing = stream::iter(members).then(async |(machine, former)| Ok::<_, DeploymentError>((self.address(machine), self.change_key(claimed, (machine, former)).await?)));
+    async fn change_keys(&self, claimed: &Claimed<'_>, members: &BTreeMap<Id<{ Kind::Machine }>, Membership>) -> Result<(), DeploymentError> {
+        let changing = stream::iter(members).then(async |(machine, former)| Ok::<_, DeploymentError>((self.address(machine), self.change_key(claimed, machine, former).await?)));
         let outcomes = changing.try_collect::<Vec<_>>().await?;
-        let state = claimed.0.state();
-        let network = members.iter().any(|member| self.has_changed(&state, member)).then(|| self.network(&state)).transpose()?;
+        let state = claimed.state();
+        let network = members.iter().any(|(machine, former)| self.has_changed(&state, machine, former)).then(|| self.network(&state)).transpose()?;
         let unheard = OptionFuture::from(network.as_ref().map(Network::connect)).await.unwrap_or_default();
         let untold = self.members.iter().filter(|member| !self.reachable_later.contains(*member)).filter_map(|member| {
             let error = Report::new(unheard.get(member.name().as_ref())?);
             Some((self.address(member), format!("it does not know the new keys of its mesh yet, and hears them from the next `apply` that reaches it: {error}")))
         });
-        Ok(KeptKeys { former: outcomes.into_iter().filter_map(|(address, reason)| Some((address, reason?))).collect(), untold: untold.collect() })
+        let kept = outcomes.into_iter().filter_map(|(address, reason)| Some((address, reason?))).collect::<BTreeMap<_, _>>();
+        let revising = OpenRotation::revise(claimed.claim, |rotation| {
+            rotation.credentials.meshes.remove(&self.mesh);
+            rotation.progress.addresses.retain(|address| !kept.contains_key(address));
+            rotation.progress.unsupported.extend(untold.chain(kept));
+        });
+        revising.await.map(drop)
     }
-}
-
-struct KeptKeys {
-    former: BTreeMap<Address, String>,
-    untold: BTreeMap<Address, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn discover(
-    connections: &Connections<'_>,
-    (state, away): (&Snapshot, &OutOfService),
-    requested: &BTreeSet<Address>,
-) -> (BTreeMap<Uuid, BTreeMap<Id<{ Kind::Machine }>, Membership>>, BTreeMap<Address, String>) {
-    let joined = state.joined_meshes().filter(|(.., request, _)| matches!(request, MembershipRequest::Wireguard { .. }));
-    let selected = joined.filter_map(|(name, mesh, _, joined)| {
-        let machine = connections.environment.machines.iter().find(|machine| machine.id.name() == name)?;
-        selects(requested, &machine_address(name, Some(Segment::Mesh(mesh)))).then_some((mesh, (&machine.id, &joined.membership)))
-    });
-    let reading = selected.into_group_map().into_iter().map(async |(mesh, members)| {
-        let audience = Audience::open(connections, mesh, state).await;
-        let is_silent = |member: &Id<{ Kind::Machine }>| !audience.machines.contains_key(member);
-        let judged = members.into_iter().map(|(machine, membership)| match audience.exemption(machine, away).or_else(|| audience.cut_off(is_silent)) {
-            Some(reason) => Err((audience.address(machine), reason)),
-            None => Ok((mesh, [(machine.clone(), Membership { name: machine.name().to_string(), ..membership.clone() })])),
+impl Selection<'_> {
+    pub(super) async fn memberships(&self) -> (BTreeMap<Uuid, BTreeMap<Id<{ Kind::Machine }>, Membership>>, BTreeMap<Address, String>) {
+        let joined = self.state.joined_meshes().filter(|(.., request, _)| matches!(request, MembershipRequest::Wireguard { .. }));
+        let selected = joined.filter_map(|(name, mesh, _, joined)| {
+            let machine = self.operator.find::<Machine>(name)?;
+            self.includes(&membership(name, mesh)).then_some((mesh, (&machine.id, &joined.membership)))
         });
-        judged.collect::<Vec<_>>()
-    });
-    let (changing, kept): (Vec<_>, BTreeMap<_, _>) = join_all(reading).await.into_iter().flatten().partition_result();
-    (grouped(changing), kept)
+        let reading = selected.into_group_map().into_iter().map(async |(mesh, members)| {
+            let audience = Audience::open(self.operator, mesh, self.state).await;
+            let is_silent = |member: &Id<{ Kind::Machine }>| !audience.machines.contains_key(member);
+            let judged = members.into_iter().map(|(machine, membership)| match self.exemption(machine).or_else(|| audience.unreached(machine)).or_else(|| audience.cut_off(is_silent)) {
+                Some(reason) => Err((audience.address(machine), reason)),
+                None => Ok((mesh, [(machine.clone(), Membership { name: machine.name().to_string(), ..membership.clone() })])),
+            });
+            judged.collect::<Vec<_>>()
+        });
+        let (changing, kept): (Vec<_>, BTreeMap<_, _>) = join_all(reading).await.into_iter().flatten().partition_result();
+        (grouped(changing), kept)
+    }
+
+    pub(super) fn supplied(&self) -> impl Iterator<Item = (Address, String)> {
+        let joined = self.state.joined_meshes().filter_map(|(machine, mesh, request, _)| match request {
+            MembershipRequest::Account(account) => Some((membership(machine, mesh), format!("the client of {account} changes this key itself"))),
+            MembershipRequest::Wireguard { .. } => None,
+        });
+        joined.filter(|(address, _)| self.includes(address))
+    }
 }
 
-pub(super) fn supplied(state: &Snapshot, requested: &BTreeSet<Address>) -> impl Iterator<Item = (Address, String)> {
-    let joined = state.joined_meshes().filter_map(|(machine, mesh, request, _)| match request {
-        MembershipRequest::Account(account) => Some((machine_address(machine, Some(Segment::Mesh(mesh))), format!("the client of {account} changes this key itself"))),
-        MembershipRequest::Wireguard { .. } => None,
-    });
-    joined.filter(move |(address, _)| selects(requested, address))
-}
+pub(super) fn membership(machine: &Name, mesh: Uuid) -> Address { StepKind::Membership(machine, &mesh).into() }
 
-pub(super) async fn change_keys(run: &Run, operator: &Operator<'_>, named: &Environment, claim: &Claim, away: &OutOfService) -> Result<(), DeploymentError> {
-    let connections = operator.connections(named);
-    let meshes = OpenRotation::recorded(&claim.state()).ok_or(OpenRotation::ABSENT)?.credentials.meshes;
+pub(super) async fn change_keys(claimed: &Claimed<'_>, meshes: &BTreeMap<Uuid, BTreeMap<Id<{ Kind::Machine }>, Membership>>) -> Result<(), DeploymentError> {
     for (mesh, members) in meshes {
-        let changing = async || Audience::open(&connections, mesh, &claim.state()).await.change_keys((claim, away), &members).await;
-        let KeptKeys { former, untold } = run.bounded(changing).await?;
-        let revising = OpenRotation::revise(claim, |rotation| {
-            rotation.credentials.meshes.remove(&mesh);
-            rotation.progress.addresses.retain(|address| !former.contains_key(address));
-            rotation.progress.unsupported.extend(untold.into_iter().chain(former));
-        });
-        revising.await?;
+        claimed.run.bounded(async || Audience::open(claimed, *mesh, &claimed.state()).await.change_keys(claimed, members).await).await?;
     }
     Ok(())
 }

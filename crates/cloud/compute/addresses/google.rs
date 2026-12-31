@@ -2,87 +2,96 @@ use core::{future::ready, net::IpAddr};
 
 use async_trait::async_trait;
 use futures::{TryStreamExt, future::join, stream::BoxStream};
-use google_cloud_compute_v1::model::address::{IpVersion, Ipv6EndpointType};
+use google_cloud_compute_v1::model::address::{IpVersion, Ipv6EndpointType, NetworkTier, Status};
 use google_cloud_compute_v1::model::network_interface::StackType;
-use google_cloud_compute_v1::model::{self, AccessConfig, NetworkInterface, access_config, address, instances};
+use google_cloud_compute_v1::model::{self, AccessConfig, NetworkInterface, access_config, instances};
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{NAME_PREFIX, Native, current, resource_path, zone_of};
+use zirbana_accounts::google::compute_engine::{NAME_PREFIX, Native, Path, resource_path};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, Kind, Lookup, MutationBatch, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, observed_with};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Mutations, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission};
 
-use super::{Address, AddressFamily, Change, Endpoint, Request, SubnetRange, require_interface};
-use crate::attachments::Attachment;
+use super::{Address, AddressFamily, Endpoint, Request, SubnetRange, require_interface};
+use crate::attachments::{Attachment, Change, Placement};
 use crate::machines::Machine;
-use crate::machines::google::{AttachedInstance, EXTERNAL_IPV6, Instances, PROVIDER};
+use crate::machines::google::{EXTERNAL_IPV6, Instances, PROVIDER};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Assignment<'place> {
+struct Card<'place> {
     project: &'place Project,
-    zone: &'place str,
-    machine: &'place Observation<Machine>,
-    interface: &'place str,
+    instance: Path<'place>,
     ip: IpAddr,
+    native: NetworkInterface,
 }
 
-impl Assignment<'_> {
-    async fn read(&self) -> Result<NetworkInterface, ProviderError> {
-        let (_, instance) = current::<model::Instance, _>(self.project, self.machine).await?;
-        instance.network_interfaces.into_iter().find(|interface| interface.name.as_deref() == Some(self.interface)).ok_or_else(|| ProviderError::incomplete(PROVIDER, &self.machine.identity.id))
+impl<'place> Card<'place> {
+    fn of(project: &'place Project, instance: Path<'place>, native: model::Instance, name: &str, ip: IpAddr) -> Result<Self, ProviderError> {
+        let card = native.network_interfaces.into_iter().find(|card| card.name.as_deref() == Some(name));
+        card.map(|native| Self { project, instance, ip, native }).ok_or_else(|| ProviderError::incomplete(PROVIDER, instance.name))
     }
 
-    async fn update(&self, current: &NetworkInterface, body: NetworkInterface) -> Result<Operation, ProviderError> {
-        let call = instances::UpdateNetworkInterfaceRequest::new().set_zone(self.zone).set_instance(&self.machine.identity.id).set_network_interface(self.interface);
-        call.set_body(body.set_or_clear_fingerprint(current.fingerprint.clone())).submit(self.project).await
+    async fn read(project: &'place Project, machine: &'place Observation<Machine>, name: &str, ip: IpAddr) -> Result<Self, ProviderError> {
+        Self::of(project, model::Instance::at(project, machine)?, Machine::current(project, machine).await?, name, ip)
     }
 
-    async fn assign(&self, reserved: model::Address) -> Result<Option<Operation>, ProviderError> {
-        let tier = reserved.network_tier.as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
+    fn name(&self) -> &str { self.native.name.as_deref().unwrap_or_default() }
+
+    fn config(&self) -> Option<&AccessConfig> {
+        match self.ip {
+            IpAddr::V4(_) => &self.native.access_configs,
+            IpAddr::V6(_) => &self.native.ipv_6_access_configs,
+        }
+        .first()
+    }
+
+    fn is_assigned(&self) -> bool { self.config().is_some_and(|config| is_at(config, self.ip)) }
+
+    async fn update(&self, body: NetworkInterface) -> Result<Operation, ProviderError> {
+        let call = instances::UpdateNetworkInterfaceRequest::new().set_zone(self.instance.place.name()).set_instance(self.instance.name).set_network_interface(self.name());
+        call.set_body(body.set_or_clear_fingerprint(self.native.fingerprint.clone())).submit(self.project).await
+    }
+
+    async fn assign(&self, reserved: model::Address) -> Result<Operation, ProviderError> {
+        let tier = reserved.network_tier.as_ref().and_then(NetworkTier::name).map(access_config::NetworkTier::from);
         let config = AccessConfig::new().set_or_clear_network_tier(tier);
         match self.ip {
             IpAddr::V4(_) => {
-                let call = instances::AddAccessConfigRequest::new().set_zone(self.zone).set_instance(&self.machine.identity.id).set_network_interface(self.interface);
+                let call = instances::AddAccessConfigRequest::new().set_zone(self.instance.place.name()).set_instance(self.instance.name).set_network_interface(self.name());
                 call.set_body(config.set_type(access_config::Type::OneToOneNat).set_or_clear_nat_ip(reserved.address)).submit(self.project).await
             }
             IpAddr::V6(_) => {
                 let config = config.set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6).set_or_clear_external_ipv_6(reserved.address);
                 let config = config.set_or_clear_external_ipv_6_prefix_length(reserved.prefix_length);
-                self.update(&self.read().await?, NetworkInterface::new().set_stack_type(StackType::Ipv4Ipv6).set_ipv_6_access_configs([config])).await
+                self.update(NetworkInterface::new().set_stack_type(StackType::Ipv4Ipv6).set_ipv_6_access_configs([config])).await
             }
         }
-        .map(Some)
     }
 
-    async fn release(&self, current: &NetworkInterface, config: AccessConfig) -> Result<Operation, ProviderError> {
-        let machine = &self.machine.identity.id;
+    async fn release(&self) -> Result<Operation, ProviderError> {
+        let machine = self.instance.name;
         match self.ip {
             IpAddr::V4(_) => {
-                let name = config.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, machine))?;
-                let call = instances::DeleteAccessConfigRequest::new().set_zone(self.zone).set_instance(machine).set_network_interface(self.interface);
+                let name = self.config().and_then(|config| config.name.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, machine))?;
+                let call = instances::DeleteAccessConfigRequest::new().set_zone(self.instance.place.name()).set_instance(machine).set_network_interface(self.name());
                 call.set_access_config(name).submit(self.project).await
             }
             IpAddr::V6(_) => {
-                let is_dual = current.stack_type != Some(StackType::Ipv6Only);
+                let is_dual = self.native.stack_type != Some(StackType::Ipv6Only);
                 is_dual.ok_or_else(|| PROVIDER.refuse(machine, Refusal::Unsupported("a network interface with IPv6 alone keeps its address as long as the machine exists")))?;
-                self.update(current, NetworkInterface::new().set_stack_type(StackType::Ipv4Only)).await
+                self.update(NetworkInterface::new().set_stack_type(StackType::Ipv4Only)).await
             }
         }
     }
 
-    async fn vacate(&self, current: &NetworkInterface, config: AccessConfig) -> Result<Option<Operation>, ProviderError> {
-        let sent = self.release(current, config).await?;
-        self.project.finish(Some(&sent), "release the interface's ephemeral address", self.project.limits().step).await.map(|()| None)
-    }
-
-    async fn reserved(&self, address: &Observation<Address>, interface: &NetworkInterface, config: Option<&AccessConfig>) -> Result<model::Address, ProviderError> {
+    async fn reserved(&self, address: &Observation<Address>, machine: &Observation<Machine>) -> Result<model::Address, ProviderError> {
         let id = &address.identity.id;
-        let is_near = address.location.region(PROVIDER).is_some_and(|region| self.machine.location.region(PROVIDER) == Some(region));
+        let is_near = address.location.region.is_some() && address.location.region == machine.location.region;
         is_near.ok_or_else(|| PROVIDER.refuse(id, "a machine takes a regional address of its own region"))?;
-        let (reserved, rival) = join(current::<model::Address, _>(self.project, address), reservation(self.project, config)).await;
-        let (_, reserved) = reserved?;
+        let (reserved, rival) = join(Address::current(self.project, address), reservation(self.project, self.config())).await;
+        let reserved = reserved?;
         let occupied = "its network interface holds another reserved address, which must be unassigned first";
-        rival?.is_none().ok_or_else(|| PROVIDER.refuse(&self.machine.identity.id, Refusal::State(occupied)))?;
-        let [range, joined] = [&reserved.subnetwork, &interface.subnetwork].map(|link| link.as_deref().map(resource_path));
+        rival?.is_none().ok_or_else(|| PROVIDER.refuse(self.instance.name, Refusal::State(occupied)))?;
+        let [range, joined] = [&reserved.subnetwork, &self.native.subnetwork].map(|link| link.as_deref().map(resource_path));
         let is_fit = self.ip.is_ipv4() || range == joined && reserved.ipv_6_endpoint_type != Some(Ipv6EndpointType::Netlb);
         is_fit.ok_or_else(|| PROVIDER.refuse(id, "a machine takes an IPv6 range reserved for machines in the subnet of its network interface"))?;
         Ok(reserved)
@@ -94,6 +103,7 @@ impl Assignment<'_> {
 #[async_trait]
 impl Kind<Project> for Address {
     type Native = model::Address;
+    type Related = Instances;
 
     const ENDPOINT: &'static str = NAME_PREFIX;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
@@ -102,74 +112,68 @@ impl Kind<Project> for Address {
         model::Address::list(project, Some("addressType = \"EXTERNAL\"".to_owned()))
     }
 
-    async fn observe(project: &Project, native: model::Address) -> Result<Observation<Self>, ProviderError> {
-        let instances = Instances::read(project, native.users.clone()).await?;
-        observed(project, &native, &instances)
+    async fn related(project: &Project, addresses: &[model::Address]) -> Result<Instances, ProviderError> {
+        Instances::read(project, addresses.iter().flat_map(|address| &address.users).cloned().collect()).await
     }
 
-    fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        observed_with(
-            project.limits(),
-            Self::rows(project, lookup),
-            |addresses| Instances::read(project, addresses.iter().flatten().flat_map(|address| &address.users).cloned().collect()),
-            |native, instances| ready(observed(project, &native, &instances.unwrap_or_default())),
-        )
+    fn observe(project: &Project, native: model::Address, instances: &Instances) -> Result<Observation<Self>, ProviderError> {
+        let ip = native.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
+        let interface = |instance: &model::Instance| {
+            let is_reached = |card: &NetworkInterface| card.access_configs.iter().chain(&card.ipv_6_access_configs).any(|config| ip.is_some_and(|ip| is_at(config, ip)));
+            instance.network_interfaces.iter().find(|card| is_reached(card))?.name.clone()
+        };
+        let attached = instances.attachments(project, &native.users).map(|(attachment, instance)| Attachment { interface: instance.and_then(interface), ..attachment }).collect();
+        native.observation(matches!(native.status, Some(Status::Reserved | Status::InUse)).into(), Self { ip, attached, .. })
     }
+
+    fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> { (request.family != AddressFamily::Ipv6(None) || request.machine.is_some()).ok_or_else(unplaced) }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let ranged = |subnet: &str, endpoint: Ipv6EndpointType| model::Address::new().set_ip_version(IpVersion::Ipv6).set_subnetwork(subnet).set_ipv_6_endpoint_type(endpoint);
         let address = match (request.family, request.machine) {
-            (AddressFamily::Ipv4, _) => model::Address::new().set_ip_version(IpVersion::Ipv4),
-            (AddressFamily::Ipv6(Some(SubnetRange { subnet, endpoint })), _) => ranged(subnet, endpoint),
+            (AddressFamily::Ipv6(Some(SubnetRange { subnet, endpoint: Endpoint::Machine })), _) => ranged(subnet, Ipv6EndpointType::Vm),
+            (AddressFamily::Ipv6(Some(SubnetRange { subnet, endpoint: Endpoint::LoadBalancer })), _) => ranged(subnet, Ipv6EndpointType::Netlb),
             (AddressFamily::Ipv6(None), Some(machine)) => {
-                let (_, instance) = current::<model::Instance, _>(project, machine).await?;
-                let subnet = instance.network_interfaces.first().and_then(|interface| interface.subnetwork.as_deref());
-                ranged(subnet.ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?, Endpoint::Machine)
+                let instance = Machine::current(project, machine).await?;
+                let subnet = instance.network_interfaces.first().and_then(|card| card.subnetwork.as_deref());
+                ranged(subnet.ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?, Ipv6EndpointType::Vm)
             }
-            (AddressFamily::Ipv6(None), None) => return Err(PROVIDER.refuse("an external IPv6 range", Refusal::Invalid("it needs a subnet and an endpoint type, or the machine it is for"))),
+            (AddressFamily::Ipv6(None), None) => return Err(unplaced()),
+            (AddressFamily::Ipv4, _) => model::Address::new().set_ip_version(IpVersion::Ipv4),
         };
         project.insert::<Self, _>(&request, owner, address).await
     }
 
-    async fn apply(project: &Project, address: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (place, ip) = (change.place(), address.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?);
-        let assignment = Assignment { project, zone: zone_of(project, &place.machine.location)?, machine: place.machine, interface: require_interface(place, PROVIDER)?, ip };
-        let current = assignment.read().await?;
-        let config = match ip {
-            IpAddr::V4(_) => &current.access_configs,
-            IpAddr::V6(_) => &current.ipv_6_access_configs,
+    async fn apply(project: &Project, address: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let ip = address.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, &address.identity.id))?;
+        let attached = address.observed.attached.first();
+        let Change::Attach { to, .. } = change else { return Mutations::new().then(attached.map(|attachment| unassign(project, address, attachment, ip))).await };
+        let (machine, interface) = (to.machine, require_interface(to, PROVIDER)?);
+        let card = Card::read(project, machine, interface, ip).await?;
+        if card.is_assigned() {
+            return Ok(Operation::default());
         }
-        .first()
-        .cloned();
-        let is_assigned = config.as_ref().is_some_and(|config| is_at(config, ip));
-        match (change, config) {
-            (Change::Unassign(_), Some(config)) if is_assigned => assignment.release(&current, config).await.map(Some),
-            (Change::Assign(_) | Change::Move { .. }, config) if !is_assigned => {
-                let reserved = assignment.reserved(address, &current, config.as_ref()).await?;
-                let released = MutationBatch::default().then(config.map(|config| assignment.vacate(&current, config))).await?;
-                released.then([assignment.assign(reserved)]).await.map(|sent| sent.operation)
-            }
-            (Change::Assign(_) | Change::Move { .. } | Change::Unassign(_), _) => Ok(None),
-        }
+        let reserved = card.reserved(address, machine).await?;
+        let finish = async |sent: Result<Operation, ProviderError>| project.finish(&sent?, "free the address and its network interface", project.limits().step).await;
+        let left = attached.filter(|attachment| !attachment.is_at(&Placement { interface: Some(interface), ..*to }.into()));
+        let freed = left.map(async |attachment| finish(unassign(project, address, attachment, ip).await).await);
+        let vacated = card.config().map(async |_| finish(card.release().await).await);
+        let assigned = async { Card::read(project, machine, interface, ip).await?.assign(reserved).await };
+        Mutations::new().then(freed).then(vacated).then([assigned]).await
     }
 }
 
-fn observed(project: &Project, native: &model::Address, instances: &Instances) -> Result<Observation<Address>, ProviderError> {
-    let ip = native.address.as_deref().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the reserved address"))?;
-    let interface = |instance: &model::Instance| {
-        let is_reached = |interface: &NetworkInterface| interface.access_configs.iter().chain(&interface.ipv_6_access_configs).any(|config| ip.is_some_and(|ip| is_at(config, ip)));
-        instance.network_interfaces.iter().find(|interface| is_reached(interface))?.name.clone()
-    };
-    let attachment = |AttachedInstance { machine, location, instance }: AttachedInstance<'_>| Attachment { machine, location, interface: instance.and_then(interface), .. };
-    let assigned = instances.attached(project, &native.users).map(attachment).collect();
-    native.observation(matches!(native.status, Some(address::Status::Reserved | address::Status::InUse)), Address { ip, assigned, .. })
-}
+fn unplaced() -> ProviderError { PROVIDER.refuse("an external IPv6 range", Refusal::Invalid("it needs a subnet and an endpoint type, or the machine it is for")) }
 
-fn ranged(subnet: &str, endpoint: Endpoint) -> model::Address {
-    let endpoint = match endpoint {
-        Endpoint::Machine => Ipv6EndpointType::Vm,
-        Endpoint::LoadBalancer => Ipv6EndpointType::Netlb,
-    };
-    model::Address::new().set_ip_version(IpVersion::Ipv6).set_subnetwork(subnet).set_ipv_6_endpoint_type(endpoint)
+async fn unassign(project: &Project, address: &Observation<Address>, attachment: &Attachment, ip: IpAddr) -> Result<Operation, ProviderError> {
+    let held = attachment.location.as_ref().zip(attachment.interface.as_deref());
+    let (location, interface) = held.ok_or_else(|| PROVIDER.refuse(&address.identity.id, Refusal::Unsupported("no network interface of a machine holds it")))?;
+    let path = model::Instance::path(project, location, &attachment.machine)?;
+    let card = model::Instance::read(project, path).await?.map(|native| Card::of(project, path, native, interface, ip)).transpose()?;
+    match card.filter(Card::is_assigned) {
+        Some(card) => card.release().await,
+        None => Ok(Operation::default()),
+    }
 }
 
 fn external(config: &AccessConfig) -> Option<&str> { [&config.nat_ip, &config.external_ipv_6].into_iter().flatten().map(String::as_str).find(|address| !address.is_empty()) }
@@ -177,8 +181,7 @@ fn external(config: &AccessConfig) -> Option<&str> { [&config.nat_ip, &config.ex
 fn is_at(config: &AccessConfig, ip: IpAddr) -> bool { external(config).is_some_and(|address| address.parse::<IpAddr>() == Ok(ip)) }
 
 async fn reservation(project: &Project, config: Option<&AccessConfig>) -> Result<Option<model::Address>, ProviderError> {
-    match config.and_then(external) {
-        None => Ok(None),
-        Some(ip) => model::Address::list(project, Some(format!("address = {ip:?}"))).try_filter(|native| ready(native.address.as_deref() == Some(ip))).try_next().await,
-    }
+    let Some(config) = config.filter(|config| external(config).is_some()) else { return Ok(None) };
+    let is_behind = |native: &model::Address| native.address.as_deref().and_then(|address| address.parse().ok()).is_some_and(|ip| is_at(config, ip));
+    <Address as Kind<Project>>::rows(project, None).try_filter(|native| ready(is_behind(native))).try_next().await
 }

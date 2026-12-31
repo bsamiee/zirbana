@@ -1,7 +1,5 @@
 use core::error::Error;
-use core::iter;
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::{Command, Output};
@@ -12,10 +10,9 @@ use http::Request;
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
 use object_store::client::{HttpConnector, HttpRequestBody, ReqwestConnector};
 use object_store::{ClientOptions, ObjectStore};
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::{docker, unique_name};
+use crate::{docker, image, unique_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -66,7 +63,8 @@ impl Service {
         Self::start("seaweedfs", 8333, &key.each_ref().map(String::as_str), &command, "/healthz")
     }
 
-    #[must_use]
+    pub fn zot() -> io::Result<Self> { Self::start("zot", 5000, &[], &[], "/") }
+
     pub fn url(&self) -> String { format!("http://{}", self.address) }
 
     // --- [READINESS]
@@ -97,52 +95,6 @@ impl Service {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn image(name: &str) -> io::Result<String> {
-    const CATALOGS: &str =
-        concat!(include_str!("images.toml"), include_str!("../../../../crates/containers/docker/containers/images.toml"), include_str!("../../../../crates/infrastructure/placement/images.toml"));
-    let mut images = toml::from_str::<BTreeMap<String, String>>(CATALOGS).map_err(io::Error::other)?;
-    let reference = images.remove(name).ok_or_else(|| io::Error::other(format!("no catalog has an image `{name}`")))?;
-    acquire(&reference)?;
-    Ok(reference)
-}
-
-fn acquire(reference: &str) -> io::Result<()> {
-    let (tag, digest) = reference.split_once("@sha256:").ok_or_else(|| io::Error::other(format!("{reference} has no digest")))?;
-    let inspect = || docker(&["image", "inspect", "--format", "{{.Id}}", reference], "");
-    let pull = || docker(&["pull", "--quiet", reference], "").and_then(|_| docker(&["tag", reference, tag], ""));
-    let acquired = inspect().or_else(|_| {
-        let lock = fs_err::File::create(format!("/tmp/zirbana-tests-{digest}.lock"))?;
-        lock.lock()?;
-        let retry = |pulled: io::Result<String>, pause| {
-            pulled.or_else(|_| {
-                sleep(Duration::from_secs(pause));
-                pull()
-            })
-        };
-        inspect().or_else(|_| [1, 2, 4, 8].into_iter().fold(pull(), retry))
-    });
-    acquired.map(drop)
-}
-
-pub fn build_image(name: &str, definition: &str, options: &[&str]) -> io::Result<String> {
-    let parts = iter::chain([definition], options.iter().copied());
-    let digest = parts.fold(Sha256::new(), |digest, part| digest.chain_update(part.len().to_be_bytes()).chain_update(part)).finalize();
-    let reference = format!("{name}:{}", hex::encode(digest));
-    let inspect = || docker(&["image", "inspect", "--format", "{{.Id}}", &reference], "");
-    let build = || {
-        docker(&[["build", "--progress=plain", "--tag", &reference].as_slice(), options, &["-"]].concat(), definition)?;
-        let built = docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}", name], "")?;
-        built.lines().filter(|other| *other != reference).for_each(|former| drop(docker(&["image", "rm", former], "")));
-        inspect()
-    };
-    inspect().or_else(|_| {
-        let lock = fs_err::File::create(format!("/tmp/{name}.lock"))?;
-        lock.lock()?;
-        inspect().or_else(|_| build())
-    })?;
-    Ok(reference)
-}
 
 pub fn buildkit(options: &[&str], command: &[&str]) -> io::Result<String> {
     let name = unique_name("zirbana-buildkit")?;

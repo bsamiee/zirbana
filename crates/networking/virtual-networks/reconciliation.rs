@@ -1,30 +1,22 @@
-use core::{error::Error, mem::discriminant, num::NonZero, time::Duration};
+use core::{mem::discriminant, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::{sync::Arc, sync::nonpoison::Mutex};
+use std::sync::Arc;
 
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
 use ipnet::IpNet;
 use itertools::Itertools;
-use tokio_util::sync::CancellationToken;
-use zirbana_accounts::{Deadline, Observation, ProviderError, Refusal, Supplier};
-use zirbana_provisioning::errors::Failure;
-use zirbana_provisioning::execution::{Run, Unfinished};
-use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
-use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::resources::Resources;
+use uuid::Uuid;
+use zirbana_accounts::{Deadline, Observation, ProviderError, Refusal};
 
-use crate::group::{Group, Members};
 use crate::resources::{Occupant, Resource, overlap};
-use crate::topology::{Declared, Goal, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec, Topology};
+use crate::topology::{Declaration, Declared, Goal, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Parts;
-
-impl Resources for Parts {
-    type Address = ResourceKey;
-    type Work = ();
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Target {
+    goal: Goal,
+    key: ResourceKey,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -37,12 +29,12 @@ impl Topology {
     }
 
     pub async fn removals(&self, previous: &Self, observed: &Observed) -> Result<Observed, ProviderError> {
-        let (declared, empty) = (self.succeeding(previous), Observed::default());
-        let claims = declared.keys().iter().filter_map(|key| Some(declared.plan(key, &empty)?.claim())).collect_vec();
-        let is_undeclared = |key: &ResourceKey| key.part != Part::Ingress && previous.plan(key, &empty).is_none_or(|plan| !claims.contains(&plan.claim()));
+        let declared = self.succeeding(previous);
+        let claims = declared.keys().iter().filter_map(|key| declared.claim(key)).collect_vec();
+        let is_undeclared = |key: &ResourceKey| key.part != Part::Ingress && previous.claim(key).is_none_or(|claim| !claims.contains(&claim));
         let undeclared = previous.keys().into_iter().filter(is_undeclared).flat_map(|key| key.removal_keys()).filter(is_undeclared).collect::<BTreeSet<_>>();
         let mut obsolete = previous.observe(undeclared.iter().cloned()).await?;
-        let removable = previous.actions(Goal::Absent, undeclared, &obsolete)?.into_iter().map(|(key, ..)| key).collect::<BTreeSet<_>>();
+        let removable = previous.due(Goal::Absent, undeclared, &obsolete)?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
         let is_kept =
             |observation: &Observation<Resource>| observed.values().any(|current| current.identity == observation.identity && discriminant(&current.observed) == discriminant(&observation.observed));
         obsolete.retain(|key, observation| removable.contains(key) && !is_kept(observation));
@@ -60,15 +52,29 @@ impl Topology {
         }
         let (obstructed, obstacles) = obstructions(&pending, &observed, &obsolete);
         earlier.require_empty(&obsolete, &obstacles).await?;
-        let first = declared.without_subnets(&obstructed);
-        let removable = if obstructed.is_empty() { obsolete.keys().cloned().collect() } else { obstacles };
-        let unobstructed = first.pending(&observed)?.into_iter().filter(|key| !first.needs(key, &obstructed)).collect();
-        first.converge(Goal::Declared, &unobstructed, observed, deadline.left()).await?;
-        earlier.converge(Goal::Absent, &removable, obsolete, deadline.left()).await?;
-        if removable.is_empty() { first.observe(first.keys()).await } else { Box::pin(self.reconcile_before(previous, deadline)).await }
+        let unobstructed = pending.iter().filter(|key| !declared.follows(key, &obstructed)).cloned().collect::<BTreeSet<_>>();
+        let at = |goal: Goal| move |key: &ResourceKey| Target { goal, key: key.clone() };
+        let ordered = pending.iter().map(|key| {
+            let needed = &declared.dependencies(key) & &pending;
+            let leaving = obstacles.iter().copied().filter(|_| obstructed.contains(key));
+            (at(Goal::Declared)(key), needed.iter().map(at(Goal::Declared)).chain(leaving.map(at(Goal::Absent))).collect())
+        });
+        let withdrawn = obsolete.keys().map(|key| {
+            let users = obsolete.keys().filter(|user| earlier.dependencies(user).contains(key));
+            let earlier_changes = if earlier.follows(key, &obstacles) { &unobstructed } else { &pending };
+            (at(Goal::Absent)(key), users.map(at(Goal::Absent)).chain(earlier_changes.iter().map(at(Goal::Declared))).collect())
+        });
+        let targets = ordered.chain(withdrawn).collect::<BTreeMap<_, BTreeSet<_>>>();
+        declared.converge(earlier, targets, observed, deadline).await?;
+        declared.observe(declared.keys()).await
     }
 
     // --- [CHANGES]
+
+    fn claim(&self, key: &ResourceKey) -> Option<(usize, &Source, Uuid)> {
+        let Declaration { source, owner, .. } = self.declaration(key)?;
+        Some((Arc::as_ptr(&self.networks.get(&key.network)?.account).addr(), source, owner))
+    }
 
     fn succeeding(&self, earlier: &Self) -> Self {
         let networks = self.networks.iter().map(|(name, network)| {
@@ -85,25 +91,15 @@ impl Topology {
         Self::resolved(networks, self.machines.clone())
     }
 
-    fn without_subnets(&self, obstructed: &BTreeSet<ResourceKey>) -> Self {
-        let networks = self.networks.iter().map(|(name, network)| {
-            let is_free = |prefix: &IpNet| !obstructed.contains(&ResourceKey { part: Part::Subnet(*prefix), network: name.clone() });
-            let subnets = network.spec.subnets.iter().filter(|(prefix, _)| is_free(prefix)).map(|(prefix, subnet)| (*prefix, subnet.clone()));
-            let spec = NetworkSpec { subnets: subnets.collect(), ..network.spec.clone() };
-            (name.clone(), Declared::new(Arc::clone(&network.account), network.capabilities, spec, network.closes))
-        });
-        Self::resolved(networks, self.machines.clone())
-    }
-
     fn pending(&self, observed: &Observed) -> Result<BTreeSet<ResourceKey>, ProviderError> {
-        let due = self.actions(Goal::Declared, self.keys(), observed)?.into_iter().map(|(key, ..)| key).collect::<BTreeSet<_>>();
+        let due = self.due(Goal::Declared, self.keys(), observed)?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
         let outgrown = self.keys().into_iter().filter(|key| matches!(key.part, Part::Peering(_)) && !self.dependencies(key).is_disjoint(&due)).collect_vec();
         Ok(due.into_iter().chain(outgrown).collect())
     }
 
-    fn needs(&self, key: &ResourceKey, absent: &BTreeSet<ResourceKey>) -> bool { self.dependencies(key).iter().any(|needed| absent.contains(needed) || self.needs(needed, absent)) }
+    fn follows(&self, key: &ResourceKey, others: &BTreeSet<&ResourceKey>) -> bool { others.contains(key) || self.dependencies(key).iter().any(|needed| self.follows(needed, others)) }
 
-    async fn require_empty(&self, obsolete: &Observed, obstacles: &BTreeSet<ResourceKey>) -> Result<(), ProviderError> {
+    async fn require_empty(&self, obsolete: &Observed, obstacles: &BTreeSet<&ResourceKey>) -> Result<(), ProviderError> {
         let gone = obsolete.values().map(|observation| observation.identity.id.as_str()).collect::<BTreeSet<_>>();
         let is_leaving = |occupant: &Occupant| match occupant {
             Occupant::Subnet(id) | Occupant::NatGateway(id) | Occupant::Peering(id) => gone.contains(id.as_str()),
@@ -124,50 +120,45 @@ impl Topology {
 
     // --- [EXECUTION]
 
-    async fn converge(&self, goal: Goal, keys: &BTreeSet<ResourceKey>, observed: Observed, limit: Duration) -> Result<(), ProviderError> {
-        let listed = if goal == Goal::Declared { keys.clone() } else { observed.keys().cloned().collect() };
-        let needs = listed.iter().map(|key| (key, self.dependencies(key))).collect::<BTreeMap<_, _>>();
-        let changes = needs.iter().map(|(&key, needed)| {
-            let dependencies = match goal {
-                Goal::Absent | Goal::Released => needs.iter().filter(|(_, uses)| uses.contains(key)).map(|(&user, _)| (user.clone(), BTreeSet::new())).collect(),
-                Goal::Declared => (needed & &listed).into_iter().map(|key| (key, BTreeSet::new())).collect(),
-            };
-            Change::<Parts> { address: key.clone(), action: Action::Update, reason: Reason::Requested, work: (), dependencies, recorded: false, within: Some(limit), .. }
-        });
-        let unfinished = |key: &ResourceKey, error: Box<dyn Error + Send + Sync>| Some(ProviderError::sdk(self.supplier(&key.network)?.provider(), "reconcile the networks")(error).unconfirmed());
-        let graph = match Graph::new(changes, []) {
-            Ok(graph) => graph.select(|change| keys.contains(&change.address)).0,
-            Err(invalid) => return keys.first().and_then(|key| unfinished(key, invalid.into())).map_or(Ok(()), Err),
-        };
-        let known = Mutex::new(observed);
-        let run = Run { limit: NonZero::<usize>::MAX, stop: CancellationToken::new(), .. };
-        let advancing = graph.execute(&run, async |step| {
-            if let Some(group) = Group::new(self, [step.change.address.clone()], goal).map(|group| group.beside(known.lock().clone())) {
-                match goal {
-                    Goal::Absent | Goal::Released => group.remove(step, None).await?,
-                    Goal::Declared => {
-                        let members = step.change(&group as &dyn Supplier<Members>, &group.reference(step.request.id), (), None).await?.observed;
-                        known.lock().extend(members.parts.0);
-                    }
+    async fn converge(&self, earlier: &Self, mut targets: BTreeMap<Target, BTreeSet<Target>>, mut known: Observed, deadline: Deadline) -> Result<(), ProviderError> {
+        let (mut running, mut failure) = (FuturesUnordered::new(), None);
+        loop {
+            let ready = targets.extract_if(.., |_, needed| needed.is_empty()).map(|(target, _)| target);
+            running.extend(ready.map(|target| self.bring(earlier, target, known.clone(), deadline)));
+            match running.next().await {
+                Some((target, Ok(settled))) => {
+                    known.extend(settled.0);
+                    targets.values_mut().for_each(|needed| needed.retain(|other| *other != target));
                 }
+                Some((_, Err(error))) => failure = failure.or(Some(error)),
+                None => break,
             }
-            Ok::<_, Failure<ResourceKey, ProviderError>>(Outputs::default())
-        });
-        let failure = advancing.await.unfinished.into_iter().find_map(|(key, ended)| match ended {
-            Unfinished::Failed(Failure::Effect(error)) | Unfinished::Pending(Failure::Effect(error)) => Some(error),
-            Unfinished::Failed(failure) | Unfinished::Pending(failure) => unfinished(&key, failure.into()),
-            Unfinished::Withheld(_) => None,
-        });
-        failure.map_or(Ok(()), Err)
+        }
+        let waiting = || {
+            let Target { goal, key } = targets.keys().next()?;
+            let topology = if *goal == Goal::Declared { self } else { earlier };
+            Some(topology.supplier(&key.network)?.provider().refuse(key, Refusal::State("its change waits for itself")))
+        };
+        failure.or_else(waiting).map_or(Ok(()), Err)
+    }
+
+    async fn bring(&self, earlier: &Self, target: Target, known: Observed, deadline: Deadline) -> (Target, Result<Observed, ProviderError>) {
+        let Target { goal, key } = &target;
+        let settling = async {
+            let (topology, observed) = if *goal == Goal::Declared { (self, known) } else { (earlier, earlier.observe([key.clone()]).await?) };
+            let Some(part) = topology.planned(key, *goal, &observed) else { return Ok(Observed::default()) };
+            part.settle(deadline.left()).await
+        };
+        let settled = settling.await;
+        (target, settled)
     }
 }
 
-fn obstructions(pending: &BTreeSet<ResourceKey>, observed: &Observed, obsolete: &Observed) -> (BTreeSet<ResourceKey>, BTreeSet<ResourceKey>) {
+fn obstructions<'key>(pending: &'key BTreeSet<ResourceKey>, observed: &Observed, obsolete: &'key Observed) -> (BTreeSet<&'key ResourceKey>, BTreeSet<&'key ResourceKey>) {
     let is_obstructed = |key: &ResourceKey, former: &Observation<Resource>| {
         let network = observed.get(&key.beside(Part::Network)).map(|network| &network.identity.id);
         let former = former.observed.try_as_subnet_ref().filter(|former| Some(&former.network) == network);
         key.part.try_as_subnet_ref().zip(former).is_some_and(|(prefix, former)| former.prefixes.iter().any(|range| overlap(range, prefix)))
     };
-    let pairs = pending.iter().cartesian_product(obsolete.iter()).filter(|(key, (_, former))| is_obstructed(key, former));
-    pairs.map(|(key, (former, _))| (key.clone(), former.clone())).unzip()
+    pending.iter().cartesian_product(obsolete.iter()).filter(|(key, (_, former))| is_obstructed(key, former)).map(|(key, (former, _))| (key, former)).unzip()
 }

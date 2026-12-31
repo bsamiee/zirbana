@@ -1,19 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::reference::{Address, RecordedName};
 
 use super::Snapshot;
 use super::checkouts::BranchedDatabase;
 use super::work::continuity::Cleared;
-use super::work::{Rewrite, Work};
+use super::work::{Work, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[stored(schemars::JsonSchema)]
 pub enum DataCopy {
     Awaited {
         resources: BTreeSet<Address>,
@@ -23,8 +21,7 @@ pub enum DataCopy {
     Published(PublishedCopy),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct PublishedCopy {
     pub resources: BTreeMap<Address, CopiedResource>,
     #[schemars(with = "Option<String>")]
@@ -33,18 +30,15 @@ pub struct PublishedCopy {
     pub expires: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct CopiedResource {
     pub source: CopySource,
     #[schemars(with = "String")]
     pub captured: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleared: Option<Cleared>,
+    pub cleared: Option<Cleared> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Rewrite, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[stored(derive_more::Display, schemars::JsonSchema)]
 pub enum CopySource {
     Checkout(String),
     #[display("archive {archive} of {name}")]
@@ -63,7 +57,6 @@ pub enum CopySource {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl DataCopy {
-    #[must_use]
     pub const fn published(&self) -> Option<&PublishedCopy> {
         match self {
             Self::Awaited { former, .. } => former.as_ref(),

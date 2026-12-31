@@ -14,8 +14,7 @@ use tokio::time::{Instant, sleep, timeout};
 #[cfg(feature = "docker")]
 use zirbana_docker::DockerError;
 
-use self::configuration::decode;
-use self::runtime::ConfigurationIssue;
+use self::configuration::{File, decode};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -76,10 +75,8 @@ pub enum RouteError {
     Duplicate { route: String },
     #[error("the revision {revision} cannot hold `@`, which separates the provider in names of Traefik")]
     Revision { revision: String },
-    #[error("{}", _0.iter().format("\n"))]
-    Unready(Vec<UnreadyBackend>),
-    #[error("could not write a Traefik configuration as JSON")]
-    Encode(#[from] serde_json::Error),
+    #[error("{}", unready(_0))]
+    Unready(BTreeMap<HealthRequest, Result<StatusCode, String>>),
     #[error("could not read the JSON of a Traefik file or answer")]
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("Traefik has not loaded {}{}", files.iter().format(", "), listed(reasons))]
@@ -99,47 +96,27 @@ pub enum RouteError {
     #[cfg(feature = "docker")]
     #[error(transparent)]
     Docker(Box<DockerError>),
-    #[cfg(feature = "opentelemetry")]
-    #[error("could not read the metrics of Traefik to their end")]
-    Interrupted(#[from] tokio::task::JoinError),
 }
 
 impl RouteError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Path { .. } | Self::Duplicate { .. } | Self::Revision { .. } | Self::Unready(_) | Self::Overlapping { .. } | Self::ResolverAbsent | Self::LeftOut => ErrorKind::InvalidInput,
-            Self::Encode(_) => ErrorKind::InvalidData,
             Self::Decode(_) | Self::Unloaded { .. } | Self::Uncertified { .. } => ErrorKind::Other,
             Self::Unanswered { .. } => ErrorKind::TimedOut,
             Self::Host(source) => source.kind(),
             #[cfg(feature = "docker")]
             Self::Docker(source) => source.kind(),
-            #[cfg(feature = "opentelemetry")]
-            Self::Interrupted(_) => ErrorKind::Other,
         }
     }
 
     fn is_disconnected(&self) -> bool {
-        match self {
-            Self::Host(source) => matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::NotConnected),
-            #[cfg(feature = "docker")]
-            Self::Docker(source) => source.is_disconnected(),
-            #[cfg(feature = "opentelemetry")]
-            Self::Interrupted(_) => false,
-            Self::Path { .. }
-            | Self::Duplicate { .. }
-            | Self::Revision { .. }
-            | Self::Unready(_)
-            | Self::Encode(_)
-            | Self::Decode(_)
-            | Self::Unloaded { .. }
-            | Self::Uncertified { .. }
-            | Self::Overlapping { .. }
-            | Self::ResolverAbsent
-            | Self::LeftOut
-            | Self::Unanswered { .. } => false,
-        }
+        let is_unreachable = cfg_select! {
+            feature = "docker" => matches!(self, Self::Docker(source) if source.is_disconnected()),
+            _ => false,
+        };
+        let is_severed = |kind| matches!(kind, ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::NotConnected);
+        is_unreachable || matches!(self, Self::Host(source) if is_severed(source.kind()))
     }
 }
 
@@ -149,6 +126,13 @@ impl From<DockerError> for RouteError {
 }
 
 fn listed(reasons: &[String]) -> impl fmt::Display { reasons.iter().format_with("", |reason, written| written(&format_args!("; {reason}"))) }
+
+fn unready(backends: &BTreeMap<HealthRequest, Result<StatusCode, String>>) -> impl fmt::Display {
+    backends.iter().format_with("\n", |(request, answer), written| match answer {
+        Ok(status) => written(&format_args!("backend {request} is not ready: it answered HTTP {status}")),
+        Err(reason) => written(&format_args!("backend {request} is not ready: {reason}")),
+    })
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -183,55 +167,51 @@ impl<H: Host> Proxy<H> {
 
     // --- [FILES]
 
-    fn path(&self, file: &str) -> String { format!("{}/{}", self.directory, Routes::file_name(file)) }
+    fn path(&self, file: &str) -> String { format!("{}/{file}.yml", self.directory) }
 
-    pub async fn installed(&self, file: &str) -> Result<Option<Routes>, RouteError> {
-        let contents = self.host.read(&self.path(file)).await?;
-        contents.map(|contents| Routes::read(&contents).map(|routes| routes.without_marker(file))).transpose()
-    }
+    pub async fn installed(&self, file: &str) -> Result<Option<Configuration>, RouteError> { self.host.read(&self.path(file)).await?.map(|contents| decode(&contents)).transpose() }
 
-    pub async fn is_current(&self, file: &str, routes: &Routes, loaded: &LoadedConfiguration) -> Result<bool, RouteError> {
-        Ok(loaded.serves(file, routes) && self.host.read(&self.path(file)).await? == routes.contents(file)?)
-    }
-
-    pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<LoadedConfiguration, RouteError> {
-        let files = files.into_iter().collect::<Vec<_>>();
-        self.load(self.contents(files.iter().copied())?, within, |loaded| files.iter().map(|(file, routes)| loaded.issues(file, routes)).collect::<Option<Vec<_>>>().map(|issues| issues.concat()))
-            .await
-    }
-
-    fn contents<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>) -> Result<BTreeMap<String, Option<SecretSlice<u8>>>, RouteError> {
-        files.into_iter().map(|(file, routes)| Ok((self.path(file), routes.contents(file)?.map(SecretSlice::from)))).collect()
-    }
-
-    async fn upload(&self, contents: &BTreeMap<String, Option<SecretSlice<u8>>>, within: Duration) -> Result<(), RouteError> {
-        let limit = request_limit(within);
-        timeout(limit, self.host.write(contents)).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: limit }))
-    }
-
-    async fn load(
-        &self,
-        contents: BTreeMap<String, Option<SecretSlice<u8>>>,
-        within: Duration,
-        issues: impl Fn(&LoadedConfiguration) -> Option<Vec<ConfigurationIssue>>,
-    ) -> Result<LoadedConfiguration, RouteError> {
-        if contents.is_empty() {
-            return self.loaded().await;
+    pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
+        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
+        if files.is_empty() {
+            return Ok(());
         }
-        self.upload(&contents, within).await?;
-        let is_final = |issues: &[ConfigurationIssue]| issues.is_empty() || issues.iter().any(|issue| matches!(issue, ConfigurationIssue::Rejected(_)));
-        let observe = async || self.loaded().await.map(|loaded| (issues(&loaded), loaded));
-        let (issues, loaded) = poll_until(within, observe, |(issues, _)| issues.as_deref().is_some_and(is_final)).await?;
-        let reasons = match issues {
-            Some(issues) => issues.into_iter().map(ConfigurationIssue::into_reason).collect(),
-            None => {
-                let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
-                let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
-                vec![format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")]
-            }
-        };
-        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: contents.into_keys().collect(), reasons }).map(|()| loaded)
+        let loaded = self.answering(within).await?;
+        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes)).collect::<Vec<_>>();
+        self.put(&unserved, within.saturating_sub(started.elapsed())).await
     }
+
+    async fn put(&self, files: &[(&str, &Routes)], within: Duration) -> Result<(), RouteError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let loaded = self.load(&rendered(files.iter().copied()), within).await?;
+        let reasons = files.iter().flat_map(|(_, routes)| loaded.issues(routes)).collect::<Vec<_>>();
+        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.iter().map(|(file, _)| self.path(file)).collect(), reasons })
+    }
+
+    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<LoadedConfiguration, RouteError> {
+        self.upload(files, within).await?;
+        let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.files.get(name) == file.as_ref().map(|file| &file.marker));
+        let loaded = poll_until(within, async || self.loaded().await, is_loaded).await?;
+        if is_loaded(&loaded) {
+            return Ok(loaded);
+        }
+        let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
+        let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
+        let reason = format!("it keeps its earlier configuration while one file in the folder is invalid: {error}");
+        Err(RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons: vec![reason] })
+    }
+
+    async fn upload(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
+        let limit = request_limit(within);
+        let contents = files.iter().map(|(name, file)| (self.path(name), file.as_ref().map(|file| file.contents.clone()))).collect();
+        timeout(limit, self.host.write(&contents)).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: limit }))
+    }
+}
+
+fn rendered<'files>(files: impl IntoIterator<Item = (&'files str, &'files Routes)>) -> BTreeMap<String, Option<File>> {
+    files.into_iter().map(|(name, routes)| (name.to_owned(), (!routes.is_empty()).then(|| routes.file(name)))).collect()
 }
 
 // --- [POLLING]
@@ -261,10 +241,10 @@ async fn poll_until<T>(within: Duration, observe: impl AsyncFn() -> Result<T, Ro
 pub use zirbana_certificates::{Certificate, Domain, SubjectName};
 
 pub use self::certificates::{CertificateName, Certificates, ServedCertificate};
-pub use self::configuration::Routes;
-pub use self::health::{Check, Connection, Expected, HealthRequest, Probe, Question, Unreadiness, UnreadyBackend};
-pub use self::routes::{Endpoint, HttpBackend, HttpRoute, Protocol, Revision, Route, TcpBackend, TcpRoute};
+pub use self::configuration::Configuration;
+pub use self::health::{Check, Expected, HealthRequest, Probe};
+pub use self::routes::{Backend, Endpoint, Http, Listener, Protocol, Revision, Route, Routes};
 pub use self::runtime::LoadedConfiguration;
-pub use self::switch::{Change, Failure, Proxies, RouteState, SwitchError};
+pub use self::switch::{Failure, Proxies, RouteState, SwitchError};
 #[cfg(feature = "opentelemetry")]
 pub use self::traffic::{Traffic, TrafficError};

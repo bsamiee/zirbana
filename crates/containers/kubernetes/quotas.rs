@@ -22,7 +22,6 @@ impl Amount {
     pub(crate) const ONE: Self = Self(1_000_000_000);
     const THOUSANDTH: i128 = Self::ONE.0 / 1000;
 
-    #[must_use]
     pub fn divided_by(self, each: Self) -> usize { self.0.checked_div(each.0).map_or(usize::MAX, |times| usize::try_from(times.max(0)).unwrap_or(usize::MAX)) }
 
     fn unit(suffix: &str) -> Option<i128> {
@@ -74,7 +73,6 @@ pub struct Allowance {
 }
 
 impl Allowance {
-    #[must_use]
     pub fn copies(&self) -> usize { self.available.divided_by(self.needed) }
 }
 

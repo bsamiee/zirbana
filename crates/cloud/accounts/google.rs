@@ -2,10 +2,12 @@ use core::error;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{Stream, stream};
+use futures::{Stream, TryStreamExt, stream};
 use google_cloud_auth::credentials::{AccessTokenCredentials, Credentials};
 use google_cloud_gax::error::rpc::{Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
+#[cfg(feature = "google-compute")]
+use google_cloud_gax::paginator::Paginator;
 use google_cloud_gax::{client_builder::ClientBuilder, client_builder::internal::ClientFactory};
 use google_cloud_gax::{paginator::ItemPaginator, paginator::internal::PageableResponse};
 use reqwest::StatusCode;
@@ -13,13 +15,13 @@ use reqwest::StatusCode;
 use reqwest::Url;
 #[cfg(feature = "google-secrets")]
 use secrecy::SecretSlice;
-use uuid::Uuid;
 
 use self::credentials::{Principal, ambient_account, bearer};
 use self::retries::{ReachabilityRetry, ReachabilityThrottler};
-use crate::errors::{Answer, ProviderError, causes, present};
+use crate::errors::{Answer, ProviderError, Refusal, causes, completion, present};
 use crate::http::{Cache, reachability, retry_after};
-use crate::{provider::Provider, resource::Location, supplier::Scope};
+use crate::provider::{Login, Provider};
+use crate::{resource::Location, supplier::Scope};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -59,18 +61,13 @@ pub struct Client {
     credentials: AccessTokenCredentials,
     principal: Principal,
     credential_key: Arc<str>,
+    pub login: Result<Login, Refusal>,
     pub cache: Cache,
 }
 
 impl Client {
-    pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
-        let (credentials, principal) = credential.connect()?;
-        Ok(Self { credentials, principal, credential_key: Uuid::new_v4().to_string().into(), cache: Cache::default() })
-    }
-
     pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
 
-    #[must_use]
     pub fn credentials(&self) -> Credentials { self.credentials.clone().into() }
 
     #[cfg(feature = "google-secrets")]
@@ -78,14 +75,11 @@ impl Client {
         let client = self.open_at(endpoint.map(Url::as_str), google_cloud_secretmanager_v1::client::SecretManagerService::builder()).await?;
         let name = format!("{name}/versions/{}", version.unwrap_or("latest"));
         let request = client.access_secret_version().set_name(&name);
-        optional(request.send().await, "read a Secret Manager version")?
-            .map(|answer| {
-                answer
-                    .payload
-                    .map(|payload| crate::SecretVersion { value: SecretSlice::from(Vec::from(payload.data)), version: Some(answer.name).filter(|resource| !resource.is_empty()) })
-                    .ok_or_else(|| ProviderError::Unusable { provider: PROVIDER, defect: "no secret value", resource: name })
-            })
-            .transpose()
+        let found = optional(request.send().await, "read a Secret Manager version")?.map(|found| {
+            let value = found.payload.map(|payload| SecretSlice::from(Vec::from(payload.data)));
+            crate::SecretVersion::of(PROVIDER, &name, value, Some(found.name).filter(|resource| !resource.is_empty()))
+        });
+        found.transpose()
     }
 
     pub async fn account(&self) -> Result<Option<String>, ProviderError> {
@@ -119,9 +113,13 @@ impl Client {
 
 #[derive(Debug, Clone)]
 pub struct Project {
-    pub client: Client,
-    pub id: String,
-    pub location: Location,
+    pub mut(self) client: Client,
+    pub mut(self) id: String,
+    pub mut(self) location: Location,
+}
+
+impl Project {
+    pub fn new(client: Client, id: &str, location: Location) -> Self { Self { client, id: id.to_owned(), location: located(location) } }
 }
 
 #[async_trait]
@@ -133,19 +131,32 @@ impl Scope for Project {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
     #[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-filestore", feature = "google-sql"))]
-    async fn progress(&self, receipt: &crate::operations::OperationReceipt) -> Result<crate::operations::Progress, ProviderError> {
-        let (project, service, name) = receipt.decode::<(String, Service, String)>(PROVIDER)?;
+    async fn progress(&self, receipt: &serde_json::Value) -> Result<crate::operations::Progress, ProviderError> {
+        let (project, service, name) = PROVIDER.decode::<(String, Service, String)>(receipt)?;
         service.progress(&self.client, project, &name).await
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub fn located(location: Location) -> Location {
+    let region = || Some(location.zone.as_deref()?.rsplit_once('-')?.0.to_owned());
+    Location { region: location.region.or_else(region), ..location }
+}
+
 pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<Option<T>, ProviderError> { present(answer.map_err(ProviderError::sdk(PROVIDER, operation))) }
 
-pub fn items<Page>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, Error>> + Send
+pub fn items<Page>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, ProviderError>> + Send
 where Page: PageableResponse {
-    stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held)))
+    let read = stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held)));
+    read.map_err(|source| Answer::of(&source).error(PROVIDER, completion::<Page>("Response"), source))
+}
+
+#[cfg(feature = "google-compute")]
+pub(crate) fn pages<Page>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send
+where Page: PageableResponse + Send {
+    let read = stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held)));
+    read.map_err(|source| Answer::of(&source).error(PROVIDER, completion::<Page>("Response"), source))
 }
 
 pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
@@ -161,6 +172,7 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
         status: status(failure),
         after: retry_after(|name| failure.http_headers()?.get(name)?.to_str().ok()),
         is_unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect(),
+        ..
     };
     cause.downcast_ref().map(issue).or_else(|| cause.downcast_ref().filter(|failure: &&Error| !failure.is_exhausted() && !failure.is_authentication()).map(call))
 }

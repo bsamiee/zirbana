@@ -30,7 +30,11 @@ pub struct VirtualMachine {
 impl VirtualMachine {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Azure { subscription: &self.subscription, region: &self.region, zone: self.zone.as_deref() } },
+            scope: ProviderScope {
+                credential: self.credential.as_ref(),
+                location: ProviderLocation::Azure { subscription: &self.subscription, region: Some(&self.region), zone: self.zone.as_deref() },
+                placement: self.resource_group.as_deref(),
+            },
             launches: self.launch.is_some(),
             lacks: self.resource_group.is_none().then_some("an Azure resource group"),
             login: Login::Unprivileged,
@@ -114,7 +118,11 @@ pub struct Files {
 
 impl Files {
     pub(crate) fn scope(&self) -> ProviderScope<'_> {
-        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Azure { subscription: &self.subscription, region: &self.region, zone: None } }
+        ProviderScope {
+            credential: self.credential.as_ref(),
+            location: ProviderLocation::Azure { subscription: &self.subscription, region: Some(&self.region), zone: None },
+            placement: Some(&self.resource_group),
+        }
     }
 }
 

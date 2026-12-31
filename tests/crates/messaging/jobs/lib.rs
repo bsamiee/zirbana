@@ -1,4 +1,5 @@
 #![doc = include_str!("misuse.md")]
+#![feature(default_field_values)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -10,5 +11,5 @@ pub mod versions;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use delivery::{Command, Leased, commands, follows};
-pub use store::{Counts, Failed, Store, work};
+pub use delivery::History;
+pub use store::{RETENTION, Store, work};

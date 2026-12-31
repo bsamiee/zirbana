@@ -8,8 +8,8 @@ use reqwest::{Client, header::USER_AGENT};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
-use zirbana_certificates::acme::{Account, AccountKey, Basis, CertificateId, ExternalAccountKey, Order, OrderRequest, Progress, RequestError};
-use zirbana_certificates::{Certificate, Domain, PrivateKey, SubjectName};
+use zirbana_certificates::acme::{Account, AccountKey, Basis, CertificateId, Order, Progress, RequestError};
+use zirbana_certificates::{Certificate, Domain, ExternalAccountKey, PrivateKey, SubjectName};
 use zirbana_docker_tests::{Service, docker, image, unique_name};
 use zirbana_faults::cancel_after;
 
@@ -92,7 +92,7 @@ fn names<Name: Ord + FromStr<Err: Error + 'static>>(names: &[&str]) -> Result<NE
     NEBTreeSet::try_from_set(names).ok_or_else(|| "no names".into())
 }
 
-fn request(domains: &[&str]) -> Result<OrderRequest, Box<dyn Error>> { Ok(OrderRequest { names: names(domains)?, profile: Some("default".to_owned()), .. }) }
+fn request(domains: &[&str]) -> Result<Order, Box<dyn Error>> { Ok(Order { names: names(domains)?, profile: Some("default".to_owned()), .. }) }
 
 async fn obtain(
     account: &Account,
@@ -101,7 +101,10 @@ async fn obtain(
     publish: impl AsyncFn(&BTreeMap<Domain, BTreeSet<String>>) -> Result<(), Box<dyn Error>>,
 ) -> Result<Progress, Box<dyn Error>> {
     loop {
-        match account.advance(orders.last(), key, WITHIN, &publish).await? {
+        if !orders.last().proofs.is_empty() {
+            publish(&orders.last().proofs).await?;
+        }
+        match account.advance(orders.last(), key, WITHIN).await? {
             Progress::Next(order) => orders.push(serde_path_to_error::deserialize(serde_json::to_value(order)?)?),
             Progress::Wait { .. } => (),
             progress => return Ok(progress),
@@ -115,7 +118,7 @@ async fn obtain(
 async fn an_order_killed_at_every_point_ends_in_the_one_certificate_of_its_first_key() -> Result<(), Box<dyn Error>> {
     let authority = Authority::start("pebble-config")?;
     let (account, key) = (authority.register(&AccountKey::generate()?, None).await?, PrivateKey::generate()?);
-    let mut orders = nev![Order::Requested(request(&["example.test", "*.example.test"])?)];
+    let mut orders = nev![request(&["example.test", "*.example.test"])?];
     let mut last = None;
     for polls in 0..500 {
         last = cancel_after(polls, obtain(&account, &key, &mut orders, async |proofs| authority.publish(proofs).await)).await;
@@ -124,9 +127,9 @@ async fn an_order_killed_at_every_point_ends_in_the_one_certificate_of_its_first
         }
     }
     let Some(Ok(Progress::Issued(certificate))) = last else { return Err(format!("{last:?} after {orders:?}").into()) };
-    let again = obtain(&account, &key, &mut orders, async |_| Err("a finished order needs no proof".into())).await?;
+    let again = obtain(&account, &key, &mut orders, async |_| Ok(())).await?;
     let Progress::Issued(again) = again else { return Err(format!("the finished order gives {again:?}").into()) };
-    let placed = orders.iter().filter_map(|order| if let Order::Placed { url, .. } = order { Some(url) } else { None }).collect::<BTreeSet<_>>();
+    let placed = orders.iter().filter_map(|order| order.url.as_ref()).collect::<BTreeSet<_>>();
     assert_eq!((placed.len(), &certificate, certificate.key.expose_secret()), (1, &again, key.expose_secret()));
     Ok(())
 }
@@ -135,15 +138,15 @@ async fn an_order_killed_at_every_point_ends_in_the_one_certificate_of_its_first
 async fn an_order_goes_on_after_the_key_of_its_account_was_replaced() -> Result<(), Box<dyn Error>> {
     let authority = Authority::start("pebble-config")?;
     let former = authority.register(&AccountKey::generate()?, None).await?;
-    let mut orders = nev![Order::Requested(request(&["example.test"])?)];
+    let mut orders = nev![request(&["example.test"])?];
     let stopped = obtain(&former, &PrivateKey::generate()?, &mut orders, async |_| Err("the run ends before it publishes".into())).await;
-    assert_matches!((stopped, orders.last().proofs().len()), (Err(_), 1));
+    assert_matches!((stopped, orders.last().proofs.len()), (Err(_), 1));
 
     let next = AccountKey::generate()?;
     let replaced = former.replace_key(&next).await?;
     let repeated = former.replace_key(&next).await?;
     assert_eq!((replaced.credentials(), &replaced.credentials().id), (repeated.credentials(), &former.credentials().id), "a lost reply asks for a second call");
-    let refused = former.advance(&request(&["example.test"])?.into(), &PrivateKey::generate()?, WITHIN, async |proofs| authority.publish(proofs).await).await;
+    let refused = former.advance(&request(&["example.test"])?, &PrivateKey::generate()?, WITHIN).await;
     assert!(refused.is_err(), "the former key still orders: {refused:?}");
     assert!(authority.issue(&replaced, &mut orders).await?.answers_for(&"example.test".parse()?));
     Ok(())
@@ -157,7 +160,7 @@ async fn one_certificate_answers_for_a_domain_its_wildcard_and_a_customer_who_po
     authority.post(format!("{}/set-cname", authority.zone), &json!({ "host": customer.validation_name(), "target": target })).await?;
 
     let ordered = ["example.test", "*.example.test", "shop.customer.test"];
-    let (key, mut orders) = (PrivateKey::generate()?, nev![Order::Requested(request(&ordered)?)]);
+    let (key, mut orders) = (PrivateKey::generate()?, nev![request(&ordered)?]);
     let progress = obtain(&account, &key, &mut orders, async |proofs| {
         for (domain, values) in proofs {
             let name = if *domain == customer { target.to_owned() } else { domain.validation_name() };
@@ -167,7 +170,7 @@ async fn one_certificate_answers_for_a_domain_its_wildcard_and_a_customer_who_po
     });
     let progress = progress.await?;
     let Progress::Issued(certificate) = progress else { return Err(format!("{progress:?}").into()) };
-    let values = orders.last().proofs().iter().map(|(domain, values)| (domain.to_string(), values.len())).collect::<Vec<_>>();
+    let values = orders.last().proofs.iter().map(|(domain, values)| (domain.to_string(), values.len())).collect::<Vec<_>>();
     assert_eq!(values, [("example.test".to_owned(), 2), ("shop.customer.test".to_owned(), 1)]);
     assert_eq!(certificate.names, BTreeSet::from(names::<SubjectName>(&ordered)?));
     Ok(())
@@ -178,17 +181,17 @@ async fn an_unproven_name_ends_its_order_and_the_next_order_succeeds() -> Result
     let authority = Authority::start("pebble-config")?;
     let (account, key, late) = (authority.register(&AccountKey::generate()?, None).await?, PrivateKey::generate()?, "late.example.test".parse::<Domain>()?);
     let request = request(&["example.test", "late.example.test"])?;
-    let mut orders = nev![Order::Requested(request.clone())];
+    let mut orders = nev![request.clone()];
     let ended = obtain(&account, &key, &mut orders, async |proofs| {
         let visible = proofs.iter().filter(|(domain, _)| **domain != late).map(|(domain, values)| (domain.clone(), values.clone()));
         authority.publish(&visible.collect()).await
     });
     let ended = ended.await?;
-    let Progress::Ended(error @ RequestError::Unproven { names }) = &ended else { return Err(format!("{ended:?}").into()) };
+    let Progress::Ended(error @ RequestError::Refused { names, .. }) = &ended else { return Err(format!("{ended:?}").into()) };
     assert_eq!((names.keys().collect::<Vec<_>>(), error.kind()), (vec![&late], ErrorKind::InvalidInput));
     let reread = obtain(&account, &key, &mut orders, async |proofs| authority.publish(proofs).await).await?;
-    assert_matches!(reread, Progress::Ended(RequestError::Unproven { .. }), "an ended order says so again");
-    assert!(authority.issue(&account, &mut nev![Order::Requested(request)]).await?.answers_for(&late.into()));
+    assert_matches!(reread, Progress::Ended(RequestError::Refused { names, .. }) if names.contains_key(&late), "an ended order says so again");
+    assert!(authority.issue(&account, &mut nev![request]).await?.answers_for(&late.into()));
     Ok(())
 }
 
@@ -196,14 +199,14 @@ async fn an_unproven_name_ends_its_order_and_the_next_order_succeeds() -> Result
 async fn an_order_the_authority_forgot_ends_and_a_forbidden_name_is_refused_by_itself() -> Result<(), Box<dyn Error>> {
     let authority = Authority::start("pebble-config")?;
     let (account, key) = (authority.register(&AccountKey::generate()?, None).await?, PrivateKey::generate()?);
-    let advance = async |order: &Order| account.advance(order, &key, WITHIN, async |proofs| authority.publish(proofs).await).await;
-    let Progress::Next(placed) = advance(&request(&["example.test"])?.into()).await? else { return Err("a request is no order yet".into()) };
+    let advance = async |order: &Order| account.advance(order, &key, WITHIN).await;
+    let Progress::Next(placed) = advance(&request(&["example.test"])?).await? else { return Err("a request is no order yet".into()) };
     let (placed, url) = (serde_json::to_string(&placed)?, "/my-order/");
     let forgotten = placed.split_once(url).map(|(before, after)| [before, url, "0", after].concat()).ok_or("the order has another address")?;
     let ended = advance(&serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&forgotten))?).await?;
     assert_matches!(&ended, Progress::Ended(error) if error.kind() == ErrorKind::NotFound);
 
-    let refused = account.advance(&request(&["example.test", "blocked-domain.example"])?.into(), &key, WITHIN, async |_| Ok::<_, RequestError>(())).await;
+    let refused = account.advance(&request(&["example.test", "blocked-domain.example"])?, &key, WITHIN).await;
     let Err(error @ RequestError::Refused { names, .. }) = &refused else { return Err(format!("{refused:?}").into()) };
     assert_eq!((names.keys().map(Domain::to_string).collect::<Vec<_>>(), error.kind()), (vec!["blocked-domain.example".to_owned()], ErrorKind::InvalidInput));
     Ok(())
@@ -213,8 +216,8 @@ async fn an_order_the_authority_forgot_ends_and_a_forbidden_name_is_refused_by_i
 async fn a_renewal_replaces_its_predecessor_once_and_is_due_when_the_authority_says_so() -> Result<(), Box<dyn Error>> {
     let authority = Authority::start("pebble-config")?;
     let account = authority.register(&AccountKey::generate()?, None).await?;
-    let request = OrderRequest { profile: Some("shortlived".to_owned()), ..request(&["example.test"])? };
-    let former = authority.issue(&account, &mut nev![Order::Requested(request.clone())]).await?;
+    let request = Order { profile: Some("shortlived".to_owned()), ..request(&["example.test"])? };
+    let former = authority.issue(&account, &mut nev![request.clone()]).await?;
     let renewal = account.renewal(&former).await;
     assert_eq!(renewal.basis, Basis::Window { explanation: None });
     assert!(Timestamp::now() < renewal.at && former.validity.contains(&renewal.at), "{renewal:?} within {:?}", former.validity);
@@ -223,10 +226,10 @@ async fn a_renewal_replaces_its_predecessor_once_and_is_due_when_the_authority_s
     authority.post(format!("{}/set-renewal-info/", authority.management), &json!({ "Certificate": former.chain, "ARIResponse": window })).await?;
     assert!(account.renewal(&former).await.at < Timestamp::now(), "a window that passed makes the renewal due");
 
-    let renewing = OrderRequest { replaces: Some(CertificateId::try_from(&former)?), ..request };
-    let [mut first, mut second] = [nev![Order::Requested(renewing.clone())], nev![Order::Requested(renewing)]];
+    let renewing = Order { replaces: Some(CertificateId::try_from(&former)?), ..request };
+    let [mut first, mut second] = [nev![renewing.clone()], nev![renewing]];
     let [next, repeated] = [authority.issue(&account, &mut first).await?, authority.issue(&account, &mut second).await?];
-    assert_eq!([first, second].map(|orders| orders.last().request().replaces.is_some()), [true, false], "a certificate is replaced once");
+    assert_eq!([first, second].map(|orders| orders.last().replaces.is_some()), [true, false], "a certificate is replaced once");
     assert_eq!([former, next, repeated].iter().map(Certificate::fingerprint).collect::<BTreeSet<_>>().len(), 3);
     Ok(())
 }
@@ -243,8 +246,8 @@ async fn one_key_has_one_account_until_it_is_deactivated() -> Result<(), Box<dyn
     assert_eq!(repeated.credentials(), account.credentials(), "a lost reply asks for a second registration, which needs no binding");
 
     let stored = serde_path_to_error::deserialize(serde_json::to_value(account.credentials())?)?;
-    let (opened, order) = (Account::open(authority.client.clone(), stored).await?, Order::from(OrderRequest { profile: None, ..request(&["example.test"])? }));
-    let place = async |account: &Account| account.advance(&order, &PrivateKey::generate()?, WITHIN, async |_| Ok::<_, RequestError>(())).await;
+    let (opened, order) = (Account::open(authority.client.clone(), stored).await?, Order { profile: None, ..request(&["example.test"])? });
+    let place = async |account: &Account| account.advance(&order, &PrivateKey::generate()?, WITHIN).await;
     assert_matches!(place(&opened).await, Ok(Progress::Next(_)));
     account.deactivate().await?;
     assert_matches!(place(&opened).await, Err(error) if error.kind() == ErrorKind::PermissionDenied);

@@ -1,12 +1,11 @@
-use core::{iter, slice, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::BTreeMap;
 
 use proptest::collection::vec;
 use proptest::{prop_assert, property_test};
 use rstest::rstest;
-use zirbana_monitoring::comparison::{Gap, Interval, Limits, Measure, Outcomes, Requests, Sample, Share, Signal, Traffic, Verdict};
-use zirbana_telemetry::metrics::{Histogram, Spacing};
-use zirbana_telemetry::storage::{self, ReleaseStatistics, RequestPeriod};
+use zirbana_monitoring::comparison::{Gap, Histogram, Interval, Limits, Measure, Outcomes, Sample, Share, Signal, Traffic, Verdict};
+use zirbana_telemetry::storage::{ReleaseStatistics, RequestPeriod};
 
 use crate::{Failure, at};
 
@@ -23,31 +22,37 @@ const COARSE: Expected = |verdict| matches!(verdict, Verdict::Inconclusive(gaps)
 
 const BEYOND: u64 = u64::MAX;
 const TIMES: [(u64, u64); 4] = [(100, 900), (119, 80), (141, 14), (BEYOND, 6)];
-const WORKER: Sample = Sample { requests: Requests::Unserved, restarts: None };
+const WORKER: Sample = Sample { requests: None, restarts: None };
 
 fn failures(periods: impl IntoIterator<Item = (u64, u64)>) -> Sample {
-    let periods = periods.into_iter().map(|(requests, failed)| Traffic { outcomes: Some(Outcomes { succeeded: requests.saturating_sub(failed), failed }), ..Traffic::default() });
-    Sample { requests: periods.collect(), restarts: None }
+    let periods = periods.into_iter().map(|(requests, failed)| Traffic { outcomes: Outcomes { succeeded: requests.saturating_sub(failed), failed, .. }, ..Traffic::default() });
+    Sample { requests: Some(periods.collect()), restarts: Some(0) }
 }
+
+const fn restarted(times: u64) -> Sample { Sample { requests: None, restarts: Some(times) } }
+
+fn twice(sample: Sample) -> [Sample; 2] { [sample.clone(), sample] }
 
 fn latencies<const BUCKETS: usize>(buckets: [(u64, u64); BUCKETS], periods: usize) -> Sample { served(buckets, 0, periods) }
 
 fn served<const BUCKETS: usize>(buckets: [(u64, u64); BUCKETS], failed: u64, periods: usize) -> Sample {
     let bound = |milliseconds| if milliseconds == BEYOND { Duration::MAX } else { Duration::from_millis(milliseconds) };
-    let latencies = BTreeMap::from(buckets.map(|(milliseconds, requests)| (bound(milliseconds), requests)));
-    let outcomes = Outcomes { succeeded: latencies.values().sum(), failed };
-    Sample { requests: vec![Traffic { outcomes: Some(outcomes), latencies }; periods].into_iter().collect(), restarts: None }
+    let latencies = buckets.into_iter().map(|(milliseconds, requests)| (bound(milliseconds), requests)).collect::<Histogram>();
+    let outcomes = Outcomes { succeeded: latencies.count(), failed, .. };
+    Sample { requests: Some(vec![Traffic { outcomes, latencies }; periods]), restarts: Some(0) }
+}
+
+fn unjudged(sample: Sample) -> Sample {
+    let unknown = |period: Traffic| Traffic { outcomes: Outcomes { unknown: period.outcomes.total(), .. }, ..period };
+    Sample { requests: sample.requests.map(|periods| periods.into_iter().map(unknown).collect()), ..sample }
 }
 
 fn halved(sample: Sample, whole: usize) -> Sample {
     let half = |Traffic { outcomes, latencies }: Traffic| Traffic {
-        outcomes: outcomes.map(|Outcomes { succeeded, failed }| Outcomes { succeeded: succeeded / 2, failed: failed / 2 }),
-        latencies: latencies.into_iter().map(|(bound, requests)| (bound, requests / 2)).collect(),
+        outcomes: Outcomes { succeeded: outcomes.succeeded / 2, failed: outcomes.failed / 2, .. },
+        latencies: latencies.buckets().map(|(bound, requests)| (Duration::try_from_secs_f64(bound).unwrap_or(Duration::MAX), requests / 2)).collect(),
     };
-    let requests = match sample.requests {
-        Requests::Periods(periods) => periods.into_iter().enumerate().map(|(index, period)| if index < whole { period } else { half(period) }).collect(),
-        unread => unread,
-    };
+    let requests = sample.requests.map(|periods| periods.into_iter().enumerate().map(|(index, period)| if index < whole { period } else { half(period) }).collect());
     Sample { requests, ..sample }
 }
 
@@ -74,7 +79,7 @@ fn failures_decide_once_neither_chance_nor_usual_bursts_explain_them(
     #[case] limit: f64,
     #[case] is_expected: Expected,
 ) -> Result<(), Failure> {
-    let verdict = Limits { errors: Some(share(limit)?), .. }.compare(&[(Some(&failures(stable)), &failures(candidate))]);
+    let verdict = Limits { errors: Some(share(limit)?), .. }.compare([(Some(&failures(stable)), &failures(candidate))]);
     assert!(is_expected(&verdict), "{verdict}");
     Ok(())
 }
@@ -82,7 +87,7 @@ fn failures_decide_once_neither_chance_nor_usual_bursts_explain_them(
 #[test]
 fn a_first_release_is_measured_from_zero() -> Result<(), Failure> {
     let limits = Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), .. };
-    let verdict = limits.compare(&[(None, &failures([(200, 2); 10]))]);
+    let verdict = limits.compare([(None, &failures([(200, 2); 10]))]);
     let Verdict::Inconclusive(gaps) = &verdict else { return Err(verdict.to_string().into()) };
     let (Gap::Undecided(Measure::Errors { candidate: Interval { low, high }, stable, .. }), []) = gaps.split_first() else { return Err(verdict.to_string().into()) };
     assert_eq!(*stable, Interval { low: 0.0, high: 0.0 });
@@ -109,33 +114,8 @@ fn a_first_release_is_measured_from_zero() -> Result<(), Failure> {
 #[case::no_request_yet(latencies([], 20), latencies(TIMES, 30), UNDECIDED)]
 #[case::no_success_before_to_compare_with(latencies(TIMES, 20), failures(vec![(1_000, 1_000); 30]), WITHIN)]
 fn a_percentile_may_rise_by_a_fifth(#[case] candidate: Sample, #[case] stable: Sample, #[case] is_expected: Expected) -> Result<(), Failure> {
-    let verdict = Limits { latency: Some(share(0.2)?), .. }.compare(&[(Some(&stable), &candidate)]);
+    let verdict = Limits { latency: Some(share(0.2)?), .. }.compare([(Some(&stable), &candidate)]);
     assert!(is_expected(&verdict), "{verdict}");
-    Ok(())
-}
-
-#[rstest]
-#[case::allowed(Some(2), WITHIN)]
-#[case::one_too_many(Some(3), EXCEEDED)]
-fn restarts_count_without_traffic(#[case] restarts: Option<u64>, #[case] is_expected: Expected) {
-    let limits = Limits { restarts: Some(2), .. };
-    let verdict = limits.compare(&[(Some(&Sample::default()), &Sample { restarts, ..Sample::default() })]);
-    assert!(is_expected(&verdict), "{verdict}");
-}
-
-#[test]
-fn a_reading_that_is_missing_holds_the_release() -> Result<(), Failure> {
-    let limits = Limits { errors: Some(share(0.01)?), restarts: Some(0), .. };
-    let verdict = limits.compare(&[(Some(&Sample::default()), &failures([(1_000, 0); 10]))]);
-    let Verdict::Inconclusive(gaps) = &verdict else { return Err(verdict.to_string().into()) };
-    assert_eq!(gaps.split_first(), (&Gap::Unread(Signal::Errors), &[Gap::Unread(Signal::Restarts)][..]));
-    Ok(())
-}
-
-#[test]
-fn a_breach_counts_beside_a_reading_that_is_missing() -> Result<(), Failure> {
-    let verdict = Limits { errors: Some(share(0.01)?), restarts: Some(0), .. }.compare(&[(Some(&failures([(500, 5); 30])), &failures([(500, 25); 10]))]);
-    assert!(EXCEEDED(&verdict), "{verdict}");
     Ok(())
 }
 
@@ -145,57 +125,56 @@ fn a_breach_counts_beside_a_reading_that_is_missing() -> Result<(), Failure> {
 fn a_step_lasts_until_an_equal_release_is_within(#[case] limits: Limits) -> Result<(), Failure> {
     let stable = |periods| served([(100, 180), (119, 16), (141, 2), (BEYOND, 2)], 2, periods);
     let needed = usize::try_from(limits.needed(&[stable(30)], share(0.5)?).ok_or("no time is enough")?)?;
-    let judged = |periods: usize| limits.compare(&[(Some(&halved(stable(30 + periods), 30)), &halved(stable(periods), 0))]);
+    let judged = |periods: usize| limits.compare([(Some(&halved(stable(30 + periods), 30)), &halved(stable(periods), 0))]);
     let (enough, short) = (judged(needed), judged(needed - 1));
     assert!(WITHIN(&enough), "after {needed} periods {enough}");
     assert!(UNDECIDED(&short), "after one less than {needed} periods {short}");
     Ok(())
 }
 
-#[test]
-fn no_time_is_enough_for_a_limit_of_zero_without_a_predecessor_or_without_a_limit_on_requests() -> Result<(), Failure> {
-    let stable = failures(vec![(500, 5); 30]);
-    assert_eq!(Limits { errors: Some(share(0.0)?), .. }.needed(slice::from_ref(&stable), share(1.0)?), None);
-    assert_eq!(Limits { restarts: Some(0), .. }.needed(&[stable], share(1.0)?), None);
-    assert_eq!(Limits { errors: Some(share(0.01)?), .. }.needed(&[Sample::default()], share(1.0)?), None);
-    Ok(())
-}
-
-#[test]
-fn a_release_that_ends_an_outage_can_be_judged_in_time() -> Result<(), Failure> {
-    let (limits, outage) = (Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), .. }, failures(vec![(500, 500); 30]));
-    assert!(limits.needed(slice::from_ref(&outage), share(1.0)?).is_some());
-    let verdict = limits.compare(&[(Some(&outage), &latencies(TIMES, 20))]);
-    assert!(WITHIN(&verdict), "{verdict}");
+#[rstest]
+#[case::while_no_failure_is_allowed(Limits { errors: Some(share(0.0)?), .. }, failures([(500, 5); 30]), false)]
+#[case::where_requests_have_no_limit(Limits { restarts: Some(0), .. }, failures([(500, 5); 30]), false)]
+#[case::beside_a_predecessor_nobody_read(Limits { errors: Some(share(0.01)?), .. }, Sample::default(), false)]
+#[case::beside_a_predecessor_that_always_failed(Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), .. }, failures([(500, 500); 30]), true)]
+fn a_step_has_an_end(#[case] limits: Limits, #[case] stable: Sample, #[case] ends: bool) -> Result<(), Failure> {
+    assert_eq!(limits.needed(&[stable], share(1.0)?).is_some(), ends);
     Ok(())
 }
 
 // --- [PROGRAMS]
 
 #[rstest]
-#[case::one_is_worse([(500, 25); 10], EXCEEDED)]
-#[case::one_has_no_requests_yet([(0, 0); 10], UNDECIDED)]
-#[case::both_run_as_before([(5_000, 50); 10], WITHIN)]
-fn a_release_is_as_good_as_the_worst_of_its_programs(#[case] mail: [(u64, u64); 10], #[case] is_expected: Expected) -> Result<(), Failure> {
-    let (stable, shop) = (failures([(5_000, 50); 30]), failures([(5_000, 50); 10]));
-    let verdict = Limits { errors: Some(share(0.01)?), .. }.compare(&[(Some(&stable), &shop), (Some(&stable), &failures(mail)), (Some(&WORKER), &WORKER)]);
+#[case::restarts_that_are_allowed(vec![restarted(2)], WITHIN)]
+#[case::one_restart_too_many(vec![restarted(3)], EXCEEDED)]
+#[case::failures_whose_restarts_nobody_read(vec![Sample { restarts: None, ..failures([(500, 25); 10]) }], EXCEEDED)]
+#[case::one_program_is_worse(vec![failures([(5_000, 50); 10]), failures([(500, 25); 10]), restarted(0)], EXCEEDED)]
+#[case::one_program_has_no_requests_yet(vec![failures([(5_000, 50); 10]), failures([(0, 0); 10]), restarted(0)], UNDECIDED)]
+#[case::every_program_runs_as_before(vec![failures([(5_000, 50); 10]), failures([(5_000, 50); 10]), restarted(0)], WITHIN)]
+fn a_release_is_as_good_as_the_worst_of_its_programs(#[case] programs: Vec<Sample>, #[case] is_expected: Expected) -> Result<(), Failure> {
+    let (stable, worker) = (failures([(5_000, 50); 30]), WORKER);
+    let judged = programs.iter().map(|candidate| (candidate.requests.as_ref().map(|_| &stable).or(Some(&worker)), candidate));
+    let verdict = Limits { errors: Some(share(0.01)?), restarts: Some(2), .. }.compare(judged);
     assert!(is_expected(&verdict), "{verdict}");
     Ok(())
 }
 
 #[rstest]
-#[case::nothing_runs_yet(vec![], Limits { errors: Some(share(0.01)?), restarts: Some(0), .. }, &[Gap::Unread(Signal::Errors), Gap::Unread(Signal::Restarts)])]
-#[case::nobody_read_it(vec![Sample::default()], Limits { errors: Some(share(0.01)?), .. }, &[Gap::Unread(Signal::Errors)])]
-#[case::nobody_read_it_beside_a_worker(vec![WORKER, Sample::default()], Limits { errors: Some(share(0.01)?), .. }, &[Gap::Unread(Signal::Errors)])]
-#[case::workers_alone(vec![WORKER, WORKER], Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), .. }, &[])]
-#[case::workers_whose_restarts_nobody_read(vec![WORKER], Limits { errors: Some(share(0.01)?), restarts: Some(0), .. }, &[Gap::Unread(Signal::Restarts)])]
-fn what_nobody_read_is_undecided_and_what_serves_no_requests_is_not(#[case] programs: Vec<Sample>, #[case] limits: Limits, #[case] unread: &[Gap]) -> Result<(), Failure> {
-    let verdict = limits.compare(&programs.iter().map(|sample| (Some(sample), sample)).collect::<Vec<_>>());
+#[case::nothing_runs_yet(vec![], &[Signal::Errors, Signal::Latency, Signal::Restarts])]
+#[case::a_program_beside_a_worker(vec![twice(restarted(0)), twice(Sample::default())], &[Signal::Errors, Signal::Latency, Signal::Restarts])]
+#[case::a_predecessor(vec![[Sample::default(), failures([(1_000, 0); 10])]], &[Signal::Errors, Signal::Latency])]
+#[case::which_requests_failed(vec![twice(unjudged(latencies(TIMES, 30)))], &[Signal::Errors])]
+#[case::restarts_of_a_worker(vec![twice(WORKER)], &[Signal::Restarts])]
+#[case::nothing_where_workers_run_alone(vec![twice(restarted(0)), twice(restarted(0))], &[])]
+fn what_nobody_read_is_undecided_and_what_serves_no_requests_is_not(#[case] programs: Vec<[Sample; 2]>, #[case] unread: &[Signal]) -> Result<(), Failure> {
+    let limits = Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), restarts: Some(0), .. };
+    let verdict = limits.compare(programs.iter().map(|[stable, candidate]| (Some(stable), candidate)));
     let gaps = match &verdict {
         Verdict::Inconclusive(gaps) => gaps.iter().cloned().collect::<Vec<_>>(),
         Verdict::Within(_) | Verdict::Exceeded(_) => Vec::new(),
     };
-    assert_eq!((gaps.as_slice(), limits.needed(&programs, share(1.0)?)), (unread, None), "{verdict}");
+    let needed = limits.needed(programs.iter().map(|[stable, _]| stable), share(1.0)?);
+    assert_eq!((gaps, needed), (unread.iter().copied().map(Gap::Unread).collect(), None), "{verdict}");
     Ok(())
 }
 
@@ -203,41 +182,22 @@ fn what_nobody_read_is_undecided_and_what_serves_no_requests_is_not(#[case] prog
 fn each_further_program_that_serves_requests_asks_for_more_of_them() -> Result<(), Failure> {
     let limits = Limits { errors: Some(share(0.01)?), .. };
     let stable = failures([(500, 5); 30]);
-    let needed = |programs: &[Sample]| Ok::<_, Failure>(limits.needed(programs, share(1.0)?));
-    let alone = needed(slice::from_ref(&stable))?;
-    assert_eq!(needed(&[WORKER, stable.clone()])?, alone);
-    assert!(needed(&[stable.clone(), stable])? > alone);
+    let needed = |programs: usize, workers: usize| Ok::<_, Failure>(limits.needed(iter::chain(iter::repeat_n(&stable, programs), iter::repeat_n(&WORKER, workers)), share(1.0)?));
+    assert_eq!(needed(1, 1)?, needed(1, 0)?);
+    assert!(needed(2, 0)? > needed(1, 0)?);
     Ok(())
 }
 
 #[test]
-fn latencies_count_where_nobody_knows_which_requests_failed() -> Result<(), Failure> {
-    let latencies = Histogram::new(1_000, None, Spacing::Linear, [(0.1, 900), (0.119, 980), (0.141, 994)]).ok_or("the buckets contradict each other")?;
-    let period = |second, outcomes| RequestPeriod { since: at(second - 60), through: at(second), counted_after: at(second - 60) - Duration::from_mins(1), outcomes, latencies: latencies.clone() };
-    let failed = Some(storage::Outcomes { succeeded: 0, failed: 1_000 });
-    let periods = (1..=30).map(|minute| period(60 * minute, failed.filter(|_| minute < 10))).collect();
-    let release = ReleaseStatistics { periods, restarts: BTreeMap::from([(at(540), 3), (at(600), 0)]), ..ReleaseStatistics::default() };
-    let sample = Sample::since(&release, at(600));
-    assert_eq!(sample.restarts, Some(0), "restarts before the step belong to nobody it judges");
-    let verdict = Limits { errors: Some(share(0.01)?), latency: Some(share(0.2)?), restarts: Some(0), .. }.compare(&[(Some(&sample), &sample)]);
-    assert_eq!(verdict, Verdict::from(Gap::Unread(Signal::Errors)));
-    assert!(WITHIN(&Limits { latency: Some(share(0.2)?), .. }.compare(&[(Some(&sample), &sample)])));
-    Ok(())
-}
-
-#[test]
-fn a_sample_begins_with_the_first_period_that_lies_behind_its_start_as_a_whole() -> Result<(), Failure> {
-    let latencies = Histogram::new(1_000, None, Spacing::Linear, [(0.1, 900), (0.100_000_000_1, 980), (0.2, 1_000)]).ok_or("the buckets contradict each other")?;
+fn a_sample_begins_with_the_first_period_that_lies_behind_its_start_as_a_whole() {
+    let latencies = Histogram::from_iter([(Duration::from_millis(100), 980), (Duration::from_millis(200), 20)]);
     let period = |second, succeeded, failed| {
-        let outcomes = Some(storage::Outcomes { succeeded, failed });
-        RequestPeriod { since: at(second - 60), through: at(second), counted_after: at(second - 60) - Duration::from_mins(1), outcomes, latencies: latencies.clone() }
+        let traffic = Traffic { outcomes: Outcomes { succeeded, failed, .. }, latencies: latencies.clone() };
+        (at(second - 60), RequestPeriod { through: at(second), counted_after: at(second - 60) - Duration::from_mins(1), traffic })
     };
-    let release = ReleaseStatistics { periods: vec![period(600, 0, 1_000), period(660, 1_000, 0)], restarts: BTreeMap::from([(at(540), 5)]), ..ReleaseStatistics::default() };
-    let outcomes = Some(Outcomes { succeeded: 1_000, failed: 0 });
-    let latencies = BTreeMap::from([(Duration::from_millis(100), 980), (Duration::from_millis(200), 20), (Duration::MAX, 0)]);
-    let whole = Sample { requests: iter::once(Traffic { outcomes, latencies }).collect(), restarts: None };
-    assert_eq!(Sample::since(&release, at(600)), whole, "no request leaves with a bound that a duration cannot tell from the next");
-    Ok(())
+    let release = ReleaseStatistics { periods: BTreeMap::from([period(600, 0, 1_000), period(660, 1_000, 0)]), restarts: BTreeMap::from([(at(540), 3), (at(600), 0)]), ..ReleaseStatistics::default() };
+    let whole = Sample { requests: Some(vec![Traffic { outcomes: Outcomes { succeeded: 1_000, .. }, latencies }]), restarts: Some(0) };
+    assert_eq!(Sample::since(&release, at(600)), whole);
 }
 
 // --- [RELATIONS]
@@ -248,7 +208,7 @@ fn more_failures_never_improve_a_verdict(#[strategy = vec((1..400_u64, 0..400_u6
     let stable = failures(stable.into_iter().map(|(requests, failed)| (requests, failed.min(requests))));
     let judged = |added: bool| {
         let periods = candidate.iter().map(|&(failed, more)| (400, if added { (failed + more).min(400) } else { failed }));
-        limits.compare(&[(Some(&stable), &failures(periods))])
+        limits.compare([(Some(&stable), &failures(periods))])
     };
     let (before, after) = (judged(false), judged(true));
     prop_assert!(!EXCEEDED(&before) || EXCEEDED(&after), "{before}, then {after}");

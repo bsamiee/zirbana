@@ -1,4 +1,4 @@
-use core::{cmp::Ordering, fmt, str::FromStr, time::Duration};
+use core::{fmt, str::FromStr, time::Duration};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -10,8 +10,14 @@ use crate::alerts::{Alert, AlertState, Rule, format_duration, parse_duration};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "storage")]
-pub(crate) mod series;
+cfg_select! {
+    feature = "storage" => {
+        pub(crate) mod metrics;
+
+        pub use metrics::{MetricRule, Reading};
+    }
+    _ => {}
+}
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,11 +55,10 @@ impl Limit {
     }
 
     fn is_breached_by(self, value: f64) -> bool {
-        value.partial_cmp(&self.value)
-            == Some(match self.side {
-                Side::Above => Ordering::Greater,
-                Side::Below => Ordering::Less,
-            })
+        match self.side {
+            Side::Above => value > self.value,
+            Side::Below => value < self.value,
+        }
     }
 }
 
@@ -67,28 +72,11 @@ pub enum Side {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThresholdState {
     pub threshold: Threshold,
     #[cfg_attr(feature = "schema", schemars(with = "Option<(String, f64)>"))]
     pub latest: Option<(Timestamp, f64)>,
-}
-
-// --- [METRICS]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetricRule {
-    pub rule: Rule<Threshold>,
-    pub metric: String,
-    pub reading: Reading = Reading::Value,
-    pub except: BTreeMap<String, String> = BTreeMap::new(),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reading {
-    Value,
-    Rate,
-    Increase,
 }
 
 // --- [TEXT]
@@ -124,14 +112,9 @@ impl fmt::Display for Threshold {
 
 impl Rule<Threshold> {
     pub fn evaluate(&self, subject: BTreeMap<String, String>, samples: impl IntoIterator<Item = (Timestamp, f64)>, through: Timestamp) -> Alert<ThresholdState> {
-        self.judge(Reading::Value, subject, samples, through)
-    }
-
-    pub(crate) fn judge(&self, reading: Reading, subject: BTreeMap<String, String>, samples: impl IntoIterator<Item = (Timestamp, f64)>, through: Timestamp) -> Alert<ThresholdState> {
         let samples = samples.into_iter().filter(|(at, value)| *at <= through && !value.is_nan()).sorted_by_key(|(at, _)| *at).collect::<Vec<_>>();
         let latest = samples.last().copied();
         let (since, state) = match self.condition {
-            Threshold::Limit(limit) if reading == Reading::Increase => Limit { held: Duration::ZERO, ..limit }.judge(&samples, through),
             Threshold::Limit(limit) => limit.judge(&samples, through),
             Threshold::Absent { held } => (latest.map(|(at, _)| at), latest.is_none_or(|(at, _)| at.duration_since(through).unsigned_abs() >= held).into()),
         };

@@ -145,7 +145,7 @@ fn backend(version: &str) -> Backend { Backend::Service { name: format!("api-{ve
 - Ask in `liveness` for the program alone, or a database that is down restarts every copy
 - `Check::Grpc` without a service needs a connection alone. With one, it asks the health service of the server, and `""` stands for all of it
 - Without a `group` in `user`, the image says which one its user has
-- Copies spread over zones and nodes where the scheduler can do so. A disruption budget lets a node drain take one copy at a time
+- Copies spread over nodes and zones by the default of the scheduler, which needs no zone on the nodes. A disruption budget lets a node drain take one copy at a time
 
 What an image says for itself does not all apply in a cluster:
 - Nothing reads its `HEALTHCHECK`. Give the same command, interval, limit and count of failures in `readiness`

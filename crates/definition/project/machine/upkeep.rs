@@ -28,7 +28,6 @@ pub struct Upkeep {
 }
 
 impl Upkeep {
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.packages.is_empty() && self.files.is_empty() && self.sysctls.is_empty() && !self.firewall }
 }
 
@@ -50,7 +49,6 @@ pub struct Maintenance {
 }
 
 impl Maintenance {
-    #[must_use]
     pub fn window(&self, now: Timestamp) -> Option<(Timestamp, Timestamp)> {
         let start = self.opens.newest(now)?;
         let end = start.checked_add(*self.within.as_ref()).ok()?;
@@ -69,7 +67,6 @@ pub enum Recovery {
 }
 
 impl Recovery {
-    #[must_use]
     pub const fn automatic(&self) -> Option<&AutomaticRecovery> { if let Self::Automatic(recovery) = self { Some(recovery) } else { None } }
 }
 

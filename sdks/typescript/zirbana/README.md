@@ -454,7 +454,7 @@ await db.start();
 
 ## [04]-[COMMANDS]
 
-`Engine.invoke` infers the input and result from the operation name. To pass a request between functions, use `Invocation` from `zirbana/engine` and call `engine.invoke(...request)`. Import report types from `zirbana/operations`. Words in a report are typed as `LiteralUnion`, as an engine newer than the SDK can send others. Project commands search upward from `directory` for the nearest definition. To use a [compiled definition](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions) in its place, pass `{ definition }` with the result of `config`.
+`Engine.invoke` infers the input and result from the operation name. To pass a request between functions, use `Invocation` from `zirbana/engine` and call `engine.invoke(...request)`. Import report types from `zirbana/operations`. Types of words in a report, such as `Severity`, also admit other text, as an engine newer than the SDK can send it. Project commands search upward from `directory` for the nearest definition. To use a [compiled definition](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions) in its place, pass `{ definition }` with the result of `config`.
 
 ### [04.1]-[RUNS]
 

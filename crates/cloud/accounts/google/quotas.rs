@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 use google_cloud_api_cloudquotas_v1::client::CloudQuotas;
 use google_cloud_api_cloudquotas_v1::model::{DimensionsInfo, QuotaInfo};
 
-use super::{PROVIDER, Project, items};
+use super::{Project, items};
 use crate::errors::ProviderError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -14,8 +14,7 @@ impl Project {
         let parent = format!("projects/{}/locations/global/services/{service}", self.id);
         let read = async || {
             let quotas = self.client.open(CloudQuotas::builder()).await?;
-            let listed = items(quotas.list_quota_infos().set_parent(&parent).by_item()).try_collect::<Vec<_>>().await;
-            listed.map(Arc::from).map_err(ProviderError::sdk(PROVIDER, "list the limits of Cloud Quotas"))
+            items(quotas.list_quota_infos().set_parent(&parent).by_item()).try_collect::<Vec<_>>().await.map(Arc::from)
         };
         self.client.cache.get(&parent, read).await
     }

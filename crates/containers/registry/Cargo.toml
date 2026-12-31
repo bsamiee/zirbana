@@ -29,20 +29,20 @@ axum = { workspace = true, features = ["http1", "tokio"], optional = true }
 backon.workspace = true
 base64.workspace = true
 bytes.workspace = true
-docker_credential.workspace = true
+derive_more = { workspace = true, features = ["debug"] }
 digest-io = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["debug", "display"] }
+docker_credential.workspace = true
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 hex.workspace = true
 http.workspace = true
 http-auth.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
+itertools.workspace = true
 oci-client.workspace = true
-oci-spec = { workspace = true, features = ["distribution", "image"] }
+oci-spec = { workspace = true, features = ["distribution"] }
 reqwest = { workspace = true, features = ["form", "json", "query", "rustls"] }
 secrecy.workspace = true
 serde.workspace = true
@@ -62,8 +62,9 @@ url.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
+tls-listener.workspace = true
 tokio = { workspace = true, features = ["macros"] }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true

@@ -2,50 +2,276 @@
 
 from typing import Literal, NotRequired, TypedDict
 
+
 PROTOCOL = "ded0a36d"
+
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
-type Action = ActionName | ActionOpen | ActionRecord
+
+class WorkerOrigin(TypedDict, closed=True):
+    process: str
+    release: str
 
 
-type ActionName = Literal["prepare", "read"]
+
+class WorkerConfig(TypedDict, closed=True):
+    grace_period: NotRequired[str]
+    """(default: \"PT8S\")"""
+    lease: NotRequired[str]
+    """(default: \"PT30S\")"""
+    message: NotRequired[JsonValue]
+    origin: NotRequired[WorkerOrigin | None]
+    poll_interval: NotRequired[str]
+    """(default: \"PT1S\")"""
+    replica: NotRequired[str | None]
+    retry: NotRequired[RetryPolicy]
+    """(default: {\"attempts\":5,\"cap\":\"PT5M\",\"initial\":\"PT1S\",\"jitter\":false})"""
+    schedules: NotRequired[list[Schedule]]
+    timeout: NotRequired[str | None]
+    version: NotRequired[str | None]
 
 
-class ActionOpen(TypedDict, closed=True):
-    open: ActionOpenFields
+
+class Source(TypedDict, closed=True):
+    url: str
+    name: str
+    group: NotRequired[Group | None]
+    pool_url: NotRequired[str | None]
 
 
-class ActionOpenFields(TypedDict, closed=True):
-    operation: Operation
-    within: NotRequired[int | None]
+
+class Schedule(TypedDict, closed=True):
+    cron: str
+    missed: NotRequired[MissedTimes]
+    """(default: \"newest\")"""
+    name: NotRequired[str]
+    """(default: \"\")"""
 
 
-class ActionRecord(TypedDict, closed=True):
-    record: ActionRecordFields
+
+class RetryPolicy(TypedDict, closed=True):
+    attempts: NotRequired[int]
+    """(default: 5)"""
+    cap: NotRequired[str]
+    """(default: \"PT5M\")"""
+    initial: NotRequired[str]
+    """(default: \"PT1S\")"""
+    jitter: NotRequired[bool]
+    """(default: false)"""
 
 
-class ActionRecordFields(TypedDict, closed=True):
+
+class ResponseWork(TypedDict, closed=True):
+    work: Envelope
+
+
+
+class ResponseRevokeFields(TypedDict):
+    delivery: str
+    reason: CancellationReason
+
+
+
+class ResponseRevoke(TypedDict, closed=True):
+    revoke: ResponseRevokeFields
+
+
+
+class ResponseRefusedFields(TypedDict):
+    delivery: str
+    request: int
+    reason: str
+
+
+
+class ResponseRefused(TypedDict, closed=True):
+    refused: ResponseRefusedFields
+
+
+
+class ResponseCancelFields(TypedDict):
+    delivery: str
+    reason: CancellationReason
+
+
+
+class ResponseCancel(TypedDict, closed=True):
+    cancel: ResponseCancelFields
+
+
+
+class ResponseAnswerFields(TypedDict):
+    delivery: str
+    request: int
+    value: Answer
+
+
+
+class ResponseAnswer(TypedDict, closed=True):
+    answer: ResponseAnswerFields
+
+
+type Response = ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke | Literal["shutdown"]
+
+
+
+class Reservation(TypedDict):
+    key: str
+    unknown: bool
     receipt: NotRequired[str | None]
-    result: NotRequired[JsonValue]
 
 
-type Answer = AnswerOpened | AnswerRecorded
+
+class RequestEndFields(TypedDict, closed=True):
+    delivery: str
+    request: int
+    failure: NotRequired[Failure | None]
 
 
-class AnswerOpened(TypedDict, closed=True):
-    opened: Reservation
+
+class RequestEnd(TypedDict, closed=True):
+    end: RequestEndFields
 
 
-class AnswerRecorded(TypedDict, closed=True):
-    recorded: JsonValue
+
+class RequestCompleteFields(TypedDict, closed=True):
+    delivery: str
+    outcome: Outcome
 
 
-type CancellationReason = Literal["timeout", "expired", "shutdown", "lost", "suspended"]
+
+class RequestComplete(TypedDict, closed=True):
+    complete: RequestCompleteFields
 
 
-class Envelope(TypedDict, closed=True):
+
+class RequestCallFields(TypedDict, closed=True):
+    delivery: str
+    request: int
+    action: Action
+
+
+
+class RequestCall(TypedDict, closed=True):
+    call: RequestCallFields
+
+
+type Request = RequestCall | RequestEnd | RequestComplete | Literal["shutdown"]
+
+
+
+class OutcomeRetryFields(TypedDict, closed=True):
+    delay: NotRequired[str | None]
+    reason: NotRequired[str | None]
+
+
+
+class OutcomeRetry(TypedDict, closed=True):
+    retry: OutcomeRetryFields
+
+
+type OutcomeName = Literal["completed", "diverged"]
+
+
+
+class OutcomeFailedFields(TypedDict, closed=True):
+    reason: NotRequired[str | None]
+
+
+
+class OutcomeFailed(TypedDict, closed=True):
+    failed: OutcomeFailedFields
+
+
+type Outcome = OutcomeRetry | OutcomeFailed | OutcomeName
+
+
+
+class OperationWaitFields(TypedDict, closed=True):
+    name: str
+    timeout: str
+
+
+
+class OperationWait(TypedDict, closed=True):
+    wait: OperationWaitFields
+
+
+
+class OperationStepFields(TypedDict, closed=True):
+    name: str
+
+
+
+class OperationStep(TypedDict, closed=True):
+    step: OperationStepFields
+
+
+
+class OperationSleepFields(TypedDict, closed=True):
+    duration: str
+
+
+
+class OperationSleep(TypedDict, closed=True):
+    sleep: OperationSleepFields
+
+
+
+class OperationEffectFields(TypedDict, closed=True):
+    name: str
+
+
+
+class OperationEffect(TypedDict, closed=True):
+    effect: OperationEffectFields
+
+
+type Operation = OperationStep | OperationEffect | OperationSleep | OperationWait | Literal["completion"]
+
+
+type MissedTimes = Literal["newest", "all", "skip"]
+
+
+
+class Initialize(TypedDict, closed=True):
+    protocol: str
+    source: Source
+    slots: NotRequired[int]
+    """(default: 1)"""
+    worker: NotRequired[WorkerConfig]
+
+
+type InitialPositionName = Literal["start", "end"]
+
+
+
+class InitialPositionAt(TypedDict, closed=True):
+    at: int
+
+
+type InitialPosition = InitialPositionAt | InitialPositionName
+
+
+_Group = TypedDict("_Group", {
+    "from": NotRequired[InitialPosition],
+})
+
+
+class Group(_Group, closed=True):
+    name: str
+
+
+
+class Failure(TypedDict, closed=True):
+    code: NotRequired[str | None]
+    reason: NotRequired[str | None]
+
+
+
+class Envelope(TypedDict):
     id: str
     delivery: str
     attempt: int
@@ -56,227 +282,48 @@ class Envelope(TypedDict, closed=True):
     position: NotRequired[int | None]
 
 
-class Failure(TypedDict, closed=True):
-    code: NotRequired[str | None]
-    reason: NotRequired[str | None]
+type CancellationReason = Literal["timeout", "expired", "shutdown", "lost", "suspended"]
 
 
-_Group = TypedDict("_Group", {
-    "from": "NotRequired[InitialPosition]",
-})
 
+class AnswerRecorded(TypedDict, closed=True):
+    recorded: JsonValue
 
-class Group(_Group, closed=True):
-    name: str
 
 
-type InitialPosition = InitialPositionName | InitialPositionAt
+class AnswerOpened(TypedDict, closed=True):
+    opened: Reservation
 
 
-class InitialPositionAt(TypedDict, closed=True):
-    at: int
+type Answer = AnswerOpened | AnswerRecorded
 
 
-type InitialPositionName = Literal["start", "end"]
 
-
-class Initialize(TypedDict, closed=True):
-    protocol: str
-    source: Source
-    slots: NotRequired[int]
-    worker: NotRequired[WorkerConfig]
-
-
-type MissedTimes = Literal["newest", "all", "skip"]
-
-
-type Operation = OperationCompletion | OperationStep | OperationEffect | OperationSleep | OperationWait
-
-
-type OperationCompletion = Literal["completion"]
-
-
-class OperationEffect(TypedDict, closed=True):
-    effect: OperationEffectFields
-
-
-class OperationEffectFields(TypedDict, closed=True):
-    name: str
-
-
-class OperationSleep(TypedDict, closed=True):
-    sleep: OperationSleepFields
-
-
-class OperationSleepFields(TypedDict, closed=True):
-    duration: str
-
-
-class OperationStep(TypedDict, closed=True):
-    step: OperationStepFields
-
-
-class OperationStepFields(TypedDict, closed=True):
-    name: str
-
-
-class OperationWait(TypedDict, closed=True):
-    wait: OperationWaitFields
-
-
-class OperationWaitFields(TypedDict, closed=True):
-    name: str
-    timeout: str
-
-
-type Outcome = OutcomeName | OutcomeRetry | OutcomeFailed
-
-
-class OutcomeFailed(TypedDict, closed=True):
-    failed: OutcomeFailedFields
-
-
-class OutcomeFailedFields(TypedDict, closed=True):
-    reason: NotRequired[str | None]
-
-
-type OutcomeName = Literal["completed", "diverged"]
-
-
-class OutcomeRetry(TypedDict, closed=True):
-    retry: OutcomeRetryFields
-
-
-class OutcomeRetryFields(TypedDict, closed=True):
-    delay: NotRequired[str | None]
-    reason: NotRequired[str | None]
-
-
-type Request = RequestShutdown | RequestCall | RequestEnd | RequestComplete
-
-
-class RequestCall(TypedDict, closed=True):
-    call: RequestCallFields
-
-
-class RequestCallFields(TypedDict, closed=True):
-    delivery: str
-    request: int
-    action: Action
-
-
-class RequestComplete(TypedDict, closed=True):
-    complete: RequestCompleteFields
-
-
-class RequestCompleteFields(TypedDict, closed=True):
-    delivery: str
-    outcome: Outcome
-
-
-class RequestEnd(TypedDict, closed=True):
-    end: RequestEndFields
-
-
-class RequestEndFields(TypedDict, closed=True):
-    delivery: str
-    request: int
-    failure: NotRequired[Failure | None]
-
-
-type RequestShutdown = Literal["shutdown"]
-
-
-class Reservation(TypedDict, closed=True):
-    key: str
-    unknown: bool
+class ActionRecordFields(TypedDict, closed=True):
     receipt: NotRequired[str | None]
+    result: NotRequired[JsonValue]
 
 
-type Response = ResponseShutdown | ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke
+
+class ActionRecord(TypedDict, closed=True):
+    record: ActionRecordFields
 
 
-class ResponseAnswer(TypedDict, closed=True):
-    answer: ResponseAnswerFields
+
+class ActionOpenFields(TypedDict, closed=True):
+    operation: Operation
+    within: NotRequired[int | None]
 
 
-class ResponseAnswerFields(TypedDict, closed=True):
-    delivery: str
-    request: int
-    value: Answer
+
+class ActionOpen(TypedDict, closed=True):
+    open: ActionOpenFields
 
 
-class ResponseCancel(TypedDict, closed=True):
-    cancel: ResponseCancelFields
+type ActionName = Literal["prepare", "read"]
 
 
-class ResponseCancelFields(TypedDict, closed=True):
-    delivery: str
-    reason: CancellationReason
-
-
-class ResponseRefused(TypedDict, closed=True):
-    refused: ResponseRefusedFields
-
-
-class ResponseRefusedFields(TypedDict, closed=True):
-    delivery: str
-    request: int
-    reason: str
-
-
-class ResponseRevoke(TypedDict, closed=True):
-    revoke: ResponseRevokeFields
-
-
-class ResponseRevokeFields(TypedDict, closed=True):
-    delivery: str
-    reason: CancellationReason
-
-
-type ResponseShutdown = Literal["shutdown"]
-
-
-class ResponseWork(TypedDict, closed=True):
-    work: Envelope
-
-
-class RetryPolicy(TypedDict, closed=True):
-    attempts: NotRequired[int]
-    cap: NotRequired[str]
-    initial: NotRequired[str]
-    jitter: NotRequired[bool]
-
-
-class Schedule(TypedDict, closed=True):
-    cron: str
-    missed: NotRequired[MissedTimes]
-    name: NotRequired[str]
-
-
-class Source(TypedDict, closed=True):
-    url: str
-    name: str
-    group: NotRequired[Group | None]
-    pool_url: NotRequired[str | None]
-
-
-class WorkerConfig(TypedDict, closed=True):
-    grace_period: NotRequired[str]
-    lease: NotRequired[str]
-    message: NotRequired[JsonValue]
-    origin: NotRequired[WorkerOrigin | None]
-    poll_interval: NotRequired[str]
-    replica: NotRequired[str | None]
-    retry: NotRequired[RetryPolicy]
-    schedules: NotRequired[list[Schedule]]
-    timeout: NotRequired[str | None]
-    version: NotRequired[str | None]
-
-
-class WorkerOrigin(TypedDict, closed=True):
-    process: str
-    release: str
+type Action = ActionOpen | ActionRecord | ActionName
 
 
 __all__ = ()

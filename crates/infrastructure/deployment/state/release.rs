@@ -7,6 +7,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana::app::App;
@@ -32,39 +33,32 @@ use zirbana_state::exchange::Receipt;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::application::image::Builds;
 use crate::definition::values::Values;
 use crate::state::replicas::Placed;
 use crate::state::work::workloads::Generation;
-use crate::state::work::{Infrastructure, Resource, Rewrite, Settled, Staged};
+use crate::state::work::{Infrastructure, Rewrite, stored};
 use crate::state::{Snapshot, sealed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Schema {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<RecordedName>,
+    pub instance: Option<RecordedName> = None,
     pub owner: Address,
     pub digest: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Contents {
     pub app: App,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repository: Option<Box<ImageRepository>>,
-    pub place: Vec<Place>,
-    pub overrides: Vec<Override>,
-    pub routes: Vec<Route>,
-    pub schemas: Vec<Schema>,
+    pub repository: Option<Box<ImageRepository>> = None,
+    pub place: Vec<Place> = Vec::new(),
+    pub overrides: Vec<Override> = Vec::new(),
+    pub routes: Vec<Route> = Vec::new(),
+    pub schemas: Vec<Schema> = Vec::new(),
     pub identity: Fingerprint,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub credentials: BTreeSet<Generation>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub imports: BTreeMap<RecordedAddress, Receipt>,
+    pub credentials: BTreeSet<Generation> = BTreeSet::new(),
+    pub imports: BTreeMap<RecordedAddress, Receipt> = BTreeMap::new(),
 }
 
 impl Contents {
@@ -73,7 +67,7 @@ impl Contents {
         named: &Environment,
         placement: &Placement,
         schemas: &[Schema],
-        builds: &Builds<'_>,
+        built: Vec<Value>,
         (values, imports): (Values<'_>, BTreeMap<RecordedAddress, Receipt>),
         (state, key): (&Snapshot, &SecretString),
     ) -> Result<Self, DeploymentError> {
@@ -83,18 +77,18 @@ impl Contents {
         let is_own = |target: &Address| id.contains(target);
         let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if is_own(address))).filter_map(sizes).collect::<Vec<_>>();
         let overrides = named.overrides.iter().filter(|stated| stated.app == app.id).cloned().collect::<Vec<_>>();
-        let (routed, _) = named.addressed_routes(&values.document.apps);
+        let (routed, _) = values.view().addressed_routes();
         let routes = routed.into_iter().map(|(_, routed)| routed.route).filter(|route| matches!(&route.target, Target::Declared(address) if is_own(address)));
         let routes = routes.map(|route| Route { options: ResourceOptions::default(), ..route }).collect::<Vec<_>>();
         let environments = app.processes().map(|process| Ok((process.0, values.process(app, process).specification(key)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
         let [arguments, _] = values.build(app);
-        let (built, arguments, app) = (builds.identities(app.id.name())?, arguments.specification(key)?, app.stated());
+        let (arguments, app) = (arguments.specification(key)?, app.stated());
         let (program, stated) = (app.without_documents(), overrides.iter().filter_map(Override::without_rollout).collect::<Vec<_>>());
         let identities = built.into_iter().map(|built| sealed(key, &(&program, &place, &stated, &routes, &schemas, &environments, &arguments, built))).collect::<Result<Vec<_>, _>>()?;
         let recorded = state.record(&id.child(Segment::Release)).into_iter().flat_map(|record| record.open().into_iter().chain(&record.current)).filter(|request| request.action != Action::Remove);
-        let repository = values.document.registry(named).filter(|_| !matches!(app.source, Source::Image(_))).cloned().map(Box::new);
+        let repository = values.view().repository().filter(|_| !matches!(app.source, Source::Image(_))).cloned().map(Box::new);
         let is_repeated = |contents: &&Self| (&contents.repository, &contents.credentials, &contents.imports) == (&repository, &credentials, &imports) && identities.contains(&contents.identity);
-        let repeated = recorded.filter_map(|request| Self::work(&request.work)).find(is_repeated).cloned();
+        let repeated = recorded.filter_map(|request| request.work_of::<Self>()).find(is_repeated).cloned();
         let identity = identities.first().copied().ok_or_else(|| DockerError::Missing { subject: id.to_string() })?;
         Ok(repeated.unwrap_or(Self { app, repository, place, overrides, routes, schemas, identity, credentials, imports }))
     }
@@ -118,8 +112,7 @@ impl Contents {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Rewrite, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[stored(PartialOrd, Ord, schemars::JsonSchema)]
 pub struct Replica {
     pub owner: Address,
     pub target: Option<ComputeTarget>,
@@ -127,7 +120,6 @@ pub struct Replica {
 }
 
 impl Replica {
-    #[must_use]
     pub fn machine(&self) -> Option<&Name> { self.target.as_ref()?.try_as_machine_ref().map(Id::name) }
 
     pub(crate) fn selected(&self, address: &Address) -> bool {
@@ -149,29 +141,22 @@ impl fmt::Display for Replica {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct BuildInputs {
     pub capture: Digest,
     #[serde(default, skip_serializing_if = "Sources::is_empty")]
     pub sources: Sources,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default)]
 pub struct Running {
-    pub images: BTreeMap<ComputeTarget, Digest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<BuildInputs>,
-    pub last_runs: BTreeMap<Address, String>,
+    pub images: BTreeMap<ComputeTarget, Digest> = BTreeMap::new(),
+    pub inputs: Option<BuildInputs> = None,
+    pub last_runs: BTreeMap<Address, String> = BTreeMap::new(),
 }
 
 impl Running {
-    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<&Self> { request.settled()?.outputs_of::<Contents>() }
-
-    pub(crate) fn image(&self, machine: &Name) -> Option<&Digest> {
-        self.images.iter().find(|(target, _)| target.try_as_machine_ref().is_some_and(|on| on.name() == machine)).map(|(_, digest)| digest)
-    }
+    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<&Self> { request.outputs_of::<Contents>() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,13 +166,18 @@ pub(crate) struct Release {
 }
 
 impl Release {
-    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { contents: Contents::work(&request.work)?.clone(), running: Running::read(request)?.clone() }) }
+    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { contents: request.work_of::<Contents>()?.clone(), running: Running::read(request)?.clone() }) }
 
     pub(crate) fn published(&self) -> impl Iterator<Item = Reference> { self.contents.registry_images(self.running.images.values()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+impl From<ReleaseVersion<'_>> for Release {
+    fn from(ReleaseVersion { contents, images, inputs, .. }: ReleaseVersion<'_>) -> Self {
+        Self { contents: contents.clone(), running: Running { images: images.clone(), inputs: inputs.cloned(), ..Running::default() } }
+    }
+}
+
+#[stored(schemars::JsonSchema)]
 pub struct RefusedStart {
     #[schemars(with = "String")]
     pub at: Timestamp,
@@ -205,10 +195,7 @@ pub struct WaitingVersion {
 }
 
 impl WaitingVersion {
-    pub(crate) fn release(&self) -> Option<Release> {
-        let ReleaseVersion { contents, images, inputs, .. } = ReleaseVersion::read(&self.request)?;
-        Some(Release { contents: contents.clone(), running: Running { images: images.clone(), inputs: inputs.cloned(), ..Running::default() } })
-    }
+    pub(crate) fn release(&self) -> Option<Release> { ReleaseVersion::read(&self.request).map(Release::from) }
 
     pub(crate) fn copies(&self) -> BTreeMap<ComputeTarget, usize> {
         let placed = self.placed.values().flatten().map(|(target, copies)| (target.clone(), *copies));
@@ -264,17 +251,15 @@ impl RolloutStage {
     }
 }
 
-impl Staged for RolloutStage {
-    fn stage(&self) -> &'static str {
+impl RolloutStage {
+    pub(super) const fn stage(&self) -> &'static str {
         match &self.rollout {
             _ if self.is_replaced => "replaced",
             None => "beginning",
-            Some(Rollout::Shift(_)) => "shifting",
-            Some(Rollout::Analysis(_)) => "comparing",
+            Some(rollout) if rollout.analysis().is_some() => "comparing",
+            Some(_) => "shifting",
         }
     }
-
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -287,14 +272,16 @@ pub(crate) struct ReleaseVersion<'state> {
 
 impl<'state> ReleaseVersion<'state> {
     pub(crate) fn read(request: &'state Request<Infrastructure>) -> Option<Self> {
-        let (images, inputs) = match request.settled() {
-            Some(outputs) => outputs.outputs_of::<Contents>().map(|running| (&running.images, &running.inputs)),
-            None => Contents::receipt(request.receipt.as_ref()?).map(|stage| (&stage.images, &stage.inputs)),
+        let (images, inputs) = match request.outputs() {
+            Some(outputs) => outputs.values_of::<Contents>().map(|running| (&running.images, &running.inputs)),
+            None => request.receipt_of::<Contents>().map(|stage| (&stage.images, &stage.inputs)),
         }?;
-        let contents = Contents::work(&request.work).filter(|_| request.action != Action::Remove)?;
+        let contents = request.work_of::<Contents>().filter(|_| request.action != Action::Remove)?;
         Some(Self { release: request.release.unwrap_or(request.id), contents, images, inputs: inputs.as_ref() })
     }
 }
+
+zirbana::Rewrite! { Infrastructure: Rollout, Sources }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -302,14 +289,14 @@ impl Snapshot {
     pub(crate) fn versions(&self, app: &Id<{ Kind::App }>) -> (Split, Versions<Option<ReleaseVersion<'_>>>) {
         let record = self.record(&Address::from(app).child(Segment::Release));
         let stable = record.and_then(|record| ReleaseVersion::read(record.current.as_ref()?));
-        let open = record.and_then(Record::open).and_then(|request| Some((Contents::receipt(request.receipt.as_ref()?)?.split(), ReleaseVersion::read(request))));
+        let open = record.and_then(Record::open).and_then(|request| Some((request.receipt_of::<Contents>()?.split(), ReleaseVersion::read(request))));
         open.map_or((Split::Stable, Versions { candidate: None, stable }), |(split, candidate)| (split, Versions { candidate, stable }))
     }
 
     pub(crate) fn rollouts(&self) -> impl Iterator<Item = (Id<{ Kind::App }>, &Request<Infrastructure>, &RolloutStage)> {
         self.apps().filter_map(|(app, record)| {
             let request = record.open()?;
-            Some((app, request, Contents::receipt(request.receipt.as_ref()?)?))
+            Some((app, request, request.receipt_of::<Contents>()?))
         })
     }
 

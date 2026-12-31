@@ -1,3 +1,4 @@
+use core::fmt::Display;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -7,8 +8,10 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
+use serde::de::DeserializeOwned;
 use zirbana::app::process::{Liveness, Ready};
-use zirbana::daemon::{Binary, CommandLine, Daemon, HostDuty, Program, Supervision};
+use zirbana::daemon::{Binary, CommandLine, Daemon, HostDuty, MEMBER, Program, ROUTER, Supervision};
+use zirbana::decoding::read;
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
 use zirbana::program::Destination;
@@ -19,28 +22,75 @@ use zirbana_machine::Machine;
 use zirbana_machine::files::Owner;
 use zirbana_placement::connection::{CONTAINER_AUTHORITIES, authority, shared_authority};
 use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::resources::Resource;
 use zirbana_service_manager::plan::{Difference, Plan, Settings};
-use zirbana_service_manager::supervision::{Limits, Logs, Reload, Restart, Scope, ServiceReload, Start, Stop};
+use zirbana_service_manager::supervision::{Limits, Logs, Manager, Reload, Restart, Scope, ServiceReload, Start, Stop};
 use zirbana_service_manager::{Activation, Field, File, Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, Trigger, readiness};
 
 use super::bootstrap::engine_path;
-use crate::definition::values::{FileInput, Inputs, Unstarted, Values, authority_path, plain_variables};
-use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
+use crate::definition::values::{FileInput, Inputs, Unstarted, authority_path, plain_variables};
+use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
+use crate::operator::Context;
+use crate::state::work::Infrastructure;
 use crate::state::work::duties::Duty;
 use crate::state::work::machines::{self, Activity, Unit, UnitSecrets};
 use crate::state::work::registration::Registration;
-use crate::state::work::{Infrastructure, Resource};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Located<Keep> {
-    pub(crate) daemons: Vec<Daemon<Keep, Scope>>,
+#[derive(Default)]
+pub(crate) struct Programs {
+    pub(crate) daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
+    pub(crate) services: Vec<Service>,
     pub(crate) failures: BTreeMap<Address, DeploymentError>,
 }
 
-impl<Keep> Located<Keep> {
-    pub(crate) fn complete(self) -> Result<Vec<Daemon<Keep, Scope>>, DeploymentError> { DeploymentError::all(self.failures.into_values()).map(|()| self.daemons) }
+// --- [NAMES]
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::From)]
+pub(crate) enum UnitName {
+    #[from]
+    Duty(HostDuty),
+    #[display("{}", _0.name())]
+    Daemon(Id<{ Kind::Daemon }>),
+    #[display("{_0}.{MEMBER}")]
+    Member(String),
+    #[display("{_0}.{ROUTER}")]
+    Router(String),
+}
+
+impl UnitName {
+    pub(crate) fn read(project: &Project, service: &str) -> Option<Self> {
+        let unit = service.strip_prefix(&service_prefix(project))?;
+        match unit.rsplit_once('.') {
+            Some((instance, MEMBER)) => Some(Self::Member(instance.to_owned())),
+            Some((instance, ROUTER)) => Some(Self::Router(instance.to_owned())),
+            Some(_) => None,
+            None => unit.parse().map(Self::Duty).ok().or_else(|| Id::parse_name(unit).map(Self::Daemon).ok()),
+        }
+    }
+
+    pub(crate) fn daemon(&self) -> Option<Id<{ Kind::Daemon }>> {
+        match self {
+            Self::Duty(duty) => Id::parse_name(duty.into_str()).ok(),
+            Self::Daemon(id) => Some(id.clone()),
+            Self::Member(_) | Self::Router(_) => None,
+        }
+    }
+
+    pub(crate) fn service_name(&self, project: &Project) -> String { format!("{}{self}", service_prefix(project)) }
+
+    pub(crate) fn id(&self, project: &Project, scope: Scope) -> ServiceId { ServiceId::new(self.service_name(project), scope) }
+
+    pub(crate) fn place(&self, project: &Project) -> (ServiceId, PathBuf) { (self.id(project, Scope::System), settings_path(project, self)) }
+
+    pub(crate) async fn settings<T: DeserializeOwned>(&self, machine: &Machine, project: &Project) -> Result<Option<T>, DeploymentError> {
+        let installed = machine.root().read(&settings_path(project, self)).await?;
+        Ok(installed.map(|installed| read(&installed)).transpose()?)
+    }
+
+    pub(crate) async fn dismiss(&self, machine: Machine, project: &Project) -> Result<(), DeploymentError> { Ok(services_on(machine).await?.uninstall(&self.service_name(project)).await?) }
 }
 
 // --- [SERVICES]
@@ -48,31 +98,35 @@ impl<Keep> Located<Keep> {
 pub(crate) struct ProjectServices<'run> {
     pub(crate) manager: ServiceManager,
     pub(crate) prefix: String,
-    project: &'run Project,
-    environment: Option<&'run Name>,
+    context: &'run Context<'run>,
     machine: Option<&'run Id<{ Kind::Machine }>>,
-    bound: NonZero<usize>,
 }
 
 impl<'run> ProjectServices<'run> {
-    pub(crate) fn new(manager: ServiceManager, project: &'run Project, environment: Option<&'run Name>, machine: Option<&'run Id<{ Kind::Machine }>>, bound: NonZero<usize>) -> Self {
-        Self { manager, prefix: service_prefix(project), project, environment, machine, bound }
+    pub(crate) fn new(context: &'run Context<'run>, manager: ServiceManager, machine: Option<&'run Id<{ Kind::Machine }>>) -> Self {
+        Self { manager, prefix: service_prefix(&context.project), context, machine }
     }
 
-    pub(crate) fn daemon_id(&self, service: &str) -> Option<Id<{ Kind::Daemon }>> { Id::parse_name(service.strip_prefix(&self.prefix)?).ok() }
+    pub(crate) fn daemon_id(&self, service: &str) -> Option<Id<{ Kind::Daemon }>> { UnitName::read(&self.context.project, service)?.daemon() }
 
     // --- [DECLARATIONS]
 
-    pub(crate) fn configured(
+    pub(crate) async fn programs(
         &self,
-        daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>],
-        root: &Path,
-        values: Values<'_>,
+        daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
         includes: impl Fn(&Address) -> bool,
-    ) -> (Vec<Service>, Vec<(Address, DeploymentError)>) {
+    ) -> Result<Programs, DeploymentError> {
+        let here = self.machine.map_or_default(|machine| related(daemons, machine, &includes));
+        let (daemons, mut failures) = located(&self.manager.machine, Manager::Systemd.default_path().as_ref(), here, self.context.run.parallel).await?;
+        let (services, unfilled) = self.configured(&daemons, |owner| includes(owner) && !failures.contains_key(owner));
+        failures.extend(unfilled);
+        Ok(Programs { daemons, services, failures })
+    }
+
+    pub(crate) fn configured(&self, daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>], includes: impl Fn(&Address) -> bool) -> (Vec<Service>, Vec<(Address, DeploymentError)>) {
         let declared = daemons.iter().map(|daemon| {
-            let (address, service) = (Address::from(&daemon.id), service(&self.prefix, daemon, &self.manager.home, root));
-            let filled = includes(&address).then(|| values.daemon(daemon).settled().resolve(&Unstarted).and_then(|inputs| with_inputs(service.clone(), inputs)));
+            let (address, service) = (Address::from(&daemon.id), service(&self.prefix, daemon, &self.manager.home, &self.context.host.root));
+            let filled = includes(&address).then(|| self.context.values().daemon(daemon).settled().resolve(&Unstarted).and_then(|inputs| with_inputs(service.clone(), inputs)));
             match filled.transpose() {
                 Ok(filled) => (filled.unwrap_or(service), None),
                 Err(error) => (service, Some((address, error))),
@@ -82,8 +136,9 @@ impl<'run> ProjectServices<'run> {
         (services, failures.into_iter().flatten().collect())
     }
 
-    pub(crate) fn unresolved<'server, Keep>(&self, daemon: &Daemon<Keep, Scope>, values: Values<'_>, suppliers: impl Iterator<Item = &'server Name>) -> BTreeSet<Difference> {
-        let (program, trust) = (values.daemon(daemon), trust(EngineHome::new(daemon.scope, &self.manager.home), self.project));
+    pub(crate) fn unresolved<'server, Keep>(&self, daemon: &Daemon<Keep, Scope>, suppliers: impl Iterator<Item = &'server Name>) -> BTreeSet<Difference> {
+        let (values, trust) = (self.context.values(), trust(EngineHome::new(daemon.scope, &self.manager.home), &self.context.project));
+        let program = values.daemon(daemon);
         let is_connected = program.connections().next().is_some();
         let authorities = suppliers.map(|server| authority(&trust, server)).chain([shared_authority(&trust)]).filter(|_| is_connected).map(|file| Difference::File(file.into()));
         let pending = program.pending().filter_map(|destination| match destination {
@@ -111,7 +166,7 @@ impl<'run> ProjectServices<'run> {
         if observed.and_then(|observed| self.planned(services, observed).ok()).is_some_and(is_current) {
             return Ok(());
         }
-        self.manager.reconcile(&self.prefix, services, is_selected, self.bound).await.map_err(|failures| self.refused(failures))
+        self.manager.reconcile(&self.prefix, services, is_selected, self.context.run.parallel).await.map_err(|failures| self.refused(failures))
     }
 
     pub(crate) async fn bind<Keep, On>(
@@ -121,7 +176,7 @@ impl<'run> ProjectServices<'run> {
         inputs: Inputs,
         previous: Option<&UnitSecrets>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let name = format!("{}{}", self.prefix, daemon.id.name());
+        let name = UnitName::Daemon(daemon.id.clone()).service_name(&self.context.project);
         let (own, others): (Vec<_>, Vec<_>) = services.into_iter().partition(|service| service.id.name == name);
         let service = own.into_iter().next().ok_or_else(|| DeploymentError::Destination { name, reason: "is no longer declared".to_owned() })?;
         let service = with_inputs(service, inputs)?;
@@ -144,10 +199,14 @@ impl<'run> ProjectServices<'run> {
 
     pub(crate) fn duty(&self, service: &Service) -> Result<Outputs<Infrastructure>, DeploymentError> { self.registered::<Duty>(service, None) }
 
-    fn registered<K: Resource<Outputs = Unit, Secrets = UnitSecrets>>(&self, service: &Service, registration: Option<Registration>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    fn registered<K: Resource<Infrastructure, Outputs = Unit, Secrets = UnitSecrets>>(
+        &self,
+        service: &Service,
+        registration: Option<Registration>,
+    ) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let Settings { fields, variables } = self.manager.settings(service)?;
         let unit = Unit { settings: fields, enabled: service.start == Activation::Automatic, process: Activity::expected(service) };
-        Ok(K::complete(unit, UnitSecrets { variables, registration }))
+        Ok(Outputs::confidential::<K>(unit, UnitSecrets { variables, registration }))
     }
 
     // --- [REFUSALS]
@@ -171,7 +230,7 @@ impl<'run> ProjectServices<'run> {
             _ => None,
         };
         let refusals = failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec);
-        refusals.map_or_else(|| failures.into(), |refusals| DeploymentError::Refused { refusals, environment: self.environment.cloned() })
+        refusals.map_or_else(|| failures.into(), |refusals| DeploymentError::Refused { refusals, environment: self.context.environment.map(|environment| environment.id.name().clone()) })
     }
 }
 
@@ -184,27 +243,17 @@ pub(crate) fn lasting(unit: Service) -> Service {
     Service { trigger: Trigger::Continuous { restart: Restart::Always, .. }, environment, ..unit }
 }
 
-pub(crate) async fn keep_unit(service: Service, machine: Machine, home: &Path) -> Result<(), DeploymentError> {
-    let prefix = service.id.name.clone();
-    Ok(manager(machine, home).reconcile(&prefix, &[service], |_| true, NonZero::<usize>::MIN).await?)
-}
-
-pub(crate) async fn end_unit(id: &ServiceId, machine: Machine) -> Result<(), DeploymentError> {
+pub(crate) async fn services_on(machine: Machine) -> Result<ServiceManager, DeploymentError> {
     let home = machine.home().await?;
-    Ok(manager(machine, &home).reconcile(&id.name, &[], |_| true, NonZero::<usize>::MIN).await?)
+    Ok(manager(machine, &home))
 }
 
 // --- [NAMES]
 
-pub(crate) fn settings_path(project: &Project, unit: &str) -> PathBuf { EngineHome::System.path(Location::Directory(Directory::Store)).join(project.to_string()).join(format!("{unit}.json")) }
-
-pub(crate) fn unit_place(project: &Project, duty: HostDuty) -> (ServiceId, PathBuf) {
-    (ServiceId::new(format!("{}{duty}", service_prefix(project)), Scope::System), settings_path(project, duty.into_str()))
-}
+pub(crate) fn settings_path(project: &Project, unit: impl Display) -> PathBuf { EngineHome::System.path(Location::Store).join(project.to_string()).join(format!("{unit}.json")) }
 
 pub(crate) fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
 
-#[must_use]
 pub fn service_prefix(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.") }
 
 pub(crate) fn trust(home: EngineHome<'_>, project: &Project) -> String {
@@ -214,11 +263,10 @@ pub(crate) fn trust(home: EngineHome<'_>, project: &Project) -> String {
     }
 }
 
-#[must_use]
 pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
     let folders = |engine_home: EngineHome<'_>| {
-        let [state, logs, engine] = [Directory::Daemons, Directory::Logs, Directory::Engine].map(|directory| engine_home.path(Location::Directory(directory)));
-        Folders { working: engine_home.path(Location::Data), state, programs: engine.with_file_name(Directory::Daemons.to_string()), logs }
+        let [working, state, programs, logs] = [Location::Data, Location::Daemons, Location::Programs, Location::Logs].map(|folder| engine_home.path(folder));
+        Folders { working, state, programs, logs }
     };
     ServiceManager::new(machine, home.to_owned(), folders(EngineHome::User(home)), folders(EngineHome::System))
 }
@@ -234,7 +282,7 @@ impl EngineHome<'_> {
 
 // --- [SELECTION]
 
-pub(crate) fn related<Keep: Clone>(daemons: &[Daemon<Keep, Scope, Id<{ Kind::Machine }>>], machine: &Id<{ Kind::Machine }>, includes: impl Fn(&Address) -> bool) -> Vec<Daemon<Keep, Scope>> {
+fn related<Keep: Clone>(daemons: &[Daemon<Keep, Scope, Id<{ Kind::Machine }>>], machine: &Id<{ Kind::Machine }>, includes: impl Fn(&Address) -> bool) -> Vec<Daemon<Keep, Scope>> {
     let mut here = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| (Address::from(&daemon.id), daemon)).collect::<BTreeMap<_, _>>();
     let running = here.keys().cloned().collect::<BTreeSet<_>>();
     let mut pending = running.iter().filter(|address| includes(address)).cloned().collect::<BTreeSet<_>>();
@@ -259,7 +307,6 @@ impl Activity {
     }
 }
 
-#[must_use]
 pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path, root: &Path) -> Service {
     let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits, after, logs, keep, schedule, .. } = daemon;
     let Supervision { start, restart, attempts, ready, live, reload, stop } = keep;
@@ -315,13 +362,18 @@ fn with_inputs(service: Service, Inputs { variables, files, .. }: Inputs) -> Res
 }
 
 pub async fn wait_ready(name: &str, Ready { probe, within }: &Ready<NonZero<u16>>) -> Result<(), DeploymentError> {
-    let expected = Readiness::Check { check: probe.into(), within: (*within).into(), runner: Vec::new() };
+    let expected = Readiness::Check { check: probe.into(), within: (*within).into(), .. };
     Ok(readiness::wait(&Machine::LOCAL, Scope::User, name, &expected).await?)
 }
 
 // --- [PROGRAMS]
 
-pub(crate) async fn located<Keep>(machine: &Machine, folders: &OsStr, daemons: Vec<Daemon<Keep, Scope>>, bound: NonZero<usize>) -> Result<Located<Keep>, DeploymentError> {
+pub(crate) async fn located<Keep>(
+    machine: &Machine,
+    folders: &OsStr,
+    daemons: Vec<Daemon<Keep, Scope>>,
+    bound: NonZero<usize>,
+) -> Result<(Vec<Daemon<Keep, Scope>>, BTreeMap<Address, DeploymentError>), DeploymentError> {
     let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, [daemon.command.program.bare()?])));
     let searched = stream::iter(grouped::<_, _, BTreeSet<&str>>(bare)).map(async |(scope, names)| {
         let found = machine.with_privilege(scope.into()).find_programs(folders, names).await.map_err(ServiceError::from)?;
@@ -331,10 +383,9 @@ pub(crate) async fn located<Keep>(machine: &Machine, folders: &OsStr, daemons: V
     DeploymentError::all(failed)?;
     let (daemons, refusals) = resolve_programs(daemons, &found);
     let failures = refusals.into_iter().map(|(owner, missing)| (owner, DeploymentError::foreign(FailureClass::Unavailable, missing)));
-    Ok(Located { daemons, failures: failures.collect() })
+    Ok((daemons, failures.collect()))
 }
 
-#[must_use]
 pub fn resolve_programs<Keep>(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<Scope, BTreeMap<String, PathBuf>>) -> (Vec<Daemon<Keep, Scope>>, BTreeMap<Address, Refusal>) {
     let resolved = daemons.into_iter().map(|daemon| match absolute(&daemon, found) {
         Ok(program) => (Daemon { command: CommandLine { program, ..daemon.command }, ..daemon }, None),

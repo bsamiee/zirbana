@@ -75,6 +75,7 @@ const CLEAR: &str = r#"
 
 const FILL: &str = "
     mkdir -- .incomplete
+    chmod g-s -- .incomplete
     echo $$ >/tmp/filling
     exec tar --extract --file=- --directory=.incomplete --numeric-owner --same-owner --same-permissions --acls --xattrs --xattrs-include='*' --warning=no-timestamp --new-volume-script=false";
 

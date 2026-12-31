@@ -1,18 +1,16 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Report;
 
-use futures::future::{self, FutureExt, OptionFuture};
-use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use futures::future::{self, BoxFuture, FutureExt, OptionFuture};
 
-use self::records::aside_name;
-use crate::client::Docker;
+use self::records::{Receipt, Role, aside_name};
+use crate::client::ProjectClient;
 use crate::containers::specification::ContainerSpec;
 use crate::containers::succession::Order;
 use crate::containers::{Container, State, comparison::Difference};
-use crate::errors::{DockerError, combine_failures};
-use crate::ownership::{Conflict, ConflictOwner, Project};
+use crate::errors::DockerError;
+use crate::ownership::{Conflict, ConflictReason, Resource};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,27 +36,9 @@ pub enum Handover {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
-    Returning,
     Ready,
     Kept,
-    Leaving,
-}
-
-impl Stage {
-    pub(super) const fn due(self) -> Option<Handover> {
-        match self {
-            Self::Returning => Some(Handover::RollBack),
-            Self::Ready | Self::Leaving => Some(Handover::Complete),
-            Self::Kept => None,
-        }
-    }
-
-    const fn admits(self, handover: Handover) -> bool {
-        match (self, handover) {
-            (Self::Returning, Handover::Complete) | (Self::Leaving, Handover::RollBack) => false,
-            (Self::Ready | Self::Kept, _) | (Self::Returning, Handover::RollBack) | (Self::Leaving, Handover::Complete) => true,
-        }
-    }
+    Begun(Handover),
 }
 
 #[derive(Debug)]
@@ -74,7 +54,7 @@ impl Replacement {
 
     pub(super) fn name(&self) -> &str { self.records().next().map_or(&self.id, |record| &record.name) }
 
-    pub(super) fn conflict(&self, owner: ConflictOwner) -> DockerError { Conflict { name: self.name().to_owned(), owner }.into() }
+    pub(super) fn conflict(&self, reason: ConflictReason) -> DockerError { Conflict { resource: Resource::Container(self.name().to_owned()), reason }.into() }
 
     pub(super) const fn sides(&self, handover: Handover) -> (&[Record], &[Record]) {
         match handover {
@@ -84,10 +64,7 @@ impl Replacement {
     }
 
     fn includes(&self, id: &str) -> bool {
-        let current = match self.successors.as_slice() {
-            [] => self.predecessors.as_slice(),
-            successors => successors,
-        };
+        let current = if self.successors.is_empty() { &self.predecessors } else { &self.successors };
         current.iter().any(|record| record.id == id)
     }
 }
@@ -96,118 +73,93 @@ impl Replacement {
 
 // --- [REPLACEMENTS]
 
-impl Docker {
-    async fn replacements_of(&self, project: &Project) -> Result<Vec<Replacement>, DockerError> {
+impl ProjectClient {
+    pub async fn replacements(&self) -> Result<BTreeSet<String>, DockerError> {
         self.abandoned().await;
-        self.read_replacements(project).await
+        Ok(self.read_replacements().await?.iter().filter(|replacement| replacement.stage != Stage::Kept).map(|replacement| replacement.name().to_owned()).collect())
     }
 
-    pub async fn replacements(&self, project: &Project) -> Result<BTreeSet<String>, DockerError> {
-        Ok(self.replacements_of(project).await?.iter().filter(|replacement| replacement.stage != Stage::Kept).map(|replacement| replacement.name().to_owned()).collect())
-    }
+    pub async fn settle(&self, installed: &str, handover: Handover) -> Result<(), DockerError> { self.settle_each(|replacement| replacement.includes(installed), |_| Some(handover)).await.map(drop) }
 
-    pub async fn settle(&self, project: &Project, installed: &str, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        let settling = self.replacements_of(project).await?.into_iter().filter(|replacement| replacement.includes(installed));
-        combine_failures(self.settle_each(project, settling.map(|replacement| (replacement, handover))).await?)
-    }
-
-    pub async fn withdraw(&self, project: &Project, installed: &str) -> Result<(), NEVec<DockerError>> {
-        let replacements = self.replacements_of(project).await?.into_iter().filter(|replacement| replacement.includes(installed)).collect::<Vec<_>>();
-        match (replacements.is_empty(), self.container(installed).await?) {
-            (false, _) => combine_failures(self.settle_each(project, replacements.into_iter().map(|replacement| (replacement, Handover::RollBack))).await?),
-            (true, None) => Ok(()),
-            (true, Some(current)) if current.id == installed && project.matches(current.labels()) => Ok(self.stop_and_remove(installed).await?),
-            (true, Some(foreign)) => Err(DockerError::from(Conflict { name: installed.to_owned(), owner: ConflictOwner::Container(Some(foreign.id)) }).into()),
+    pub async fn withdraw(&self, installed: &str) -> Result<(), DockerError> {
+        if self.settle_each(|replacement| replacement.includes(installed), |_| Some(Handover::RollBack)).await? {
+            return Ok(());
+        }
+        match self.container(installed).await? {
+            None => Ok(()),
+            Some(current) if current.id == installed && self.project.matches(current.labels()) => self.stop_and_remove(installed).await,
+            Some(foreign) => Err(outside(installed, foreign)),
         }
     }
 
-    pub async fn recover_replacements(&self, project: &Project, is_selected: impl Fn(&str) -> bool) -> Result<(), NEVec<DockerError>> {
+    pub async fn recover(&self, is_selected: impl Fn(&str) -> bool) -> Result<(), DockerError> {
         self.finished().await;
-        let selected = self.replacements_of(project).await?.into_iter().filter(|replacement| is_selected(replacement.name()));
-        self.recover_each(project, selected).await
+        self.recover_each(|replacement| is_selected(replacement.name())).await
     }
 
-    async fn recover_each(&self, project: &Project, replacements: impl IntoIterator<Item = Replacement>) -> Result<(), NEVec<DockerError>> {
-        let unfinished = replacements.into_iter().filter_map(|replacement| replacement.stage.due().map(|due| (replacement, due)));
-        for unready in self.settle_each(project, unfinished).await? {
-            tracing::warn!(error = %Report::new(&unready), "went back from an interrupted replacement that is no longer ready");
-        }
-        Ok(())
-    }
-
-    pub(super) async fn settle_planned(&self, project: &Project, planned: &BTreeMap<String, Handover>) -> Result<(), NEVec<DockerError>> {
-        let settling = self.replacements_of(project).await?.into_iter().filter_map(|replacement| planned.get(&replacement.id).map(|due| (replacement, *due)));
-        combine_failures(self.settle_each(project, settling).await?)
+    pub(super) async fn recover_each(&self, is_selected: impl Fn(&Replacement) -> bool) -> Result<(), DockerError> {
+        self.settle_each(|replacement| replacement.stage != Stage::Kept && is_selected(replacement), |_| None).await.map(drop)
     }
 }
 
 // --- [SETTLEMENT]
 
-impl Docker {
-    async fn settle_each(&self, project: &Project, settling: impl IntoIterator<Item = (Replacement, Handover)>) -> Result<Vec<DockerError>, NEVec<DockerError>> {
-        let groups: (Vec<_>, Vec<_>) = settling.into_iter().partition(|(replacement, _)| replacement.predecessors.is_empty());
-        let mut unready = Vec::new();
+impl ProjectClient {
+    pub(super) async fn settle_each(&self, is_selected: impl Fn(&Replacement) -> bool, asked: impl Fn(&Replacement) -> Option<Handover>) -> Result<bool, DockerError> {
+        self.abandoned().await;
+        let selected = self.read_replacements().await?.into_iter().filter(is_selected);
+        let groups: (Vec<_>, Vec<_>) = selected.partition(|replacement| replacement.predecessors.is_empty());
+        let is_any = !(groups.0.is_empty() && groups.1.is_empty());
         for group in <[_; 2]>::from(groups) {
-            let settling = group.into_iter().map(|(replacement, handover)| {
-                let (docker, project) = (self.clone(), project.clone());
-                self.finishing(Box::pin(async move { docker.settle_checked(&project, &replacement, handover).await }))
+            let settling = group.into_iter().map(|replacement| {
+                let (client, asked) = (self.clone(), asked(&replacement));
+                self.finishing(Box::pin(async move { client.go_on(&replacement, asked).await }))
             });
-            let (settled, failures): (Vec<_>, Vec<_>) = future::join_all(settling).await.into_iter().partition_result();
-            combine_failures(failures.into_iter().flatten().collect())?;
-            unready.extend(settled.into_iter().flatten());
+            DockerError::gather(future::join_all(settling).await)?;
         }
-        Ok(unready)
+        Ok(is_any)
     }
 
-    async fn settle_checked(&self, project: &Project, replacement: &Replacement, handover: Handover) -> Result<Option<DockerError>, NEVec<DockerError>> {
-        let unready = match (replacement.stage, handover) {
-            (Stage::Ready, Handover::Complete) => self.unready_successor(project, replacement).await?,
-            (Stage::Returning | Stage::Kept | Stage::Leaving, _) | (Stage::Ready, Handover::RollBack) => None,
-        };
-        let settled = self.settle_one(project, replacement, unready.as_ref().map_or(handover, |_| Handover::RollBack)).await;
-        match (unready, settled) {
-            (unready, Ok(())) => Ok(unready),
-            (None, Err(failures)) => Err(failures),
-            (Some(unready), failed) => Err(joined(unready.into(), failed)),
-        }
-    }
-
-    async fn settle_own(&self, project: &Project, transaction: &str, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        match self.read_replacements(project).await?.into_iter().find(|replacement| replacement.id == transaction) {
-            None => Ok(()),
-            Some(replacement) if replacement.stage == Stage::Returning => {
-                let replacement = self.without_overtaken(replacement).await?;
-                self.unfenced().settle_one(project, &replacement, handover).await
-            }
-            Some(replacement) => self.settle_one(project, &replacement, handover).await,
-        }
-    }
-
-    async fn settle_one(&self, project: &Project, replacement: &Replacement, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        replacement.stage.admits(handover).ok_or_else(|| replacement.conflict(ConflictOwner::Replacement))?;
-        match handover {
-            Handover::Complete => self.complete(project, replacement).boxed().await,
-            Handover::RollBack => self.roll_back(project, replacement).boxed().await,
-        }
-    }
-
-    async fn without_overtaken(&self, replacement: Replacement) -> Result<Replacement, DockerError> {
-        let naming = replacement.predecessors.into_iter().map(async |record| {
-            let (former, holder) = future::join(self.container(&record.id), self.container(&record.name)).await;
-            let is_overtaken = match (former?, holder?) {
-                (Some(former), Some(holder)) => holder.id != former.id && !is_original(&holder, &former),
-                (None, _) | (_, None) => false,
+    fn settle_own<'own>(&'own self, transaction: &'own str, handover: Handover) -> BoxFuture<'own, Result<(), DockerError>> {
+        let settling = async move {
+            let Some(own) = self.read_replacements().await?.into_iter().find(|replacement| replacement.id == transaction) else { return Ok(()) };
+            let (client, stage, asked) = match own.stage {
+                Stage::Ready | Stage::Kept => (self.clone(), Stage::Begun(handover), None),
+                Stage::Begun(Handover::Complete) => (self.clone(), own.stage, None),
+                Stage::Begun(Handover::RollBack) => (self.unfenced(), own.stage, Some(handover)),
             };
-            Ok::<_, DockerError>((!is_overtaken).then_some(record))
-        });
-        let predecessors = future::join_all(naming).await.into_iter().filter_map(Result::transpose).collect::<Result<_, _>>()?;
-        Ok(Replacement { predecessors, ..replacement })
+            client.go_on(&Replacement { stage, ..own }, asked).await
+        };
+        settling.boxed()
     }
 
-    async fn unready_successor(&self, project: &Project, replacement: &Replacement) -> Result<Option<DockerError>, DockerError> {
+    async fn go_on(&self, replacement: &Replacement, asked: Option<Handover>) -> Result<(), DockerError> {
+        let (handover, unready) = match (replacement.stage, asked) {
+            (Stage::Begun(begun), Some(asked)) if begun != asked => return Err(replacement.conflict(ConflictReason::Replacement)),
+            (Stage::Kept, None) => return Err(replacement.conflict(ConflictReason::Replacement)),
+            (Stage::Ready, None | Some(Handover::Complete)) => match self.unready_successor(replacement).await? {
+                None => (Handover::Complete, None),
+                unready => (Handover::RollBack, unready),
+            },
+            (Stage::Begun(handover), _) | (Stage::Ready | Stage::Kept, Some(handover)) => (handover, None),
+        };
+        let settled = match handover {
+            Handover::Complete => self.complete(replacement).boxed().await,
+            Handover::RollBack => self.roll_back(replacement).boxed().await,
+        };
+        match (settled, unready, asked) {
+            (Ok(()), Some(unready), None) => {
+                tracing::warn!(error = %Report::new(&unready), "went back from an interrupted replacement that is no longer ready");
+                Ok(())
+            }
+            (settled, unready, _) => DockerError::all(unready.into_iter().chain(settled.err())),
+        }
+    }
+
+    async fn unready_successor(&self, replacement: &Replacement) -> Result<Option<DockerError>, DockerError> {
         let checking = replacement.successors.iter().map(async |record| match self.container(&record.id).await? {
             Some(Container { state: State::Created, .. }) => Ok(()),
-            Some(successor) => self.wait_ready_as_recorded(project, &successor).await,
+            Some(successor) => self.wait_ready_as_recorded(&successor).await,
             None => Err(DockerError::missing(&record.name)),
         });
         match future::join_all(checking).await.into_iter().collect::<Result<(), _>>() {
@@ -218,21 +170,14 @@ impl Docker {
     }
 }
 
-fn is_original(container: &Container, copy: &Container) -> bool { copy.removes_itself() && container.labels() == copy.labels() }
-
-pub(super) fn raised<E: From<DockerError>>(failures: NEVec<DockerError>) -> NEVec<E> { failures.into_nonempty_iter().map(E::from).collect() }
-
-fn joined(mut failures: NEVec<DockerError>, settled: Result<(), NEVec<DockerError>>) -> NEVec<DockerError> {
-    failures.extend(settled.err().into_iter().flatten());
-    failures
-}
+pub(super) fn outside(name: &str, holder: Container) -> DockerError { Conflict { resource: Resource::Container(name.to_owned()), reason: ConflictReason::Outside(Some(holder.id)) }.into() }
 
 // --- [COMPLETION]
 
-impl Docker {
-    async fn complete(&self, project: &Project, Replacement { predecessors, .. }: &Replacement) -> Result<(), NEVec<DockerError>> {
+impl ProjectClient {
+    async fn complete(&self, Replacement { predecessors, .. }: &Replacement) -> Result<(), DockerError> {
         for Record { id, .. } in predecessors.iter().rev() {
-            self.retire(project, id).await?;
+            self.retire(id).await?;
         }
         Ok(())
     }
@@ -240,78 +185,75 @@ impl Docker {
 
 // --- [ROLLBACK]
 
-impl Docker {
-    async fn roll_back(&self, project: &Project, Replacement { id: transaction, successors, predecessors, .. }: &Replacement) -> Result<(), NEVec<DockerError>> {
+impl ProjectClient {
+    async fn roll_back(&self, Replacement { id: transaction, successors, predecessors, .. }: &Replacement) -> Result<(), DockerError> {
         let installed = successors.iter().filter(|record| record.role == Role::Installed);
-        self.rename_each(installed.map(|Record { id, position, name, .. }| (id, aside_name(project, transaction, Role::Incoming, *position, name)))).await?;
-        let reclaimed = future::join_all(predecessors.iter().map(|record| self.reclaim(record).boxed())).await;
-        combine_failures(reclaimed.into_iter().filter_map(Result::err).collect())?;
-        for Record { id, aliases, .. } in predecessors {
-            let former = self.rejoined(&project.namespace, id).await?;
-            OptionFuture::from(former.as_ref().map(|former| self.attach_aliases(&project.namespace, former, aliases))).await.unwrap_or(Ok(()))?;
+        self.rename_each(installed.map(|Record { id, position, name, .. }| (id, aside_name(&self.project, transaction, Role::Incoming, *position, name)))).await?;
+        DockerError::gather(future::join_all(predecessors.iter().map(|record| self.remove_original(record).boxed())).await)?;
+        for Record { id, .. } in predecessors {
+            let former = self.rejoined(id).await?;
+            OptionFuture::from(former.as_ref().map(|former| self.return_aliases(former))).await.unwrap_or(Ok(()))?;
         }
-        let unready = match predecessors.iter().find_map(|record| record.role.order()) {
-            Some(Order::StopFirst) => {
-                self.dismiss_each(project, successors).await?;
-                self.revive_each(project, predecessors).await?
-            }
-            Some(Order::StartFirst) | None => {
-                let unready = self.revive_each(project, predecessors).await?;
-                self.dismiss_each(project, successors).await?;
-                unready
-            }
-        };
-        combine_failures(unready)
+        let stopped_first = predecessors.iter().any(|record| record.role == Role::Former(Some(Order::StopFirst)));
+        if stopped_first {
+            self.dismiss_each(successors).await?;
+        }
+        let mut failures = Vec::new();
+        for record in predecessors {
+            failures.extend(Box::pin(self.revive(record)).await?);
+        }
+        if !stopped_first {
+            self.dismiss_each(successors).await?;
+        }
+        DockerError::all(failures)
     }
 
-    async fn dismiss_each(&self, project: &Project, successors: &[Record]) -> Result<(), DockerError> {
+    async fn dismiss_each(&self, successors: &[Record]) -> Result<(), DockerError> {
         for Record { id, role, .. } in successors.iter().rev() {
-            OptionFuture::from((*role == Role::Installed).then(|| self.drain_and_stop(project, id, Duration::MAX).boxed())).await.unwrap_or(Ok(()))?;
+            OptionFuture::from((*role == Role::Installed).then(|| self.drain_and_stop(id, Duration::MAX).boxed())).await.unwrap_or(Ok(()))?;
             self.stop_and_remove(id).await?;
         }
         Ok(())
     }
 
-    async fn revive_each(&self, project: &Project, predecessors: &[Record]) -> Result<Vec<DockerError>, DockerError> {
-        let mut unready = Vec::new();
-        for record in predecessors {
-            unready.extend(Box::pin(self.revive(project, record)).await?);
-        }
-        Ok(unready)
+    async fn rename_each(&self, names: impl IntoIterator<Item = (&String, String)>) -> Result<(), DockerError> {
+        DockerError::gather(future::join_all(names.into_iter().map(async |(id, name)| self.rename(id, &name).await)).await).map(drop)
     }
 
-    async fn rename_each(&self, names: impl IntoIterator<Item = (&String, String)>) -> Result<(), NEVec<DockerError>> {
-        let renamed = future::join_all(names.into_iter().map(async |(id, name)| self.rename(id, &name).await)).await;
-        combine_failures(renamed.into_iter().filter_map(Result::err).collect())
-    }
-
-    async fn reclaim(&self, Record { id, name, .. }: &Record) -> Result<(), DockerError> {
-        let (former, holder) = future::join(self.container(id), self.container(name)).await;
-        let former = former?.ok_or_else(|| DockerError::missing(name))?;
-        match holder?.filter(|holder| holder.id != former.id) {
-            None => Ok(()),
-            Some(original) if is_original(&original, &former) => self.stop_and_remove(&original.id).await,
-            Some(holder) => Err(Conflict { name: name.clone(), owner: ConflictOwner::Container(Some(holder.id)) }.into()),
+    async fn remove_original(&self, Record { id, name, .. }: &Record) -> Result<(), DockerError> {
+        let (copy, holder) = future::join(self.container(id), self.container(name)).await;
+        match (copy?, holder?) {
+            (Some(copy), Some(original)) if Receipt::read(&self.project, copy.labels()).is_some_and(|receipt| receipt.renews.contains(&original.id)) => self.stop_and_remove(&original.id).await,
+            _ => Ok(()),
         }
     }
 
-    async fn revive(&self, project: &Project, Record { id, name, role, .. }: &Record) -> Result<Option<DockerError>, DockerError> {
-        let Some(_) = role.order() else { return self.rename(id, name).await.map(|()| None) };
+    async fn revive(&self, Record { id, name, role, .. }: &Record) -> Result<Option<DockerError>, DockerError> {
+        let Role::Former(Some(_)) = role else { return self.take_name(id, name).await };
         let former = self.container(id).await?.ok_or_else(|| DockerError::missing(name))?;
-        match self.launch_or_renew(project, &former, name).await {
-            Err(lost) if lost.status().is_none() => Err(lost),
+        let started = match self.launch_or_renew(&former, name).await {
+            Err(lost) if lost.status().is_none() => return Err(lost),
             Err(refused) => {
                 drop(self.rename(id, name).await);
-                Ok(Some(refused))
+                return Ok(Some(refused));
             }
-            Ok(started) => {
-                OptionFuture::from((started.name != *name).then(|| self.rename(&started.id, name))).await.unwrap_or(Ok(()))?;
-                Ok(self.wait_ready_as_recorded(project, &Container { name: name.clone(), ..started }).await.err())
-            }
+            Ok(started) => started,
+        };
+        let taken = if started.name == *name { None } else { self.take_name(&started.id, name).await? };
+        Ok(match taken {
+            None => self.wait_ready_as_recorded(&Container { name: name.clone(), ..started }).await.err(),
+            taken => taken,
+        })
+    }
+
+    async fn take_name(&self, id: &str, name: &str) -> Result<Option<DockerError>, DockerError> {
+        match self.rename(id, name).await {
+            Err(taken) if taken.status() == Some(409) => Ok(Some(self.container(name).await?.map_or(taken, |holder| outside(name, holder)))),
+            renamed => renamed.map(|()| None),
         }
     }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(super) use self::records::{NamedContainer, Record, Role};
+pub(super) use self::records::Record;

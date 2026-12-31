@@ -46,6 +46,10 @@ public sealed class WordConverter<TWord> : JsonConverter<TWord> where TWord : IW
         => reader.TokenType == JsonTokenType.String ? TWord.Parse(reader.GetString()!) : throw new JsonException();
 
     public override void Write(Utf8JsonWriter writer, TWord value, JsonSerializerOptions options) => writer.WriteStringValue(value.Word);
+
+    public override TWord ReadAsPropertyName(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => TWord.Parse(reader.GetString()!);
+
+    public override void WriteAsPropertyName(Utf8JsonWriter writer, TWord value, JsonSerializerOptions options) => writer.WritePropertyName(value.Word);
 }
 
 public sealed class CaseClassifier<T> : JsonTypeClassifierFactory<T>
@@ -67,12 +71,6 @@ public sealed class CaseClassifier<T> : JsonTypeClassifierFactory<T>
 public abstract class AlternativeClassifier<T> : JsonTypeClassifierFactory<T>
 {
     protected abstract Type? Select(JsonElement value);
-
-    protected static bool HasMember(JsonElement value, string name, string expected)
-        => value.TryGetProperty(name, out JsonElement member) && member.GetRawText() == expected;
-
-    protected static bool HasKind(JsonElement value, string name, JsonValueKind kind)
-        => value.TryGetProperty(name, out JsonElement member) && (member.ValueKind == kind || kind is JsonValueKind.True && member.ValueKind is JsonValueKind.False);
 
     public override JsonTypeClassifier CreateJsonClassifier(JsonTypeClassifierContext context, JsonSerializerOptions options) => (ref Utf8JsonReader reader) =>
     {

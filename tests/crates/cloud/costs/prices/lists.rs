@@ -6,9 +6,10 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use zirbana_accounts::{Location, aws, aws_sdk::AccessKey, digitalocean};
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
-use zirbana_costs::prices::Measure::{self, Gibibyte, Gigabyte, Item};
-use zirbana_costs::prices::{Charge, PriceList, Query, Usage, azure::RetailPrices};
+use zirbana_costs::prices::Measure::{self, Gibibyte, Gigabyte};
+use zirbana_costs::prices::{Charge, PriceList, Query, azure::RetailPrices};
 use zirbana_costs::rates::Period::{self, Hour, Month, Second};
+use zirbana_costs::rates::{Currency, Rate};
 
 use super::usage;
 
@@ -98,7 +99,9 @@ async fn listed(prices: &impl PriceList, query: Query<'_>, at: &str) -> Outcome<
     Ok(products.iter().map(|product| product.price.as_ref().ok().map(|price| price.charge.clone())).collect())
 }
 
-fn capped(amount: &str, measure: Measure, period: Period, cap: &str) -> Outcome<Charge> { Ok(Charge::Usage(Usage { amount: amount.parse()?, measure, period, monthly_cap: Some(cap.parse()?) })) }
+fn capped(amount: &str, measure: Option<Measure>, period: Period, cap: &str) -> Outcome<Charge> {
+    Ok(Charge::Usage { rate: Rate::new(amount.parse()?, Currency::USD, period)?.capped(cap.parse()?)?, measure })
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -108,11 +111,11 @@ fn aws_lists_the_rates_on_demand_of_every_page() -> Outcome {
         let config = aws::connect(aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("eu-central-1")).await;
         let account = aws::Account::new(&config.into_builder().endpoint_url(&internet.address).build(), Location::default());
         let found = async |term| listed(&account, Query { service: "AmazonEC2", terms: &[term], .. }, TODAY).await;
-        assert_eq!(found(("instanceType", "p5.4xlarge")).await?, [Some(usage("8.6", Item, Hour)?)], "a capacity block is no rate on demand");
-        assert_eq!(found(("volumeApiName", "gp2")).await?, [Some(usage("0.119", Gibibyte, Month)?)], "a GB of AWS has 2^30 bytes");
+        assert_eq!(found(("instanceType", "p5.4xlarge")).await?, [Some(usage("8.6", None, Hour)?)], "a capacity block is no rate on demand");
+        assert_eq!(found(("volumeApiName", "gp2")).await?, [Some(usage("0.119", Some(Gibibyte), Month)?)], "a GB of AWS has 2^30 bytes");
         assert_eq!(found(("volumeType", "Standard")).await?, [None], "the price of storage depends on its amount");
         let whole = listed(&account, Query { service: "AmazonEC2", .. }, TODAY).await?;
-        assert_eq!(whole, [Some(usage("8.6", Item, Hour)?), Some(usage("0.119", Gibibyte, Month)?), None, None], "an entry nobody can read ends no list");
+        assert_eq!(whole, [Some(usage("8.6", None, Hour)?), Some(usage("0.119", Some(Gibibyte), Month)?), None, None], "an entry nobody can read ends no list");
         Ok(())
     })
 }
@@ -124,14 +127,14 @@ fn azure_lists_the_rates_in_force_on_a_day() -> Outcome {
         let found = async |service, terms| listed(&prices, Query { service, region: Some("West Europe"), terms }, TODAY).await;
         let sizes = Query { service: "Virtual Machines", region: Some("West Europe"), terms: &[("armSkuName", "standard_D2S_v5")] };
         for (at, on_demand) in [(TODAY, "0.115"), ("2027-01-31T23:59:59Z", "0.115"), ("2027-02-01T00:00:00Z", "0.125")] {
-            let servers = [Some(usage(on_demand, Item, Hour)?), Some(usage("0.021252", Item, Hour)?)];
+            let servers = [Some(usage(on_demand, None, Hour)?), Some(usage("0.021252", None, Hour)?)];
             assert_eq!(listed(&prices, sizes, at).await?, servers, "on demand and Spot at {at}, from one client");
         }
-        assert_eq!(found("Storage", &[]).await?, [Some(usage("0.1369", Gibibyte, Month)?)], "a GB of Azure has 2^30 bytes");
-        assert_eq!(found("Automation", &[]).await?, [Some(usage("0.002", Item, Hour)?)], "the first 744 hours are free");
+        assert_eq!(found("Storage", &[]).await?, [Some(usage("0.1369", Some(Gibibyte), Month)?)], "a GB of Azure has 2^30 bytes");
+        assert_eq!(found("Automation", &[]).await?, [Some(usage("0.002", None, Hour)?)], "the first 744 hours are free");
         let everywhere = prices.products(Query { service: "Storage", .. }, TODAY.parse()?).await?;
         let sold = everywhere.iter().map(|product| (product.regions.iter().flatten().join(","), product.price.as_ref().ok().map(|price| price.charge.clone())));
-        let want = [("northeurope".to_owned(), Some(usage("0.11", Gibibyte, Month)?)), ("westeurope".to_owned(), Some(usage("0.1369", Gibibyte, Month)?))];
+        let want = [("northeurope".to_owned(), Some(usage("0.11", Some(Gibibyte), Month)?)), ("westeurope".to_owned(), Some(usage("0.1369", Some(Gibibyte), Month)?))];
         assert_eq!(sold.collect::<Vec<_>>(), want, "one meter in two regions is two products");
         Ok(())
     })
@@ -142,12 +145,12 @@ fn digitalocean_lists_rates_with_their_monthly_cap() -> Outcome {
     online(Answers(digitalocean), async |_| {
         let client = digitalocean::Client::connect("token")?;
         let found = async |service, terms| listed(&client, Query { service, terms, .. }, TODAY).await;
-        let [small, large] = [capped("0.0000024801587302", Item, Second, "6")?, capped("0.000021188023", Item, Second, "56.75")?];
+        let [small, large] = [capped("0.0000024801587302", None, Second, "6")?, capped("0.000021188023", None, Second, "56.75")?];
         assert_eq!(found("droplets", &[("size_slug", "c5-2vcpu")]).await?, [Some(large.clone())]);
         assert_eq!(found("droplets", &[]).await?, [Some(small), Some(large)], "both pages");
-        assert_eq!(found("droplet-snapshots", &[]).await?, [Some(capped("0.00009", Gigabyte, Hour, "0.06")?)], "a GB of DigitalOcean has 10^9 bytes");
-        assert_eq!(found("container-registry", &[]).await?, [Some(usage("0", Item, Hour)?)], "a cap of zero is none");
-        assert_eq!(found("secrets-manager", &[]).await?, [Some(capped("0.000000165344", Item, Second, "0.40")?)], "the first 25 are free");
+        assert_eq!(found("droplet-snapshots", &[]).await?, [Some(capped("0.00009", Some(Gigabyte), Hour, "0.06")?)], "a GB of DigitalOcean has 10^9 bytes");
+        assert_eq!(found("container-registry", &[]).await?, [Some(usage("0", None, Hour)?)], "a cap of zero is none");
+        assert_eq!(found("secrets-manager", &[]).await?, [Some(capped("0.000000165344", None, Second, "0.40")?)], "the first 25 are free");
         Ok(())
     })
 }

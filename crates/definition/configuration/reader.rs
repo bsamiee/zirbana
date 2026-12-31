@@ -34,10 +34,8 @@ impl Language {
         }
     }
 
-    #[must_use]
     pub fn library(self) -> String { self.writer().library() }
 
-    #[must_use]
     pub fn client_types(self) -> Option<String> { self.writer().client_types() }
 }
 
@@ -54,6 +52,7 @@ pub struct Reader {
     pub language: Language,
     pub library: Library = Library::Embedded,
     pub features: BTreeSet<String> = BTreeSet::new(),
+    pub incomplete_config: Option<PathBuf> = None,
 }
 
 impl Reader {

@@ -144,7 +144,11 @@ const api = app('api', dockerfile('api/Dockerfile', { context: '.', target: 'ser
 
 Docker builds that image without those files, so its `COPY api /srv/api` copies an empty folder. What a step of the needed stages names itself inside such a folder stays in the build, such as `COPY api/go.mod api/go.sum ./`, a `prisma` folder or the source of a bind mount. So does whatever a known package manager reads to install. An edit of those builds the image again.
 
-Paths can hold variables, as in `COPY $SCHEMA /schema`. These variables have the values that `env` of the source gives, or the defaults of `ARG` and `ENV` in the Dockerfile. When only the base image or the platform knows a value, each file that could be meant stays in the build. An `ARG` of an earlier stage is such a value too, as the base image of that stage may set the same name, so state it again in the stage that uses it. With `sync` for a folder and one inside it, the files of the inner one go to both places.
+Paths can hold variables, as in `COPY $SCHEMA /schema`, and a base image can copy files itself through `ONBUILD`. BuildKit says what the steps read, without running one. `up` asks it once for each state of the Dockerfile, its `env`, target and contexts, and keeps the answer on your computer for all checkouts. While the engine has the image, `up` then starts without a network. If BuildKit cannot answer, `up` says why, and the other apps go on. With `sync` for a folder and one inside it, the files of the inner one go to both places.
+
+Kept answers miss what a base image adds later. When its tag moves to an image with another `ONBUILD` that copies files, the next build of your image can fail at that copy. Any change of the Dockerfile asks BuildKit again.
+
+Each release of the engine asks once more too. Started without a network right after an upgrade, `up` refuses an app whose Dockerfile has `sync` until BuildKit has answered once.
 
 ## [02]-[CAPTURE]
 
@@ -162,7 +166,7 @@ Submodules and other repositories inside the project are captured as they are on
 
 [Capture digests](../../crates/containers/build/README.md#012-digest) identify inputs across commits and checkouts. The digest covers selected files, generated recipe or Dockerfile, target stage, resolved arguments, IDs of secret mounts and labels. Platforms are no part of it, so a release that loses its image is built again from its own files for whatever machines it needs then. New resource or setting keys can change a generated reader. Changing a runtime value alone leaves that reader unchanged. Different engine releases can select different base images or steps.
 
-One capture can produce different image digests when a build downloads unpinned packages. Base images by tag, remote files, Git repositories and the frontend of `# syntax` in a Dockerfile are settled in the plan: it asks a builder what each of them is now, the graph holds the answer with the capture, and the build takes these and no others. The release records them too. While the files of an app stay the same, its next plans keep what the serving release was built from, so a base image that is published again restarts nothing, and a lost image is built from the base images of its release. Without a builder, the registry answers for images named in full. What only a builder can say is decided during `apply`.
+One capture can produce different image digests when a build downloads unpinned packages. Base images by tag, remote files, Git repositories and the frontend of `# syntax` in a Dockerfile are settled in the plan: it asks a builder what each of them is now, the graph holds the answer with the capture, and the build takes these and no others. The release records them too. While the files of an app stay the same, its next plans keep what the serving release was built from, so a base image that is published again restarts nothing, and a lost image is built from the base images of its release. Without a builder, the registry answers for images named in full. What only a builder can say is decided during `apply`, and the plan names it.
 
 ### [02.2]-[PLANNING]
 

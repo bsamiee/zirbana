@@ -16,27 +16,27 @@ name = "placement"
 path = "main.rs"
 
 [dependencies]
-nonempty-collections.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 serde_json.workspace = true
 zirbana.workspace = true
+zirbana-declarations.workspace = true
 zirbana-placement.workspace = true
+zirbana-project-tests.workspace = true
 zirbana-reachability.workspace = true
-zirbana-service-manager.workspace = true
 
 [dev-dependencies]
 http.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
+itertools.workspace = true
+nonempty-collections.workspace = true
 rstest.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
-serde_path_to_error.workspace = true
 thiserror.workspace = true
 url.workspace = true
 zirbana-costs.workspace = true
 zirbana-object-storage.workspace = true
 zirbana-postgres.workspace = true
-zirbana-project-tests.workspace = true
+zirbana-service-manager.workspace = true
 
 [lints]
 workspace = true

@@ -6,7 +6,6 @@ use oci_spec::image::{Arch, Os, Platform};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn new(os: Os, architecture: Arch, variant: Option<String>) -> Platform {
     let mut platform = Platform::default();
     platform.set_os(os).set_architecture(architecture).set_variant(variant.filter(|variant| !variant.is_empty()));
@@ -20,7 +19,6 @@ pub(crate) fn of_entry(entry: manifest::Platform) -> Platform {
     platform
 }
 
-#[must_use]
 pub fn parse(text: &str) -> Option<Platform> {
     let (os, architecture, variant) = match *text.split('/').collect::<Vec<_>>() {
         [os, architecture] => (os, architecture, None),
@@ -33,7 +31,6 @@ pub fn parse(text: &str) -> Option<Platform> {
     }
 }
 
-#[must_use]
 pub fn display(platform: &Platform) -> impl fmt::Display {
     fmt::from_fn(|out| {
         match (platform.os_version().as_deref().unwrap_or_default(), platform.os_features().as_deref().unwrap_or_default()) {
@@ -45,14 +42,12 @@ pub fn display(platform: &Platform) -> impl fmt::Display {
     })
 }
 
-#[must_use]
 pub fn normalized(mut platform: Platform) -> Platform {
     let variant = Some(variant(&platform)).filter(|&variant| variant != base_variant(platform.architecture())).map(str::to_owned);
     platform.set_variant(variant);
     platform
 }
 
-#[must_use]
 pub fn runs(machine: &Platform, image: &Platform) -> bool { compare(machine, image).is_some_and(Ordering::is_ge) }
 
 pub(crate) fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {

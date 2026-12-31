@@ -135,16 +135,13 @@ pub struct Steps {
 }
 
 impl Steps {
-    #[must_use]
     pub fn envelope(&self) -> &Envelope { &self.guard.envelope }
 
-    #[must_use]
     pub fn idempotency_key(&self, name: &str) -> Uuid {
         let id = self.guard.envelope.lease.id.hyphenated();
         Uuid::from_bytes(Md5::new().chain_update(id.encode_lower(&mut Uuid::encode_buffer()).as_bytes()).chain_update(b"/key:").chain_update(name).finalize().into())
     }
 
-    #[must_use]
     pub fn cancellation(&self) -> Cancellation { Cancellation { revocation: self.guard.observe(), stopping: self.guard.link.stopping.clone() } }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&mut self, name: &str, effect: impl AsyncFnOnce(&mut Self) -> Result<R, E>) -> Result<R, StepError<E>> {
@@ -239,7 +236,6 @@ pub struct Cancellation {
 }
 
 impl Cancellation {
-    #[must_use]
     pub fn reason(&self) -> Option<CancellationReason> {
         let revoked = (*self.revocation.borrow()).map(|revocation| revocation.reason);
         let ended = || self.revocation.is_closed().then_some(CancellationReason::Lost);

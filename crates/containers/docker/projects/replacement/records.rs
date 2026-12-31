@@ -1,14 +1,15 @@
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerSummary, EndpointSettings};
+use bollard::models::ContainerSummary;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_registry::sha256;
 
-use super::{Replacement, Stage};
-use crate::client::Docker;
+use super::{Handover, Replacement, Stage};
+use crate::client::ProjectClient;
 use crate::containers::succession::Order;
 use crate::containers::{Container, names};
 use crate::errors::{DockerError, decode};
@@ -17,66 +18,28 @@ use crate::projects::Observation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub(in crate::projects) struct NamedContainer<'container> {
-    pub(in crate::projects) name: &'container str,
-    pub(in crate::projects) id: Option<&'container str>,
-    pub(in crate::projects) labels: Option<&'container HashMap<String, String>>,
-}
-
-impl<'container> NamedContainer<'container> {
-    pub(in crate::projects) fn listed(summary: &'container ContainerSummary) -> impl Iterator<Item = Self> {
-        names(summary).map(|name| Self { name, id: summary.id.as_deref(), labels: summary.labels.as_ref() })
-    }
-}
-
-impl<'container> From<&'container Container> for NamedContainer<'container> {
-    fn from(container: &'container Container) -> Self { Self { name: &container.name, id: Some(&container.id), labels: container.labels() } }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "kebab-case")]
-#[from_str(rename_all = "kebab-case")]
-pub(in crate::projects) enum Role {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
     Installed,
     Incoming,
     Copy,
-    StartFirst,
-    StopFirst,
-    Stopped,
+    Former(Option<Order>),
 }
 
 impl Role {
-    pub(in crate::projects) const fn order(self) -> Option<Order> {
-        match self {
-            Self::StartFirst => Some(Order::StartFirst),
-            Self::StopFirst => Some(Order::StopFirst),
-            Self::Installed | Self::Incoming | Self::Copy | Self::Stopped => None,
-        }
-    }
+    const NAMES: [(&str, Self); 5] = [
+        ("incoming", Self::Incoming),
+        ("copy", Self::Copy),
+        ("start-first", Self::Former(Some(Order::StartFirst))),
+        ("stop-first", Self::Former(Some(Order::StopFirst))),
+        ("stopped", Self::Former(None)),
+    ];
 
-    const fn is_successor(self) -> bool {
-        match self {
-            Self::Installed | Self::Incoming | Self::Copy => true,
-            Self::StartFirst | Self::StopFirst | Self::Stopped => false,
-        }
-    }
+    fn named(text: &str) -> Option<Self> { Self::NAMES.iter().find(|(name, _)| *name == text).map(|(_, role)| *role) }
 }
 
-impl From<Option<Order>> for Role {
-    fn from(order: Option<Order>) -> Self {
-        match order {
-            Some(Order::StartFirst) => Self::StartFirst,
-            Some(Order::StopFirst) => Self::StopFirst,
-            None => Self::Stopped,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Former {
-    pub(super) id: String,
-    pub(super) aliases: BTreeMap<String, EndpointSettings>,
+impl fmt::Display for Role {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Self::NAMES.iter().filter(|(_, role)| role == self).try_for_each(|(name, _)| out.write_str(name)) }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -84,7 +47,7 @@ pub(super) struct Receipt {
     pub(super) transaction: String,
     pub(super) position: usize,
     pub(super) keeps_predecessor: bool,
-    pub(super) predecessor: Option<Former>,
+    pub(super) predecessor: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) renews: Vec<String>,
 }
@@ -99,38 +62,31 @@ impl Receipt {
 pub(in crate::projects) struct Record {
     pub(in crate::projects) id: String,
     pub(in crate::projects) name: String,
-    pub(in crate::projects) role: Role,
+    pub(super) role: Role,
     pub(super) position: usize,
-    pub(super) aliases: BTreeMap<String, EndpointSettings>,
-}
-
-struct Entry {
     transaction: String,
-    record: Record,
     receipt: Option<Receipt>,
+    is_own: bool,
 }
 
-impl Entry {
-    fn read(project: &Project, NamedContainer { name: current, id, labels }: NamedContainer<'_>) -> Option<Self> {
-        let id = id?.to_owned();
+impl Record {
+    fn read(project: &Project, id: &str, name: &str, labels: Option<&HashMap<String, String>>) -> Option<Self> {
         let receipt = Receipt::read(project, labels);
-        match current.strip_prefix(&aside_prefix(project)) {
+        let (transaction, role, position, name) = match name.strip_prefix(&aside_prefix(project)) {
             Some(aside) => {
                 let [transaction, role, position, name] = aside.splitn(4, '.').collect_array()?;
-                let record = Record { id, name: name.to_owned(), role: role.parse().ok()?, position: position.parse().ok()?, aliases: BTreeMap::new() };
-                Some(Self { transaction: transaction.to_owned(), record, receipt: receipt.filter(|receipt| receipt.transaction == transaction) })
+                (transaction.to_owned(), Role::named(role)?, position.parse().ok()?, name)
             }
-            None => receipt.map(|receipt| {
-                let record = Record { id, name: current.to_owned(), role: Role::Installed, position: receipt.position, aliases: BTreeMap::new() };
-                Self { transaction: receipt.transaction.clone(), record, receipt: Some(receipt) }
-            }),
-        }
+            None => receipt.as_ref().map(|receipt| (receipt.transaction.clone(), Role::Installed, receipt.position, name))?,
+        };
+        Some(Self { id: id.to_owned(), name: name.to_owned(), role, position, transaction, receipt, is_own: project.matches(labels) })
     }
 
-    fn claim(&self) -> Option<(String, (String, usize))> {
-        let Receipt { transaction, position, predecessor, .. } = self.receipt.as_ref().filter(|_| self.record.role == Role::Installed)?;
-        Some((predecessor.as_ref()?.id.clone(), (transaction.clone(), *position)))
-    }
+    pub(in crate::projects) fn inspected(project: &Project, container: &Container) -> Option<Self> { Self::read(project, &container.id, &container.name, container.labels()) }
+
+    fn listed(project: &Project, held: &ContainerSummary) -> impl Iterator<Item = Self> { names(held).filter_map(move |name| Self::read(project, held.id.as_deref()?, name, held.labels.as_ref())) }
+
+    fn renews(&self) -> impl Iterator<Item = &String> { self.receipt.iter().flat_map(|receipt| &receipt.renews) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -146,7 +102,6 @@ fn aside_prefix(project: &Project) -> String { format!("{}.", project.namespace.
 pub(super) fn aside_name(project: &Project, transaction: &str, role: Role, position: usize, name: &str) -> String { format!("{}{transaction}.{role}.{position}.{name}", aside_prefix(project)) }
 
 impl Project {
-    #[must_use]
     pub fn runs_currently(&self, container: &ContainerSummary) -> bool {
         let aside = aside_prefix(self);
         self.owns(container.labels.as_ref()) && names(container).any(|name| !name.starts_with(&aside))
@@ -156,62 +111,61 @@ impl Project {
 // --- [READING]
 
 impl Replacement {
-    pub(in crate::projects) fn read<'container>(project: &Project, containers: impl IntoIterator<Item = NamedContainer<'container>>) -> Vec<Self> {
-        let containers = containers.into_iter().collect::<Vec<_>>();
-        let present = containers.iter().filter_map(|container| container.id).collect::<BTreeSet<_>>();
-        let entries = containers.iter().filter_map(|container| Entry::read(project, *container)).collect::<Vec<_>>();
-        let claims = entries.iter().filter_map(Entry::claim).collect::<HashMap<_, _>>();
-        let placed = entries.into_iter().map(|Entry { transaction, record, receipt }| match claims.get(&record.id) {
-            Some((claiming, position)) if !record.role.is_successor() => (claiming.clone(), (Record { position: *position, ..record }, receipt)),
-            _ => (transaction, (record, receipt)),
+    pub(in crate::projects) fn read(records: impl IntoIterator<Item = Record>) -> Vec<Self> {
+        let records = records.into_iter().collect::<Vec<_>>();
+        let installed = records.iter().filter(|record| record.role == Role::Installed).filter_map(|record| record.receipt.as_ref());
+        let claims = installed.flat_map(|receipt| receipt.predecessor.iter().chain(&receipt.renews).map(|former| (former.clone(), (receipt.transaction.clone(), receipt.position))));
+        let claims = claims.collect::<HashMap<_, _>>();
+        let placed = records.into_iter().map(|record| {
+            let claim = iter::once(&record.id).chain(record.renews()).find_map(|id| claims.get(id));
+            match claim {
+                Some((transaction, position)) if matches!(record.role, Role::Former(_)) => Record { position: *position, transaction: transaction.clone(), ..record },
+                Some(_) | None => record,
+            }
         });
-        placed.into_group_map().into_iter().filter_map(|(id, parts)| Self::new(id, parts, &present)).sorted_by(|one, other| one.id.cmp(&other.id)).collect()
+        let grouped = placed.map(|record| (record.transaction.clone(), record)).into_group_map();
+        grouped.into_iter().collect::<BTreeMap<_, _>>().into_iter().filter_map(|(id, records)| Self::new(id, records)).collect()
     }
 
-    fn new(id: String, mut parts: Vec<(Record, Option<Receipt>)>, present: &BTreeSet<&str>) -> Option<Self> {
-        parts.iter().any(|(record, _)| record.role != Role::Installed).then_some(())?;
-        parts.sort_by_key(|(record, _)| record.position);
-        let (successors, predecessors): (Vec<_>, Vec<_>) = parts.into_iter().partition(|(record, _)| record.role.is_successor());
-        let (successors, receipts): (Vec<_>, Vec<_>) = successors.into_iter().unzip();
-        let receipts = receipts.into_iter().flatten().collect::<Vec<Receipt>>();
-        let aside = predecessors.iter().map(|(record, _)| record.position).collect::<BTreeSet<_>>();
-        let has_left = |receipt: &Receipt| !aside.contains(&receipt.position) && receipt.predecessor.as_ref().is_some_and(|former| !present.contains(former.id.as_str()));
-        let stage = match successors.as_slice() {
-            [] => Stage::Returning,
-            successors if successors.iter().any(|record| record.role != Role::Installed) => Stage::Returning,
-            _ if receipts.iter().any(|receipt| has_left(receipt) || !receipt.renews.is_empty()) => Stage::Leaving,
-            _ if receipts.iter().any(|receipt| receipt.keeps_predecessor) => Stage::Kept,
-            _ => Stage::Ready,
+    fn new(id: String, mut records: Vec<Record>) -> Option<Self> {
+        records.iter().any(|record| record.role != Role::Installed).then_some(())?;
+        records.sort_by_key(|record| record.position);
+        let (predecessors, successors): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| matches!(record.role, Role::Former(_)));
+        let has_left = |receipt: &Receipt| receipt.predecessor.is_some() && predecessors.iter().all(|record| record.position != receipt.position);
+        let installed = successors.iter().map(|record| record.receipt.as_ref().filter(|_| record.role == Role::Installed)).collect::<Option<Vec<_>>>();
+        let stage = match installed.as_deref() {
+            None | Some([]) => Stage::Begun(Handover::RollBack),
+            Some(receipts) if receipts.iter().any(|receipt| has_left(receipt) || !receipt.renews.is_empty()) => Stage::Begun(Handover::Complete),
+            Some(receipts) if receipts.iter().any(|receipt| receipt.keeps_predecessor) => Stage::Kept,
+            Some(_) => Stage::Ready,
         };
-        let mut aliases = receipts.into_iter().filter_map(|receipt| Some((receipt.position, receipt.predecessor?.aliases))).collect::<HashMap<_, _>>();
-        let predecessors = predecessors.into_iter().map(|(record, _)| Record { aliases: aliases.remove(&record.position).unwrap_or_default(), ..record }).collect();
         Some(Self { id, stage, successors, predecessors })
     }
 
     pub(in crate::projects) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records().any(|record| record.name == name) }
 }
 
-impl Docker {
-    pub async fn renewed(&self, project: &Project, former: &str) -> Result<Option<Container>, DockerError> {
-        let listed = self.project_containers(project).await?;
-        let renews = |held: &NamedContainer<'_>| project.matches(held.labels) && Receipt::read(project, held.labels).is_some_and(|receipt| receipt.renews.iter().any(|id| id == former));
-        let is_in_place = |held: &NamedContainer<'_>| Entry::read(project, *held).is_none_or(|entry| !matches!(entry.record.role, Role::Incoming | Role::Copy));
-        let current = listed.iter().flat_map(NamedContainer::listed).find(|held| renews(held) && is_in_place(held));
-        OptionFuture::from(current.and_then(|held| held.id).map(|id| self.container(id))).await.unwrap_or(Ok(None))
+impl ProjectClient {
+    pub async fn current(&self, id: &str) -> Result<Option<Container>, DockerError> {
+        let held = self.container(id).await?;
+        if held.is_some() {
+            return Ok(held);
+        }
+        let listed = self.summaries().await?;
+        let is_copy = |record: &Record| record.is_own && !matches!(record.role, Role::Incoming | Role::Copy) && record.renews().any(|former| former == id);
+        let copy = listed.iter().flat_map(|held| Record::listed(&self.project, held)).find(is_copy);
+        OptionFuture::from(copy.map(async |copy| self.container(&copy.id).await)).await.unwrap_or(Ok(None))
     }
 
-    pub(super) async fn read_replacements(&self, project: &Project) -> Result<Vec<Replacement>, DockerError> {
-        let containers = self.project_containers(project).await?;
-        let own = containers.iter().filter(|container| project.matches(container.labels.as_ref())).filter_map(|container| container.id.as_ref()).collect::<BTreeSet<_>>();
-        let replacements = Replacement::read(project, containers.iter().flat_map(NamedContainer::listed));
-        Ok(replacements.into_iter().filter(|replacement| replacement.records().any(|record| own.contains(&record.id))).collect())
+    pub(super) async fn read_replacements(&self) -> Result<Vec<Replacement>, DockerError> {
+        let replacements = Replacement::read(self.summaries().await?.iter().flat_map(|held| Record::listed(&self.project, held)));
+        Ok(replacements.into_iter().filter(|replacement| replacement.records().any(|record| record.is_own)).collect())
     }
 }
 
 impl Observation {
-    #[must_use]
     pub fn replacing(&self) -> BTreeSet<String> {
-        let replacements = Replacement::read(&self.project, self.containers.iter().map(Into::into));
+        let replacements = Replacement::read(self.containers.iter().filter_map(|container| Record::inspected(&self.project, container)));
         let replacing = replacements.iter().flat_map(Replacement::records).map(|record| record.id.as_str()).collect::<BTreeSet<_>>();
         self.containers.iter().filter(|container| replacing.contains(container.id.as_str())).map(|container| container.name.clone()).collect()
     }

@@ -14,7 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::Server;
 use zirbana_docker_tests::{docker, image};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Metrics, Startup, Tls};
-use zirbana_reverse_proxy::traefik::{HttpBackend, HttpRoute, Protocol, Revision, Routes};
+use zirbana_reverse_proxy::traefik::{Backend, Http, Protocol, Revision, Route, Routes};
 use zirbana_telemetry::metrics::{Point, points};
 use zirbana_telemetry::signals::text;
 
@@ -46,9 +46,9 @@ async fn calls_count_for_their_route_with_and_without_tls_and_have_an_outcome_on
     let dialed = TcpStream::connect(docker(&["port", &relay, &format!("{DIALED}/tcp")], "")?).await?;
     let incoming = stream::iter([Ok::<_, io::Error>(dialed)]).chain(stream::pending());
     let _serving = AbortOnDropHandle::new(tokio::spawn(Server::builder().add_routes(calls().into()).serve_with_incoming(incoming)));
-    let backends = vec![HttpBackend { endpoint: SocketAddr::new(address.parse()?, BACKEND).into(), protocol: Protocol::Http2, .. }];
-    let route = HttpRoute { entry_point: FRONT, revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. };
-    proxy.install([("shop", &Routes::new([route.clone().into()])?)], WITHIN).await?;
+    let backends = [Backend { endpoint: SocketAddr::new(address.parse()?, BACKEND).into(), protocol: Protocol::Http2, .. }].into();
+    let route = Route { entry_point: FRONT.into(), http: Some(Http { .. }), revisions: BTreeMap::from([("v1".to_owned(), Revision { backends, .. })]) };
+    proxy.install([("shop", &Routes::new([route.clone()])?)], WITHIN).await?;
 
     for call in ["http://127.0.0.1/ended/0", "http://127.0.0.1/ended/13", "https://127.0.0.1:80/refused/12"] {
         proxy.host.exec(&format!("wget -qO /dev/null --no-check-certificate --header 'content-type: application/grpc' --post-data call {call}"))?;
@@ -64,7 +64,7 @@ async fn calls_count_for_their_route_with_and_without_tls_and_have_an_outcome_on
     assert_eq!(traffic.revisions(&route.name()), BTreeSet::from(["v1"]));
     let requests = traffic.revision(&route.name(), "v1", None).ok_or("Traefik counted no request")?;
     let counts = points(&requests).flat_map(Point::readings).filter(|reading| reading.name.ends_with("_count"));
-    let outcomes = counts.map(|reading| (["rpc.system.name", "rpc.status_code", "error.type"].map(|key| text(reading.point.attributes, key)), reading.value)).collect::<HashMap<_, _>>();
+    let outcomes = counts.map(|reading| (["rpc.system.name", "rpc.response.status_code", "error.type"].map(|key| text(reading.point.attributes, key)), reading.value)).collect::<HashMap<_, _>>();
     let refused = [Some("grpc"), Some("UNIMPLEMENTED"), Some("UNIMPLEMENTED")];
     assert_eq!(outcomes, HashMap::from([([Some("grpc"), None, None], Some(2.0)), (refused, Some(1.0))]), "Traefik sees no trailer, so a success and a failure look the same");
     Ok(())

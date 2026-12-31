@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Backup {
     pub id: String,
@@ -54,7 +54,6 @@ pub struct Billing {
 }
 
 impl Billing {
-    #[must_use]
     pub fn billed(&self, creation: Duration, service: Duration) -> Duration {
         let used = service + creation * u32::from(self.includes_creation);
         Duration::from_secs(used.as_secs().max(self.minimum_seconds).next_multiple_of(self.increment_seconds.get()))

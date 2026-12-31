@@ -22,18 +22,20 @@ required-features = ["cache", "downloads"]
 [features]
 cache = ["tokio", "digests", "dep:hex", "dep:itertools"]
 digests = ["dep:digest-io", "dep:sha2"]
-downloads = ["tokio", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "tokio/fs", "tokio/io-util"]
+downloads = ["tokio", "digests", "dep:flate2", "dep:futures", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
 tokio = ["dep:backon", "dep:tokio", "tokio/time"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
+derive_more.workspace = true
 digest-io = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
+futures = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_alloc"], optional = true }
+itertools = { workspace = true, optional = true }
 nix = { workspace = true, features = ["user"] }
-reqwest = { workspace = true, features = ["rustls"], optional = true }
+reqwest = { workspace = true, features = ["rustls", "stream"], optional = true }
 rustix = { workspace = true, features = ["fs"] }
 secrecy.workspace = true
 sha2 = { workspace = true, optional = true }
@@ -41,12 +43,12 @@ tar = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
 
 [dev-dependencies]
-futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "net"] }
 walkdir.workspace = true
 zirbana-faults.workspace = true
 

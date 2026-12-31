@@ -217,14 +217,16 @@ impl Project {
                 };
                 self.begin(path.trim_start_matches("instances/").trim_end_matches("/state"), changing).await
             }
-            (Method::PUT, ["instances", _]) if read::<Value>(request.body())?.pointer("/config/limits.cpu").and_then(Value::as_str).and_then(|cpus| cpus.parse().ok()) > Some(Incus::LARGEST) =>
+            (Method::PUT | Method::PATCH, ["instances", _])
+                if read::<Value>(request.body())?.pointer("/config/limits.cpu").and_then(Value::as_str).and_then(|cpus| cpus.parse().ok()) > Some(Incus::LARGEST) =>
                 Ok(failed(StatusCode::BAD_REQUEST, "the project allows no more CPUs")),
-            (Method::PUT, ["instances", name]) if let Some(name) = known(name) => {
-                let Wired { devices } = read(request.body())?;
+            (Method::PUT | Method::PATCH, ["instances", name]) if let Some(name) = known(name) => {
                 let answer = self.account.answer(request).await;
                 if !answer.status().is_success() {
                     return Ok(answer);
                 }
+                let changed = self.account.change(|objects| objects.get(&format!("instances/{name}")).cloned());
+                let Wired { devices } = serde_path_to_error::deserialize(changed.unwrap_or_default())?;
                 let (project, wirings) = (self.clone(), self.rewired(&name, &devices.unwrap_or_default()));
                 if wirings.is_empty() {
                     return Ok(answer);

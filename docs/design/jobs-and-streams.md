@@ -58,7 +58,7 @@ zirbana queue conflicts queue:receipts production
 zirbana queue resolve queue:receipts production --message "$MESSAGE" --resolution requeue
 ```
 
-`conflicts` returns up to 100 messages per sending database unless you set `--limit`. A cursor requires one sender. If more than one matches, select a sender with `--instance` and `--database`. Continue with `--after` and the last `TIME/UUID` of that sender, under which the message was listed.
+`conflicts` returns up to 100 messages per sending database unless you set `--limit`. A cursor requires one sender. If more than one matches, select a sender with `--database main/shop_db`. Continue with `--after` and the last `TIME/UUID` of that sender, under which the message was listed.
 
 Select that same sender for `resolve`. Before choosing `requeue`, find out whether the receiver already acted on the message. A new ID and position can repeat an earlier effect. Use `discard` after replacing an invalid message from the app. Both return `false` once that ID leaves the conflict list.
 
@@ -154,14 +154,14 @@ zirbana queue dead queue:receipts production --key A-1
 zirbana queue replay queue:receipts production --letter "$LETTER"
 ```
 
-Use `queue:receipts` for a named queue, `app:shop/queue:receipts` for a private one. Omit the environment for local use. `status` and `conflicts` can return results for some databases and failures for others. For a single database, use `--instance` and `--database` together. A change needs one destination.
+Use `queue:receipts` for a named queue, `app:shop/queue:receipts` for a private one. Omit the environment for local use. `status` and `conflicts` can return results for some databases and failures for others. For a single database, use `--database main/shop_db`. A change needs one destination.
 
 - `status` shows ready, delayed, leased, suspended and dead jobs, and each worker with its process, release and the work and time left while it drains
 - `open_work` in it counts unfinished runs by worker version, with the processes and releases that can take them
 - `outboxes` in it names each destination with waiting and conflicting messages, and whether a relay is connected for it
 - Conflicts stay in it after their queue moved into the database of the sender
 - `moving` in it shows an open move with both databases and its stage
-- `status --job UUID` reads one job in the receiving database. A missing row can mean its history expired
+- `job --job UUID` reads one job in the receiving database. A missing row can mean its history expired
 - `pause` waits for leases under way, and none follows. Sends, schedules and running handlers continue. Use `pause --resume` to restart delivery
 - `cancel --job UUID` ends an unfinished job. It cannot stop an outstanding supplier request
 
@@ -237,7 +237,7 @@ Workers enqueue scheduled jobs using database time. Replicas sharing a queue and
 - `'all'` sends each occurrence since the last recorded one. A new name starts at its latest past occurrence
 - `'skip'` skips occurrences through worker startup. Stopping workers leaves already queued jobs in place
 
-After [`fork`](../../crates/messaging/jobs/README.md#042-copies) a copied database sends no scheduled jobs, so a nightly charge runs in the original alone. `run_schedules` turns them on in the copy, from their next time.
+After [`fork`](../../crates/messaging/jobs/README.md#042-copies) a copied database sends no scheduled jobs, so a nightly charge runs in the original alone. `start_schedules` turns them on in the copy, from their next time.
 
 Five cron fields use UTC unless a zone follows. A fixed hour and minute run once at a repeated time and at the first valid time after a gap. Lists, ranges, steps and wildcards in either field skip gaps and run on both passes. Append `no-wildcard` after the zone to treat lists and ranges as fixed, or `all` to treat every time as fixed.
 
@@ -316,7 +316,7 @@ Withdraw senders first. Keep receivers running until pending jobs finish. Retire
 
 If an outbox still needs an undeclared destination, its server stays up for delivery. The next complete `apply` after delivery can stop it. Set-aside messages alone do not keep it running. Resolve conflicts before removing their destination.
 
-When a database is gone for good, `zirbana queue forget queue:receipts production` gives it up. Senders keep what still waits for it and send it to the present home with the next `apply`. An open move whose other database is gone ends at the one that is left. If the server of the lost database is still recorded and does not answer, name that database with `--instance` and `--database`. One that answers is never given up.
+When a database is gone for good, `zirbana queue forget queue:receipts production` gives it up. Senders keep what still waits for it and send it to the present home with the next `apply`. An open move whose other database is gone ends at the one that is left. If the server of the lost database is still recorded and does not answer, name that database with `--database`. One that answers is never given up.
 
 Changing the kind of a queue, or its database without a move, can require emptying the old store. Senders that never met their receiver change it freely, with what waits. Drain jobs, resolve dead letters and wait for signals, key reservations and receipts to clear. For group deletion and a lost destination, see [Rust and SQL operations](../../crates/messaging/jobs/README.md#041-operator).
 

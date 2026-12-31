@@ -103,10 +103,8 @@ impl Link {
 }
 
 impl Worker {
-    #[must_use]
     pub const fn id(&self) -> Uuid { self.id }
 
-    #[must_use]
     pub fn activity(&self) -> watch::Receiver<WorkerActivity> { self.activity.clone() }
 
     pub async fn poll(&self, slots: u16) -> Result<Option<Delivery<'static>>, JobsError> {

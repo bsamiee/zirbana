@@ -1,68 +1,48 @@
-use core::{fmt, slice, str::FromStr};
-use std::collections::{BTreeMap, BTreeSet};
+use core::fmt;
+use std::collections::BTreeMap;
 
-use jiff::Timestamp;
+use itertools::Itertools;
+use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 
-use crate::archives::{Archive, ArchiveId, InvalidArchiveId, Subject, escape, unescape};
-use crate::repository::{Problem, RepositoryError};
+use crate::archives::{Archive, ArchiveId, Subject};
+use crate::errors::{Need, Problem, RepositoryError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::EnumString)]
+// --- [ENTRIES]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, strum::EnumString)]
 #[strum(serialize_all = "lowercase")]
 pub enum Extent {
     Archive,
     Subject,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Revision(ArchiveId);
-
-impl From<ArchiveId> for Revision {
-    fn from(archive: ArchiveId) -> Self { Self(archive) }
-}
-
-impl fmt::Display for Revision {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self(ArchiveId { id, version }) = self;
-        write!(formatter, "{}", ArchiveId { id: *id, version: version.as_deref().map(escape) })
-    }
-}
-
-impl FromStr for Revision {
-    type Err = InvalidArchiveId;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let ArchiveId { id, version } = text.parse()?;
-        Ok(Self(ArchiveId { id, version: version.as_deref().and_then(unescape) }))
-    }
-}
-
-macro_rules! entries {
-    ($($word:literal => $entry:ident { $($field:ident: $type:ty),+ }),+ $(,)?) => {
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub(crate) enum Entry {
-            $($entry { $($field: $type),+ }),+
+macro_rules! events {
+    ($($word:literal => $event:ident $({ $($field:ident: $type:ty),+ })?),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+        pub(crate) enum Event {
+            $($event $({ $($field: $type),+ })?),+
         }
 
-        impl Entry {
-            pub(crate) fn parse(name: &str) -> Option<Self> {
-                let mut parts = name.split('/');
-                let entry = match parts.next()? {
-                    $($word => Self::$entry { $($field: parts.next()?.parse().ok()?),+ },)+
+        impl Event {
+            fn parse(text: &str) -> Option<Self> {
+                let mut parts = text.split('/');
+                let event = match parts.next()? {
+                    $($word => Self::$event $({ $($field: parts.next()?.parse().ok()?),+ })?,)+
                     _ => return None,
                 };
-                parts.next().is_none().then_some(entry)
+                parts.next().is_none().then_some(event)
             }
         }
 
-        impl fmt::Display for Entry {
+        impl fmt::Display for Event {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
-                    $(Self::$entry { $($field),+ } => {
+                    $(Self::$event $({ $($field),+ })? => {
                         formatter.write_str($word)?;
-                        $(write!(formatter, "/{}", $field)?;)+
+                        $($(write!(formatter, "/{}", $field)?;)+)?
                         Ok(())
                     })+
                 }
@@ -71,133 +51,129 @@ macro_rules! entries {
     };
 }
 
-entries! {
-    "reservation" => Reservation { ticket: Uuid, extent: Extent, revision: Revision },
-    "deletion" => Deletion { ticket: Uuid, revision: Revision },
-    "succession" => Succession { ticket: Uuid, revision: Revision, successor: Uuid },
-    "closing" => Closing { ticket: Uuid },
-    "lease" => Lease { ticket: Uuid, renewal: u32 },
-    "rehearsal" => Rehearsal { id: Uuid, copy: Uuid },
+events! {
+    "reservation" => Reservation { extent: Extent, archive: ArchiveId },
+    "deletion" => Deletion { archive: ArchiveId },
+    "succession" => Succession { archive: ArchiveId, successor: Uuid },
+    "lease" => Lease { renewal: u32, term: SignedDuration },
+    "rehearsal" => Rehearsal { archive: ArchiveId },
+    "closing" => Closing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display("{request}/{event}")]
+pub(crate) struct Entry {
+    pub(crate) request: Uuid,
+    pub(crate) event: Event,
 }
 
 impl Entry {
-    pub(crate) fn deletion(ticket: Uuid, archive: &ArchiveId, successor: Option<Uuid>) -> Self {
-        let revision = Revision(archive.clone());
-        match successor {
-            Some(successor) => Self::Succession { ticket, revision, successor },
-            None => Self::Deletion { ticket, revision },
-        }
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        let (request, event) = name.split_once('/')?;
+        Some(Self { request: request.parse().ok()?, event: Event::parse(event)? })
     }
 
-    pub(crate) fn rehearsal(Archive { id, version, sha256, .. }: &Archive) -> Self {
-        Self::Rehearsal { id: *id, copy: Uuid::new_v5(id, &[version.as_deref().unwrap_or_default().as_bytes(), sha256].concat()) }
+    pub(crate) fn rehearsal(archive: &Archive) -> Self {
+        let contents = [archive.version.as_deref().unwrap_or_default().as_bytes(), &archive.sha256].concat();
+        Self { request: Uuid::new_v5(&archive.id, &contents), event: Event::Rehearsal { archive: archive.into() } }
     }
 
-    const fn ticket(&self) -> Option<Uuid> {
-        match self {
-            Self::Reservation { ticket, .. } | Self::Deletion { ticket, .. } | Self::Succession { ticket, .. } | Self::Closing { ticket } | Self::Lease { ticket, .. } => Some(*ticket),
-            Self::Rehearsal { .. } => None,
-        }
-    }
-
-    const fn deleted(&self) -> Option<(Uuid, &ArchiveId)> {
-        match self {
-            Self::Deletion { ticket, revision: Revision(archive) } | Self::Succession { ticket, revision: Revision(archive), .. } => Some((*ticket, archive)),
-            Self::Reservation { .. } | Self::Closing { .. } | Self::Lease { .. } | Self::Rehearsal { .. } => None,
+    pub(crate) const fn deleted(&self) -> Option<&ArchiveId> {
+        match &self.event {
+            Event::Deletion { archive } | Event::Succession { archive, .. } => Some(archive),
+            Event::Reservation { .. } | Event::Lease { .. } | Event::Rehearsal { .. } | Event::Closing => None,
         }
     }
 }
+
+// --- [JOURNAL]
 
 #[derive(Debug)]
 pub(crate) struct Journal {
+    pub(crate) subject: Subject,
     pub(crate) archives: BTreeMap<Uuid, Timestamp>,
-    subject: Subject,
-    open: Vec<Entry>,
-    closed: Vec<Entry>,
+    pub(crate) entries: BTreeMap<Entry, Timestamp>,
 }
 
 impl Journal {
-    pub(crate) fn new(subject: Subject, archives: BTreeMap<Uuid, Timestamp>, entries: Vec<Entry>) -> Self {
-        let (closings, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| matches!(entry, Entry::Closing { .. }));
-        let tickets = closings.iter().filter_map(Entry::ticket).collect::<BTreeSet<_>>();
-        let (mut closed, open): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.ticket().is_some_and(|ticket| tickets.contains(&ticket)));
-        closed.extend(closings);
-        closed.sort_by_key(Entry::ticket);
-        Self { archives, subject, open, closed }
-    }
+    fn is_closed(&self, request: Uuid) -> bool { self.entries.contains_key(&Entry { request, event: Event::Closing }) }
 
-    pub(crate) fn contains(&self, entry: &Entry) -> bool { self.open.contains(entry) || self.closed.contains(entry) }
+    fn open(&self) -> impl Iterator<Item = (&Entry, Timestamp)> { self.entries.iter().filter(|(entry, _)| !self.is_closed(entry.request)).map(|(entry, received)| (entry, *received)) }
 
-    // --- [RESERVATIONS]
+    // --- [REQUESTS]
 
-    pub(crate) fn reservations(&self) -> BTreeSet<Uuid> { self.open.iter().filter(|entry| matches!(entry, Entry::Reservation { .. })).filter_map(Entry::ticket).collect() }
+    pub(crate) fn reservations(&self) -> impl Iterator<Item = Uuid> { self.open().filter(|(entry, _)| matches!(entry.event, Event::Reservation { .. })).map(|(entry, _)| entry.request).dedup() }
 
     pub(crate) fn reservation(&self, archive: &ArchiveId) -> Option<Uuid> {
-        self.open.iter().find_map(|entry| match entry {
-            Entry::Reservation { ticket, extent: Extent::Subject, .. } => Some(*ticket),
-            Entry::Reservation { ticket, extent: Extent::Archive, revision: Revision(reserved) } => reserved.overlaps(archive).then_some(*ticket),
-            Entry::Succession { ticket, revision: Revision(deleted), successor } => (*successor == archive.id && self.archives.contains_key(&deleted.id)).then_some(*ticket),
-            Entry::Deletion { .. } | Entry::Closing { .. } | Entry::Lease { .. } | Entry::Rehearsal { .. } => None,
-        })
+        let is_reserving = |entry: &Entry| match &entry.event {
+            Event::Reservation { extent: Extent::Subject, .. } => true,
+            Event::Reservation { extent: Extent::Archive, archive: reserved } => reserved.overlaps(archive),
+            Event::Succession { archive: deleted, successor } => *successor == archive.id && self.archives.contains_key(&deleted.id),
+            Event::Deletion { .. } | Event::Lease { .. } | Event::Rehearsal { .. } | Event::Closing => false,
+        };
+        self.open().find(|(entry, _)| is_reserving(entry)).map(|(entry, _)| entry.request)
     }
 
-    // --- [DELETIONS]
+    pub(crate) fn deletions(&self) -> impl Iterator<Item = (Uuid, &ArchiveId)> { self.open().filter_map(|(entry, _)| Some((entry.request, entry.deleted()?))) }
 
-    pub(crate) fn deletion(&self, archive: &ArchiveId) -> Option<Uuid> { self.open_deletion(|deleted| deleted.overlaps(archive)) }
-
-    pub(crate) fn deletions(&self, id: Uuid) -> BTreeSet<Uuid> {
-        let deletions = self.open.iter().chain(&self.closed).filter_map(Entry::deleted);
-        deletions.filter(|(_, deleted)| deleted.id == id).map(|(ticket, _)| ticket).collect()
+    pub(crate) fn leases(&self) -> impl Iterator<Item = (Uuid, Timestamp, SignedDuration)> {
+        self.open().filter_map(|(entry, received)| if let Event::Lease { term, .. } = entry.event { Some((entry.request, received, term)) } else { None })
     }
 
-    pub(crate) fn interrupted_deletions(&self) -> BTreeSet<&ArchiveId> {
-        let deletions = self.open.iter().filter_map(Entry::deleted).map(|(_, deleted)| deleted);
-        deletions.filter(|deleted| deleted.version.is_some() && !self.archives.contains_key(&deleted.id)).collect()
-    }
+    pub(crate) fn has_deleted(&self, id: Uuid) -> bool { self.entries.keys().filter_map(Entry::deleted).any(|deleted| deleted.id == id) }
 
-    pub(crate) fn settled_by_deletion(&self, archive: &ArchiveId) -> impl Iterator<Item = Uuid> {
-        let deletions = self.open.iter().filter_map(Entry::deleted);
-        deletions.filter(move |(_, deleted)| *deleted == archive && archive.version.is_some()).map(|(ticket, _)| ticket)
-    }
-
-    pub(crate) fn require_present(&self, archive: &ArchiveId) -> Result<(), RepositoryError> { self.refuse_deleted(archive.id, self.deletion(archive)) }
-
-    pub(crate) fn require_vacant(&self, id: Uuid) -> Result<(), RepositoryError> { self.refuse_deleted(id, self.open_deletion(|deleted| *deleted == ArchiveId::from(id))) }
-
-    fn open_deletion(&self, is_selected: impl Fn(&ArchiveId) -> bool) -> Option<Uuid> {
-        self.open.iter().filter_map(Entry::deleted).find(|(_, deleted)| is_selected(deleted)).map(|(ticket, _)| ticket)
-    }
-
-    fn refuse_deleted(&self, id: Uuid, deletion: Option<Uuid>) -> Result<(), RepositoryError> { deletion.map_or(Ok(()), |request| Err(Problem::Deleting { request }.of(&self.subject, id))) }
-
-    // --- [REHEARSALS]
-
-    pub(crate) fn is_rehearsed(&self, archive: &Archive) -> bool { self.open.contains(&Entry::rehearsal(archive)) }
-
-    // --- [ADMISSION]
-
-    pub(crate) fn admit(&self, entry: &Entry) -> Result<(), RepositoryError> {
-        match entry {
-            Entry::Reservation { ticket, .. } | Entry::Deletion { ticket, .. } | Entry::Succession { ticket, .. } if self.closed.contains(entry) =>
-                Err(RepositoryError::Released { subject: self.subject.clone(), request: *ticket }),
-            Entry::Reservation { revision: Revision(archive), .. } => self.require_present(archive),
-            Entry::Deletion { revision: Revision(archive), .. } => self.require_unreserved(archive),
-            Entry::Succession { revision: Revision(archive), successor, .. } => {
-                self.require_unreserved(archive)?;
-                self.require_present(&ArchiveId::from(*successor))
-            }
-            Entry::Closing { .. } | Entry::Lease { .. } | Entry::Rehearsal { .. } => Ok(()),
+    pub(crate) fn is_obsolete(&self, entry: &Entry) -> bool {
+        match &entry.event {
+            Event::Rehearsal { archive } => !self.archives.contains_key(&archive.id),
+            Event::Reservation { .. } | Event::Deletion { .. } | Event::Succession { .. } | Event::Lease { .. } | Event::Closing => self.is_closed(entry.request),
         }
     }
 
-    fn require_unreserved(&self, archive: &ArchiveId) -> Result<(), RepositoryError> {
-        self.reservation(archive).map_or(Ok(()), |request| Err(Problem::Reserved { request }.of(&self.subject, archive.id)))
+    // --- [ARCHIVES]
+
+    pub(crate) fn is_present(&self, archive: &ArchiveId) -> bool { !self.deletions().any(|(_, deleted)| deleted.overlaps(archive)) }
+
+    pub(crate) fn is_rehearsed(&self, archive: &Archive) -> bool { self.archives.contains_key(&archive.id) && self.entries.contains_key(&Entry::rehearsal(archive)) }
+
+    pub(crate) fn proves(&self, archive: &Archive) -> bool { self.is_rehearsed(archive) && self.is_present(&archive.into()) }
+
+    pub(crate) fn deletion(&self, archive: &Archive, newer: Option<&Archive>, now: Timestamp) -> Result<Event, Need> {
+        let selected = ArchiveId::from(archive);
+        let need = archive.hold.filter(|hold| hold.is_active(now)).map(Need::Held).or_else(|| self.reservation(&selected).map(|request| Need::Reserved { request }));
+        let successor = newer.filter(|newer| newer.capture_order() > archive.capture_order() && self.proves(newer));
+        match (need, successor) {
+            (Some(need), _) => Err(need),
+            (None, _) if !self.is_rehearsed(archive) => Ok(Event::Deletion { archive: selected }),
+            (None, Some(newer)) => Ok(Event::Succession { archive: selected, successor: newer.id }),
+            (None, None) => Err(Need::Proven),
+        }
     }
 
-    // --- [CLEANUP]
+    // --- [ADMISSION]
 
-    pub(crate) fn obsolete(&self) -> impl Iterator<Item = &[Entry]> {
-        let orphans = self.open.iter().filter(|entry| matches!(entry, Entry::Rehearsal { id, .. } if !self.archives.contains_key(id)));
-        self.closed.chunk_by(|left, right| left.ticket() == right.ticket()).chain(orphans.map(slice::from_ref))
+    pub(crate) fn require_present(&self, archive: &ArchiveId) -> Result<(), RepositoryError> { self.refuse_deleted(archive.id, |deleted| deleted.overlaps(archive)) }
+
+    pub(crate) fn refuse_deleted(&self, id: Uuid, is_selected: impl Fn(&ArchiveId) -> bool) -> Result<(), RepositoryError> {
+        self.deletions().find(|(_, deleted)| is_selected(deleted)).map_or(Ok(()), |(request, _)| Err(Problem::Deleting { request }.of(&self.subject, id)))
+    }
+
+    pub(crate) fn admit(&self, Entry { request, event }: &Entry, received: Timestamp) -> Result<(), RepositoryError> {
+        let subject = || self.subject.clone();
+        match event {
+            Event::Lease { renewal, .. } => {
+                let own = self.leases().filter(|(by, ..)| by == request);
+                let is_continuous = own.tuple_windows().all(|((_, former, term), (_, next, _))| next.duration_since(former) < term);
+                (is_continuous && !self.is_closed(*request)).ok_or_else(|| RepositoryError::Lapsed { subject: subject(), source: None })?;
+                match self.leases().find(|(by, began, term)| by != request && received.duration_since(*began) < *term) {
+                    Some((request, ..)) if *renewal == 0 => Err(RepositoryError::Leased { subject: subject(), request }),
+                    Some(_) | None => Ok(()),
+                }
+            }
+            _ if self.is_closed(*request) => Err(RepositoryError::Released { subject: subject(), request: *request }),
+            Event::Reservation { archive, .. } | Event::Rehearsal { archive } => self.require_present(archive),
+            Event::Deletion { archive } | Event::Succession { archive, .. } =>
+                self.reservation(archive).map_or(Ok(()), |request| Err(Problem::Needed(Need::Reserved { request }).of(&self.subject, archive.id))),
+            Event::Closing => Ok(()),
+        }
     }
 }

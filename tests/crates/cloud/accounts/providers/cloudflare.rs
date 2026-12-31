@@ -1,3 +1,4 @@
+use base64::{Engine, prelude::BASE64_STANDARD};
 use http::StatusCode;
 use itertools::Itertools;
 use serde_json::{Value, json};
@@ -22,8 +23,26 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             objects.insert(place, written.clone());
             done(&written)
         }
-        ("GET", [.., "token"]) => done(&json!("eyJhIjoiNWFiNGU5Z")),
-        ("DELETE", [.., "connections"]) => done(&Value::Null),
+        ("GET", ["accounts", account, "cfd_tunnel", tunnel, "token"]) => {
+            let secret = objects.resources.get(&format!("accounts/{account}/cfd_tunnel/{tunnel}")).map(|held| &held["tunnel_secret"]);
+            done(&json!(BASE64_STANDARD.encode(json!({ "a": account, "t": tunnel, "s": secret }).to_string())))
+        }
+        ("PATCH", [.., "cfd_tunnel", _]) => {
+            let secret = at(&call.body, "/tunnel_secret");
+            let is_long_enough = secret.as_str().and_then(|secret| BASE64_STANDARD.decode(secret).ok()).is_some_and(|secret| secret.len() >= 32);
+            let is_usable = secret.is_null() || is_long_enough;
+            if is_usable { objects.edit(&place, &call.body).map_or_else(missing, done) } else { failed(StatusCode::BAD_REQUEST, 1_003, "the secret needs at least 32 bytes") }
+        }
+        ("GET", [tunnel @ .., "connectors", connector]) => objects.resources.get(&format!("{}/connections/{connector}", tunnel.join("/"))).map_or_else(missing, done),
+        ("GET", [.., "connections"]) => done(&json!(objects.values(&place).filter(|connector| !array(connector, "/conns").is_empty()).collect_vec())),
+        ("DELETE", [.., "connections"]) => {
+            let is_asked = |connector: &str| call.parameter("client_id").is_none_or(|client| connector.ends_with(client));
+            let ended = objects.rows(&place).map(|(connector, _)| connector.clone()).filter(|connector| is_asked(connector)).collect_vec();
+            for connector in ended {
+                objects.edit(&connector, &json!({ "conns": [] }));
+            }
+            done(&Value::Null)
+        }
         ("GET", [zone @ .., "phases", _, "entrypoint"]) => objects.values(&zone.join("/")).next().map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find entrypoint ruleset"), done),
         ("POST" | "PATCH" | "DELETE", [zone @ .., ruleset, "rules"] | [zone @ .., ruleset, "rules", _]) => {
             let named = path.last().filter(|part| **part != "rules");
@@ -77,11 +96,14 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
                 return failed(StatusCode::CONFLICT, 1_013, "You already have one with this name");
             }
             let id = objects.next_id().to_string();
-            let object = merged(objects.instantiate(collection, &call.body), &json!({ "id": id }));
+            let mut object = merged(objects.instantiate(collection, &call.body), &json!({ "id": id }));
+            for rule in object.get_mut("rules").and_then(Value::as_array_mut).into_iter().flatten() {
+                rule["id"] = json!(objects.next_id().to_string());
+            }
             objects.insert(format!("{place}/{id}"), object.clone());
             done(&object)
         }
-        ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
+        ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts" | "certificate_packs" | "custom_certificates")]) => {
             let names = call.parameters("name").collect_vec();
             let is_asked = |held: &&Value| held["deleted_at"].is_null() && (names.is_empty() || held["name"].as_str().is_some_and(|name| names.contains(&name)));
             let listed =

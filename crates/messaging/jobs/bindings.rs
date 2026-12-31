@@ -125,7 +125,6 @@ pub enum ServeError {
 
 const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
 
-#[must_use]
 pub fn protocol() -> String {
     let mut messages = schema_for!((Initialize, Request, Response<'_>)).to_value();
     messages.sort_all_objects();

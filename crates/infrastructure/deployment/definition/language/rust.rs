@@ -42,10 +42,9 @@ impl Runtime for Rust {
         script
     }
 
-    fn starter(&self, starter: &Starter, _: &Path) -> String {
-        let (apps, server, environment) = (starter.apps(), starter.server(), starter.environment());
+    fn starter(&self, Starter { backend, apps, server, environment }: &Starter, _: &Path) -> String {
         let process = apps.iter().any(|app| !app.options.is_empty()).then_some("Process");
-        let imports = iter::chain(&apps, &server).chain(&environment).flat_map(Call::builders).chain(["Backend", "backend", "local"]).chain(process).collect::<BTreeSet<_>>();
+        let imports = iter::chain(apps, server).chain(environment).flat_map(Call::builders).chain(["Backend", "backend", "local"]).chain(process).collect::<BTreeSet<_>>();
         let server = server.iter().format_with("", |server, out| out(&format_args!("    let server = {};\n\n", expression(server))));
         let apps = apps.iter().format_with("", |app, out| out(&format_args!("            {},\n", expression(app))));
         let environments = environment.iter().format_with("", |environment, out| out(&format_args!("\n        .environments({})", expression(environment))));
@@ -69,7 +68,7 @@ fn main() -> Backend {{
 "#,
             version = Version::VERSION,
             imports = imports.into_iter().format(", "),
-            backend = starter.backend.as_ref()
+            backend = backend.as_ref()
         )
     }
 

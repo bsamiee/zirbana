@@ -36,10 +36,10 @@ CREATE INDEX IF NOT EXISTS telemetry_batch_period
 CREATE TABLE IF NOT EXISTS telemetry_exception (
     id INTEGER PRIMARY KEY,
     identity TEXT NOT NULL UNIQUE,
-    kind TEXT GENERATED ALWAYS AS (identity ->> '$.exception.kind'),
-    function TEXT GENERATED ALWAYS AS (identity ->> '$.exception.function'),
-    file TEXT GENERATED ALWAYS AS (identity ->> '$.exception.file'),
-    frame TEXT GENERATED ALWAYS AS (identity ->> '$.exception.frame'),
+    kind TEXT GENERATED ALWAYS AS (identity ->> '$[1].kind'),
+    function TEXT GENERATED ALWAYS AS (identity ->> '$[1].function'),
+    file TEXT GENERATED ALWAYS AS (identity ->> '$[1].file'),
+    frame TEXT GENERATED ALWAYS AS (identity ->> '$[1].frame'),
     first INTEGER NOT NULL,
     deployment TEXT
 ) STRICT;
@@ -95,7 +95,8 @@ SELECT own.destination, own.signal, own.sequence, own.batch, EXISTS (
 FROM telemetry_delivery AS own CROSS JOIN telemetry_destination AS target ON (target.name, target.signal) = (own.destination, own.signal)
 WHERE own.outcome IS NULL AND (is_copy OR NOT EXISTS (
     SELECT 1 FROM telemetry_delivery AS earlier CROSS JOIN telemetry_destination AS store ON (store.name, store.signal) = (earlier.destination, earlier.signal)
-    WHERE earlier.batch = own.batch AND earlier.outcome IS NULL AND store.endpoint IS NOT NULL AND store.position < target.position AND store.failure IS NULL
+    WHERE earlier.batch = own.batch AND earlier.outcome IS NULL AND store.endpoint IS NOT NULL AND store.failure IS NULL
+        AND (store.position < target.position OR target.failure IS NOT NULL)
 ));
 
 CREATE TRIGGER IF NOT EXISTS telemetry_overflowed AFTER UPDATE OF outcome ON telemetry_delivery WHEN NEW.outcome = 'dropped'

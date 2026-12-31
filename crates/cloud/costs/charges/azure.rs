@@ -9,7 +9,7 @@ use serde::{Deserialize, de::value::MapDeserializer};
 use serde_json::{Value, json};
 use zirbana_accounts::{Provider, ProviderError, azure::Subscription, http::pages};
 
-use super::{Billing, Charge, ChargeCategory, Entry};
+use super::{Billing, Charge, ChargeCategory, Statement};
 use crate::rates::Currency;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,14 +47,12 @@ struct Row {
 
 #[async_trait]
 impl Billing for Subscription {
-    fn supplier(&self) -> Provider { Provider::Azure }
-
-    fn entries(&self, period: Range<Date>, _: Timestamp) -> Vec<BoxStream<'_, Result<Entry, ProviderError>>> {
-        vec![stream::iter([Ok(Entry::Account(self.id.clone()))]).boxed(), charges(self, period).boxed()]
+    fn parts(&self, period: Range<Date>, _: Timestamp) -> Vec<BoxStream<'_, Result<Statement, ProviderError>>> {
+        vec![stream::iter([Ok(Statement { billing_account_ids: [self.id.clone()].into(), .. })]).boxed(), charges(self, period).boxed()]
     }
 }
 
-fn charges(subscription: &Subscription, period: Range<Date>) -> impl Stream<Item = Result<Entry, ProviderError>> + Send + '_ {
+fn charges(subscription: &Subscription, period: Range<Date>) -> impl Stream<Item = Result<Statement, ProviderError>> + Send + '_ {
     let read = async move {
         let first = subscription.resource_url(["providers", "Microsoft.CostManagement", "query"], "2026-06-01")?;
         let last = period.end.yesterday().map_err(ProviderError::sdk(Provider::Azure, "form the inclusive billing period"))?;
@@ -70,7 +68,7 @@ fn charges(subscription: &Subscription, period: Range<Date>) -> impl Stream<Item
         });
         Ok(pages(Provider::Azure, String::from(first), move |link| page(subscription, link, query.clone()).map_ok(|(rows, next)| (rows, Ok(next)))))
     };
-    read.try_flatten_stream().map(|row| row.flatten().map(Entry::Charge))
+    read.try_flatten_stream().map(|row| row.flatten().map(Statement::from))
 }
 
 async fn page(subscription: &Subscription, link: String, query: Value) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {

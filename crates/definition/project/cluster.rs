@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use ipnet::{IpNet, Ipv4Net};
 use nonempty_collections::NEVec;
 
-use crate::errors::{Refusal, Site};
 use crate::names::{Name, text};
-use crate::network::{host_bits, overlap};
 use crate::reference::{Id, Kind, ResourceOptions};
 use crate::schema::{builder, record};
 use crate::values::SettingValue;
@@ -26,7 +24,6 @@ pub struct Cluster {
 }
 
 impl Cluster {
-    #[must_use]
     pub const fn k3s(&self) -> Option<&K3s> {
         match &self.distribution {
             Distribution::K3s(k3s) => Some(k3s),
@@ -35,22 +32,6 @@ impl Cluster {
     }
 
     pub fn members(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.k3s().into_iter().flat_map(K3s::members) }
-
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        match &self.distribution {
-            Distribution::Kubernetes(Kubernetes { egress, .. }) =>
-                at.keys(&["distribution", "kubernetes"]).rows("egress", egress).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?))).collect(),
-            Distribution::K3s(k3s @ K3s { servers, pods, services, .. }) => {
-                let at = at.keys(&["distribution", "k3s"]);
-                let count = servers.len().get();
-                let even = count.is_multiple_of(2).then(|| format!("{count} servers keep their quorum through no more losses than {} do. State an odd number", count - 1));
-                let [(_, pod_range), (_, service_range)] = k3s.ranges();
-                let shared = overlap(&pod_range, &service_range).then(|| format!("`{services}` overlaps `{pods}` of the pods"));
-                let spelled = k3s.ranges().into_iter().filter_map(|(field, range)| Some(at.key(field).refuse(host_bits(&range)?)));
-                at.faults([(&["servers"], even), (&["services"], shared)]).chain(spelled).collect()
-            }
-        }
-    }
 }
 
 #[record(derive_more::From)]
@@ -103,8 +84,6 @@ pub enum K3sSetting {
 
 impl K3s {
     pub fn members(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.servers.iter().chain(&self.agents) }
-
-    pub(crate) fn ranges(&self) -> [(&'static str, IpNet); 2] { [("pods", self.pods.into()), ("services", self.services.into())] }
 }
 
 text! {

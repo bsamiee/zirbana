@@ -27,10 +27,10 @@ use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana_backup::{Capture, Expiry, Need, Policy, Pruned, Repository, RepositoryError, Store, Subject};
+use zirbana_backup::{Capture, Expiry, Policy, Pruned, Repository, RepositoryError, Store, Subject};
 use zirbana_object_storage::ObjectStorage;
 
-async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, dump: &Path, folder: &Path) -> Result<Vec<Pruned<Need, RepositoryError>>, RepositoryError> {
+async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, dump: &Path, folder: &Path) -> Result<Vec<Pruned>, RepositoryError> {
     let repository = Repository::new(Store::s3(storage, "backups".into()), "production");
     let orders = Subject { service: "postgres".into(), name: "orders".into() };
     let capture = Capture {
@@ -63,7 +63,8 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - Parts that S3 did not delete stay for a later `prune`
 - Uploads that were complete by then stay, and the next `save` with the same values finds them
 - `prune` takes any number of subjects and gives the result of each one in turn
-- `Pruned` says what it deleted, what remains and why, and since when the subject can be restored. `findings` holds the errors of single archives
+- `Pruned` has the archives it deleted, those that remain with the reason, and since when the subject can be restored
+- `findings` of `Pruned` holds the errors of single archives
 - Repositories read eight archives at once, over all subjects of a run together. `with_concurrency` changes that
 
 `expiry` says when pruning deletes an archive.
@@ -80,6 +81,7 @@ Choose a new `id` for each capture and store it with `captured` before the first
 
 - `list` describes the current archives of one subject or of all, newest first
 - `Versions::All` adds earlier versions, also those behind a delete marker
+- `subjects` names the subjects that have an archive. It reads the names of the objects alone, and finds none in a bucket that is gone
 - `select` finds what a person asked for. `Selection` reads `latest`, a UUID or `UUID@VERSION`, and `ArchiveId` prints a UUID or `UUID@VERSION`
 - `latest` goes by capture time and then by ID. The clock of the store plays no part. Archives with an end of their own (`Expiry::At`) are passed over
 - `Listing::latest` takes a predicate of yours in place of that rule
@@ -115,7 +117,7 @@ Also call it when you give up after a failed `reserve`, as its entry stays. A re
 
 Processes can die before they close their entry. `prune` asks `has_ended` about the request of each reservation it finds, and releases those you answer with `true` once it went over the archives. It asks after it has read the entries, so a restore that began meanwhile is never taken for one that ended, as long as you record its request before you call `reserve`.
 
-`Problem::Reserved` and `Problem::Deleting` name the `request` that stands in the way, which can also be a deletion. Once you know that its process has ended, `release` closes either kind. A deletion that still runs could take the archive after that. Repeating `remove` or `prune` for the same `version` closes deletions of it that died, and `prune` finishes those that got as far as hiding the archive.
+`Problem::Needed` says with a [`Need`](#03-retention) why `remove` was refused, such as a reservation or a hold of the store. `Need::Reserved` and `Problem::Deleting` name the `request` that stands in the way, which can also be a deletion. Once you know that its process has ended, `release` closes either kind. A deletion that still runs could take the archive after that. For a deletion of one `version` that died, `prune` looks for that version: it closes the deletion when the version is gone, and otherwise deletes what is left.
 
 `preview` gives the result of `prune` without writing. The `Need` of an archive in `remaining` is the reason why it is still there after the run.
 
@@ -136,7 +138,7 @@ Processes can die before they close their entry. `prune` asks `has_ended` about 
 - `prune` asks `admit` when it begins a subject, before each deletion, before it ends uploads and before each release
 - Answer `false` once your process may no longer delete, for example without its lease
 - After that answer, the run finishes the request it is at and changes nothing more
-- Subjects such a run did not begin answer with `RepositoryError::Unreached`. In `findings` it names what the run left of a subject it was working on
+- `findings` then has `RepositoryError::Unreached`, with the archives the run left of a subject, and with none for a subject it did not begin
 - `prune` ends uploads that a killed `save` left longer ago than `idle`, which are parts on S3 and copies in a folder
 - Choose `idle` longer than your longest upload takes, as `prune` also ends a `save` that still runs
 - `remove` deletes one archive by its `ArchiveId`. Pass the `version` you read, so that no newer object goes in its place
@@ -173,6 +175,7 @@ let expired = repository.leased(&subject, terms, async || expire_backups().await
 ```
 
 - Leases end `term` after their last renewal, 10 minutes by default. Processes that died hold others up for that long at most
+- Each lease states its own `term` in the store, so others wait for it whatever term they ask for
 - Other callers get `RepositoryError::Leased` with the `request` in their way, or try again for up to `patience`
 - Callers that meet all step back, and wait for different times
 - Renewals come every quarter of `term`. When none succeeds in time, your work is dropped and the answer is `RepositoryError::Lapsed`
@@ -208,7 +211,7 @@ Whoever has a login that deletes archives can delete them all, and one who can w
 |  [04]   | `Store::folder`  | Folder of this computer or a mounted share                        | No         | None                               |
 |  [05]   | `Store::objects` | Any `object_store` client with metadata and conditional creation  | No         | None                               |
 
-`Store::google` takes the clients `Storage` and `StorageControl` of its SDK.
+`Store::google` takes the clients `Storage` and `StorageControl` of its SDK. `Store::open` opens S3, Google or Azure from a [`Bucket`](../../cloud/accounts/README.md), which knows its endpoint and login.
 
 Stores must list an object as soon as its write succeeded. [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel), [R2](https://developers.cloudflare.com/r2/reference/consistency/), [Google](https://docs.cloud.google.com/storage/docs/consistency) and [Azure](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage) guarantee that. The documentation of B2 does not mention it. Mount an NFS share with `actimeo=0`. An operation whose own entry is missing in the listing stops with an error before it changes anything.
 
@@ -219,10 +222,12 @@ Stores must list an object as soon as its write succeeded. [S3](https://docs.aws
 - When the process dies in between, the next `prune` of the subject deletes that version
 - Azure can lock an archive just then. `prune` names it with `Need::Held` until the lock has ended, and `list` shows it among `Versions::All` alone
 - `object_store` ends a request after 30 seconds
-- For large archives on a slow line, build its client with the limits of `Profile::Transfer` in [`zirbana-accounts`](../../cloud/accounts/README.md)
+- For large archives on a slow line, open the client with `Bucket::object_store` of [`zirbana-accounts`](../../cloud/accounts/README.md)
+- Tell it how long the supplier may stay silent, which then replaces that limit
 - Canceled uploads leave nothing behind at S3, in a folder and with `Store::objects`, except when its client is one for Azure
 - Azure has no request that discards the blocks of an unfinished upload, and the SDK of Google keeps the address of its upload to itself
 - Both suppliers delete such uploads after a week, as after a kill
+- At S3 and in a folder, the next `save` of the same subject does that, if its login may. `prune` does it sooner
 - With an S3 or Google client in `Store::objects`, set a lifecycle rule for the uploads of killed programs
 - `Store::folder` keeps `contents` and `metadata.json` of each archive in a folder of its own and publishes it with one rename
 
@@ -235,7 +240,7 @@ Use separate logins for writing and deleting archives. On Amazon S3 they need th
 | [INDEX] | [OPERATION]                                               | [PERMISSIONS]                                                                |
 | :-----: | :-------------------------------------------------------- | :--------------------------------------------------------------------------- |
 |  [01]   | All                                                       | `s3:ListBucket`                                                              |
-|  [02]   | `save`                                                    | `s3:PutObject`                                                               |
+|  [02]   | `save`                                                    | `s3:PutObject`, and those of rows 11 and 12 to end what a killed `save` left |
 |  [03]   | `retain_until`                                            | `s3:PutObjectRetention`, and `s3:GetObjectRetention` to extend a lock        |
 |  [04]   | `list`, `find`, `refresh`, `preview`, `download`, `fetch` | `s3:GetObject`, and `s3:GetObjectVersion` for a version                      |
 |  [05]   | `hold` of an archive                                      | `s3:GetObjectRetention`, `s3:GetObjectLegalHold`. Empty without them         |
@@ -261,4 +266,4 @@ Elsewhere these rights go beyond reading, writing and deleting objects:
 
 Actions of Azure begin with `Microsoft.Storage/storageAccounts/blobServices/`. Containers with locks keep versions. `Storage Blob Data Owner` is the smallest built-in role that can lock a blob or delete a version. With `Storage Blob Data Contributor`, each deletion in a container with versions is refused, and the archive stays as it is.
 
-Saving an archive for the first time needs no read access. A retry does, and so do B2 and files over one part with `Store::objects`. The deletion login creates objects under `.journal/` in every store. R2 and B2 can limit long-lived credentials to the bucket. B2 applies a key's optional prefix to all its capabilities. [Amazon S3 policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security_iam_service-with-iam.html), [Google Cloud IAM](https://docs.cloud.google.com/storage/docs/access-control/iam), [Google object retention](https://docs.cloud.google.com/storage/docs/object-lock), [Azure immutability](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-version-level-worm-policies), [Azure versions](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview), [Azure Blob conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples), [R2 credentials](https://developers.cloudflare.com/r2/api/tokens/), [B2 application keys](https://www.backblaze.com/docs/en/cloud-storage-application-keys)
+Saving an archive for the first time needs no read access. A retry does, as does an ID whose former archive was deleted, and so do B2 and files over one part with `Store::objects`. The deletion login creates objects under `.journal/` in every store. R2 and B2 can limit long-lived credentials to the bucket. B2 applies a key's optional prefix to all its capabilities. [Amazon S3 policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security_iam_service-with-iam.html), [Google Cloud IAM](https://docs.cloud.google.com/storage/docs/access-control/iam), [Google object retention](https://docs.cloud.google.com/storage/docs/object-lock), [Azure immutability](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-version-level-worm-policies), [Azure versions](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview), [Azure Blob conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples), [R2 credentials](https://developers.cloudflare.com/r2/api/tokens/), [B2 application keys](https://www.backblaze.com/docs/en/cloud-storage-application-keys)

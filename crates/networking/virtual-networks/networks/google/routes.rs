@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::future::{OptionFuture, join, join_all};
-use futures::stream::BoxStream;
+use futures::{future::join, future::join_all, stream::BoxStream};
 use google_cloud_compute_v1::model::instances::{SetTagsRequest, UpdateRequest};
 use google_cloud_compute_v1::model::route::RouteStatus;
 use google_cloud_compute_v1::model::{self, AttachedDiskInitializeParams, Instance};
@@ -11,16 +10,16 @@ use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{Native, current, identified, last, resource_path};
+use zirbana_accounts::google::compute_engine::{Native, identified, last, resource_path};
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{
-    Discovery, Guarantees, Idempotency, Kind, Location, Lookup, MutationBatch, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier, SyncStatus,
-    uncontended,
+    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
+    SyncStatus, uncontended,
 };
 
-use super::{PROVIDER, discover_by_network, insert, is_stale, linked, list_in_network, mark, remove};
-use crate::networks::{NAME, named, part_name};
-use crate::resources::{DesiredRoute, IpForwarding, IpForwardingRequest, Machine, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
+use super::{PROVIDER, discover_by_network, insert, linked, list_in_network, mark, remove};
+use crate::networks::{NAME, check_unused, named, part_name};
+use crate::resources::{IpForwarding, IpForwardingRequest, Machine, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,14 +49,15 @@ impl Supplier<RouteTable> for Project {
         let (natives, (taggings, faults)): (_, (Vec<_>, Vec<_>)) = (natives?, members.into_iter().partition_result());
         let refused = faults.into_iter().map(|error| error.refusal().map(|_| error.to_string()).ok_or(error)).collect::<Result<Vec<_>, _>>()?;
         let desired = |native: &model::Route| wanted.routes.get(&destination(native)?);
-        let diverts = |native: &model::Route| matches!(desired(native), Some(DesiredRoute::Through(hop)) if next_hop(native).as_ref() != Some(hop));
+        let diverts = |native: &model::Route| matches!(desired(native), Some(Some(hop)) if next_hop(native).as_ref() != Some(hop));
         let rival = natives.iter().find(|native| native.tags.is_empty() && priority(native) == PRIORITY && diverts(native));
         let rival = rival.map(|native| format!("{} leads elsewhere with the highest priority", native.name.as_deref().unwrap_or_default()));
         let found = table(wanted.network, &natives, Some(owner), Timestamp::now());
         let is_served = taggings.iter().all(Option::is_none);
         let found = found.map(|table| RouteTable { subnets: is_served.then(|| wanted.subnet.to_owned()).into_iter().collect(), ..table });
-        let found = Observation { failure: refused.into_iter().chain(rival).next(), ..found };
-        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER, ()).status() == SyncStatus::Synced))
+        let condition = refused.into_iter().chain(rival).next().map_or(Condition::Ready, Condition::Failed);
+        let found = Observation { condition, ..found };
+        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, ()).status() == SyncStatus::Synced))
     }
 
     async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -65,33 +65,31 @@ impl Supplier<RouteTable> for Project {
         Ok(Submission::new(named(owner), write(self, &wanted, owner, &table).await?))
     }
 
-    async fn apply(&self, found: &Observation<RouteTable>, wanted: &RouteTableRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<RouteTable>, wanted: &RouteTableRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         write(self, wanted, PROVIDER.owner(found)?, &found.observed).await
     }
 
-    async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        MutationBatch::default().then(found.observed.routes.iter().filter(|route| route.owned).map(|route| remove::<model::Route>(self, &route.id))).await.map(|sent| sent.operation)
+    async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Operation, ProviderError> {
+        Mutations::new().then(found.observed.routes.iter().filter(|route| route.owned).map(|route| remove::<model::Route>(self, &route.id))).await
     }
 }
 
-async fn write(project: &Project, request: &RouteTableRequest<'_>, owner: Uuid, table: &RouteTable) -> Result<Option<Operation>, ProviderError> {
+async fn write(project: &Project, request: &RouteTableRequest<'_>, owner: Uuid, table: &RouteTable) -> Result<Operation, ProviderError> {
     let tag = named(owner);
     let (left, led): (Vec<_>, Vec<_>) = table.changes(request).partition_map(|change| match change {
         RouteChange::Delete(route) => Either::Left(route),
-        RouteChange::Create { destination, next_hop } => Either::Right((destination, next_hop, None)),
-        RouteChange::Replace { route, next_hop } => Either::Right((route.destination, next_hop, route.next_hop.as_ref())),
+        RouteChange::Write { destination, next_hop, former } => Either::Right((destination, next_hop, former.and_then(|route| route.next_hop.as_ref()))),
     });
     let led = led.into_iter().filter(|(_, next_hop, former)| *former != Some(*next_hop)).map(|(destination, next_hop, _)| {
         let address = next_hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a static route needs the address of its next hop")))?;
         let body = model::Route::new().set_description(owner).set_network(request.network).set_tags([&tag]).set_priority(PRIORITY);
         Ok((part_name(owner, format_args!("{destination} via {address}")), body.set_dest_range(destination.to_string()).set_next_hop_ip(address.to_string())))
     });
-    let sent = match (led.collect::<Result<Vec<_>, ProviderError>>()?.as_slice(), left.as_slice()) {
-        ([], []) => MutationBatch::default().then(request.members.iter().map(|machine| assign(project, machine, request.subnet, &tag))).await,
-        ([], left) => MutationBatch::default().then(left.iter().map(|route| remove::<model::Route>(project, &route.id))).await,
-        (led, _) => MutationBatch::default().then(led.iter().map(|(name, body)| insert(project, name, body.clone()))).await,
-    };
-    sent.map(|sent| sent.operation)
+    match (led.collect::<Result<Vec<_>, ProviderError>>()?.as_slice(), left.as_slice()) {
+        ([], []) => Mutations::new().then(request.members.iter().map(|machine| assign(project, machine, request.subnet, &tag))).await,
+        ([], left) => Mutations::new().then(left.iter().map(|route| remove::<model::Route>(project, &route.id))).await,
+        (led, _) => Mutations::new().then(led.iter().map(|(name, body)| insert(project, name, body.clone()))).await,
+    }
 }
 
 fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>, now: Timestamp) -> Observation<RouteTable> {
@@ -111,7 +109,7 @@ fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>, now: Time
     let table = RouteTable { network: network.to_owned(), subnets: BTreeSet::new(), routes: own.into_iter().filter_map(read).collect(), inherited };
     let id = owner.map_or_else(|| network.to_owned(), named);
     let owner = owner.filter(|_| !table.routes.is_empty()).map(Owner::Request);
-    Observation::new(&id, &id, owner, true, table)
+    Observation::new(&id, &id, owner, Condition::Ready, table)
 }
 
 fn destination(native: &model::Route) -> Option<IpNet> { native.dest_range.as_deref()?.parse().ok() }
@@ -133,49 +131,49 @@ impl Kind<Project> for IpForwarding {
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Instance, ProviderError>> { Instance::list(project, Some("canIpForward = true".to_owned())) }
 
-    async fn observe(_: &Project, native: Instance) -> Result<Observation<Self>, ProviderError> {
+    fn observe(_: &Project, native: Instance, (): &()) -> Result<Observation<Self>, ProviderError> {
         let interfaces = &native.network_interfaces;
         let addresses = interfaces.iter().flat_map(|held| held.network_ip.iter().chain(&held.ipv_6_address)).map(|address| address.parse().map(NextHop::Address));
         let machine = native.self_link.as_deref().map(|link| Ok(NextHop::Machine(resource_path(link).to_owned())));
         let next_hops = addresses.chain(machine).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode the machine's addresses"))?;
         let network = linked(interfaces.first().and_then(|held| held.network.as_deref()));
-        native.observation(native.status == Some(Status::Running), Self { network, enabled: native.can_ip_forward == Some(true), marked: false, next_hops })
+        native.observation((native.status == Some(Status::Running)).into(), Self { network, enabled: native.can_ip_forward == Some(true), marked: false, next_hops })
     }
 
     async fn find_order(project: &Project, wanted: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         match member(project, wanted.machine, wanted.subnet).await {
             Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(None),
-            native => Self::observe(project, native?.observed).await.map(Some),
+            native => Self::observe(project, native?.observed, &()).map(Some),
         }
     }
 
     async fn create(project: &Project, IpForwardingRequest { machine, subnet, .. }: IpForwardingRequest<'_>, _: Uuid) -> Result<Submission, ProviderError> {
-        member(project, machine, subnet).await.map(|_| Submission::new(&machine.identity.id, None))
+        member(project, machine, subnet).await.map(|_| Submission::new(&machine.identity.id, ()))
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, _: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { forward(project, found, true).await.map(Some) }
+    async fn apply(project: &Project, found: &Observation<Self>, _: &IpForwardingRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, true).await }
 
-    async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let routes = list_in_network::<model::Route>(project, &found.observed.network).await?;
-        let is_used = routes.iter().filter_map(next_hop).any(|hop| found.observed.next_hops.contains(&hop));
-        (!is_used).ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("a route still leads to the machine")))
-    }
+    async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_unused(project, found).await }
 
-    async fn delete(project: &Project, found: &Observation<Self>, _: Uuid) -> Result<Option<Operation>, ProviderError> { forward(project, found, false).await.map(Some) }
+    async fn delete(project: &Project, found: &Observation<Self>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, false).await }
 }
 
 async fn forward(project: &Project, found: &Observation<IpForwarding>, enabled: bool) -> Result<Operation, ProviderError> {
-    let send = async || {
-        let (path, native) = current::<Instance, _>(project, found).await?;
+    let path = Instance::at(project, found)?;
+    let update = async |native: Instance| {
         let disks = native.disks.iter().cloned().map(|disk| disk.set_or_clear_initialize_params(None::<AttachedDiskInitializeParams>)).collect_vec();
         let call = UpdateRequest::new().set_zone(path.place.name()).set_instance(path.name).set_most_disruptive_allowed_action(MostDisruptiveAllowedAction::Refresh);
         call.set_body(native.set_disks(disks).set_can_ip_forward(enabled)).submit(project).await
     };
-    uncontended(project.limits(), is_stale, send).await
+    project.revise(found, update).await
 }
 
-async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<Operation>, ProviderError> {
-    uncontended(project.limits(), is_stale, async || OptionFuture::from(tagging(project, machine, subnet, tag).await?.map(|call| call.submit(project))).await.transpose()).await
+async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Operation, ProviderError> {
+    let send = async || match tagging(project, machine, subnet, tag).await? {
+        Some(call) => call.submit(project).await,
+        None => Ok(Operation::default()),
+    };
+    uncontended(project.limits(), |error| error.status().is_some_and(|status| status.as_u16() == 412), send).await
 }
 
 async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<SetTagsRequest>, ProviderError> {

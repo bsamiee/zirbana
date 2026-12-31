@@ -58,12 +58,14 @@ impl SavedPlan {
         let stale = state.plans.iter().filter(|(_, plan)| !plan.is_applicable(state)).map(|(address, _)| address.operation()).collect::<BTreeSet<_>>();
         let address = subject.operation();
         let claim = partition.claim_until::<Address, Snapshot>(Scope::write(stale.iter().chain([&address])), &holder, stop).await?;
-        let saving = claim.update(|draft| {
-            stale.iter().try_for_each(|known| draft.set(known.clone(), None))?;
-            draft.set(address, Some(Snapshot { plans: BTreeMap::from([(subject, self)]), ..Snapshot::default() }))
+        let saving = claim.during(async |claim| {
+            let saved = claim.update(|draft| {
+                stale.iter().try_for_each(|known| draft.set(known.clone(), None))?;
+                draft.set(address, Some(Snapshot { plans: BTreeMap::from([(subject, self)]), ..Snapshot::default() }))
+            });
+            Ok(saved.await?)
         });
-        let saved = saving.await.map_err(DeploymentError::from);
-        DeploymentError::cleaned(saved, claim.release().await.map_err(DeploymentError::from))
+        saving.await
     }
 
     fn is_applicable(&self, state: &Snapshot) -> bool {

@@ -146,21 +146,17 @@ fn an_archive_without_its_executable_installs_nothing(#[case] program: Content) 
 }
 
 #[test]
-fn a_refusal_ends_a_download_at_the_first_answer_that_will_not_change() -> Result<(), DownloadError> {
-    let responses = [response(503, b""), response(404, &[b'x'; 5_000]), response(200, b"tool")];
-    paced_runtime()?.block_on(answering(&responses, b"tool", async |download| {
-        let refused = download.read().await;
-        assert_matches!(refused, Err(DownloadError::Status { status: StatusCode::NOT_FOUND, body, .. }) if body.len() == 4_096);
-        assert_eq!(download.read().await?, b"tool", "the answer after the refusal");
-        Ok(())
-    }))
-}
-
-#[test]
-fn a_file_without_a_known_digest_is_read_whole_and_a_silent_server_ends_the_read() -> Result<(), DownloadError> {
+fn a_download_is_tried_again_until_an_answer_that_will_not_change() -> Result<(), DownloadError> {
     let runtime = paced_runtime()?;
-    let read = |responses: &[Vec<u8>]| runtime.block_on(answering(responses, b"", async |download| fetch(download.url).await));
-    assert_eq!(read(&[response(503, b""), response(200, b"listed")])?, b"listed");
-    assert_matches!(read(&[Vec::new()]), Err(DownloadError::Request { .. }));
+    let responses = [response(503, b""), response(404, &[b'x'; 5_000]), response(200, b"tool")];
+    runtime.block_on(answering(&responses, b"tool", async |download| {
+        assert_matches!(download.read().await, Err(DownloadError::Status { status: StatusCode::NOT_FOUND, body, .. }) if body.len() == 4_096);
+        assert_eq!(download.read().await?, b"tool", "the answer after the refusal");
+        assert_matches!(fetch(download.url).await, Err(DownloadError::Status { status: StatusCode::NOT_FOUND, .. }));
+        assert_eq!(fetch(download.url).await?, b"tool", "a file whose digest nobody knows");
+        Ok(())
+    }))?;
+    let silent = runtime.block_on(answering(&[Vec::new()], b"", async |download| fetch(download.url).await));
+    assert_matches!(silent, Err(DownloadError::Request { .. }));
     Ok(())
 }

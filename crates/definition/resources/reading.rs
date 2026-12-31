@@ -105,7 +105,6 @@ impl<T, R: Copy> Clone for Resource<T, R> {
 impl<T, R: Copy> Copy for Resource<T, R> {}
 
 impl<T> Resource<T> {
-    #[must_use]
     pub const fn new(app: &'static str, variable: &'static str) -> Self {
         Self {
             app,

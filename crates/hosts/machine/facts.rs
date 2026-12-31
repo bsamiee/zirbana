@@ -15,7 +15,6 @@ use crate::{errors::MachineError, facts::storage::Filesystem, machine::Machine};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(any(target_os = "linux", feature = "ssh"))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -32,7 +31,7 @@ pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
-#[schemars(rename = "Reading_of_{T}")]
+#[schemars(inline)]
 pub enum Reading<T> {
     Measured(T),
     Unavailable(UnavailableReading),
@@ -45,6 +44,10 @@ pub struct UnavailableReading {
 
 impl<T> Fact<T> {
     fn failure(&self) -> Option<&Arc<MachineError>> { self.0.as_ref().err() }
+
+    fn describe(&self, subject: &str, show: impl FnOnce(&T) -> Option<String>) -> Option<String> {
+        self.0.as_ref().map_or_else(|error| Some(format!("{subject} unknown ({})", Report::new(error))), show)
+    }
 
     fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
 }
@@ -71,33 +74,28 @@ pub struct Host {
     pub memory: Fact<Memory>,
     pub load: Fact<[f32; 3]>,
     pub pressure: BTreeMap<PressureResource, Fact<Pressure>>,
-    pub activity: Activity,
+    pub uptime_seconds: Fact<f64>,
+    pub cpu_seconds: Fact<BTreeMap<&'static str, f64>>,
+    pub disks: Fact<BTreeMap<String, DiskActivity>>,
+    pub interfaces: Fact<BTreeMap<String, InterfaceActivity>>,
+    pub filesystems: Fact<Vec<Filesystem>>,
 }
 
 impl fmt::Display for Host {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.cpus.0 {
-            Ok(count) => write!(out, "{count} CPUs"),
-            Err(error) => write!(out, "CPUs unknown ({})", Report::new(error)),
-        }?;
-        match &self.memory.0 {
-            Ok(memory) => write!(out, " · {} memory", bytesize::ByteSize(memory.total.get())),
-            Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
-        }?;
-        match &self.activity.filesystems.0 {
-            Ok(filesystems) => {
-                let usage_percent = |filesystem: &&Filesystem| {
-                    let used = filesystem.capacity_bytes.saturating_sub(filesystem.free_bytes);
-                    used.saturating_mul(100) / used.saturating_add(filesystem.available_bytes).max(1)
-                };
-                filesystems
-                    .iter()
-                    .filter(|filesystem| !filesystem.read_only)
-                    .max_by_key(usage_percent)
-                    .map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), usage_percent(&fullest)))
-            }
-            Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
-        }
+        let usage_percent = |filesystem: &&Filesystem| {
+            let used = filesystem.capacity_bytes.saturating_sub(filesystem.free_bytes);
+            used.saturating_mul(100) / used.saturating_add(filesystem.available_bytes).max(1)
+        };
+        let parts = [
+            self.cpus.describe("CPUs", |count| Some(format!("{count} CPUs"))),
+            self.memory.describe("memory", |memory| Some(format!("{} memory", bytesize::ByteSize(memory.total.get())))),
+            self.filesystems.describe("filesystems", |filesystems| {
+                let fullest = filesystems.iter().filter(|filesystem| !filesystem.read_only).max_by_key(usage_percent)?;
+                Some(format!("{} {}% full", fullest.mount.display(), usage_percent(&fullest)))
+            }),
+        ];
+        write!(out, "{}", parts.iter().flatten().format(" · "))
     }
 }
 
@@ -109,10 +107,7 @@ pub struct Platform {
 }
 
 impl Platform {
-    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        let names = machine.exec(["uname", "-srm"]).await?;
-        Self::parse(&String::from_utf8_lossy(&names)).ok_or_else(|| machine.malformed("names of the platform", None))
-    }
+    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> { Self::parse(&machine.text(["uname", "-srm"]).await?).ok_or_else(|| machine.malformed("names of the platform", None)) }
 
     fn parse(names: &str) -> Option<Self> {
         let [operating_system, kernel, machine] = names.split_ascii_whitespace().collect_array()?;
@@ -149,7 +144,6 @@ impl Distribution {
         })
     }
 
-    #[must_use]
     pub fn is_like(&self, id: &str) -> bool { iter::chain([&self.id], &self.like).any(|name| name == id) }
 }
 
@@ -193,16 +187,6 @@ pub struct Pressure {
     pub full: Option<PressureRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Activity {
-    pub uptime_seconds: Fact<f64>,
-    pub cpu_seconds: Fact<BTreeMap<&'static str, f64>>,
-    pub disks: Fact<BTreeMap<String, DiskActivity>>,
-    pub interfaces: Fact<BTreeMap<String, InterfaceActivity>>,
-    pub filesystems: Fact<Vec<Filesystem>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskActivity {
@@ -225,17 +209,15 @@ pub struct InterfaceActivity {
 
 impl Host {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        match &machine.transport {
-            #[cfg(target_os = "macos")]
-            crate::machine::Transport::Local => Ok(macos::observe(machine)),
-            #[cfg(any(target_os = "linux", feature = "ssh"))]
-            _ => linux::observe(machine).await,
+        #[cfg(target_os = "macos")]
+        if machine.is_local() {
+            return Ok(macos::observe(machine).await);
         }
+        linux::observe(machine).await
     }
 
     pub fn failures(&self) -> impl Iterator<Item = &Arc<MachineError>> {
-        let Self { architecture: _, operating_system: _, kernel: _, distribution, boot_id, cpus, memory, load, pressure, activity } = self;
-        let Activity { uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = activity;
+        let Self { architecture: _, operating_system: _, kernel: _, distribution, boot_id, cpus, memory, load, pressure, uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = self;
         let facts = [
             distribution.failure(),
             boot_id.failure(),
@@ -262,7 +244,6 @@ pub fn outcome<T: Serialize, E: core::error::Error, S: Serializer>(outcome: &Res
     .serialize(serializer)
 }
 
-#[must_use]
 pub fn architecture(machine: &str) -> Arch {
     match machine {
         "x86_64" => Arch::Amd64,

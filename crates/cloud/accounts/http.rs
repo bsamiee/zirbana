@@ -1,5 +1,5 @@
 use core::any::{Any, TypeId};
-use core::{cell::RefCell, convert::identity, fmt, time::Duration};
+use core::{cell::RefCell, convert::identity, fmt, future::ready, mem, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, OnceLock, nonpoison};
@@ -8,18 +8,20 @@ use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::{BoxFuture, OptionFuture};
-use futures::{FutureExt, Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use serde_path_to_error::Track;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use tokio::{task_local, time::Instant};
 use uuid::Uuid;
 
 use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
+use crate::operations::{Operation, gone};
+use crate::polling::{Limits, uncontended};
 use crate::provider::Provider;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -27,7 +29,7 @@ use crate::provider::Provider;
 pub(crate) const REPEATS: usize = 3;
 
 task_local! {
-    static HOST_REACHABILITY: RefCell<BTreeMap<String, Result<(), (Provider, Arc<ProviderError>)>>>;
+    static REACHABILITY: RefCell<BTreeMap<String, Option<ProviderError>>>;
 }
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,8 +40,18 @@ pub struct Cache(Arc<nonpoison::Mutex<BTreeMap<(TypeId, String), Arc<dyn Any + S
 impl Cache {
     pub async fn get<T, E>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where T: Clone + Send + Sync + 'static {
-        let slot = Arc::clone(self.0.lock().entry((TypeId::of::<T>(), key.to_owned())).or_insert_with(|| Arc::<OnceCell<T>>::default()));
-        slot.downcast::<OnceCell<T>>().unwrap_or_default().get_or_try_init(|| load()).await.cloned()
+        self.renewed(key, |_| true, load).await
+    }
+
+    pub async fn renewed<T, E>(&self, key: &str, lasts: impl Fn(&T) -> bool, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
+    where T: Clone + Send + Sync + 'static {
+        let slot = Arc::clone(self.0.lock().entry((TypeId::of::<T>(), key.to_owned())).or_insert_with(|| Arc::<Mutex<Option<T>>>::default()));
+        let slot = slot.downcast::<Mutex<Option<T>>>().unwrap_or_default();
+        let mut held = slot.lock().await;
+        match held.as_ref().filter(|value| lasts(value)).cloned() {
+            Some(value) => Ok(value),
+            None => load().await.map(|value| held.insert(value).clone()),
+        }
     }
 }
 
@@ -62,44 +74,51 @@ pub trait Issuer: fmt::Debug + Send + Sync {
     async fn issue(&self) -> Result<Grant, ProviderError>;
 }
 
-#[derive(Debug)]
-enum Login {
-    Fixed(Option<Grant>),
-    Issued { credential_key: String, issuer: Arc<dyn Issuer>, cached_grant: Mutex<Option<Grant>> },
+#[derive(Debug, Default)]
+struct Login {
+    key: String,
+    issuer: Option<Arc<dyn Issuer>>,
+    grant: Mutex<Option<Grant>>,
 }
 
 impl Login {
     async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
-        let (credential_key, issuer, cached_grant) = match self {
-            Self::Fixed(grant) => return Ok(grant.as_ref().map(|grant| grant.authorization.clone())),
-            Self::Issued { credential_key, issuer, cached_grant } => (credential_key, issuer, cached_grant),
-        };
-        let mut cached_grant = cached_grant.lock().await;
-        let needs_refresh = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if cached_grant.as_ref().is_none_or(needs_refresh) {
-            *cached_grant = None;
-            reachability(credential_key).transpose()?;
-            let unissued = |error: ProviderError| match error {
-                ProviderError::SignedOut { .. } => record_unreachable(provider, credential_key, error),
-                _ if causes(&error).any(is_unconnected) => record_unreachable(provider, credential_key, ProviderError::Unissued(Box::new(error))),
-                _ => ProviderError::Unissued(Box::new(error)),
+        let mut grant = self.grant.lock().await;
+        let is_due = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
+        if let Some(issuer) = self.issuer.as_ref().filter(|_| grant.as_ref().is_none_or(is_due)) {
+            *grant = None;
+            reachability(&self.key).transpose()?;
+            let unissued = |error: ProviderError| {
+                let is_refused = error.status().is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 403));
+                let failure = Answer::unissued(is_refused).error(provider, "issue a credential", error);
+                let is_lasting = ProviderError::shared(&failure).is_some() || causes(&failure).any(is_unconnected);
+                if is_lasting { record_unreachable(provider, &self.key, failure) } else { failure }
             };
-            *cached_grant = Some(issuer.issue().await.map_err(unissued)?);
-            record_reachable(credential_key);
+            *grant = Some(issuer.issue().await.map_err(unissued)?);
+            record_reachable(&self.key);
         }
-        Ok(cached_grant.as_ref().map(|grant| grant.authorization.clone()))
+        Ok(grant.as_ref().map(|grant| grant.authorization.clone()))
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Protocol {
+    pub open: fn(Response) -> Result<Response, ProviderError> = Response::accepted,
+    pub page_size: Option<(&'static str, &'static str)> = None,
+    pub repeats_unnamed_limits: bool = true,
+    pub is_contended: Option<fn(&ProviderError) -> bool> = None,
+    pub limits: Limits = Limits { .. },
 }
 
 #[derive(derive_more::Debug, Clone)]
 pub struct Client {
     provider: Provider,
+    protocol: Protocol,
     http: reqwest::Client,
     pub(crate) host: String,
     pub(crate) endpoint: Url,
     login: Arc<Login>,
     headers: HeaderMap,
-    leaves_unnamed_limits: bool,
     #[debug(skip)]
     fence: Option<Arc<dyn Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync>>,
     pub cache: Cache,
@@ -108,44 +127,28 @@ pub struct Client {
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self {
-            provider,
-            http,
-            host: endpoint.authority().to_owned(),
-            endpoint,
-            login: Arc::new(Login::Fixed(None)),
-            headers: HeaderMap::new(),
-            leaves_unnamed_limits: false,
-            fence: None,
-            cache: Cache::default(),
-        })
+        Ok(Self { provider, protocol: Protocol { .. }, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::default(), headers: HeaderMap::new(), fence: None, cache: Cache::default() })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
-        Ok(Self { login: Arc::new(Login::Fixed(Some(Grant::new(self.provider, scheme, token, None)?))), cache: Cache::default(), ..self })
+        let grant = Mutex::new(Some(Grant::new(self.provider, scheme, token, None)?));
+        Ok(Self { login: Arc::new(Login { grant, ..Login::default() }), cache: Cache::default(), ..self })
     }
 
-    #[must_use]
     pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
     where F: Future<Output = io::Result<()>> + Send + 'static {
         Self { fence: Some(Arc::new(move || fence().boxed())), ..self }
     }
 
-    #[must_use]
     pub fn with_headers(self, headers: HeaderMap) -> Self { Self { headers, ..self } }
 
-    #[must_use]
-    pub fn leaving_unnamed_limits(self) -> Self { Self { leaves_unnamed_limits: true, ..self } }
+    pub fn with_protocol(self, protocol: Protocol) -> Self { Self { protocol, ..self } }
 
-    #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
-        let cached_grant = match &*self.login {
-            Login::Fixed(grant) => Mutex::new(grant.clone()),
-            Login::Issued { .. } => Mutex::default(),
-        };
-        Self { login: Arc::new(Login::Issued { credential_key: Uuid::new_v4().to_string(), issuer, cached_grant }), cache: Cache::default(), ..self }
+        let first = self.login.grant.try_lock().ok().and_then(|grant| grant.clone());
+        Self { login: Arc::new(Login { key: Uuid::new_v4().to_string(), issuer: Some(issuer), grant: Mutex::new(first) }), cache: Cache::default(), ..self }
     }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
@@ -176,20 +179,24 @@ impl Client {
         let answered = async move {
             let (client, request) = unsent.build_split();
             let request = request.map_err(ProviderError::sdk(self.provider, "build the request"))?;
-            let held = self.login.authorization(self.provider, None).await?;
-            let answer = self.exchanged(&client, &request, held.as_ref(), is_query).await?;
-            if answer.status != StatusCode::UNAUTHORIZED {
-                return Ok(answer);
+            let is_read = is_query || matches!(*request.method(), Method::GET | Method::HEAD);
+            let send = async || {
+                let held = self.login.authorization(self.provider, None).await?;
+                let answer = self.exchanged(&client, &request, held.as_ref(), is_read).await?;
+                let issued = if answer.status == StatusCode::UNAUTHORIZED { self.login.authorization(self.provider, held.as_ref()).await? } else { held.clone() };
+                (self.protocol.open)(if issued == held { answer } else { self.exchanged(&client, &request, issued.as_ref(), is_read).await? })
+            };
+            match self.protocol.is_contended {
+                _ if is_read => send().await,
+                Some(is_contended) => uncontended(self.protocol.limits, is_contended, send).await.map_err(ProviderError::mutation),
+                None => send().await.map_err(ProviderError::mutation),
             }
-            let issued = self.login.authorization(self.provider, held.as_ref()).await?;
-            if issued == held { Ok(answer) } else { self.exchanged(&client, &request, issued.as_ref(), is_query).await }
         };
         answered.boxed()
     }
 
-    async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_query: bool) -> Result<Response, ProviderError> {
-        let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
-        let is_read = is_query || is_safe;
+    async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_read: bool) -> Result<Response, ProviderError> {
+        let is_safe = matches!(*request.method(), Method::GET | Method::HEAD);
         let fence = self.fence.as_deref().filter(|_| !is_read);
         reachability(&self.host).transpose()?;
         let hop = async |address: &Url| {
@@ -197,17 +204,17 @@ impl Client {
             copy.url_mut().clone_from(address);
             copy.headers_mut().extend(self.headers.clone());
             copy.headers_mut().extend(authorization.map(|held| (AUTHORIZATION, held.clone())));
-            let call = || Call { provider: self.provider, endpoint: Box::new(address.clone()) };
-            let exchange_error = |source| ProviderError::Exchange { call: call(), source };
+            let call = || Box::new(Call { provider: self.provider, method: request.method().clone(), endpoint: address.clone() });
+            let unread = |source: reqwest::Error| call().failed("read the answer", source);
             if let Some(admit) = fence {
                 admit().await.map_err(ProviderError::NotSent)?;
                 let single_use = reqwest::Body::wrap(copy.body_mut().take().unwrap_or_default());
                 *copy.body_mut() = Some(single_use);
             }
-            let mut response = client.execute(copy).await.map_err(exchange_error)?;
-            let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
-            let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken)).map_err(exchange_error)?;
-            Ok(Response { call: call(), status, headers, body })
+            let mut response = client.execute(copy).await.map_err(unread)?;
+            let (status, headers) = (response.status(), mem::take(response.headers_mut()));
+            let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken)).map_err(unread)?;
+            Ok(Response { call: call(), status, headers, body, next: None, total: None, operation: Operation::default() })
         };
         let attempt = async || {
             let answer = hop(request.url()).await.map_err(Err)?;
@@ -219,20 +226,20 @@ impl Client {
         };
         let is_repeatable = |failure: &reqwest::Error| is_read || Answer::of(failure).is_unsent;
         let is_due = |left: &Result<Response, ProviderError>| match left {
-            Ok(answer) => !self.leaves_unnamed_limits || answer.status != StatusCode::TOO_MANY_REQUESTS || answer.retry_after().is_some(),
-            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && is_repeatable(source) && !matches!(reachability(&self.host), Some(Err(_))),
-            Err(_) => false,
+            Ok(answer) => self.protocol.repeats_unnamed_limits || answer.status != StatusCode::TOO_MANY_REQUESTS || answer.retry_after().is_some(),
+            Err(error) => error.transport().is_some_and(|source| !source.is_builder() && is_repeatable(source)) && !matches!(reachability(&self.host), Some(Err(_))),
         };
         let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
             Some(asked) => planned.and(Some(asked)).filter(|asked| *asked <= Duration::from_mins(1)),
             None => planned,
         };
         match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await.or_else(identity) {
-            Err(ProviderError::Exchange { call, source }) if source.is_request() && is_repeatable(&source) =>
-                Err(record_unreachable(self.provider, &self.host, ProviderError::Exchange { call, source })),
+            Err(error) if error.transport().is_some_and(|source| source.is_request() && is_repeatable(source)) => Err(record_unreachable(self.provider, &self.host, error)),
             answer => answer.inspect(|_| record_reachable(&self.host)),
         }
     }
+
+    // --- [READS]
 
     pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
     where T: DeserializeOwned {
@@ -249,50 +256,106 @@ impl Client {
         self.query(self.request(Method::POST, path)?.json(body)).await?.decode()
     }
 
-    pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        self.send(self.request(method, path)?.json(body)).await.and_then(Response::decode).map_err(ProviderError::mutation)
+    // --- [LISTINGS]
+
+    pub async fn list<'path, 'query, Row>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Vec<Row>, ProviderError>
+    where Row: DeserializeOwned + Send + 'static {
+        self.rows(path, query).try_collect().await
     }
 
-    pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
-        self.send(body.into_iter().fold(self.request(method, path)?, RequestBuilder::json)).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
+    pub fn rows<'client, 'path, 'query, Row>(
+        &'client self,
+        path: impl IntoIterator<Item = &'path str>,
+        query: impl IntoIterator<Item = (&'query str, &'query str)>,
+    ) -> BoxStream<'client, Result<Row, ProviderError>>
+    where
+        Row: DeserializeOwned + Send + 'static,
+    {
+        self.decoded(self.pages(path, query, Option::<Vec<Value>>::unwrap_or_default))
     }
 
-    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { present(self.submit(Method::DELETE, path, None::<&Value>).await).map(drop) }
-
-    pub fn follow<Page, Row>(&self, first: Url, read: fn(Page) -> (Vec<Row>, Option<String>)) -> impl Stream<Item = Result<Row, ProviderError>> + '_
+    pub fn pages<'client, 'path, 'query, Page, Rows>(
+        &'client self,
+        path: impl IntoIterator<Item = &'path str>,
+        query: impl IntoIterator<Item = (&'query str, &'query str)>,
+        rows: fn(Page) -> Rows,
+    ) -> BoxStream<'client, Result<Rows::Item, ProviderError>>
     where
         Page: DeserializeOwned + 'static,
-        Row: Send + 'static,
+        Rows: IntoIterator<Item: Send, IntoIter: Send> + Send + 'static,
     {
-        pages(self.provider, String::from(first), move |link: String| {
+        let first = self.url(path).map(|mut url| {
+            url.query_pairs_mut().extend_pairs(query).extend_pairs(self.protocol.page_size);
+            url
+        });
+        ready(first).map_ok(move |first| self.following(first, rows)).try_flatten_stream().boxed()
+    }
+
+    pub fn follow<Row>(&self, first: Url) -> BoxStream<'_, Result<Row, ProviderError>>
+    where Row: DeserializeOwned + Send + 'static {
+        self.decoded(self.following(first, Option::<Vec<Value>>::unwrap_or_default))
+    }
+
+    fn following<Page, Rows>(&self, first: Url, rows: fn(Page) -> Rows) -> BoxStream<'_, Result<Rows::Item, ProviderError>>
+    where
+        Page: DeserializeOwned + 'static,
+        Rows: IntoIterator<Item: Send, IntoIter: Send> + Send + 'static,
+    {
+        let read = move |link: String| {
             async move {
-                let (rows, next) = read(self.send(self.to(Method::GET, &link)?).await?.decode()?);
-                Ok((rows, next.filter(|stated| !stated.is_empty()).map(|href| self.within(&href).map(String::from)).transpose()))
+                let mut answer = self.send(self.to(Method::GET, &link)?).await?;
+                let next = answer.next.take().filter(|link| !link.is_empty()).map(|link| self.within(&link).map(String::from)).transpose();
+                Ok((rows(answer.decode()?), next))
             }
             .boxed()
-        })
+        };
+        pages(self.provider, String::from(first), read).boxed()
     }
+
+    fn decoded<'client, Row>(&'client self, rows: BoxStream<'client, Result<Value, ProviderError>>) -> BoxStream<'client, Result<Row, ProviderError>>
+    where Row: DeserializeOwned + Send + 'static {
+        rows.and_then(move |row| ready(self.provider.decode(row))).boxed()
+    }
+
+    // --- [CHANGES]
+
+    pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
+    where T: DeserializeOwned {
+        self.start(method, path, body).await.map(|(content, _)| content)
+    }
+
+    pub async fn start<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<(T, Operation), ProviderError>
+    where T: DeserializeOwned {
+        let answer = self.send(self.request(method, path)?.json(body)).await?;
+        Ok((answer.decode().map_err(ProviderError::mutation)?, answer.operation))
+    }
+
+    pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<Operation, ProviderError> {
+        self.send(body.into_iter().fold(self.request(method, path)?, RequestBuilder::json)).await.map(|answer| answer.operation)
+    }
+
+    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Operation, ProviderError> { gone(self.submit(Method::DELETE, path, None::<&Value>).await) }
 }
 
 #[derive(Debug)]
 pub struct Response {
-    pub call: Call,
+    pub call: Box<Call>,
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    pub next: Option<String>,
+    pub total: Option<u64>,
+    pub operation: Operation,
 }
 
 impl Response {
     pub fn accepted(self) -> Result<Self, ProviderError> { if self.status.is_success() { Ok(self) } else { Err(self.refused()) } }
 
-    pub fn decode<T>(self) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        let Self { call, body, .. } = self.accepted()?;
-        parse(&body).map_err(|source| ProviderError::Undecoded { call, source })
+    pub fn decode<'body, T>(&'body self) -> Result<T, ProviderError>
+    where T: Deserialize<'body> {
+        parse(&self.body).map_err(|source| self.call.failed("decode the answer", source))
     }
 
-    #[cfg(any(feature = "doppler", feature = "openbao"))]
     pub(crate) fn secret_payload<T: DeserializeOwned>(&self, resource: impl fmt::Display) -> Result<T, ProviderError> {
         parse(&self.body).map_err(|_| ProviderError::Unusable { provider: self.call.provider, defect: "malformed secret data", resource: resource.to_string() })
     }
@@ -319,7 +382,7 @@ pub(crate) fn builder() -> ClientBuilder {
 
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_try_init(|| builder().https_only(true).build().map_err(ProviderError::Client)).cloned()
+    CLIENT.get_or_try_init(|| builder().https_only(true).build().map_err(|failure| ProviderError::NotSent(io::Error::other(failure)))).cloned()
 }
 
 pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
@@ -330,7 +393,6 @@ where T: Deserialize<'body> {
     Ok(value)
 }
 
-#[must_use]
 pub fn omit_nulls(body: Value) -> Value {
     match body {
         Value::Object(fields) => fields.into_iter().filter(|(_, value)| !value.is_null()).map(|(field, value)| (field, omit_nulls(value))).collect(),
@@ -372,39 +434,27 @@ where
     read.map_ok(|page| stream::iter(page.into_iter().map(Ok))).try_flatten()
 }
 
-pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (Vec<T>, Option<ProviderError>) {
-    let mut held = Vec::new();
-    let read = rows.map_ok(|row| held.push(row)).try_collect::<()>().await;
-    (held, read.err())
-}
-
 // --- [REACHABILITY]
 
-pub async fn fail_fast<T>(work: impl Future<Output = T>) -> T { HOST_REACHABILITY.scope(RefCell::default(), work).await }
+pub async fn fail_fast<T>(work: impl Future<Output = T>) -> T { REACHABILITY.scope(RefCell::default(), work).await }
 
-#[must_use]
 pub fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
-    let found = HOST_REACHABILITY.try_with(|hosts| hosts.borrow().get(host).cloned()).unwrap_or(Some(Ok(())))?;
-    Some(found.map_err(|(provider, source)| unreachable(provider, source)))
+    let found = |failure: &Option<ProviderError>| failure.as_ref().and_then(|failure| ProviderError::shared(failure)).map_or(Ok(()), Err);
+    REACHABILITY.try_with(|hosts| hosts.borrow().get(host).map(found)).unwrap_or(Some(Ok(())))
 }
 
-pub fn record_reachable(host: &str) { record_reachability(host, Ok(())); }
+pub fn record_reachable(host: &str) { record_reachability(host, None); }
 
-#[must_use]
 pub fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
     match reachability(host) {
         Some(Err(earlier)) => earlier,
         Some(Ok(())) => failure,
         None => {
-            let source = Arc::new(failure);
-            record_reachability(host, Err((provider, Arc::clone(&source))));
-            unreachable(provider, source)
+            let lasting = ProviderError::shared(&failure).unwrap_or_else(|| ProviderError::Unreachable { provider, source: Arc::new(failure) });
+            record_reachability(host, ProviderError::shared(&lasting));
+            lasting
         }
     }
 }
 
-fn unreachable(provider: Provider, source: Arc<ProviderError>) -> ProviderError { ProviderError::shared(&*source).unwrap_or(ProviderError::Unreachable { provider, source }) }
-
-fn record_reachability(host: &str, found: Result<(), (Provider, Arc<ProviderError>)>) {
-    HOST_REACHABILITY.try_with(|hosts| drop(hosts.borrow_mut().insert(host.to_owned(), found))).unwrap_or_default();
-}
+fn record_reachability(host: &str, failure: Option<ProviderError>) { REACHABILITY.try_with(|hosts| drop(hosts.borrow_mut().insert(host.to_owned(), failure))).unwrap_or_default(); }

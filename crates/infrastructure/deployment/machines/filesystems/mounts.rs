@@ -1,47 +1,38 @@
 use core::net::IpAddr;
 use core::num::NonZero;
-use core::pin::pin;
 use core::time::Duration;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
 use itertools::Itertools;
-use serde_json::json;
 use sha2::digest::typenum::U16;
 use sha2::{Digest, Sha256};
 use zirbana::filesystem::{ExportLocation, Server};
-use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_machine::Machine;
+use zirbana_provisioning::desired::{Desired, ObservedState};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::Record;
 use zirbana_reachability::paths::Encryption;
-use zirbana_volumes::mounts::{self, Mount, Source};
+use zirbana_volumes::mounts::{Mount, Source};
 use zirbana_volumes::{Authentication, Export, Host, MountRefusal, Network, Transport, Version};
 
-use super::exports::{admit, identity};
-use super::{mounted, server, stands};
+use super::exports::identity;
 use crate::DeploymentError;
-use crate::changes::comparison::{Field, Reading};
-use crate::changes::observation::{ObservedState, ResourceObservation};
-use crate::changes::{DesiredAction, DesiredChange};
+use crate::changes::comparison::Field;
+use crate::changes::observation::ResourceObservation;
 use crate::containers::volumes::users;
-use crate::continuity::replacement::Machines;
 use crate::errors::refused;
-use crate::host::Run;
+use crate::host::first_success;
 use crate::network::connectivity::Connectivity;
-use crate::operator::Operator;
+use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
 use crate::state::availability::Vacancy;
 use crate::state::work::continuity::PausedWriters;
-use crate::state::work::filesystems::{
-    DiskExport, FilesystemMount, FilesystemServer, HostedFilesystem, MountStage, MountTarget, MountedFilesystem, Security, StoppingWriters, TlsIdentity, Unmount, UnmountedFilesystem,
-};
-use crate::state::work::{Infrastructure, Receipt, Resource, Settled, Work};
+use crate::state::work::filesystems::{FilesystemMount, FilesystemServer, HostedFilesystem, MountStage, MountTarget, MountedFilesystem, Security, TlsIdentity, Unmount, UnmountStage};
+use crate::state::work::steps::StepKind;
+use crate::state::work::{Infrastructure, Receipt};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -76,40 +67,28 @@ impl From<Server<'_>> for FilesystemServer {
 
 // --- [DECLARATIONS]
 
-pub(crate) fn changes(connectivity: &Connectivity<'_>) -> Vec<DesiredChange> {
-    let Connectivity { environment, state, .. } = connectivity;
-    let recorded = state.records.iter().filter(|(_, record)| !record.is_vacant()).filter_map(|(address, _)| match address.segments() {
-        [Segment::SharedFilesystem(filesystem), Segment::Machine(on)] => {
-            let on = environment.machines.iter().find(|machine| machine.id.name() == on && state.retains_work(on))?;
-            Some((address, Id::<{ Kind::SharedFilesystem }>::try_from(filesystem.clone()).ok()?, &on.id))
-        }
-        _ => None,
-    });
-    let recorded = recorded.collect_vec();
+pub(crate) fn changes(connectivity: &Connectivity<'_>) -> Vec<Desired<Infrastructure>> {
+    let (environment, state) = (connectivity.environment, connectivity.state);
     let mounts = environment.shared_filesystems.iter().filter_map(|filesystem| Some((&filesystem.id, FilesystemServer::from(environment.filesystem_server(&filesystem.id)?))));
-    let mounts = mounts.flat_map(|(filesystem, server)| {
-        connectivity.mounting(filesystem).into_iter().map(move |on| {
-            let address = Address::from(filesystem).child(Segment::Machine(on.name().clone()));
-            DesiredChange::new(address, DesiredAction::Supplied(Action::Create), FilesystemMount { on, server: server.clone() }.into())
-        })
+    let mounts = mounts.flat_map(|(filesystem, server)| connectivity.mounting(filesystem).into_iter().map(move |on| (filesystem.name(), FilesystemMount { on, server: server.clone() })));
+    let mounts = mounts.map(|(filesystem, mount)| {
+        let address = Address::from(StepKind::Mount(filesystem, mount.on.name()));
+        Desired::supplied(address, Action::Create, mount.into())
     });
     let mounts = mounts.collect_vec();
-    let released = recorded.iter().filter(|(address, filesystem, _)| {
-        let is_open = state.record(&address.child(Segment::Release)).and_then(Record::open).is_some();
-        let former = server(state, filesystem).filter(|former| state.retains_work(former.name()));
-        is_open || former.is_some_and(|former| matches!(environment.filesystem_server(filesystem), Some(Server::Machine(on)) if on != former))
+    let leaving = state.records.iter().filter(|(_, record)| !record.is_vacant()).filter_map(|(address, _)| {
+        let StepKind::Mount(_, on) = StepKind::of(address)? else { return None };
+        let (filesystem, on) = (filesystem(address).ok()?, environment.machines.iter().find(|machine| machine.id.name() == on && state.retains_work(on))?.id.clone());
+        let release = address.child(Segment::Release);
+        let former = state.file_server(&filesystem).filter(|former| state.retains_work(former.name()));
+        let is_moving = former.is_some_and(|former| matches!(environment.filesystem_server(&filesystem), Some(Server::Machine(server)) if server != former));
+        let is_released = is_moving || state.record(&release).and_then(Record::open).is_some();
+        let released = is_released.then(|| Desired::recorded(release, Unmount { on }.into()));
+        let withdrawn = mounts.iter().all(|mount| mount.address != *address).then(|| Desired::withdrawn(address.clone()));
+        Some(released.into_iter().chain(withdrawn))
     });
-    let released = released.map(|(address, _, on)| DesiredChange::new(address.child(Segment::Release), DesiredAction::Recorded, Unmount { on: (*on).clone() }.into()));
-    let left = recorded.iter().filter(|(address, ..)| mounts.iter().all(|mount| mount.address != **address));
-    let left = left.map(|(address, ..)| DesiredChange::new((*address).clone(), DesiredAction::Withdrawn, Work::None));
-    released.chain(left).collect_vec().into_iter().chain(mounts).collect()
-}
-
-fn filesystem(address: &Address) -> Result<Id<{ Kind::SharedFilesystem }>, DeploymentError> {
-    match address.segments() {
-        [Segment::SharedFilesystem(filesystem), ..] => Ok(Id::try_from(filesystem.clone())?),
-        _ => Err(refused(address, "names no shared filesystem")),
-    }
+    let leaving = leaving.flatten().collect_vec();
+    leaving.into_iter().chain(mounts).collect()
 }
 
 // --- [SERVERS]
@@ -126,12 +105,12 @@ fn ways(connectivity: &Connectivity<'_>, filesystem: &Id<{ Kind::SharedFilesyste
             [Version::V4_2, Version::V4_1].map(at).map(direct).into()
         }
         (FilesystemServer::Machine(_), _) => {
-            let (export, exported) = state.work(&address).and_then(DiskExport::work).zip(state.outputs::<DiskExport>(&address)).ok_or_else(unknown)?;
-            let transport = match export.security {
+            let exported = state.export(&address).ok_or_else(unknown)?;
+            let transport = match exported.work.security {
                 Security::Mesh => Transport::Plain { network: Network::Mesh },
                 Security::Mutual => Transport::Rpc { authentication: Authentication::Mutual, authority: None },
             };
-            vec![direct(Export { host: leading.host, path: exported.directory.display().to_string(), version: Version::V4_2, transport, .. })]
+            vec![direct(Export { host: leading.host, path: exported.disk.directory.display().to_string(), version: Version::V4_2, transport, .. })]
         }
         (FilesystemServer::Supplier, Some(target)) => {
             let export = state.outputs::<MountTarget>(&target).map(|target| target.details.export.clone()).ok_or_else(unknown)?;
@@ -145,63 +124,51 @@ fn ways(connectivity: &Connectivity<'_>, filesystem: &Id<{ Kind::SharedFilesyste
 }
 
 fn path(state: &Snapshot, project: &str, filesystem: &Address) -> PathBuf {
-    let recorded = state.records.iter().filter(|(address, _)| address.root() == filesystem.root()).find_map(|(_, record)| record.outputs_of::<FilesystemMount>());
-    recorded.map_or_else(|| Path::new(ROOT).join(hex::encode(Sha256::digest(format!("{project}\0{filesystem}")).split::<U16>().0)), |mounted| mounted.mount.path.clone())
+    let recorded = state.mounts().find(|(address, ..)| filesystem.contains(address)).map(|(.., mount)| mount.path.clone());
+    recorded.unwrap_or_else(|| Path::new(ROOT).join(hex::encode(Sha256::digest(format!("{project}\0{filesystem}")).split::<U16>().0)))
 }
 
 // --- [OBSERVATION]
 
-pub(crate) async fn observe(connectivity: &Connectivity<'_>, address: &Address, client: &Machine) -> Result<ResourceObservation, DeploymentError> {
+pub(super) async fn observe(connectivity: &Connectivity<'_>, address: &Address, client: &Machine) -> Result<ResourceObservation, DeploymentError> {
     let state = connectivity.state;
-    let Some((mounted, work)) = state.outputs::<FilesystemMount>(address).zip(state.work(address).and_then(FilesystemMount::work)) else { return Ok(ObservedState::Absent.into()) };
+    let Some((mounted, work)) = state.outputs::<FilesystemMount>(address).zip(state.work_of::<FilesystemMount>(address)) else { return Ok(ObservedState::Absent.into()) };
     let seen = mounted.mount.observe(client).await?;
     if seen.filesystem == Err(MountRefusal::Unresponsive) {
         return Ok(ObservedState::Unread(MountRefusal::Unresponsive.to_string()).into());
     }
-    let present = |value: serde_json::Value| Reading::from(value);
-    let export = if let Source::Nfs(export) = &mounted.mount.source { Some(export) } else { None };
+    let export = mounted.mount.source.try_as_nfs_ref();
     let ways = ways(connectivity, &filesystem(address)?, work).unwrap_or_default();
-    let next = ways.iter().find(|way| way.leads_to(&mounted.mount)).or(ways.first()).map(|way| Way::place(&way.export).0);
-    let encryption = |encryption: Option<Authentication>| present(json!(encryption.map_or_else(|| "none".to_owned(), |encryption| encryption.to_string())));
-    let expected = || encryption(export.and_then(|export| export.transport.encryption()));
-    let standing = seen.filesystem.is_ok().then(|| Field::compared("encryption", [expected(), expected(), encryption(seen.encryption)])).flatten();
-    let own = mounted.identity.as_ref().zip(identity(state, &work.on).ok().map(|identity| TlsIdentity::from(&identity)));
-    let digest = |authorities: &str| present(json!(hex::encode(Sha256::digest(authorities))));
-    let identities = own.into_iter().flat_map(|(recorded, current)| {
-        [
-            Field::compared("certificate", [present(json!(current.certificate)), present(json!(recorded.certificate)), Reading::Unknown]),
-            Field::compared("authorities", [digest(&current.authorities), digest(&recorded.authorities), Reading::Unknown]),
-        ]
-    });
+    let next = ways.iter().find(|way| way.leads_to(&mounted.mount)).or(ways.first()).map(|way| way.export.source().to_string());
+    let encryption = |encryption: Option<Authentication>| encryption.map_or_else(|| "none".to_owned(), |encryption| encryption.to_string());
+    let expected = encryption(export.and_then(|export| export.transport.encryption()));
+    let own = mounted.identity.as_ref().and_then(|_| identity(state, &work.on).ok()).map(|identity| TlsIdentity::from(&identity));
     let fields = [
-        Field::compared("mounted", [present(json!(true)), present(json!(true)), present(json!(seen.filesystem.is_ok()))]),
-        Field::compared("persistent", [present(json!(true)), present(json!(true)), present(json!(seen.persists))]),
-        Field::compared("address", [Reading::known(next), Reading::known(export.map(|export| Way::place(export).0)), Reading::Unknown]),
-        standing,
+        Field::of("mounted", true, true, seen.filesystem.is_ok()),
+        Field::of("persistent", true, true, seen.persists),
+        Field::of("address", next, export.map(|export| export.source().to_string()), ()),
+        Field::of("encryption", &expected, &expected, seen.filesystem.is_ok().then(|| encryption(seen.encryption))),
     ];
-    let fields = fields.into_iter().chain(identities).flatten().collect_vec();
-    let state = fields.iter().map(|field| field.name.clone()).collect::<BTreeSet<_>>().into();
-    Ok(ResourceObservation { state, fields: [(None, fields)].into(), .. })
+    Ok(ResourceObservation::compared(fields.into_iter().flatten().chain(TlsIdentity::compared(own.as_ref(), mounted.identity.as_ref()))))
 }
 
 // --- [MOUNTS]
 
 pub(crate) async fn mount(
-    run: &Run,
-    machines: &Machines<'_>,
+    claimed: &Claimed<'_>,
     client: &Machine,
     connectivity: &Connectivity<'_>,
     step: &mut Step<'_, Infrastructure, DeploymentError>,
 ) -> Result<Outputs<Infrastructure>, DeploymentError> {
     let (address, state) = (&step.change.address, connectivity.state);
-    let work = FilesystemMount::work(&step.change.work).ok_or_else(|| refused(address, "names no mount"))?;
+    let work = step.change.work_of::<FilesystemMount>().ok_or_else(|| refused(address, "names no mount"))?;
     let (filesystem, release) = (&filesystem(address)?, &address.child(Segment::Release));
     let recorded = step.outputs_of::<FilesystemMount>().cloned();
-    let (mounted, paused) = match step.receipt().and_then(FilesystemMount::receipt).cloned() {
+    let (mounted, paused) = match step.request.receipt_of::<FilesystemMount>().cloned() {
         Some(MountStage::Starting { mounted, paused }) => (*mounted, Some(paused)),
         receipt => {
             while work.server.try_as_machine_ref().is_some()
-                && let Vacancy::Waiting { reason } = step.bounded(admit(machines.operator, machines.claim, connectivity, filesystem, &work.on)).await??
+                && let Vacancy::Waiting { reason } = step.bounded(claimed.admit_client(connectivity, filesystem, &work.on)).await??
             {
                 tracing::info!(%address, reason, "waits for the server of its files");
                 step.pause(PAUSE, &reason).await?;
@@ -209,12 +176,12 @@ pub(crate) async fn mount(
             let ways = ways(connectivity, filesystem, work)?;
             let (kept, others): (Vec<_>, Vec<_>) = ways.into_iter().partition(|way| recorded.as_ref().is_some_and(|recorded| way.leads_to(&recorded.mount)));
             let former = recorded.filter(|_| kept.is_empty());
-            let released = state.outputs::<Unmount>(release).map(|released| released.paused.clone());
+            let released = state.outputs::<Unmount>(release).cloned();
             let paused = match (receipt, released) {
                 (Some(MountStage::Remounting(paused)), _) => Some(paused),
-                (receipt, None) if former.is_some() => {
+                (receipt, None) if former.is_some() || matches!(receipt, Some(MountStage::Stopping(_))) => {
                     let earlier = if let Some(MountStage::Stopping(paused)) = receipt { paused } else { PausedWriters::default() };
-                    let paused = halt(run, machines, (filesystem, &work.on), MountStage::Stopping, earlier, step).await?;
+                    let paused = halt(claimed, filesystem, &work.on, MountStage::Stopping, earlier, step).await?;
                     step.submit(MountStage::Remounting(paused.clone())).await?;
                     Some(paused)
                 }
@@ -223,11 +190,9 @@ pub(crate) async fn mount(
                     released
                 }
             };
-            if let Some(former) = former {
-                step.bounded(former.mount.release(client, step.remaining()?)).await??;
-            }
-            let path = path(state, &machines.operator.project.name, &filesystem.into());
-            let mounted = share(client, &path, kept.into_iter().chain(others), (state, &work.on), step).await?;
+            detach(client, former.as_ref().map(|former| &former.mount), step).await?;
+            let path = path(state, &claimed.project.name, &filesystem.into());
+            let mounted = share(client, &path, kept.into_iter().chain(others), state, &work.on, step).await?;
             if let Some(paused) = &paused {
                 step.submit(MountStage::Starting { mounted: Box::new(mounted.clone()), paused: paused.clone() }).await?;
             }
@@ -235,24 +200,21 @@ pub(crate) async fn mount(
         }
     };
     if let Some(paused) = paused {
-        let forgetting = machines.claim.update(|next| {
-            next.records.remove(release);
-            Ok::<_, DeploymentError>(())
-        });
-        forgetting.await?;
-        step.bounded(users::start(run, machines, (filesystem, &mounted.mount), &work.on, &paused)).await??;
+        claimed.claim.forget(release).await?;
+        step.bounded(users::start(claimed, client, filesystem, &mounted.mount, &work.on, &paused)).await??;
     }
-    Ok(FilesystemMount::complete(mounted, ()))
+    Ok(Outputs::of::<FilesystemMount>(mounted))
 }
 
 async fn share(
     client: &Machine,
     path: &Path,
     ways: impl Iterator<Item = Way>,
-    (state, on): (&Snapshot, &Id<{ Kind::Machine }>),
+    state: &Snapshot,
+    on: &Id<{ Kind::Machine }>,
     step: &Step<'_, Infrastructure, DeploymentError>,
 ) -> Result<MountedFilesystem, DeploymentError> {
-    let mut sharing = pin!(stream::iter(ways).then(async |Way { target, export }| {
+    let shared = first_success(ways, async |Way { target, export }| {
         let identity = matches!(export.transport, Transport::Rpc { authentication: Authentication::Mutual, .. }).then(|| identity(state, on)).transpose()?;
         let address = match &export.host {
             Host::Ipv4(address) => Some(IpAddr::V4(*address)),
@@ -260,93 +222,77 @@ async fn share(
             Host::Domain(_) => None,
         };
         let (mount, usage) = step.bounded(Mount::share(client, path, export, identity.as_ref(), step.remaining()?)).await??;
-        Ok::<_, DeploymentError>(MountedFilesystem { mount, address, target, identity: identity.as_ref().map(TlsIdentity::from), capacity_bytes: usage.capacity_bytes })
-    }));
-    let mut failures = Vec::new();
-    while let Some(shared) = sharing.next().await {
-        match shared {
-            Ok(mounted) => return Ok(mounted),
-            Err(failure) => failures.push(failure),
-        }
-    }
-    DeploymentError::all(failures)?;
-    Err(refused(&step.change.address, "finds no export of this filesystem that it could mount"))
+        Ok(MountedFilesystem { mount, address, target, identity: identity.as_ref().map(TlsIdentity::from), capacity_bytes: usage.capacity_bytes })
+    });
+    shared.await?.ok_or_else(|| refused(&step.change.address, "finds no export of this filesystem that it could mount"))
 }
 
 // --- [RELEASES]
 
-pub(crate) async fn unmount(run: &Run, machines: &Machines<'_>, client: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+pub(crate) async fn unmount(claimed: &Claimed<'_>, client: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
     let address = &step.change.address;
-    let Unmount { on } = Unmount::work(&step.change.work).ok_or_else(|| refused(address, "names no mount to release"))?;
+    let Unmount { on } = step.change.work_of::<Unmount>().ok_or_else(|| refused(address, "names no mount to release"))?;
     let filesystem = &filesystem(address)?;
-    let stopping = step.receipt().and_then(Unmount::receipt).map(|StoppingWriters(paused)| paused.clone());
-    let earlier = stopping.or_else(|| step.outputs_of::<Unmount>().map(|released| released.paused.clone()));
-    let paused = halt(run, machines, (filesystem, on), StoppingWriters, earlier.unwrap_or_default(), step).await?;
-    let state = machines.claim.state();
-    let mount = mounted(&state, filesystem, on.name()).ok();
-    let releasing = mount.map(|mount| step.remaining().map(|within| step.bounded(mount.release(client, within)))).transpose()?;
-    OptionFuture::from(releasing).await.transpose()?.transpose()?;
-    Ok(Unmount::complete(UnmountedFilesystem { paused }, ()))
+    let earlier = step.request.receipt_of::<Unmount>().map(|UnmountStage::Stopping(paused)| paused).or_else(|| step.outputs_of::<Unmount>()).cloned().unwrap_or_default();
+    let paused = halt(claimed, filesystem, on, UnmountStage::Stopping, earlier, step).await?;
+    detach(client, claimed.state().shared_mount(filesystem, on.name()).ok(), step).await?;
+    Ok(Outputs::of::<Unmount>(paused))
 }
 
 pub(crate) async fn release(client: &Machine, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-    let mount = step.outputs_of::<FilesystemMount>().map(|mounted| &mounted.mount);
-    let releasing = mount.map(|mount| step.remaining().map(|within| step.bounded(mount.release(client, within)))).transpose()?;
-    OptionFuture::from(releasing).await.transpose()?.transpose()?;
-    Ok(Outputs::default())
+    detach(client, step.outputs_of::<FilesystemMount>().map(|mounted| &mounted.mount), step).await.map(|()| Outputs::default())
+}
+
+async fn detach(client: &Machine, mount: Option<&Mount>, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+    let Some(mount) = mount else { return Ok(()) };
+    Ok(step.bounded(mount.release(client, step.remaining()?)).await??)
 }
 
 async fn halt<Stage: Into<Receipt>>(
-    run: &Run,
-    machines: &Machines<'_>,
-    (filesystem, on): (&Id<{ Kind::SharedFilesystem }>, &Id<{ Kind::Machine }>),
+    claimed: &Claimed<'_>,
+    filesystem: &Id<{ Kind::SharedFilesystem }>,
+    on: &Id<{ Kind::Machine }>,
     stage: impl FnOnce(PausedWriters) -> Stage,
     earlier: PausedWriters,
     step: &mut Step<'_, Infrastructure, DeploymentError>,
 ) -> Result<PausedWriters, DeploymentError> {
-    let paused = step.bounded(users::running(machines, filesystem, on.name(), earlier)).await??;
+    let paused = step.bounded(users::running(claimed, filesystem, on, earlier)).await??;
     step.submit(stage(paused.clone())).await?;
-    while let Vacancy::Waiting { reason } = step.bounded(users::stop(run, machines, on, &paused)).await?? {
+    while let Vacancy::Waiting { reason } = step.bounded(users::stop(claimed, on, &paused)).await?? {
         tracing::info!(address = %step.change.address, reason, "waits until no program uses the mount");
         step.pause(PAUSE, &reason).await?;
     }
     Ok(paused)
 }
 
-pub(crate) fn standing<'state>(state: &'state Snapshot, on: &Name) -> impl Iterator<Item = &'state Mount> {
-    let here = state.records.iter().filter(move |(address, _)| matches!(address.segments(), [Segment::SharedFilesystem(_), Segment::Machine(machine)] if machine == on));
-    here.filter_map(|(_, record)| Some(&record.outputs_of::<FilesystemMount>()?.mount))
+fn filesystem(address: &Address) -> Result<Id<{ Kind::SharedFilesystem }>, DeploymentError> {
+    match address.segments() {
+        [Segment::SharedFilesystem(filesystem), ..] => Ok(Id::try_from(filesystem.clone())?),
+        _ => Err(refused(address, "names no shared filesystem")),
+    }
 }
-
-pub(crate) async fn leave(state: &Snapshot, (on, machine): (&Name, &Machine), within: Duration) -> Result<(), DeploymentError> { Ok(mounts::release(machine, standing(state, on), within).await?) }
 
 // --- [USE]
 
-pub(crate) async fn with_mount<T>(
-    operator: &Operator<'_>,
-    state: &Snapshot,
-    filesystem: &Id<{ Kind::SharedFilesystem }>,
-    work: impl AsyncFnOnce(&Machine, &Mount) -> Result<T, DeploymentError>,
-) -> Result<T, DeploymentError> {
-    let address = Address::from(filesystem);
-    let environment = operator.environment.ok_or_else(|| DeploymentError::Unplanned { name: operator.name() })?;
-    let (connections, serving) = (operator.connections(environment), server(state, filesystem));
-    let standing = environment.machines.iter().filter(|machine| state.retains_work(machine.id.name()) && stands(state, filesystem, machine.id.name()));
-    let standing = standing.sorted_by_key(|machine| serving != Some(&machine.id));
-    let mut answering = pin!(stream::iter(standing).then(async |declared| {
-        let mount = mounted(state, filesystem, declared.id.name())?;
-        let machine = Machine::from(connections.client(declared, state).await?);
-        let seen = mount.observe(&machine).await?;
-        seen.filesystem.map_err(|refusal| refused(&address, format!("cannot be used on {}, as {refusal}", declared.id)))?;
-        Ok::<_, DeploymentError>((machine, mount))
-    }));
-    let mut failures = Vec::new();
-    while let Some(answered) = answering.next().await {
-        match answered {
-            Ok((machine, mount)) => return work(&machine, mount).await,
-            Err(failure) => failures.push(failure),
-        }
+impl Operator<'_> {
+    pub(crate) async fn with_mount<T>(
+        &self,
+        state: &Snapshot,
+        filesystem: &Id<{ Kind::SharedFilesystem }>,
+        work: impl AsyncFnOnce(&Machine, &Mount) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        let address = Address::from(filesystem);
+        let serving = state.file_server(filesystem);
+        let standing = self.environment.machines.iter().filter(|machine| state.retains_work(machine.id.name()) && state.is_mounted(filesystem, machine.id.name()));
+        let standing = standing.sorted_by_key(|machine| serving != Some(&machine.id));
+        let answering = first_success(standing, async |declared| {
+            let mount = state.shared_mount(filesystem, declared.id.name())?;
+            let machine = Machine::from(self.client(declared, state).await?);
+            let seen = mount.observe(&machine).await?;
+            seen.filesystem.map_err(|refusal| refused(&address, format!("cannot be used on {}, as {refusal}", declared.id)))?;
+            Ok((machine, mount))
+        });
+        let (machine, mount) = answering.await?.ok_or_else(|| refused(&address, "is mounted on no machine. A whole `apply` mounts it where a program uses one of its volumes"))?;
+        work(&machine, mount).await
     }
-    DeploymentError::all(failures)?;
-    Err(refused(&address, "is mounted on no machine. A whole `apply` mounts it where a program uses one of its volumes"))
 }

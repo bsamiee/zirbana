@@ -128,10 +128,13 @@ impl Progress {
 
     fn failure(&mut self, status: &Status) -> BuildError {
         const UNKNOWN_EXIT: u32 = 255;
-        let (name, reason) = (self.build.name.clone(), self.mask.text(&reason(status)).into());
+        let (name, reason) = (self.build.name.clone(), Box::<str>::from(self.mask.text(&reason(status))));
         let details = rpc::Status::decode(status.details()).unwrap_or_default().details;
         let detail = |kind: &str| details.iter().rfind(|detail| detail.type_url.rsplit('/').next() == Some(kind)).map(|detail| detail.value.as_slice());
         let exit = detail("gatewayapi.ExitMessage+json").and_then(read::<Exit>).map(|exit| exit.code);
+        let is_cause = |operation: &&Operation| operation.error.as_ref().is_some_and(|error| reason.contains(error.as_str()));
+        let unread = self.operations.values().filter(is_cause).find_map(|operation| operation.step.name.split_once(" load metadata for ")?.1.parse().ok());
+        let image = unread.map(Box::new);
         let failed = detail("errdefs.Vertex+json").and_then(read::<Failed>).and_then(|vertex| self.operations.remove(&vertex.digest));
         let located = detail("errdefs.Source+json").and_then(read::<Located>);
         let failed = failed.map(|Operation { step, mut printed, has_inputs, .. }| (step.name, String::from_utf8_lossy(printed.make_contiguous()).trim().into(), has_inputs));
@@ -140,8 +143,8 @@ impl Progress {
             (code, ..) if status.source().is_some() || matches!(code, Code::Unavailable | Code::Cancelled) => BuildError::Connection { reason },
             (Code::ResourceExhausted, ..) => BuildError::Exhausted { name, reason },
             (_, Some((step, output, _)), Some(code), _) if code != UNKNOWN_EXIT => BuildError::Command { name, step, code, output },
-            (_, Some((step, _, true)), None, _) => BuildError::Dockerfile { name, step: Some(step), line, reason },
-            (_, None, _, Some(_)) => BuildError::Dockerfile { name, step: None, line, reason },
+            (_, Some((step, _, true)), None, _) => BuildError::Dockerfile { name, step: Some(step), line, image, reason },
+            (_, None, _, Some(_)) => BuildError::Dockerfile { name, step: None, line, image, reason },
             (_, Some((step, output, _)), ..) => BuildError::Solve { name, step: Some(step), reason, output },
             (_, None, ..) => BuildError::Solve { name, step: None, reason, output: "".into() },
         }

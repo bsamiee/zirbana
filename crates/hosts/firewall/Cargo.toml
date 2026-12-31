@@ -19,9 +19,9 @@ name = "firewall"
 path = "../../../tests/crates/hosts/firewall/main.rs"
 
 [dependencies]
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["from_str"] }
 ipnet = { workspace = true, features = ["serde"] }
-itertools = { workspace = true, features = ["use_std"] }
+itertools.workspace = true
 nonempty-collections.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,13 +29,14 @@ similar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 uuid = { workspace = true, features = ["serde", "std"] }
-zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-machine.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 
 [dev-dependencies]
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 zirbana-docker-tests.workspace = true
+zirbana-machine = { workspace = true, features = ["ssh"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
 

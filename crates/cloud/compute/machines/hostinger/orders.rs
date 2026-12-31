@@ -2,20 +2,22 @@ use core::{cmp::Reverse, num::NonZero};
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use futures::future::{OptionFuture, join3};
 use itertools::Itertools;
 use reqwest::Method;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::hostinger::SubscriptionStatus;
+use zirbana_accounts::hostinger::{MinorUnits, Subscription, SubscriptionStatus};
 use zirbana_accounts::http::omit_nulls;
-use zirbana_accounts::{Observation, Operation, Owner, Progress, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Condition, Identity, Kind, Natives, Observation, Operation, Owner, Progress, ProviderError, Refusal, Scope};
 
 use super::plans::plans;
-use super::{Account, PROVIDER, Receipt, SERVERS, State, VirtualMachine, path};
+use super::{Account, PROVIDER, Plans, Receipt, State, VirtualMachine, path};
+use crate::accounts::{Compute, Orphan, Suppliers};
 use crate::machines::{BootDisk, Machine, Request};
-use crate::orders::{Orders, Orphan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,7 +32,7 @@ pub struct Launch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Setup {
+pub(super) struct Setup {
     template_id: NonZero<u64>,
     data_center_id: NonZero<u64>,
     hostname: String,
@@ -39,7 +41,24 @@ struct Setup {
     post_install_script_id: Option<NonZero<u64>>,
 }
 
-// --- [PURCHASES]
+impl Setup {
+    pub(super) fn new(account: &Account, request: &Request<'_>, owner: Uuid) -> Result<Self, ProviderError> {
+        let launch = request.launch::<Launch>(PROVIDER)?;
+        let is_plain = request.network.is_none() && request.boot == BootDisk::default();
+        is_plain.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the plan fixes a VPS's network and disk")))?;
+        (launch.post_install_script.is_some() || request.port.is_none() && request.user == "root")
+            .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Hostinger admits `root` on port 22. Name a post-install script that sets up another login")))?;
+        Ok(Self {
+            template_id: launch.template,
+            data_center_id: account.region()?.parse().map_err(ProviderError::sdk(PROVIDER, "read the data center ID"))?,
+            hostname: format!("{}.internal", Owner::name("vm", owner)),
+            ssh_keys: vec![request.public_key.to_owned()],
+            post_install_script_id: launch.post_install_script,
+        })
+    }
+}
+
+// --- [ORDERS]
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Order {
@@ -79,145 +98,144 @@ impl Order {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Purchased {
+pub(super) enum Purchased {
     Ordered { order: Order, virtual_machine: Option<Assigned> },
     Paying(Order),
 }
 
 #[derive(Deserialize)]
-struct Assigned {
-    id: NonZero<u64>,
+pub(super) struct Assigned {
+    pub(super) id: NonZero<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Purchase {
-    origin: Origin,
-    setup: Setup,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UpgradeEstimate {
+    pub currency: String,
+    pub subtotal: Option<MinorUnits>,
+    pub discount: Option<MinorUnits>,
+    pub tax: Option<MinorUnits>,
+    pub total: Option<MinorUnits>,
+    pub credits_applied: Option<MinorUnits>,
+    pub amount_due: Option<MinorUnits>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-enum Origin {
-    #[display("order {}", order.id)]
-    Order { order: Order, machine: Option<NonZero<u64>> },
-    #[display("the purchase of VPS {_0}")]
-    Chosen(NonZero<u64>),
-}
-
-impl Purchase {
-    fn subscription(&self) -> Option<&str> { if let Origin::Order { order, .. } = &self.origin { order.subscription_id.as_deref() } else { None } }
-
-    fn is_delivered_as(&self, server: &VirtualMachine) -> bool {
-        match &self.origin {
-            Origin::Order { machine: Some(id), .. } | Origin::Chosen(id) => server.id == *id,
-            Origin::Order { order: Order { subscription_id: Some(paid), .. }, machine: None } => server.subscription_id.as_ref() == Some(paid),
-            Origin::Order { order: Order { subscription_id: None, .. }, machine: None } => server.is_named(&self.setup.hostname),
-        }
-    }
-
-    fn is_replaced_by(&self, server: &VirtualMachine) -> bool {
-        server.data_center_id.is_some_and(|center| center != self.setup.data_center_id) || server.subscription_id.as_deref().zip(self.subscription()).is_some_and(|(current, paid)| current != paid)
-    }
-
-    pub(super) async fn advance(&self, account: &Account) -> Result<Progress, ProviderError> {
-        let Self { origin, setup } = self;
-        let hostname = setup.hostname.as_str();
-        let delivered = account.servers().await?.into_iter().filter(|server| self.is_delivered_as(server));
-        let Some(server) = PROVIDER.unique(origin, delivered)? else { return self.payment(account).await };
-        match (&server.state, server.state.remedy()) {
-            _ if self.is_replaced_by(&server) => Err(PROVIDER.refuse(server.id, Refusal::Replaced)),
-            _ if server.owner().is_some() && !server.is_named(hostname) => Err(PROVIDER.refuse(server.id, Refusal::Foreign)),
-            (state @ (State::Destroying | State::Destroyed), _) => Ok(Progress::Failed { reason: format!("VPS {} of {origin} is {state}", server.id) }),
-            (state, Some(remedy)) => Ok(Progress::Awaiting(format!("VPS {} of {origin} is in state {state}. {remedy}", server.id))),
-            (State::Initial, None) if !server.is_locked() && !server.is_named(hostname) => account.install(&server.id.to_string(), setup).await.map(|()| Progress::Pending { after: None }),
-            _ => account.rename(&server, hostname).await,
-        }
-    }
-
-    async fn payment(&self, account: &Account) -> Result<Progress, ProviderError> {
-        let Self { origin, setup } = self;
-        let Origin::Order { order, .. } = origin else { return Ok(Progress::Failed { reason: format!("{origin} no longer exists") }) };
-        let subscription = OptionFuture::from(self.subscription().map(|id| account.client.subscription(id))).await.transpose()?.flatten();
-        Ok(match subscription.and_then(|subscription| subscription.status) {
-            Some(status @ (SubscriptionStatus::Cancelled | SubscriptionStatus::Transferred)) => Progress::Failed { reason: format!("the subscription of {origin} is {status}") },
-            _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {}", setup.hostname)),
-        })
-    }
+impl UpgradeEstimate {
+    pub fn amount(&self, units: Option<MinorUnits>) -> Option<Decimal> { units?.in_currency(&self.currency) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Orders<Machine> for Account {
-    async fn orphans(&self, request: &Request<'_>) -> Result<Vec<Orphan<Machine>>, ProviderError> {
+impl Compute for Account {
+    fn suppliers(&self) -> Suppliers<'_> { Suppliers { .. } }
+
+    async fn orphans(&self, request: &Request<'_>) -> Result<Vec<Orphan>, ProviderError> {
         let item = request.size.name(PROVIDER)?;
-        let (plans, subscriptions, servers) = join3(plans(&self.client), self.client.subscriptions(), self.servers()).await;
+        let (plans, subscriptions, servers) = join3(plans(&self.client), self.client.subscriptions(), self.rows((), None).try_collect::<Vec<_>>()).await;
         let (plans, subscriptions, servers) = (plans?, subscriptions?, servers?);
         let sold = plans
             .iter()
             .find(|plan| plan.id.as_deref() == Some(item))
             .ok_or_else(|| PROVIDER.refuse(item, Refusal::State("the VPS catalog no longer lists the plan, so its purchases are not found")))?;
+        let listed = Plans(Some(Ok(plans.clone())));
         let mut delivered = servers.into_iter().filter_map(|server| Some((server.subscription_id.clone()?, server))).collect::<HashMap<_, _>>();
+        let is_unclaimed = |server: &VirtualMachine| {
+            let is_untouched = server.owner().is_none() && matches!(server.state, State::Initial | State::Creating | State::Error);
+            is_untouched && self.location().contains(&server.location())
+        };
         let orphans = subscriptions.into_iter().filter(|subscription| !subscription.is_ending()).filter_map(|subscription| {
             let server = delivered.remove(&subscription.id);
+            let total = subscription.amount(subscription.total_price);
             let plan = server.as_ref().and_then(|server| server.plan.clone()).or(subscription.name).filter(|name| sold.is_named(name))?;
-            server.as_ref().is_none_or(|server| server.is_unclaimed() && self.is_here(server)).then(|| Orphan {
-                subscription: subscription.id,
-                object: server.map(|server| server.observed(Ok(&plans))),
-                plan,
-                total: subscription.total_price,
-                currency: subscription.currency_code,
-                bought_at: subscription.created_at,
+            server.as_ref().is_none_or(is_unclaimed).then(|| {
+                let machine = server.map(|server| Machine::observe(self, server, &listed)).transpose()?;
+                Ok::<_, ProviderError>(Orphan { subscription: subscription.id, machine, plan, total, currency: subscription.currency_code, bought_at: subscription.created_at })
             })
         });
-        Ok(orphans.sorted_by_key(|orphan| Reverse(orphan.bought_at)).collect())
+        let orphans = orphans.collect::<Result<Vec<_>, _>>()?;
+        Ok(orphans.into_iter().sorted_by_key(|orphan| Reverse(orphan.bought_at)).collect())
     }
 
-    async fn complete(&self, machine: &Observation<Machine>, request: &Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let id = machine.identity.id.as_str();
-        let server = self.current(machine).await?;
-        request.size.matches(&machine.observed, PROVIDER).ok_or_else(|| PROVIDER.refuse(id, "its plan is another than the order names, or was not read"))?;
-        let purchase = Purchase { origin: Origin::Chosen(server.id), setup: self.setup(request, owner)? };
-        purchase.advance(self).await?;
-        Ok(Submission::new(id, Operation::from(Receipt::Purchase(purchase))))
+    async fn set_up(&self, machine: &Observation<Machine>, request: &Request<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
+        let (server, setup) = (Machine::current(self, machine).await?, Setup::new(self, request, owner)?);
+        let is_ordered = request.size.fits(&machine.observed) == Ok(true);
+        is_ordered.ok_or_else(|| PROVIDER.refuse(server.id, "its plan is another than the order names, or was not read"))?;
+        let machine = Some(server.id);
+        self.advance(Some(server), Some(&setup.hostname), Some(&setup)).await?;
+        Ok(Receipt::Delivery { order: None, machine, setup }.into())
     }
 
-    async fn cancel(&self, orphan: &Orphan<Machine>) -> Result<Option<Operation>, ProviderError> { self.end_renewal(&orphan.subscription, orphan.object.as_ref().map(|server| &server.identity)).await }
+    async fn cancel(&self, orphan: &Orphan) -> Result<Operation, ProviderError> { self.end_renewal(&orphan.subscription, orphan.machine.as_ref().map(|server| &server.identity)).await }
 }
 
 impl Account {
-    pub(super) async fn purchase(&self, request: &Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, setup) = (request.launch::<Launch>(PROVIDER)?, self.setup(request, owner)?);
-        self.quote(request.size.name(PROVIDER)?, &launch.price).await?;
-        let body = omit_nulls(json!({ "item_id": launch.price, "setup": setup, "payment_method_id": launch.payment_method }));
-        let (order, machine) = match self.client.write(Method::POST, SERVERS, &body).await? {
-            Purchased::Ordered { order, virtual_machine } => (order.accepted()?, virtual_machine.map(|assigned| assigned.id)),
-            Purchased::Paying(order) => (order.accepted()?, None),
+    // --- [DELIVERY]
+
+    pub(super) async fn deliver(&self, order: Option<&Order>, machine: Option<NonZero<u64>>, setup: &Setup) -> Result<Progress, ProviderError> {
+        let paid = order.and_then(|order| order.subscription_id.as_deref());
+        let server = match machine {
+            Some(id) => self.server(&id.to_string()).await?,
+            None => {
+                let is_delivered = |server: &VirtualMachine| paid.map_or_else(|| server.is_named(&setup.hostname), |paid| server.subscription_id.as_deref() == Some(paid));
+                let servers = self.rows((), None).try_collect::<Vec<_>>().await?;
+                PROVIDER.unique(format_args!("the order of {}", setup.hostname), servers.into_iter().filter(is_delivered))?
+            }
         };
-        Ok(Submission { id: machine.map(|id| id.to_string()), operation: Some(Receipt::Purchase(Purchase { origin: Origin::Order { order, machine }, setup }).into()) })
-    }
-
-    fn setup(&self, request: &Request<'_>, owner: Uuid) -> Result<Setup, ProviderError> {
-        let launch = request.launch::<Launch>(PROVIDER)?;
-        let is_plain = request.network.is_none() && request.boot == BootDisk::default();
-        is_plain.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the plan fixes a VPS's network and disk")))?;
-        (request.port.is_none() || launch.post_install_script.is_some())
-            .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Hostinger sets no SSH port. Name a post-install script that does, or leave the port out")))?;
-        Ok(Setup {
-            template_id: launch.template,
-            data_center_id: self.region()?.parse().map_err(ProviderError::sdk(PROVIDER, "read the data center ID"))?,
-            hostname: format!("{}.internal", Owner::name("vm", owner)),
-            ssh_keys: vec![request.public_key.to_owned()],
-            post_install_script_id: launch.post_install_script,
-        })
-    }
-
-    fn is_here(&self, server: &VirtualMachine) -> bool { self.location().contains(PROVIDER, &server.identified().location) }
-
-    async fn install(&self, machine: &str, setup: &Setup) -> Result<(), ProviderError> {
-        match self.client.submit(Method::POST, path(machine, "setup"), Some(setup)).await {
-            Ok(()) => Ok(()),
-            Err(error) => self.server(machine).await.ok().flatten().is_some_and(|server| server.is_named(&setup.hostname)).ok_or(error),
+        match (server, order) {
+            (Some(server), _) if server.subscription_id.as_deref().zip(paid).is_some_and(|(current, paid)| current != paid) => Err(PROVIDER.refuse(server.id, Refusal::Replaced)),
+            (None, Some(order)) => {
+                let subscription = OptionFuture::from(paid.map(|id| self.client.subscription(id))).await.transpose()?.flatten();
+                Ok(match subscription.and_then(|subscription| subscription.status) {
+                    Some(status @ (SubscriptionStatus::Cancelled | SubscriptionStatus::Transferred)) => Progress::Failed { reason: format!("the subscription of order {} is {status}", order.id) },
+                    _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {}", setup.hostname)),
+                })
+            }
+            (server, _) => self.advance(server, Some(&setup.hostname), Some(setup)).await,
         }
+    }
+
+    pub(super) async fn advance(&self, server: Option<VirtualMachine>, hostname: Option<&str>, setup: Option<&Setup>) -> Result<Progress, ProviderError> {
+        let Some(server) = server else { return Ok(Progress::Failed { reason: "its VPS no longer exists".to_owned() }) };
+        let (id, is_named) = (server.id.to_string(), hostname.is_none_or(|hostname| server.is_named(hostname)));
+        let is_elsewhere = server.data_center_id.zip(setup).is_some_and(|(center, setup)| center != setup.data_center_id);
+        let waiting = Progress::Pending { after: None };
+        match (server.condition(), hostname, setup) {
+            _ if is_elsewhere => Err(PROVIDER.refuse(id, Refusal::Replaced)),
+            _ if server.owner().is_some() && !is_named => Err(PROVIDER.refuse(id, Refusal::Foreign)),
+            (Condition::Leaving, ..) => Ok(Progress::Failed { reason: format!("VPS {id} is {}", server.state) }),
+            (Condition::Failed(remedy), ..) => Ok(Progress::Awaiting(remedy)),
+            (Condition::Pending, _, Some(setup)) if server.state == State::Initial && !is_named && !server.is_locked() => {
+                let Err(error) = self.client.submit(Method::POST, path(&id, "setup"), Some(setup)).await else { return Ok(waiting) };
+                let current = self.server(&id).await.ok().flatten();
+                current.is_some_and(|server| server.is_named(&setup.hostname)).then_some(waiting).ok_or(error)
+            }
+            (Condition::Ready, Some(hostname), _) if !is_named => self.client.submit(Method::PUT, path(&id, "hostname"), Some(&json!({ "hostname": hostname }))).await.map(|_| waiting),
+            (Condition::Ready, ..) => Ok(Progress::Finished),
+            (Condition::Pending, ..) => Ok(waiting),
+        }
+    }
+
+    // --- [SUBSCRIPTIONS]
+
+    pub async fn subscription(&self, machine: &Observation<Machine>) -> Result<Subscription, ProviderError> {
+        let server = Machine::current(self, machine).await?;
+        let subscription = self.client.subscription(server.subscription()?).await?;
+        subscription.ok_or_else(|| PROVIDER.refuse(format_args!("the subscription of VPS {}", server.id), Refusal::Absent))
+    }
+
+    pub async fn estimate_upgrade(&self, subscription: &Subscription, price: &str) -> Result<UpgradeEstimate, ProviderError> {
+        self.client.ask(["billing", "v1", "subscriptions", &subscription.id, "upgrade", "estimate"], &json!({ "item_price_id": price })).await
+    }
+
+    pub async fn upgrade(&self, machine: &Observation<Machine>, price: &str, payment_method: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
+        let server = Machine::current(self, machine).await?;
+        let body = omit_nulls(json!({ "item_price_id": price, "payment_method_id": payment_method }));
+        let order: Order = self.client.write(Method::POST, ["billing", "v1", "subscriptions", server.subscription()?, "upgrade"], &body).await?;
+        Ok(Receipt::Upgrade { order: order.accepted()?, machine: machine.identity.id.clone(), from: server.plan }.into())
+    }
+
+    pub(super) async fn end_renewal(&self, subscription: &str, machine: Option<&Identity>) -> Result<Operation, ProviderError> {
+        let subscription = self.client.set_renewal(subscription, false).await?.id;
+        Ok(machine.map_or_default(|machine| Receipt::Ending { machine: machine.id.clone(), subscription }.into()))
     }
 }

@@ -1,9 +1,9 @@
 use core::ops::ControlFlow;
 
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{ObjectReference, Observation, Provider, Supplier};
+use zirbana_accounts::{Lookup, ObjectReference, Observation, Provider, ProviderError, Resource, Supplier};
 use zirbana_provisioning::execution::Step;
-use zirbana_provisioning::supplier::{self, Native};
+use zirbana_provisioning::supplier;
 
 use super::Snapshot;
 use super::work::Infrastructure;
@@ -54,8 +54,16 @@ impl<'step> Identities<'step> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) async fn find_supplied<T: Resource>(supplier: &dyn Supplier<T>, recorded: Option<&ObjectReference>, declared: Option<&str>) -> Result<Option<Observation<T>>, ProviderError> {
+    match (recorded, declared) {
+        (Some(object), _) => supplier.recorded(object).await,
+        (None, Some(id)) => supplier.read(Lookup::Id(id)).await,
+        (None, None) => Ok(None),
+    }
+}
+
 impl Snapshot {
-    pub(crate) async fn obtain<T: Native>(
+    pub(crate) async fn obtain<T: Resource>(
         &self,
         supplier: &dyn Supplier<T>,
         declared: &Origin,
@@ -65,7 +73,7 @@ impl Snapshot {
         let current = self.acquired(&step.change.address, declared, Some(supplier.provider()))?;
         let origin = match declared {
             Origin::Create => supplier::Origin::Create,
-            Origin::Adopt(adoption) => supplier::Origin::Adopt { id: &adoption.id, owner: adoption.mark },
+            Origin::Adopt { id, mark } => supplier::Origin::Adopt { id, owner: *mark },
             Origin::Existing(id) => supplier::Origin::Existing(id),
         };
         step.obtain(supplier, origin, current, create).await

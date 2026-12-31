@@ -1,20 +1,17 @@
 use core::fmt;
 
-use serde::Serialize;
+use futures::future::OptionFuture;
+use serde::{Deserialize, Serialize};
 use zirbana::machine::Reach;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_provisioning::graph::{Change, Graph};
+use zirbana_provisioning::graph::Change;
 use zirbana_state::Scope;
 
-use super::declared_machine;
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 use crate::changes::execution::Executor;
-use crate::changes::{acquisition_action, change, protected};
-use crate::definition::target;
-use crate::host::{Host, Run};
+use crate::changes::{Protections, acquisition_action};
 use crate::machines::servers;
 use crate::operator::Operator;
 use crate::state::environment_address;
@@ -23,7 +20,7 @@ use crate::state::work::machines::MachineOrder;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Adoption {
     pub environment: Name,
@@ -44,40 +41,37 @@ impl fmt::Display for Adoption {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
-    let named = target::environment(document, environment)?;
-    let machine = declared_machine(named, machine)?;
-    let order = match machine.reach() {
-        Reach::Direct(..) => None,
-        Reach::Found(_) => Some(MachineOrder::from(machine)),
-        Reach::Created(_) | Reach::Priced => return Err(servers::unsupported(machine, "adoption requires a machine declared with `adopt` or `existing`")),
-    };
-    let (name, address, supplier) = (machine.id.name(), Address::from(&machine.id), provider(&machine.capacity));
-    let operator = Operator::connecting(run, document, Some(named), host);
-    let scope = Scope::write([&address]).reading([environment_address()]);
-    let adopting =
-        operator.claimed(run, scope, format!("state adopt {environment} {name}"), async |claim| {
-            let (connections, recorded) = (operator.connections(named), claim.state());
+impl Operator<'_> {
+    pub async fn adopt(&self, machine: &Id<{ Kind::Machine }>) -> Result<Adoption, DeploymentError> {
+        let machine = self.require(machine)?;
+        let order = match machine.reach() {
+            Reach::Direct(..) => None,
+            Reach::Found(_) => Some(MachineOrder::from(machine)),
+            Reach::Created(_) | Reach::Priced => return Err(servers::unsupported(machine, "adoption requires a machine declared with `adopt` or `existing`")),
+        };
+        let (address, supplier) = (Address::from(&machine.id), provider(&machine.capacity));
+        let scope = Scope::write([&address]).reading([environment_address()]);
+        let adopting = self.claimed(scope, format!("state adopt {} {}", self.name(), machine.id.name()), async |claimed| {
+            let recorded = claimed.state();
             let acquisition = match &order {
-                Some(order) if recorded.acquired(&address, &machine.origin, supplier)?.is_none() => Some(Change {
-                    protected: protected(document, Some(named)).contains(&address),
-                    ..change(&recorded, address.clone(), acquisition_action(&machine.origin), Work::Machine(order.clone()))
-                }),
+                Some(order) if recorded.acquired(&address, &machine.origin, supplier)?.is_none() =>
+                    Some(Change { protected: Protections::from(claimed.view).covers(&address), ..recorded.change(address.clone(), acquisition_action(&machine.origin), Work::Machine(order.clone())) }),
                 Some(_) | None => None,
             };
             let is_acquired = acquisition.is_none();
             let acquiring =
-                Executor { run, claim, .. }.execute(Graph::new(acquisition, [])?, async |step| Box::pin(servers::converge(&connections, machine, None, |_| Ok(None), step, &recorded)).await);
-            acquiring.await.completed()?;
-            let state = claim.state();
-            let opening = run.bounded(async || match &order {
-                Some(_) => Box::pin(servers::first_login(&connections, machine, (&*state).into())).await,
-                None => connections.open(machine, (&*state).into()).await,
+                acquisition.map(|change| Executor { claimed: claimed.context(), .. }.perform(change, async |step| Box::pin(claimed.converge_server(machine, |_| Ok(None), step, &recorded)).await));
+            OptionFuture::from(acquiring).await.transpose()?;
+            let state = claimed.state();
+            let opening = claimed.run.bounded(async || match &order {
+                Some(_) => Box::pin(claimed.first_login(machine, (&*state).into())).await,
+                None => claimed.open(machine, (&*state).into()).await,
             });
-            let ssh_host_key = connections.enroll(claim, machine, &state, &opening.await?).await?;
-            let is_known = state.hosts.get(name) == Some(&ssh_host_key);
+            let ssh_host_key = claimed.enroll(machine, &state, &opening.await?).await?;
+            let is_known = state.hosts.get(machine.id.name()) == Some(&ssh_host_key);
             let allocation = state.acquired(&address, &machine.origin, supplier)?.map(|object| object.identity.id);
-            Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_acquired && is_known) })
+            Ok(Adoption { environment: claimed.name().clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_acquired && is_known) })
         });
-    adopting.await
+        adopting.await
+    }
 }

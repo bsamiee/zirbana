@@ -5,27 +5,9 @@ use itertools::chain;
 use super::comparison::Comparison;
 use super::{Objects, reach};
 use crate::hazards::{Hazard, HazardKind};
-use crate::schema::catalog::{Access, Detail, Id, Kind, Object, Policy, Routine, View, ViewSecurity};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rights {
-    Owner,
-    Caller,
-}
+use crate::schema::catalog::{Access, Detail, Id, Kind, Object, Policy, Rights, Routine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Object {
-    const fn rights(&self) -> Option<Rights> {
-        match self.detail {
-            Detail::View(View { security: ViewSecurity { is_invoker: true, .. }, .. }) | Detail::Routine(Routine { is_definer: false, returns_trigger: false, .. }) => Some(Rights::Caller),
-            Detail::View(_) | Detail::Routine(Routine { is_definer: true, returns_trigger: false, .. }) => Some(Rights::Owner),
-            _ => None,
-        }
-    }
-}
 
 impl<'schema> Comparison<'schema> {
     pub(super) fn exposures(&self) -> Vec<Hazard> {
@@ -59,9 +41,8 @@ impl<'schema> Comparison<'schema> {
 
         let [before, after] = [self.showing(|id| self.live.get(id)), self.showing(|id| self.wanted(id))];
         let bypassed = after.into_iter().filter(|id| !before.contains(id) || self.fates.contains_key(id));
-        let is_barrier = |object: &Object| matches!(object.detail, Detail::View(View { security: ViewSecurity { is_barrier: true, .. }, .. }));
         let loosened = self.live.iter().filter(|(id, held)| {
-            let is_looser = |object: &Object| (held.rights(), object.rights()) == (Some(Rights::Caller), Some(Rights::Owner)) || is_barrier(held) && !is_barrier(object);
+            let is_looser = |object: &Object| (held.rights, object.rights) == (Some(Rights::Caller), Some(Rights::Owner)) || held.is_barrier && !object.is_barrier;
             self.wanted(id).is_some_and(is_looser)
         });
         let exposed = chain!(revealed, opened, recalled.map(|(id, _)| id), bypassed, loosened.map(|(id, _)| id));
@@ -73,13 +54,13 @@ impl<'schema> Comparison<'schema> {
         let held = ids.into_iter().filter_map(|id| Some((id, objects(id)?))).collect::<Vec<_>>();
         let protected = held.iter().filter(|(id, _)| id.kind == Kind::RowSecurity).map(|(id, _)| id.path.as_str()).collect::<BTreeSet<_>>();
         let read_by_owner = |id: &'schema Id| {
-            let object = objects(id).filter(|object| object.rights() != Some(Rights::Caller) && !matches!(object.detail, Detail::Routine(_)));
+            let object = objects(id).filter(|object| object.rights != Some(Rights::Caller) && !matches!(object.detail, Detail::Routine(_)));
             object.into_iter().flat_map(Object::requirements)
         };
         let shows = |object: &'schema Object| {
             let is_opaque = matches!(object.detail, Detail::Routine(Routine { is_opaque: true, .. }));
             is_opaque && !protected.is_empty() || reach(object.requirements(), read_by_owner).iter().any(|need| need.kind == Kind::Table && protected.contains(need.path.as_str()))
         };
-        held.iter().filter(|(_, object)| object.rights() == Some(Rights::Owner) && shows(object)).map(|(id, _)| *id).collect()
+        held.iter().filter(|(_, object)| object.rights == Some(Rights::Owner) && shows(object)).map(|(id, _)| *id).collect()
     }
 }

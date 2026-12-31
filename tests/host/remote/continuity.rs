@@ -13,13 +13,13 @@ use tokio::time::{sleep, timeout};
 use zirbana::daemon::{HostDuty, MEMBER};
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts_tests::Outcome;
+use zirbana_deployment::continuity::{Backups, RecoverableInterval};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::requests::databases::ClusterStatus;
 use zirbana_deployment::state::availability::Evidence;
-use zirbana_deployment::state::replication::Replication;
 use zirbana_deployment::state::work::continuity::FormerData;
 use zirbana_docker_tests::Outage;
 use zirbana_object_storage::REGION;
-use zirbana_postgres::docker::Commit;
 use zirbana_postgres::replication::{Loss, Lsn};
 use zirbana_provisioning::graph::Interruption;
 
@@ -27,7 +27,7 @@ use super::lost_machines::{HOST, UNATTENDED, impatient, primaries, routed, till}
 use crate::support::checkout::with;
 use crate::support::deployment::{Deployment, Plan, eventually, internet, undisturbed};
 use crate::support::machines::Machine;
-use crate::support::stores::archive_store_on;
+use crate::support::stores::{Archives, archive_store_on};
 use crate::support::suppliers::Incus;
 use crate::support::{succeeded, variant};
 
@@ -36,48 +36,8 @@ use crate::support::{succeeded, variant};
 // --- [REPORTS]
 
 #[derive(Debug, Deserialize)]
-struct Archives {
-    #[serde(default)]
-    continuous: Vec<ServerArchive>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ServerArchive {
-    intervals: Vec<Interval>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Interval {
-    pub(super) from: Timestamp,
-    pub(super) until: Timestamp,
-    pub(super) is_current: bool,
-}
-
-#[derive(Debug, Deserialize)]
 struct Returned {
     retained: Vec<FormerData>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Status {
-    replication: Replication,
-    members: Vec<Member>,
-    #[serde(default)]
-    divergences: Vec<Divergence>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Member {
-    machine: Id<{ Kind::Machine }>,
-    writes: bool,
-    silent: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Divergence {
-    machine: Id<{ Kind::Machine }>,
-    commits: Vec<Commit>,
 }
 
 // --- [SALES]
@@ -117,16 +77,16 @@ async fn unattended<T, const MACHINES: usize>(shop: &Deployment<MACHINES>, visit
     Ok(reached.map_err(|elapsed| format!("{elapsed}: {last:?}\n{}", shop.controller_journals()))?)
 }
 
-pub(super) async fn recoverable<const MACHINES: usize>(shop: &Deployment<MACHINES>, is_reached: impl Fn(&Interval) -> bool) -> Outcome {
+pub(super) async fn recoverable<const MACHINES: usize>(shop: &Deployment<MACHINES>, is_reached: impl Fn(&RecoverableInterval) -> bool) -> Outcome {
     let listed = async || {
-        let archives: Archives = shop.answer(&["backup", "list", "production"]).await?;
+        let archives: Backups = shop.answer(&["backup", "list", "production"]).await?;
         let is_listed = archives.continuous.iter().flat_map(|server| &server.intervals).any(&is_reached);
         Ok(is_listed.ok_or_else(|| format!("nobody can return there yet: {archives:?}"))?)
     };
     eventually(listed).await
 }
 
-async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<Status> { shop.answer(&["database", "status", "production", "ledger"]).await }
+async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<ClusterStatus> { shop.answer(&["database", "status", "production", "ledger"]).await }
 
 async fn sales_of(server: &Machine) -> Outcome<BTreeSet<String>> { Ok(server.query("till_db", "select number, timeline from sale").await?.lines().map(str::to_owned).collect()) }
 
@@ -145,8 +105,8 @@ async fn a_dropped_table_returns_as_it_was_and_after_the_loss_of_its_writer_a_te
     const FOLLOWERS: &str = "select count(*) from pg_stat_replication where state = 'streaming'";
     const STARTED: &str = "select pg_postmaster_start_time()";
     let mut shop = Deployment::on("continuity", ["north", "south", "west"]).await?.with_shared_state().await?;
-    let (endpoint, [_, [(_, id), (_, secret)]], _joined) = archive_store_on(&shop.network, "archives").await?;
-    shop.credentials.extend([("S3_ACCESS_KEY_ID", id), ("S3_SECRET_ACCESS_KEY", secret)].map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let Archives { endpoint, deletion: [(_, id), (_, secret)], joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
+    shop.author.credentials.extend([("S3_ACCESS_KEY_ID", id), ("S3_SECRET_ACCESS_KEY", secret)].map(|(name, value)| (name.to_owned(), value.to_owned())));
     let incus = Incus::serve(&shop).await?;
     let environment = json!({
         "machines": shop.machines.each_ref().map(|machine| impatient(incus.declaration(machine, "adopt"))).as_slice(),
@@ -166,7 +126,7 @@ async fn a_dropped_table_returns_as_it_was_and_after_the_loss_of_its_writer_a_te
     }
 
     let machine = |id: &Id<{ Kind::Machine }>| shop.machines.iter().find(|machine| id.name().as_ref() == machine.name()).ok_or_else(|| format!("no machine of the case is {id}"));
-    let before = status(&shop).await?.replication;
+    let before = status(&shop).await?.replication.ok_or("the server has no record of its standbys")?;
     let former = machine(&before.writer)?;
     let entrance = shop.machines.iter().find(|machine| machine.name() != former.name()).ok_or("two machines stay")?;
     let sales = RefCell::new(Vec::new());
@@ -216,6 +176,8 @@ async fn a_dropped_table_returns_as_it_was_and_after_the_loss_of_its_writer_a_te
 
     let replacing = async {
         let leader = shop.controllers().await?.leader;
+        former.query("postgres", "alter system set archive_command = 'false'").await?;
+        former.query("postgres", "select pg_reload_conf(), pg_sleep(1)").await?;
         let switched = former.query("postgres", "select pg_switch_wal()").await?;
         let level = async || {
             let standbys = former.query("postgres", &format!("select count(*) from pg_stat_replication where flush_lsn >= '{switched}'")).await?;
@@ -230,8 +192,8 @@ async fn a_dropped_table_returns_as_it_was_and_after_the_loss_of_its_writer_a_te
         }
 
         let taken_over = unattended(&shop, async || {
-            let status = status(&shop).await?;
-            Ok((status.replication.writer != before.writer).then_some(status.replication).ok_or("no standby has taken over")?)
+            let replication = status(&shop).await?.replication.filter(|replication| replication.writer != before.writer);
+            Ok(replication.ok_or("no standby has taken over")?)
         });
         let replication = taken_over.await?;
         more_sales(1).await?;
@@ -255,13 +217,14 @@ async fn a_dropped_table_returns_as_it_was_and_after_the_loss_of_its_writer_a_te
             is_back.ok_or_else(|| format!("{followers} standbys follow, and the former writer is not back: {status:?}"))?;
             Ok(status)
         });
-        let Status { members, divergences, .. } = returned.await?;
+        let ClusterStatus { members, divergences, .. } = returned.await?;
         let writing = members.iter().filter(|member| member.writes).map(|member| &member.machine).collect::<Vec<_>>();
         let writers = primaries(&shop).await.into_iter().map(Machine::name).collect::<Vec<_>>();
         assert_eq!((writing, writers), (vec![&replication.writer], vec![successor.name()]), "the former writer follows its successor");
         let listed = divergences.iter().flat_map(|divergence| &divergence.commits).map(|commit| commit.transaction).collect::<BTreeSet<_>>();
         let unlisted = missing.iter().filter(|sale| !listed.contains(&sale.transaction)).collect::<Vec<_>>();
         assert_eq!(unlisted, Vec::<&&Sale>::new(), "once the former writer is back, the team reads each sale that only it had: {divergences:?}");
+        recoverable(&shop, |interval| interval.is_current && interval.timeline == replication.timeline).await?;
 
         let duty = format!("{}ledger.{MEMBER}.service", service_prefix(&shop.project));
         let member = format!("instance:ledger/{}", before.writer).parse::<Address>()?;

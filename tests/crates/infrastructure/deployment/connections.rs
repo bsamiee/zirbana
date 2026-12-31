@@ -1,4 +1,4 @@
-use core::{assert_matches, iter, net::Ipv4Addr, time::Duration};
+use core::{assert_matches, net::Ipv4Addr, time::Duration};
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -6,30 +6,27 @@ use russh::keys::PrivateKey;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
 use russh::server::{Config, Handler, start_stream};
-use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use zirbana::errors::Subject;
-use zirbana::reference::Address;
-use zirbana::{Project, project::Version};
+use zirbana::literal;
 use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{Environment, HostIdentity, Machine, MachineConnection};
+use zirbana_declarations::{backend, environment, machine, ssh};
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::definition::target::Apps;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::plan::{Intended, Proposal};
-use zirbana_deployment::state::availability::Confirmation;
-use zirbana_deployment::state::work::Infrastructure;
-use zirbana_deployment::state::work::lifecycle::{LossStage, MachineLoss};
-use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::Record;
+use zirbana_deployment::state::work::lifecycle::MachineStage;
 use zirbana_ssh::SshError;
 
-use crate::environments::{Checkout, runtime};
+use crate::environments::{Checkout, lost, runtime};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LOGIN: u8 = 1;
+
 const SERVED: u8 = 2;
+
 const OTHER: u8 = 3;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 struct Refusing;
 
@@ -37,9 +34,9 @@ impl Handler for Refusing {
     type Error = russh::Error;
 }
 
-async fn refuse_logins(listener: TcpListener, host_key: PrivateKey) -> Outcome<!> {
+async fn refuse_logins(listener: TcpListener) -> Outcome<!> {
     let mut config = Config::default();
-    (config.keys, config.auth_rejection_time) = (vec![host_key], Duration::ZERO);
+    (config.keys, config.auth_rejection_time) = (vec![key(SERVED)], Duration::ZERO);
     let config = Arc::new(config);
     loop {
         let (socket, _) = listener.accept().await?;
@@ -50,113 +47,83 @@ async fn refuse_logins(listener: TcpListener, host_key: PrivateKey) -> Outcome<!
 
 pub(crate) fn key(seed: u8) -> PrivateKey { Ed25519Keypair::from_seed(&[seed; Ed25519PrivateKey::BYTE_SIZE]).into() }
 
-fn observe(machines: impl FnOnce(u16) -> Vec<Value>, check: impl AsyncFnOnce(&Checkout, TcpListener) -> Outcome) -> Outcome {
+fn public(seed: u8) -> String { key(seed).public_key().to_string() }
+
+fn served(port: u16) -> Machine { machine("web", ssh("127.0.0.1").port(port)) }
+
+fn dialing(declared: impl FnOnce(u16) -> Environment, run: impl AsyncFnOnce(&Checkout, TcpListener) -> Outcome) -> Outcome {
     let login = key(LOGIN).to_openssh(LineEnding::LF)?;
-    let checking = async {
+    let running = async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let machines = machines(listener.local_addr()?.port());
-        let declared = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [{ "id": "environment:production", "machines": machines }] });
-        check(&Checkout::of(Project::from_json(&serde_json::to_vec(&declared)?)?.into_document())?, listener).await
+        let declared = declared(listener.local_addr()?.port());
+        run(&Checkout::declaring(&backend("tools").environments(declared))?, listener).await
     };
-    temp_env::with_vars(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_API_KEY"].map(|name| (name, Some(login.as_str()))), || runtime()?.block_on(checking))
+    temp_env::with_vars(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_API_KEY"].map(|name| (name, Some(login.as_str()))), || runtime()?.block_on(running))
 }
 
-async fn plan(trial: &Checkout, serving: impl Future<Output = Outcome<!>>, check: impl FnOnce(&[DeploymentError]) -> Outcome) -> Outcome {
-    let (run, apps) = (Run::new("plan", trial.host.started), Apps::new());
-    let intended = Intended::read(&run, &trial.document, &trial.environment, &trial.host).await?;
-    let proposal = tokio::select! {
-        planned = Box::pin(Proposal::prepare(&run, &intended, &apps, &trial.host)) => planned?,
+async fn failures(checkout: &Checkout, serving: impl Future<Output = Outcome<!>>) -> Outcome<Vec<DeploymentError>> {
+    let plan = tokio::select! {
+        planned = checkout.inspect() => planned?,
         served = serving => match served? {},
     };
-    check(&proposal.report().inventory().ok_or("the plan observed no machine")?.failures)
+    Ok(plan.inventory.failures)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn a_login_that_a_jump_host_refuses_is_reported_at_the_jump_host() -> Outcome {
-    let (web, api) = ("machine:web".parse::<Address>()?, "machine:api".parse::<Address>()?);
-    let machines = |port: u16| {
-        let jump = json!({ "id": web, "capacity": { "ssh": { "host": "127.0.0.1", "port": port } } });
-        vec![jump, json!({ "id": api, "capacity": { "ssh": { "host": "10.0.0.2" } }, "connection": { "jump": web } })]
+    let behind = |port| {
+        let web = served(port);
+        let api = machine("api", ssh("10.0.0.2")).connection(MachineConnection::new().jump(&web));
+        environment("production").machines((web, api))
     };
-    observe(machines, async |trial, listener| {
-        plan(trial, refuse_logins(listener, key(SERVED)), |failures| {
-            let blamed = failures.iter().filter_map(|failure| match failure {
-                DeploymentError::At { subject: Subject::Declared(target), source } if *target == api => Some(source.as_ref()),
-                _ => None,
-            });
-            assert_matches!(
-                blamed.collect::<Vec<_>>().as_slice(),
-                [DeploymentError::At { subject: Subject::Declared(jump), source }]
-                    if *jump == web && matches!(source.as_ref(), DeploymentError::Ssh(failure) if matches!(**failure, SshError::Login { partial: false, .. })),
-                "{failures:?}"
-            );
-            Ok(())
-        })
-        .await
+    dialing(behind, async |checkout, listener| {
+        let failures = failures(checkout, refuse_logins(listener)).await?;
+        let [web, api] = ["machine:web", "machine:api"].try_map(str::parse)?.map(Subject::Declared);
+        let blamed = failures.iter().filter(|failure| matches!(failure, DeploymentError::At { subject, .. } if *subject == api)).collect::<Vec<_>>();
+        assert_matches!(blamed.as_slice(), [DeploymentError::At { source: deref!(DeploymentError::At { subject, source }), .. }]
+            if *subject == web && matches!(source.find(), Some(SshError::Login { partial: false, .. })), "{failures:?}");
+        Ok(())
     })
 }
 
 #[rstest]
-#[case::nothing_known("", None, None, true)]
-#[case::known_key("* <served>", None, None, true)]
-#[case::other_key_than_known("* <other>", None, None, false)]
-#[case::recorded_key("* <other>", Some(SERVED), None, true)]
-#[case::other_key_than_recorded("* <served>", Some(OTHER), None, false)]
-#[case::successor_of_a_revoked_record("@revoked * <other>\n* <served>", Some(OTHER), None, true)]
-#[case::no_successor_of_a_revoked_record("@revoked * <other>", Some(OTHER), None, false)]
-#[case::declared_key("* <other>", Some(OTHER), Some(SERVED), true)]
-#[case::revoked_declaration("@revoked * <served>\n* <served>", None, Some(SERVED), false)]
-fn a_host_key_is_decided_by_the_declaration_then_the_record_then_known_hosts(
-    #[case] known_hosts: &str,
-    #[case] recorded: Option<u8>,
-    #[case] declared: Option<u8>,
-    #[case] is_trusted: bool,
-) -> Outcome {
-    let public = |seed| key(seed).public_key().to_string();
-    let connection = declared.map_or_else(|| json!({}), |seed| json!({ "host": { "hostKey": public(seed) } }));
-    let machines = |port: u16| vec![json!({ "id": "machine:web", "capacity": { "ssh": { "host": "127.0.0.1", "port": port } }, "connection": connection })];
-    observe(machines, async |trial, listener| {
-        let folder = trial.host.home.join(".ssh");
+#[case::that_known_hosts_states("* <served>", None, None, true)]
+#[case::another_than_known_hosts_states("* <other>", None, None, false)]
+#[case::that_an_earlier_run_recorded_although_known_hosts_states_another("* <other>", Some(SERVED), None, true)]
+#[case::another_than_an_earlier_run_recorded_although_known_hosts_states_it("* <served>", Some(OTHER), None, false)]
+#[case::that_known_hosts_states_and_the_recorded_one_is_revoked("@revoked * <other>\n* <served>", Some(OTHER), None, true)]
+#[case::that_nobody_states_and_the_recorded_one_is_revoked("@revoked * <other>", Some(OTHER), None, false)]
+#[case::that_its_declaration_states("* <other>", None, Some(SERVED), true)]
+#[case::that_its_declaration_states_and_known_hosts_revokes("@revoked * <served>\n* <served>", None, Some(SERVED), false)]
+fn a_server_may_present_a_host_key(#[case] known_hosts: &str, #[case] recorded: Option<u8>, #[case] declared: Option<u8>, #[case] is_trusted: bool) -> Outcome {
+    let stated = declared.map(|seed| MachineConnection::new().host(HostIdentity::host_key(public(seed))));
+    let production = |port| environment("production").machines(stated.into_iter().fold(served(port), Machine::connection));
+    dialing(production, async |checkout, listener| {
+        let folder = checkout.host.home.join(".ssh");
         fs_err::create_dir_all(&folder)?;
         fs_err::write(folder.join("known_hosts"), known_hosts.replace("<served>", &public(SERVED)).replace("<other>", &public(OTHER)))?;
-        if let Some(seed) = recorded {
-            let web = "machine:web".parse()?;
-            trial.update(|state| state.hosts.insert(web, public(seed))).await?;
-        }
-        plan(trial, refuse_logins(listener, key(SERVED)), |failures| {
-            let refusals = failures.iter().filter_map(|failure| {
-                let source = iter::successors(Some(failure), |failure| match failure {
-                    DeploymentError::At { source, .. } | DeploymentError::During { source, .. } => Some(source.as_ref()),
-                    _ => None,
-                });
-                match source.last()? {
-                    DeploymentError::Ssh(refusal) => Some(refusal.as_ref()),
-                    _ => None,
-                }
-            });
-            match refusals.collect::<Vec<_>>().as_slice() {
-                [SshError::Login { .. }] => assert!(is_trusted, "the host key was accepted"),
-                [SshError::HostKey { .. }] => assert!(!is_trusted, "{failures:?}"),
-                _ => return Err(format!("expected one refusal: {failures:?}").into()),
-            }
-            Ok(())
-        })
-        .await
+        checkout.update(|state| state.hosts.extend(recorded.map(|seed| (literal!(Id<Machine>, "web"), public(seed))))).await?;
+        let failures = failures(checkout, refuse_logins(listener)).await?;
+        let reached = failures.iter().find_map(|failure| match failure.find()? {
+            SshError::Login { .. } => Some(true),
+            SshError::HostKey { .. } => Some(false),
+            _ => None,
+        });
+        assert_eq!(reached, Some(is_trusted), "a login that fails comes after the key: {failures:?}");
+        Ok(())
     })
 }
 
 #[test]
 fn a_lost_machine_is_not_dialed() -> Outcome {
-    let machines = |port: u16| vec![json!({ "id": "machine:web", "capacity": { "ssh": { "host": "127.0.0.1", "port": port } } })];
-    observe(machines, async |trial, listener| {
-        let web = "machine:web".parse::<Address>()?;
-        let loss = MachineLoss { since: trial.host.started, confirmation: Confirmation::Supplier { reason: "terminated".to_owned() }, abandons: None, resumes: None };
-        let mut record = Record::<Infrastructure>::default();
-        record.intend(&web.operation(), Action::Run, loss.into(), Some(LossStage::Fencing.into()), None)?;
-        trial.update(|state| state.operations.insert(web, record)).await?;
-        let dialed = async { listener.accept().await.map_err(Into::into).and_then(|(_, peer)| Err(format!("{peer} dialed the lost machine").into())) };
-        plan(trial, dialed, |_| Ok(())).await
-    })
+    dialing(
+        |port| environment("production").machines(served(port)),
+        async |checkout, listener| {
+            checkout.place("operation/machine:web", lost(MachineStage::Fencing)).await?;
+            let dialed = async { listener.accept().await.map_err(Into::into).and_then(|(_, peer)| Err(format!("{peer} dialed the lost machine").into())) };
+            failures(checkout, dialed).await.map(drop)
+        },
+    )
 }

@@ -1,15 +1,18 @@
-use std::{path::Path, sync::Arc};
+use core::error;
+use std::path::Path;
 
 use aws_config::sts::{AssumeRoleProvider, AssumeRoleProviderBuilder};
 use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_config::{BehaviorVersion, meta::region::RegionProviderChain, provider_config::ProviderConfig};
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, error::CredentialsError, future};
-use aws_types::{SdkConfig, region::Region, sdk_config};
+use aws_credential_types::provider::{SharedCredentialsProvider, error::CredentialsError};
+use aws_sdk_sts::operation::{assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError};
+use aws_smithy_runtime_api::client::{orchestrator::HttpResponse, result::SdkError};
+use aws_types::{SdkConfig, region::Region};
+use reqwest::StatusCode;
 
 use super::transport;
-use crate::aws_sdk::{AccessKey, role_status};
-use crate::errors::{ProviderError, causes};
-use crate::provider::Provider;
+use crate::aws_sdk::{self, AccessKey, response_status};
+use crate::errors::{Answer, causes};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,44 +28,11 @@ pub enum Credential<'credential> {
     Environment,
 }
 
-#[derive(Debug)]
-struct DefaultCredentials(SharedCredentialsProvider);
-
-impl DefaultCredentials {
-    fn missing_login(failure: &CredentialsError) -> Option<fn(ProviderError) -> CredentialsError> {
-        let is_role_refused = causes(failure).any(|cause| role_status(cause).is_some());
-        causes(failure).filter(|_| !is_role_refused).find_map(|cause| {
-            let kind: fn(ProviderError) -> CredentialsError = match cause.downcast_ref::<CredentialsError>()? {
-                CredentialsError::CredentialsNotLoaded(_) => CredentialsError::not_loaded,
-                CredentialsError::NonRecoverable(_) => CredentialsError::non_recoverable,
-                CredentialsError::SourceExpired(_) => CredentialsError::source_expired,
-                _ => return None,
-            };
-            Some(kind)
-        })
-    }
-}
-
-impl ProvideCredentials for DefaultCredentials {
-    fn provide_credentials<'provider>(&'provider self) -> future::ProvideCredentials<'provider>
-    where Self: 'provider {
-        future::ProvideCredentials::new(async {
-            let remedy = "Run `aws login` or `aws sso login`, or set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`";
-            self.0.provide_credentials().await.map_err(|failure| match Self::missing_login(&failure) {
-                Some(kind) => kind(ProviderError::SignedOut { provider: Provider::Aws, remedy, source: Arc::new(failure) }),
-                None => failure,
-            })
-        })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
     let config = aws_config::defaults(BehaviorVersion::latest()).region(region).http_client(transport()).load().await;
-    let chain = config.credentials_provider().map(|chain| SharedCredentialsProvider::new(DefaultCredentials(chain)));
-    let config = chain.into_iter().fold(config.into_builder(), sdk_config::Builder::credentials_provider).build();
     let credentials = match credential {
         Credential::Environment => return config,
         Credential::Key(key) => SharedCredentialsProvider::new(key.credentials()),
@@ -78,4 +48,20 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
         }
     };
     config.into_builder().credentials_provider(credentials).build()
+}
+
+// --- [ANSWERS]
+
+pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
+    let answer = aws_sdk::answer(cause)?;
+    let refused = causes(cause).find_map(role_status);
+    let is_missing = |failure: &CredentialsError| matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_));
+    let is_signed_out = refused.is_none() && causes(cause).filter_map(<dyn error::Error>::downcast_ref).any(is_missing);
+    let remedy = is_signed_out.then_some("Run `aws login` or `aws sso login`, or set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`");
+    Some(Answer { status: answer.status.or(refused), remedy, ..answer })
+}
+
+fn role_status(cause: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+    let assumed = cause.downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>().and_then(response_status);
+    assumed.or_else(|| cause.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>().and_then(response_status))
 }

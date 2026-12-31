@@ -32,13 +32,10 @@ impl Policy {
         (synchronous <= voters.len()).ok_or(refusal).map(|()| Self { voters, synchronous })
     }
 
-    #[must_use]
     pub const fn voters(&self) -> &BTreeSet<MemberName> { &self.voters }
 
-    #[must_use]
     pub const fn synchronous(&self) -> usize { self.synchronous }
 
-    #[must_use]
     pub fn synchronous_standby_names(&self) -> String {
         match self.synchronous {
             0 => String::new(),
@@ -73,19 +70,17 @@ pub struct Quorum {
 }
 
 impl Quorum {
-    #[must_use]
+    pub const fn new(timeline: u32, policy: Policy) -> Self { Self { timeline, policy } }
+
     pub const fn timeline(&self) -> u32 { self.timeline }
 
-    #[must_use]
     pub const fn policy(&self) -> &Policy { &self.policy }
 
-    #[must_use]
     pub fn knows_every_commit(&self, has_answered: impl Fn(&MemberName) -> bool) -> bool {
         let Policy { voters, synchronous } = &self.policy;
         voters.iter().filter(|name| has_answered(name)).count() + synchronous > voters.len()
     }
 
-    #[must_use]
     pub fn without(&self, member: &MemberName) -> Self {
         let Self { timeline, policy: Policy { voters, synchronous } } = self;
         let others = voters.iter().filter(|name| *name != member).cloned().collect::<BTreeSet<_>>();
@@ -108,7 +103,6 @@ impl<'record> Nonvoter<'record> {
         relying.map_or(Ok(Self(member)), |quorum| Err(StillVoting { member: member.clone(), timeline: quorum.timeline }))
     }
 
-    #[must_use]
     pub const fn member(&self) -> &MemberName { self.0 }
 }
 
@@ -150,7 +144,7 @@ impl Policy {
         let (timeline, running) = sqlx::query_as::<_, (i32, String)>(RUNNING).fetch_one(&mut *connection).await.map_err(PostgresError::from)?;
         let timeline = timeline.cast_unsigned();
         let kept = recorded.filter(|quorum| quorum.is_kept(timeline, &running)).map_or_else(|| Self { voters: BTreeSet::new(), synchronous: 0 }, |quorum| quorum.policy.clone());
-        let [during, quorum] = [kept.weakest(&self), self].map(|policy| Quorum { timeline, policy });
+        let [during, quorum] = [kept.weakest(&self), self].map(|policy| Quorum::new(timeline, policy));
         if recorded != Some(&during) {
             record(&during).await?;
         }

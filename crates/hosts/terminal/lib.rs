@@ -1,11 +1,12 @@
-#![feature(error_reporter, nonpoison_mutex, panic_update_hook, sync_nonpoison, type_changing_struct_update, waker_fn)]
+#![feature(error_reporter, mut_restriction, nonpoison_mutex, panic_update_hook, sync_nonpoison, type_changing_struct_update)]
 #![cfg_attr(feature = "status-lines", feature(nonpoison_condvar))]
+
+use std::io::{self, ErrorKind};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod capture;
 pub mod console;
-mod errors;
 pub mod process;
 #[cfg(feature = "program")]
 pub mod program;
@@ -15,6 +16,19 @@ pub mod standard_streams;
 #[cfg(feature = "status-lines")]
 pub mod status_lines;
 
-// --- [EXPORTS] -------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-pub use errors::TerminalError;
+#[derive(Debug, thiserror::Error)]
+#[error("could not {operation}")]
+pub struct TerminalError {
+    pub operation: &'static str,
+    pub source: io::Error,
+}
+
+impl TerminalError {
+    pub fn kind(&self) -> ErrorKind { self.source.kind() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn during<Source: Into<io::Error>>(operation: &'static str) -> impl Fn(Source) -> TerminalError + Copy { move |source| TerminalError { operation, source: source.into() } }

@@ -48,7 +48,6 @@ pub enum Finding {
 }
 
 impl Finding {
-    #[must_use]
     pub const fn prevents_start(&self) -> bool {
         match self {
             Self::Refused(_) | Self::Absent(_) | Self::Access { mode: AccessMode::ReadWriteOncePod, .. } | Self::Quota { .. } => true,

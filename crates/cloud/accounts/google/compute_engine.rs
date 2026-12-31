@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::mutations::{Mutation, mutations};
-use super::{Client, PROVIDER, Project, Service, items, optional, reasons};
-use crate::errors::{ProviderError, present};
+use super::{Client, PROVIDER, Project, Service, items, located, optional, pages, reasons};
+use crate::errors::ProviderError;
 use crate::natives::{Kind, Natives};
-use crate::operations::Operation;
+use crate::operations::{Operation, gone};
 use crate::orders::Submission;
-use crate::resource::{self, Lookup, Observation, Owner};
+use crate::polling::uncontended;
+use crate::resource::{self, Condition, Lookup, Observation, Owner};
+use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,7 +33,6 @@ pub enum Location<Place = String> {
 }
 
 impl<'place> Location<&'place str> {
-    #[must_use]
     pub const fn name(self) -> &'place str {
         match self {
             Self::Global => "",
@@ -51,7 +52,7 @@ impl Path<'_> {
 }
 
 #[async_trait]
-pub trait Native: Sized + Send + 'static {
+pub trait Native: Clone + Send + Sync + 'static {
     const COLLECTION: &'static str;
 
     fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> { Ok(Location::Global) }
@@ -69,7 +70,7 @@ pub trait Native: Sized + Send + 'static {
 
     fn at<'found, T>(project: &'found Project, found: &'found Observation<T>) -> Result<Path<'found>, ProviderError> { Self::path(project, &found.location, &found.identity.id) }
 
-    fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError>;
+    fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError>;
 
     fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>>;
 
@@ -96,15 +97,17 @@ macro_rules! with_location {
 
 macro_rules! listing {
     ($client:ident, $project:ident, $filter:ident, $module:ident) => {
-        items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".list")))
+        items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item())
     };
     ($client:ident, $project:ident, $filter:ident, $module:ident, $field:ident) => {{
-        const CALL: &str = concat!("call compute.", stringify!($module), ".aggregated_list");
-        let pages = items($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, CALL));
-        let rows = pages.map_ok(|(place, held)| {
-            let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
-            let unread = warning.map(|reason| Err(ProviderError::unread(place)(ProviderError::sdk(PROVIDER, CALL)(reason))));
-            stream::iter(held.$module.into_iter().map(Ok).chain(unread))
+        let unread = |place: String, reason: String| Err(ProviderError::unread(place)(ProviderError::sdk(PROVIDER, concat!("list ", stringify!($module)))(reason)));
+        let answers = pages($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_page());
+        let rows = answers.map_ok(move |page| {
+            let places = page.items.into_iter().flat_map(move |(place, held)| {
+                let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
+                held.$module.into_iter().map(Ok).chain(warning.map(|reason| unread(place, reason)))
+            });
+            stream::iter(places.chain(page.unreachables.into_iter().map(move |place| unread(place, "Google Cloud did not reach it".to_owned()))))
         });
         rows.try_flatten()
     }};
@@ -135,10 +138,11 @@ macro_rules! implement_resources {
                 ${concat($field, _of)}(project, location).map(Location::$place)
             })?
 
-            fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+            fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError> {
                 let (id, owner) = resource_identity!(self $mark $($field)?);
-                let location = resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() };
-                observation(self.name.as_deref(), (id, self.id), location, owner, ready, observed)
+                let (name, location) = (self.name.as_deref(), located(resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() }));
+                let (name, (id, immutable)) = name.zip(id.zip(self.id)).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
+                Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, condition, observed) })
             }
 
             fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>> {
@@ -231,13 +235,12 @@ impl<N: Native> Natives<N> for Project {
 
     fn id(&self, prefix: &'static str, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(prefix, owner))) }
 
-    async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         let path = N::at(self, found)?;
-        let native = found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed;
-        native.mark(self, path, owner).await.map(Some)
+        self.revise(found, |native: N| native.mark(self, path, owner)).await
     }
 
-    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { present(N::delete(self, N::at(self, found)?).await) }
+    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { gone(N::delete(self, N::at(self, found)?).await) }
 }
 
 impl Project {
@@ -246,6 +249,13 @@ impl Project {
         let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
         let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
         Ok(Submission::new(id, operation))
+    }
+
+    pub async fn revise<N: Native, T: Sync, Sent>(&self, found: &Observation<T>, change: impl Fn(N) -> Sent + Send + Sync) -> Result<Operation, ProviderError>
+    where Sent: Future<Output = Result<Operation, ProviderError>> + Send {
+        let path = N::at(self, found)?;
+        let send = async || change(found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed).await;
+        uncontended(self.limits(), |error| error.status() == Some(StatusCode::PRECONDITION_FAILED), send).await
     }
 }
 
@@ -264,30 +274,16 @@ pub(super) async fn operation(client: &Client, project: String, location: Locati
     })
 }
 
-#[must_use]
 pub fn resource_path(link: &str) -> &str {
     ["https://compute.googleapis.com/compute/v1/", "https://www.googleapis.com/compute/v1/"].into_iter().find_map(|prefix| link.strip_prefix(prefix)).unwrap_or(link)
 }
 
-fn observation<T>(name: Option<&str>, identity: (Option<&str>, Option<u64>), location: resource::Location, owner: Option<Owner>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
-    let (name, (id, immutable)) = name.zip(identity.0.zip(identity.1)).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
-    let location = resource::Location { region: location.region(PROVIDER).map(str::to_owned), ..location };
-    Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, ready, observed) })
-}
-
 pub async fn identified<N: Native>(project: &Project, path: Path<'_>) -> Result<Option<Observation<N>>, ProviderError> {
-    N::read(project, path).await?.map(|native| native.observation(true, ()).map(|found| found.map(|()| native))).transpose()
+    N::read(project, path).await?.map(|native| native.observation(Condition::Ready, ()).map(|found| found.map(|()| native))).transpose()
 }
 
-pub async fn current<'found, N: Native, T: Sync>(project: &'found Project, found: &'found Observation<T>) -> Result<(Path<'found>, N), ProviderError> {
-    let path = N::at(project, found)?;
-    Ok((path, found.confirm(PROVIDER, identified(project, path).await?)?.observed))
-}
-
-#[must_use]
 pub fn marks(owner: Uuid) -> [(String, String); 1] { [(Owner::KEY.to_owned(), owner.to_string())] }
 
-#[must_use]
 pub fn described(description: Option<&str>) -> Option<Owner> { description?.parse().ok().map(Owner::Request) }
 
 pub fn zone_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
@@ -295,8 +291,7 @@ pub fn zone_of<'place>(project: &'place Project, location: &'place resource::Loc
 }
 
 pub fn region_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
-    location.region(PROVIDER).or_else(|| project.location.region(PROVIDER)).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a region"))
+    location.region.as_deref().or(project.location.region.as_deref()).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a region"))
 }
 
-#[must_use]
 pub fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }

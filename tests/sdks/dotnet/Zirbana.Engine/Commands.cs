@@ -10,7 +10,7 @@ internal sealed class Needs : IProgress<Progress>
 {
     public void Report(Progress change)
     {
-        if (change is ProgressRunEvent { Phase: PhaseWaiting waiting }) Console.WriteLine(JsonSerializer.Serialize(waiting.Needs.Keys));
+        if (change is ProgressRunEvent { Phase: ProgressPhaseWaiting waiting }) Console.WriteLine(JsonSerializer.Serialize(waiting.Needs.Keys));
     }
 }
 

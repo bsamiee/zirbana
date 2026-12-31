@@ -4,19 +4,22 @@ use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use gix::ObjectId;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_with::{As, DisplayFromStr};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 use zirbana_accounts::http::parse;
 
 use super::publications::Attempt;
-use super::{GitHubError, Revision, commit};
+use super::{GitHubError, PullRequest};
 use crate::checkout::Commit;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod login;
+pub mod toolchain;
 pub mod workflow;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -39,7 +42,6 @@ pub enum Event {
 }
 
 impl Event {
-    #[must_use]
     pub const fn pull(&self) -> Option<NonZero<u64>> {
         match self {
             Self::PullRequest { number } | Self::PullRequestTarget { number } => Some(*number),
@@ -47,7 +49,6 @@ impl Event {
         }
     }
 
-    #[must_use]
     pub const fn commits(&self) -> &[Commit] {
         match self {
             Self::Push { commits, .. } => commits.as_slice(),
@@ -63,19 +64,13 @@ struct Push {
 
 #[derive(Deserialize)]
 struct Pushed {
-    id: String,
+    #[serde(with = "As::<DisplayFromStr>")]
+    id: ObjectId,
 }
 
 #[derive(Deserialize)]
 struct Pull {
-    number: NonZero<u64>,
-    #[serde(rename = "pull_request")]
-    request: PullRequest,
-}
-
-#[derive(Deserialize)]
-struct PullRequest {
-    head: Revision,
+    pull_request: PullRequest,
 }
 
 #[derive(Deserialize)]
@@ -103,7 +98,6 @@ pub struct Run {
 }
 
 impl Run {
-    #[must_use]
     pub fn attempt_url(&self) -> Url {
         let mut url = self.url.clone();
         _ = url.path_segments_mut().map(|mut path| _ = path.extend(["attempts", &self.attempt.to_string()]));
@@ -141,20 +135,20 @@ impl Context {
             url: format!("{server}/{name}/actions/runs/{id}").parse().map_err(|_| GitHubError::Variable("GITHUB_SERVER_URL"))?,
         };
         let repository = variable("GITHUB_REPOSITORY_ID")?;
-        let sha = variable::<String>("GITHUB_SHA")?;
-        let (event, sha) = match variable::<String>("GITHUB_EVENT_NAME")?.as_str() {
+        let sha = variable::<ObjectId>("GITHUB_SHA")?;
+        let (event, id) = match variable::<String>("GITHUB_EVENT_NAME")?.as_str() {
             "push" => {
                 let Push { commits } = payload().await?;
-                let commits = commits.iter().map(|pushed| commit(repository, &pushed.id)).collect::<Result<_, _>>()?;
+                let commits = commits.into_iter().map(|Pushed { id }| Commit { repository, id }).collect();
                 (Event::Push { branch: variable::<String>("GITHUB_REF")?.strip_prefix(BRANCHES).map(str::to_owned), commits }, sha)
             }
             "pull_request" => {
-                let Pull { number, request } = payload().await?;
-                (Event::PullRequest { number }, request.head.sha)
+                let Pull { pull_request: PullRequest { number, head, .. } } = payload().await?;
+                (Event::PullRequest { number }, head.sha)
             }
             "pull_request_target" => {
-                let Pull { number, request } = payload().await?;
-                (Event::PullRequestTarget { number }, request.head.sha)
+                let Pull { pull_request: PullRequest { number, head, .. } } = payload().await?;
+                (Event::PullRequestTarget { number }, head.sha)
             }
             "merge_group" => {
                 let Queue { merge_group: MergeGroup { base_ref } } = payload().await?;
@@ -167,7 +161,7 @@ impl Context {
             }
             other => (Event::Other(other.to_owned()), sha),
         };
-        Ok(Some(Self { run, event, commit: commit(repository, &sha)? }))
+        Ok(Some(Self { run, event, commit: Commit { repository, id } }))
     }
 
     // --- [STEP_FILES]

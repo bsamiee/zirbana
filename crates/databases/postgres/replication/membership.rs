@@ -5,11 +5,11 @@ use futures::future::join_all;
 use itertools::{Itertools, chain};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
-use sqlx::{PgConnection, types::Json};
+use sqlx::PgConnection;
 use tokio::time::timeout;
 use url::Host;
 
-use super::{LastPosition, Member, MemberName, Mode, Policy};
+use super::{Member, MemberName, Mode, Policy};
 use crate::connection::{Connection, Tls};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
@@ -63,14 +63,12 @@ impl StandbyLogin {
 }
 
 impl Membership {
-    #[must_use]
     pub fn connection<'member>(&'member self, address: &'member Address) -> Connection<'member> {
         Connection { host: &address.host, address: address.resolved, port: address.port, tls: &self.tls, user: &self.login.user, password: &self.login.password, .. }
     }
 
     // --- [SETTINGS]
 
-    #[must_use]
     pub fn settings(&self, mode: Mode) -> BTreeMap<String, String> {
         let silence = format!("{}ms", milliseconds(self.silence));
         let archive = self.stanza.as_ref().map(|stanza| format!(r#"pgbackrest --stanza={stanza} archive-get %f "%p""#));
@@ -90,7 +88,6 @@ impl Membership {
         chain!(shared, sources.into_iter().flatten(), liveness).map(|(name, value)| (name.to_owned(), value)).collect()
     }
 
-    #[must_use]
     pub fn conninfo(&self) -> String { self.parameters(&self.others.values().collect_vec(), "primary", Some(&self.name)) }
 
     pub(crate) fn parameters(&self, addresses: &[&Address], session: &str, member: Option<&MemberName>) -> String {
@@ -165,7 +162,7 @@ pub(crate) fn expose<S: Serializer>(secret: &SecretString, serializer: S) -> Res
 
 impl Server<'_> {
     pub async fn issue_replication_login(&self, StandbyLogin { user, password }: &StandbyLogin) -> Result<(), PostgresError> {
-        self.with_cluster(ADMINISTRATOR, None, async |connection| {
+        self.with_cluster(ADMINISTRATOR, async |connection| {
             let verb = self.own_role(connection, user).await?.map_or("CREATE", |_| "ALTER");
             let login = login_statement(verb, user, password, self.owner);
             Ok(execute(connection, format!("{LOCAL_COMMIT}; {login}; {}", StandbyLogin::privileges(user))).await?)
@@ -174,17 +171,10 @@ impl Server<'_> {
     }
 
     pub async fn release_wal(&self, member: &MemberName) -> Result<(), PostgresError> {
-        self.with_cluster(ADMINISTRATOR, None, async |connection| {
+        self.with_cluster(ADMINISTRATOR, async |connection| {
             let dropping = sqlx::query("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1::text");
             Ok(dropping.bind(member.to_string()).execute(connection).await.map(drop)?)
         })
         .await
-    }
-}
-
-impl LastPosition {
-    pub async fn saved(connection: &mut PgConnection) -> Result<Option<Self>, PostgresError> {
-        let saved = sqlx::query_scalar::<_, Option<Json<Self>>>("SELECT pg_read_file('last_position.json', true)::jsonb").fetch_one(connection).await?;
-        Ok(saved.map(|Json(position)| position))
     }
 }

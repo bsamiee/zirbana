@@ -252,15 +252,18 @@ impl Restoration<Installed> {
 
 impl<S: Reversible> Restoration<S> {
     pub async fn admit(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
-        let admitting = async |connection: &mut PgConnection| match self.observe(&mut *connection).await? {
-            Observed::Unstaged { former } | Observed::Staged { former, .. } => {
-                self.require_limit(&former)?;
-                require_detached(connection, &self.database).await
+        let admitting = async |connection: &mut PgConnection| {
+            server.cluster(&mut *connection, Some(self.system)).await?;
+            match self.observe(&mut *connection).await? {
+                Observed::Unstaged { former } | Observed::Staged { former, .. } => {
+                    self.require_limit(&former)?;
+                    require_detached(connection, &self.database).await
+                }
+                Observed::Installed { .. } => Ok(()),
+                Observed::Gone => Err(self.gone()),
             }
-            Observed::Installed { .. } => Ok(()),
-            Observed::Gone => Err(self.gone()),
         };
-        server.with_cluster(server.administrator.database, Some(self.system), admitting).await
+        server.with_cluster(server.administrator.database, admitting).await
     }
 
     pub async fn undo(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
@@ -292,10 +295,8 @@ impl<S> Restoration<S> {
 
     // --- [NAMES]
 
-    #[must_use]
     pub fn copy_name(&self) -> String { format!("copy_{}", self.id.simple()) }
 
-    #[must_use]
     pub fn former_name(&self) -> String { format!("former_{}", self.id.simple()) }
 
     fn provisional_name(&self) -> String { format!("partial_{}", self.id.simple()) }
@@ -345,10 +346,11 @@ impl<S> Restoration<S> {
     async fn advance<T>(&self, server: &Instance<'_>, change: impl AsyncFnOnce(&mut PgConnection, Observed) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let provisional = self.provisional_name();
         let advancing = async |connection: &mut PgConnection| {
+            server.cluster(&mut *connection, Some(self.system)).await?;
             Target { name: &self.database, provisional: &provisional, .. }.reserve(&mut *connection).await?;
             let observed = self.observe(&mut *connection).await?;
             Box::pin(change(connection, observed)).await
         };
-        server.with_cluster(server.administrator.database, Some(self.system), advancing).await
+        server.with_cluster(server.administrator.database, advancing).await
     }
 }

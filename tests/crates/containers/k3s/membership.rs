@@ -7,13 +7,14 @@ use proptest::prelude::{Just, Strategy, prop, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::select;
 use rstest::rstest;
+use zirbana_k3s::configuration::Role::{self, Agent, Server};
 use zirbana_k3s::configuration::{NodeName, Phase};
-use zirbana_k3s::members::{Activity, Database, Expiration, Host};
+use zirbana_k3s::members::{Activity, Database, Expiration, Host, Started};
 use zirbana_k3s::membership::{Action, Exposure, Installation, Reason, Step, System};
-use zirbana_k3s::release::{Skew, UnsupportedStep, Version};
+use zirbana_k3s::release::{UnsupportedStep, Version};
 use zirbana_kubernetes::nodes::Readiness;
 
-use crate::world::Event::{Declare, Expire, Outage, PowerOff, PowerOn, Replace, Stop};
+use crate::world::Event::{Declare, Displace, Expire, Outage, PowerOff, PowerOn, Replace, Stop};
 use crate::world::{Cut, Declaration, Event, HOSTS, NEWER, OLDER, TOKENS, World};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -40,6 +41,8 @@ fn grown(first: Declaration, events: impl IntoIterator<Item = Event>) -> Vec<Eve
 }
 
 const fn release(minor: u16, patch: u16) -> Version { Version { major: 1, minor, patch, revision: 1 } }
+
+fn outdated(host: Host) -> Host { Host { started: host.started.map(|started| Started { revision: "former".to_owned(), ..started }), failure: Some("unknown option".to_owned()), ..host } }
 
 fn action(step: Step) -> Result<Action, Step> {
     match step {
@@ -69,6 +72,7 @@ fn events() -> impl Strategy<Value = Event> {
         4 => host().prop_map(PowerOn),
         4 => host().prop_map(Stop),
         4 => host().prop_map(Replace),
+        4 => host().prop_map(Displace),
         8 => (host(), select(expirations)).prop_map(|(host, expiration)| Expire(host, expiration)),
         5 => Just(Outage),
     ]
@@ -104,6 +108,7 @@ fn no_step_takes_the_quorum_and_every_declaration_is_reached(#[strategy = histor
 #[case::an_agent_whose_entrance_leaves(with_agent("b", ["a"]), [Declare(with_agent("b", ["c"]))])]
 #[case::a_server_that_becomes_an_agent(servers(THREE), [Declare(with_agent("c", ["a", "b"]))])]
 #[case::a_lost_server_in_the_middle_of_an_upgrade(servers(THREE), [Declare(upgraded()), STEP, STEP, STEP, Replace("c")])]
+#[case::another_host_under_the_name_of_one_that_replaced_a_lost_one(servers(THREE), [Replace("c"), STEP, STEP, STEP, STEP, Displace("c")])]
 #[case::a_power_failure_after_the_token_changed(servers(THREE), [Declare(rotated()), STEP, Outage])]
 #[case::a_token_that_was_taken_back(servers(THREE), [Declare(rotated()), STEP, Declare(servers(THREE))])]
 #[case::a_token_that_changed_only_halfway(servers(THREE), [Declare(rotated()), Event::Step(Cut::BeforeStart), Outage])]
@@ -115,17 +120,10 @@ fn a_cluster_gets_to_its_declaration_after(#[case] first: Declaration, #[case] e
 }
 
 #[test]
-fn a_server_that_leaves_cannot_join_again_by_itself() -> Result<(), Box<dyn Error>> {
-    let mut world = World::history([Declare(servers(["a", "b"])), STEP, Event::Step(Cut::BeforeConfirmation), Declare(servers(["a"]))])?;
-    let expelled = loop {
-        match action(world.step(&BTreeSet::new())?) {
-            Ok(Action::Expel { node, .. }) => break node,
-            Ok(action) => world.apply(&action, Cut::Never)?,
-            Err(step) => return Err(format!("`b` should leave, not: {step}").into()),
-        }
-    };
-    assert_eq!((expelled, world.phase("b")), ("b".into(), Some(&Phase::Voting)), "K3s joins again as long as its configuration names a server");
-    Ok(())
+fn a_founder_that_was_interrupted_starts_once_more_so_that_it_never_founds_a_second_cluster() -> Result<(), Box<dyn Error>> {
+    let world = World::history([Declare(servers(["a"])), Event::Step(Cut::BeforeConfirmation)])?;
+    assert_eq!(action(world.step(&BTreeSet::new())?), Ok(Action::Update { node: "a".into(), join: None }));
+    Ok(world.settle()?)
 }
 
 #[test]
@@ -142,6 +140,21 @@ fn one_server_joins_at_a_time() -> Result<(), Box<dyn Error>> {
     let starting = Host { activity: Activity::Starting, phase: Phase::Joining(join.clone()), token: None, database: Database::None, ..host };
     observation.hosts.insert(node.clone(), Installation::K3s(starting.into()));
     assert_eq!(world.topology.next(&observation, &BTreeSet::new()), Step::Wait(Reason::NotReady([(node.clone(), None)].into())));
+    Ok(())
+}
+
+#[rstest]
+#[case::another_server(servers(["a", "b"]), |host: Host| host, Err(Step::Wait(Reason::NotReady([("a".into(), None)].into()))))]
+#[case::an_agent(with_agent("b", ["a"]), |host: Host| host, Err(Step::Wait(Reason::NotReady([("a".into(), None)].into()))))]
+#[case::nobody_as_its_settings_are_corrected(servers(["a", "b"]), outdated, Ok(Action::Update { node: "a".into(), join: None }))]
+#[case::nobody_with_ended_certificates(servers(["a", "b"]), |host: Host| Host { expiration: Some(ENDED), ..host }, Ok(Action::Start { nodes: ["a".into()].into(), role: Server, cause: Some(ENDED) }))]
+fn a_server_that_answers_before_its_start_is_over_lets_in(#[case] declaration: Declaration, #[case] change: impl Fn(Host) -> Host, #[case] want: Result<Action, Step>) -> Result<(), Box<dyn Error>> {
+    let world = World::history([Declare(servers(["a"])), STEP, Declare(declaration)])?;
+    assert_matches!(action(world.step(&BTreeSet::new())?), Ok(Action::Join { .. }), "its start is over");
+    let mut observation = world.observe();
+    let host = observation.hosts.get(&NodeName::from("a")).and_then(Installation::host).cloned().ok_or("the server has no K3s")?;
+    observation.hosts.insert("a".into(), Installation::K3s(change(Host { activity: Activity::Starting, ..host }).into()));
+    assert_eq!(action(world.topology.next(&observation, &BTreeSet::new())), want);
     Ok(())
 }
 
@@ -222,30 +235,22 @@ fn a_zone_is_fatal_when_its_loss_takes_the_quorum(#[case] zones: impl IntoIterat
 // --- [RELEASES]
 
 #[rstest]
-#[case::next_minor(&[(36, 8)], &[(36, 8)], (36, 8), (37, 4), Ok(()))]
-#[case::beside_one_that_went_ahead(&[(36, 8), (37, 4)], &[], (36, 8), (37, 4), Ok(()))]
-#[case::two_minors(&[(36, 8)], &[], (36, 8), (38, 0), Err(UnsupportedStep::SkipsMinor { from: release(36, 8), to: release(38, 0) }))]
-#[case::back(&[(37, 4)], &[], (37, 4), (37, 3), Err(UnsupportedStep::Downgrade { from: release(37, 4), to: release(37, 3) }))]
-#[case::agents_four_minors_behind(&[(37, 4)], &[(34, 1)], (37, 4), (38, 0), Err(UnsupportedStep::LeavesAgents { agent: release(34, 1), to: release(38, 0) }))]
-fn a_server_moves_within_the_skew_that_kubernetes_supports(
-    #[case] servers: &[(u16, u16)],
-    #[case] agents: &[(u16, u16)],
-    #[case] from: (u16, u16),
+#[case::next_minor(Server, Some((36, 8)), (37, 4), &[(Server, (36, 8)), (Agent, (36, 8))], Ok(()))]
+#[case::beside_one_that_went_ahead(Server, Some((36, 8)), (37, 4), &[(Server, (36, 8)), (Server, (37, 4))], Ok(()))]
+#[case::two_minors(Server, Some((36, 8)), (38, 0), &[(Server, (36, 8))], Err(UnsupportedStep::SkipsMinor { from: release(36, 8), to: release(38, 0) }))]
+#[case::back(Server, Some((37, 4)), (37, 3), &[(Server, (37, 4))], Err(UnsupportedStep::Downgrade { from: release(37, 4), to: release(37, 3) }))]
+#[case::agents_four_minors_behind(Server, Some((37, 4)), (38, 0), &[(Server, (37, 4)), (Agent, (34, 1))], Err(UnsupportedStep::TooOld { agent: release(34, 1), server: release(38, 0) }))]
+#[case::an_agent_as_new_as_the_oldest_server(Agent, None, (36, 8), &[(Server, (36, 8)), (Server, (37, 4))], Ok(()))]
+#[case::an_agent_newer_than_one_server(Agent, None, (37, 4), &[(Server, (36, 8)), (Server, (37, 4))], Err(UnsupportedStep::TooNew { agent: release(37, 4), server: release(36, 8) }))]
+#[case::an_agent_four_minors_behind(Agent, None, (33, 5), &[(Server, (37, 4))], Err(UnsupportedStep::TooOld { agent: release(33, 5), server: release(37, 4) }))]
+#[case::an_agent_beside_one_that_is_too_old(Agent, Some((33, 5)), (37, 4), &[(Server, (37, 4)), (Agent, (33, 5))], Ok(()))]
+fn a_member_moves_within_the_skew_that_kubernetes_supports(
+    #[case] role: Role,
+    #[case] from: Option<(u16, u16)>,
     #[case] to: (u16, u16),
+    #[case] members: &[(Role, (u16, u16))],
     #[case] want: Result<(), UnsupportedStep>,
-) -> Result<(), Box<dyn Error>> {
-    let [servers, agents] = [servers, agents].map(|versions| versions.iter().map(|&(minor, patch)| release(minor, patch)));
-    let skew = Skew::new(servers, agents).ok_or("a cluster has a server")?;
-    assert_eq!(skew.server(Some(release(from.0, from.1)), release(to.0, to.1)), want);
-    Ok(())
-}
-
-#[rstest]
-#[case::as_new_as_the_oldest_server((36, 8), Ok(()))]
-#[case::newer_than_one_server((37, 4), Err(UnsupportedStep::AheadOfServers { server: release(36, 8), to: release(37, 4) }))]
-#[case::four_minors_behind((33, 5), Err(UnsupportedStep::BehindServers { server: release(37, 4), to: release(33, 5) }))]
-fn an_agent_never_overtakes_a_server(#[case] to: (u16, u16), #[case] want: Result<(), UnsupportedStep>) -> Result<(), Box<dyn Error>> {
-    let skew = Skew::new([release(36, 8), release(37, 4)], []).ok_or("a cluster has a server")?;
-    assert_eq!(skew.agent(release(to.0, to.1)), want);
-    Ok(())
+) {
+    let release = |(minor, patch): (u16, u16)| release(minor, patch);
+    assert_eq!(release(to).supports(role, from.map(release), members.iter().map(|&(role, version)| (role, release(version)))), want);
 }

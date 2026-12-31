@@ -1,8 +1,9 @@
-use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{Ready, Supervision, daemon};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana_deployment::machines::bootstrap::{EngineFiles, timer};
@@ -12,7 +13,7 @@ use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
 
-use crate::daemons;
+use crate::daemons::supervised;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,13 +28,14 @@ enum Unit {
 }
 
 impl Unit {
-    fn files(self, services: &ServiceManager, home: EngineHome<'_>) -> Result<BTreeMap<PathBuf, Entry>, Box<dyn Error>> {
+    fn files(self, services: &ServiceManager, home: EngineHome<'_>) -> Outcome<BTreeMap<PathBuf, Entry>> {
         let running = |program: &Path| Service { id: ServiceId::new(format!("{RESOURCE_PREFIX}sync"), Scope::User), program: program.display().to_string(), .. };
         Ok(match self {
             Self::Timer => services.files(&timer(home, services.manager)?)?,
             Self::ProbedDaemon => {
-                let local = daemons::local(r#"{"id":"daemon:relay","command":["/opt/relay"],"keep":{"ready":{"exec":["test","-e","/run/relay"],"within":"30s"}}}"#)?;
-                let daemon = local.daemons.first().ok_or("relay daemon")?;
+                let probe = Ready::from(Ready::exec(["test", "-e", "/run/relay"]).within("30s"));
+                let declared = supervised([daemon("relay", ["/opt/relay"]).keep(Supervision::new().ready(probe))])?;
+                let daemon = declared.daemons.first().ok_or("relay daemon")?;
                 services.files(&service(RESOURCE_PREFIX, daemon, &services.home, &services.home))?
             }
             Self::Running(version) => services.files(&running(&home.path(Location::Engine { version })))?,
@@ -51,12 +53,7 @@ impl Unit {
 #[case::the_current_one_is_unknown(Manager::Systemd, &[Unit::Timer], None, &[])]
 #[case::a_unit_cannot_be_read(Manager::Systemd, &[Unit::Timer, Unit::Unreadable], Some("1.5.0"), &[])]
 #[tokio::test]
-async fn only_engines_unreferenced_by_installed_units_can_be_removed(
-    #[case] native: Manager,
-    #[case] units: &[Unit],
-    #[case] current: Option<&str>,
-    #[case] unused: &[&str],
-) -> Result<(), Box<dyn Error>> {
+async fn only_engines_unreferenced_by_installed_units_can_be_removed(#[case] native: Manager, #[case] units: &[Unit], #[case] current: Option<&str>, #[case] unused: &[&str]) -> Outcome {
     let folder = tempfile::TempDir::new()?;
     let home = folder.path().join("a&b<c> d $v%1");
     let (services, engine_home) = (ServiceManager { manager: native, ..manager(Machine::LOCAL, &home) }, EngineHome::User(&home));
@@ -67,7 +64,7 @@ async fn only_engines_unreferenced_by_installed_units_can_be_removed(
             Entry::Link(target) => fs_err::os::unix::fs::symlink(target, path),
         }
     };
-    units.iter().try_for_each(|unit| -> Result<(), Box<dyn Error>> {
+    units.iter().try_for_each(|unit| -> Outcome {
         unit.files(&services, engine_home)?.into_iter().try_for_each(install)?;
         Ok(())
     })?;

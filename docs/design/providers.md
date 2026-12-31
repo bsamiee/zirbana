@@ -94,7 +94,7 @@ Definitions select a supplier for each operation.
 
 Other supported stores include S3-compatible endpoints and PostgreSQL for state, and Backblaze B2 for backups. Tailscale and hosted or self-managed NetBird supply mesh observations. `plan` reads hosted buckets at AWS, Cloudflare and DigitalOcean. The [object storage package](../../crates/storage/object-storage/README.md) manages them in Rust, and deployment withholds apps that require them. See [PostgreSQL](postgresql.md#06-hosted_servers) for hosted database guarantees.
 
-Definitions choose from registered suppliers. In Rust, implement [`Scope` and `Supplier<T>`](../../crates/cloud/accounts/README.md#06-add_a_supplier) for an account, or derive supplier behavior from `Natives` and `Kind`. Each supplier defines native identity, comparisons and when it can repeat an order. Custom suppliers compare IDs case-sensitively and detach addresses before reassignment by default.
+Definitions choose from registered suppliers. In Rust, implement [`Scope` and `Supplier<T>`](../../crates/cloud/accounts/README.md#06-add_a_supplier) for an account, or derive supplier behavior from `Natives` and `Kind`. Each supplier defines native identity, comparisons and when it can repeat an order. It says once what each word of its API means for an object, which is ready, pending, on its way out or failed, and refuses an order it cannot take before it sends anything. IDs compare without regard to case at every supplier, and one change moves an address from its recorded machine to the next.
 
 ## [03]-[OWNERSHIP]
 
@@ -154,7 +154,7 @@ At Hostinger, a purchase without an answer can leave a server that nobody set up
 
 Settle with `--absent` only once hPanel shows no purchase for the order. It also closes an order that waits for its payment, unless the account shows the server of that order. The report then names the risk, as a payment can settle hours later. While a purchase of the plan without an answer waits for its setup, the command refuses. Set it up or turn off its renewal in hPanel first.
 
-Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The command asks the supplier once more and closes the request where it shows none. The next `apply` orders again, and any overlooked object stays billable.
+Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The command asks the supplier once more and closes the request where it shows none. As suppliers can show a new object late, a recent order stays open, and the report says until when. A request that sent nothing is closed at once. The next `apply` orders again, and any overlooked object stays billable.
 
 ### [04.1]-[FAILED_ORDERS]
 

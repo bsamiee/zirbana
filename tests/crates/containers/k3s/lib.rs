@@ -12,17 +12,16 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use russh::keys::{Algorithm, PrivateKey};
 use serde_json::json;
-use zirbana_docker_tests::{Launch, Network, SystemContainer};
+use zirbana_docker_tests::{Launch, Network, SystemContainer, Volume};
 use zirbana_k3s::configuration::{Cluster, Node, NodeName, ObjectStorage};
-use zirbana_k3s::membership::{Step, Topology};
+use zirbana_k3s::membership::Topology;
 use zirbana_k3s::release::{Release, Version};
 use zirbana_k3s::{Members, Policy};
 use zirbana_kubernetes::nodes::{Drain, Loss};
 use zirbana_machine::Machine;
 use zirbana_registry::PinnedImage;
 use zirbana_ssh::authentication::public_key;
-use zirbana_ssh::host_keys::{HostKeys, Trust};
-use zirbana_ssh::{Client, ClientConfig};
+use zirbana_ssh::{Client, ClientConfig, host_keys::HostKeys};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -68,7 +67,7 @@ impl Hosts {
 
     pub async fn add<const COUNT: usize>(&mut self, names: [&str; COUNT]) -> Result<(), Box<dyn Error + Send + Sync>> {
         let authorized_key = self.login.public_key().to_openssh()?;
-        for system in SystemContainer::launch(&self.network, names.map(|hostname| Launch { hostname, authorized_key: &authorized_key, .. }))? {
+        for system in SystemContainer::launch(&self.network, names.map(|hostname| Launch { hostname, authorized_key: &authorized_key, volume: Some(Volume::K3s), .. }))? {
             let name = NodeName::from(system.hostname.as_str());
             system.exec(&["bash", "-ec", MODULES], "")?;
             self.machines.insert(name.clone(), self.connect(&system).await?);
@@ -85,7 +84,7 @@ impl Hosts {
 
     async fn connect(&self, system: &SystemContainer) -> Result<Machine, Box<dyn Error + Send + Sync>> {
         let host_key = system.exec(&["cut", "-d ", "-f1,2", "/etc/ssh/ssh_host_ed25519_key.pub"], "")?;
-        let trust = Trust::Keys(HostKeys { keys: vec![public_key(&host_key)?], .. });
+        let trust = HostKeys { keys: vec![public_key(&host_key)?], .. };
         let (timeout, keepalive) = (Duration::from_secs(5), Some(Duration::from_secs(3)));
         Ok(Client::open(ClientConfig { host: system.address.to_string().into(), user: "root".into(), auth: self.login.clone().into(), trust, timeout, keepalive, .. }).await?.into())
     }
@@ -130,7 +129,6 @@ impl Hosts {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn policy() -> Policy {
     let drain = Drain { within: Duration::from_mins(2), accepts: [Loss::LocalData].into() };
     Policy { answer: Duration::from_secs(10), start: Duration::from_mins(3), grace: Duration::from_secs(2), drain, .. }
@@ -138,8 +136,6 @@ pub fn policy() -> Policy {
 
 pub async fn converge(members: Members<'_>) -> Result<(), Box<dyn Error + Send + Sync>> {
     let steps = RefCell::new(Vec::new());
-    match members.converge(Duration::from_mins(5), |step| steps.borrow_mut().push(step.to_string())).await? {
-        Step::Settled => Ok(()),
-        step => Err(format!("the cluster stopped at `{step}`, after {:#?}", steps.into_inner()).into()),
-    }
+    let settled = members.converge(Duration::from_mins(5), async |step| steps.borrow_mut().push(step.to_string())).await?;
+    settled.map_err(|reason| format!("the cluster waits, as {reason}, after {:#?}", steps.into_inner()).into())
 }

@@ -69,6 +69,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Opt
         Some(path) => Some(link(&located(folder, path))),
         None => [reference.to_owned(), format!("{alias}@{reference}")].into_iter().find(|key| packages.contains_key(key) || snapshots.contains_key(key)),
     };
+    let bound = |reference: &Reference| reference.bindings().filter_map(|(peer, version)| installed(root, peer, version)).collect::<Vec<_>>();
     let declared = |folder: &str, alias: &str, reference: &Reference| match (reference.version(), reference.specifier()?.split_once(':')) {
         (Some(version), _) => installed(folder, alias, version),
         (None, Some(("workspace", range))) => names.get(split_name(range).map_or(alias, |(name, _)| name)).cloned(),
@@ -84,7 +85,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Opt
     let members = importers.iter().map(|(folder, project)| Entry {
         key: format!("link:{folder}"),
         package: Package::Member { folder: folder.clone(), name: project.name.clone() },
-        dependencies: project.groups.installed().filter_map(|(group, alias, reference)| Some((group, declared(folder, alias, reference)?))).collect(),
+        dependencies: project.groups.installed().flat_map(|(group, alias, reference)| declared(folder, alias, reference).into_iter().chain(bound(reference)).map(move |key| (group, key))).collect(),
     });
     let shared = packages.iter().map(|(key, package)| (key, package.groups.installed().chain(package.groups.peers()).chain(package.snapshots.iter().flat_map(Groups::installed)).collect::<Vec<_>>()));
     let references = shared.chain(snapshots.iter().map(|(key, groups)| (key, groups.installed().collect()))).collect::<BTreeMap<_, _>>();
@@ -96,7 +97,10 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Opt
             Some((_, folder)) => Package::Copied(located(root, folder)),
             None => Package::Remote,
         };
-        let dependencies = references.into_iter().filter_map(|(group, alias, reference)| Some((group, installed(root, alias, reference.resolved()?)?)));
+        let dependencies = references.into_iter().flat_map(|(group, alias, reference)| {
+            let own = reference.resolved().and_then(|version| installed(root, alias, version));
+            own.into_iter().chain(bound(reference)).map(move |key| (group, key))
+        });
         Entry { key: key.clone(), package, dependencies: dependencies.collect() }
     });
 

@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use bollard::models::Volume;
+use itertools::Itertools;
 use jiff::Timestamp;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{FormerAddress, Id, Kind};
+use zirbana::volume::Storage;
 use zirbana_accounts::{ObjectReference, Owner};
-use zirbana_docker::{Docker, Project};
+use zirbana_docker::{Docker, Project, ProjectClient};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
 use zirbana_volumes::VolumeError;
@@ -20,12 +21,10 @@ use super::shared::{disconnect, link};
 use super::{DIRECTORY, matches};
 use crate::DeploymentError;
 use crate::errors::refused;
-use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::paths::{EngineHome, Location};
 use crate::machines::bootstrap::while_locked;
-use crate::machines::filesystems::{mounted, stands};
-use crate::machines::storage::filesystems;
 use crate::state::Snapshot;
-use crate::state::volumes::{AnonymousVolume, MountPoint, NamedStorage, NamedVolume, VolumeEntry, created};
+use crate::state::volumes::{AnonymousVolume, MountPoint, NamedVolume, Place, VolumeEntry, created};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,34 +37,36 @@ pub(crate) struct VolumeIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Filesystem {
-    disk: ObjectReference,
-    uuid: Option<Uuid>,
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Origin {
+    Docker { created: Timestamp },
+    Disk { disk: ObjectReference, filesystem: Option<Uuid> },
+    Shared,
 }
 
-impl Filesystem {
-    pub(super) fn new(disk: &ObjectReference, mount: &Mount) -> Self {
-        Self { disk: ObjectReference { owner: None, ..disk.clone() }, uuid: mount.source.try_as_device_ref().map(|filesystem| filesystem.uuid) }
+impl Origin {
+    pub(super) fn disk(disk: &ObjectReference, mount: &Mount) -> Self {
+        Self::Disk { disk: ObjectReference { owner: None, ..disk.clone() }, filesystem: mount.source.try_as_device_ref().map(|filesystem| filesystem.uuid) }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Receipt<Origin> {
+pub(crate) struct Receipt {
     pub(super) volume: String,
     pub(super) identity: VolumeIdentity,
     pub(super) origin: Origin,
 }
 
-impl Receipt<Timestamp> {
-    fn path(volume: &str, home: EngineHome<'_>) -> PathBuf { home.path(Location::Directory(Directory::Volumes)).join(volume) }
+impl Receipt {
+    fn path(volume: &str, home: EngineHome<'_>) -> PathBuf { home.path(Location::Volumes).join(volume) }
 
     pub(super) async fn read_all(machine: &Machine, home: EngineHome<'_>, volumes: impl IntoIterator<Item = &Volume>) -> Result<Vec<Self>, DeploymentError> {
         let volumes = volumes.into_iter().map(|volume| (Self::path(&volume.name, home), volume)).collect::<BTreeMap<_, _>>();
         let files = machine.with_privilege(home.scope().into()).contents::<Vec<u8>>(volumes.keys().map(PathBuf::as_path)).await?;
         let receipts = files.into_iter().map(|(path, bytes)| {
             let receipt: Self = zirbana::decoding::read(&bytes)?;
-            let is_current = volumes.get(&path).is_some_and(|volume| receipt.volume == volume.name && Some(receipt.origin) == created(volume));
-            is_current.ok_or_else(|| refused(&(&receipt.identity.owner).into(), format!("Docker volume {} no longer matches its machine record", receipt.volume)))?;
+            let is_made = |volume: &&Volume| receipt.volume == volume.name && created(volume).is_some_and(|created| receipt.origin == Origin::Docker { created });
+            volumes.get(&path).is_some_and(is_made).ok_or_else(|| refused(&(&receipt.identity.owner).into(), format!("Docker volume {} no longer matches its machine record", receipt.volume)))?;
             Ok(receipt)
         });
         receipts.collect()
@@ -82,29 +83,7 @@ impl Receipt<Timestamp> {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum RecordedVolume {
     Anonymous(MountPoint, AnonymousVolume),
-    Named(Id<{ Kind::Volume }>, Box<NamedVolume>, Registration),
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) enum Registration {
-    Machine(Receipt<Timestamp>),
-    Disk { mount: Mount, directory: Uuid, receipt: Box<Receipt<Filesystem>> },
-    Shared { mount: Mount, directory: Uuid, receipt: Box<Receipt<()>> },
-}
-
-#[derive(Clone, Copy)]
-enum Demand {
-    Owned,
-    Removable,
-}
-
-impl Demand {
-    async fn admit<Owner>(self, entry: Entry<Owner>) -> Result<(), VolumeError> {
-        match self {
-            Self::Owned => entry.owned().map(drop),
-            Self::Removable => entry.removal().await.map(drop),
-        }
-    }
+    Named { id: Id<{ Kind::Volume }>, volume: Box<NamedVolume>, receipt: Box<Receipt>, mount: Option<Mount> },
 }
 
 impl RecordedVolume {
@@ -115,135 +94,116 @@ impl RecordedVolume {
             VolumeEntry::Anonymous(point, recorded) => return Ok(Self::Anonymous(point.clone(), recorded.clone())),
             VolumeEntry::Named(id, recorded) => (id, recorded),
         };
-        let (name, identity) = (recorded.volume.clone(), VolumeIdentity { owner: id.clone(), archive: recorded.archive.clone() });
-        let registration = match &recorded.storage {
-            NamedStorage::Machine { created, .. } => Registration::Machine(Receipt { volume: name, identity, origin: *created }),
-            NamedStorage::Disk { disk, directory, machine, .. } => {
-                let (object, mount) = filesystems::mounted(state, &disk.into(), attached.unwrap_or(machine.name()))?;
-                let origin = Filesystem::new(&object, &mount);
-                Registration::Disk { mount, directory: *directory, receipt: Box::new(Receipt { volume: name, identity, origin }) }
-            }
-            NamedStorage::Cluster { cluster, .. } => return Err(refused(&id.into(), format!("is in {cluster}, where no Docker volume holds it"))),
-            NamedStorage::Shared { filesystem, directory, .. } => {
-                let standing = volume.machines().find(|on| stands(state, filesystem, on));
-                let on = attached.or(standing).ok_or_else(|| refused(&id.into(), format!("is on {filesystem}, which no machine of this volume has mounted. A whole `apply` mounts it")))?;
-                Registration::Shared { mount: mounted(state, filesystem, on)?.clone(), directory: *directory, receipt: Box::new(Receipt { volume: name, identity, origin: () }) }
+        let (origin, mount) = match &recorded.place {
+            Place::Docker { created } => (Origin::Docker { created: *created }, None),
+            Place::Claim { .. } => return Err(refused(&id.into(), format!("is in {}, where no Docker volume holds it", recorded.on.iter().format(", ")))),
+            Place::Directory { storage, .. } => {
+                let current = volume.machines().find(|on| volume.shared_filesystem().is_none_or(|filesystem| state.is_mounted(filesystem, on)));
+                let unmounted = || refused(&id.into(), format!("is on {storage}, which no machine of this volume has mounted. A whole `apply` mounts it"));
+                let on = attached.or(current).ok_or_else(unmounted)?;
+                match storage {
+                    Storage::Disk(disk) => {
+                        let (object, mount) = state.disk_mount(&disk.into(), on)?;
+                        (Origin::disk(&object, &mount), Some(mount))
+                    }
+                    Storage::Filesystem(filesystem) => (Origin::Shared, Some(state.shared_mount(filesystem, on)?.clone())),
+                }
             }
         };
-        Ok(Self::Named(id.clone(), Box::new(recorded.clone()), registration))
+        let receipt = Receipt { volume: recorded.volume.clone(), identity: VolumeIdentity { owner: id.clone(), archive: recorded.archive.clone() }, origin };
+        Ok(Self::Named { id: id.clone(), volume: Box::new(recorded.clone()), receipt: Box::new(receipt), mount })
     }
 
     pub(crate) const fn entry(&self) -> VolumeEntry<'_> {
         match self {
             Self::Anonymous(point, recorded) => VolumeEntry::Anonymous(point, recorded),
-            Self::Named(id, recorded, _) => VolumeEntry::Named(id, recorded),
+            Self::Named { id, volume, .. } => VolumeEntry::Named(id, volume),
         }
     }
 
-    pub(crate) const fn on_disk(&self) -> Option<(&Mount, Uuid)> { if let Self::Named(.., Registration::Disk { mount, directory, .. }) = self { Some((mount, *directory)) } else { None } }
+    // --- [PATHS]
 
-    pub(crate) fn paths(&self) -> Vec<PathBuf> {
-        match self {
-            Self::Named(.., Registration::Disk { mount, directory, .. }) => vec![mount.directory(*directory)],
-            Self::Named(.., Registration::Shared { mount, directory, .. }) => vec![mount.directory(*directory), link(*directory)],
-            Self::Anonymous(..) | Self::Named(.., Registration::Machine(_)) => Vec::new(),
-        }
-    }
+    fn directory(&self) -> Option<(&Mount, Uuid)> { if let Self::Named { mount: Some(mount), .. } = self { Some((mount, self.entry().directory()?.1)) } else { None } }
+
+    pub(crate) fn on_disk(&self) -> Option<(&Mount, Uuid)> { self.directory().filter(|_| self.entry().disk().is_some()) }
+
+    fn link(&self) -> Option<PathBuf> { self.entry().shared().map(|(_, directory)| link(directory)) }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = PathBuf> { self.directory().map(|(mount, directory)| mount.directory(directory)).into_iter().chain(self.link()) }
 
     pub(crate) fn mismatch(&self, project: &Project, observed: &Volume) -> Option<String> {
+        let volume = self.entry();
         let is_recorded = match self {
             Self::Anonymous(..) => project.owns_volume(observed, None),
-            Self::Named(.., Registration::Machine(_)) => matches(project, observed, None),
-            Self::Named(.., Registration::Disk { mount, directory, .. }) => matches(project, observed, Some(&mount.directory(*directory))),
-            Self::Named(.., Registration::Shared { directory, .. }) => matches(project, observed, Some(&link(*directory))),
+            Self::Named { .. } => matches(project, observed, self.paths().last().as_deref()),
         };
-        let volume = self.entry();
         volume.refusal(Some(observed)).or_else(|| (!is_recorded).then(|| format!("volume {} no longer has the owner or mount recorded for {volume}", volume.name())))
     }
 
     // --- [RECEIPTS]
 
-    fn agrees<Origin: PartialEq>(&self, stored: Option<&Receipt<Origin>>, recorded: Option<&Receipt<Origin>>) -> Result<(), DeploymentError> {
+    fn require_receipt(&self, stored: Option<&Receipt>, recorded: Option<&Receipt>) -> Result<(), DeploymentError> {
         let volume = self.entry();
         (stored == recorded).ok_or_else(|| refused(&volume.owner(), format!("the receipt of volume {} differs from the one the deployment recorded", volume.name())))
     }
 
-    async fn review(&self, docker: &Docker, home: EngineHome<'_>, volume: Option<&Volume>, demand: Demand) -> Result<(), DeploymentError> {
-        let machine = &machine(docker);
-        match self {
-            Self::Anonymous(..) => Ok(()),
-            Self::Named(.., Registration::Machine(receipt)) => self.agrees(Receipt::read_all(machine, home, volume).await?.first(), volume.map(|_| receipt)),
-            Self::Named(.., Registration::Disk { mount, directory, receipt }) => self.review_at(machine, (mount, *directory), receipt, demand).await,
-            Self::Named(.., Registration::Shared { mount, directory, receipt }) => self.review_at(machine, (mount, *directory), receipt, demand).await,
-        }
-    }
-
-    async fn review_at<Origin>(&self, machine: &Machine, (mount, directory): (&Mount, Uuid), receipt: &Receipt<Origin>, demand: Demand) -> Result<(), DeploymentError>
-    where Origin: PartialEq + Serialize + DeserializeOwned {
+    async fn admitted(&self, receipt: &Receipt, catalog: Catalog<Receipt>, directory: Uuid) -> Result<Entry<Receipt>, DeploymentError> {
         let directory = Owner::name(DIRECTORY, directory);
-        let review = async |catalog: Catalog<Receipt<Origin>>| {
-            let stored = catalog.owner(&directory);
-            self.agrees(stored, stored.map(|_| receipt))?;
-            Ok::<_, DeploymentError>(demand.admit(catalog.entry(directory.as_str()).await?).await?)
+        let stored = catalog.owner(&directory);
+        self.require_receipt(stored, stored.map(|_| receipt))?;
+        Ok(catalog.entry(directory).await?)
+    }
+
+    async fn review(&self, docker: &Docker, home: EngineHome<'_>, volume: Option<&Volume>, admits: impl AsyncFnOnce(Entry<Receipt>) -> Result<(), VolumeError>) -> Result<(), DeploymentError> {
+        let Self::Named { receipt, .. } = self else { return Ok(()) };
+        let machine = &docker.host().machine;
+        let reviewed = match self.directory() {
+            None => self.require_receipt(Receipt::read_all(machine, home, volume).await?.first(), volume.map(|_| &**receipt)),
+            Some((mount, directory)) => mount.catalog(machine, async |catalog| Ok(admits(self.admitted(receipt, catalog, directory).await?).await?)).await,
         };
-        mount.catalog(machine, review).await
+        reviewed.map_err(|error: DeploymentError| error.at(self.entry().owner()))
     }
 
-    async fn confirm(&self, docker: &Docker, home: EngineHome<'_>, volume: Option<&Volume>) -> Result<(), DeploymentError> {
-        self.review(docker, home, volume, Demand::Owned).await.map_err(|error| error.at(self.entry().owner()))
-    }
-
-    pub(crate) async fn observe(&self, project: &Project, docker: &Docker, home: EngineHome<'_>) -> Result<Option<Volume>, DeploymentError> {
+    pub(crate) async fn observe(&self, docker: &ProjectClient, home: EngineHome<'_>) -> Result<Option<Volume>, DeploymentError> {
         let owner = self.entry().owner();
         let volume = docker.volume(self.entry().name()).await.map_err(|error| DeploymentError::from(error).at(owner.clone()))?;
-        self.confirm(docker, home, volume.as_ref()).await?;
-        volume.as_ref().and_then(|observed| self.mismatch(project, observed)).map_or(Ok(volume), |reason| Err(refused(&owner, reason)))
+        self.review(docker, home, volume.as_ref(), async |entry| entry.owned().map(drop)).await?;
+        volume.as_ref().and_then(|observed| self.mismatch(&docker.project, observed)).map_or(Ok(volume), |reason| Err(refused(&owner, reason)))
     }
 
     // --- [REMOVAL]
 
     pub(crate) async fn require_removable(&self, docker: &Docker, volume: Option<&Volume>) -> Result<(), DeploymentError> {
-        self.review(docker, EngineHome::System, volume, Demand::Removable).await.map_err(|error| error.at(self.entry().owner()))
+        self.review(docker, EngineHome::System, volume, async |entry| entry.removal().await.map(drop)).await
     }
 
     pub(crate) async fn remove(&self, docker: &Docker, volume: Option<&Volume>, unregister: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        let machine = &machine(docker);
-        match self {
-            Self::Anonymous(..) => unregister().await,
-            Self::Named(.., Registration::Machine(receipt)) => {
+        let Self::Named { volume: recorded, receipt, .. } = self else { return unregister().await };
+        let machine = &docker.host().machine;
+        if let Some((mount, directory)) = self.on_disk() {
+            let removing = async |catalog| {
+                let removal = self.admitted(receipt, catalog, directory).await?.removal().await?;
+                unregister().await?;
+                Ok::<_, DeploymentError>(removal.run().await?)
+            };
+            return mount.catalog(machine, removing).await;
+        }
+        let unregistering = async {
+            self.require_removable(docker, volume).await?;
+            unregister().await
+        };
+        match recorded.shared() {
+            Some((_, directory)) => {
+                unregistering.await?;
+                disconnect(machine, [directory]).await
+            }
+            None => {
                 let removing = async {
-                    self.require_removable(docker, volume).await?;
-                    unregister().await?;
-                    machine.root().place([(Receipt::path(&receipt.volume, EngineHome::System), Content::Absent)]).await?;
-                    Ok::<_, DeploymentError>(())
+                    unregistering.await?;
+                    Ok(machine.root().place([(Receipt::path(&recorded.volume, EngineHome::System), Content::Absent)]).await.map(drop)?)
                 };
                 while_locked(machine, EngineHome::System, removing).await
             }
-            Self::Named(.., Registration::Shared { directory, .. }) => {
-                self.require_removable(docker, volume).await?;
-                unregister().await?;
-                disconnect(machine, [*directory]).await
-            }
-            Self::Named(.., Registration::Disk { mount, directory, receipt }) => {
-                let directory = Owner::name(DIRECTORY, *directory);
-                let remove = async |catalog: Catalog<Receipt<Filesystem>>| {
-                    let stored = catalog.owner(&directory);
-                    self.agrees(stored, stored.map(|_| &**receipt))?;
-                    let removal = catalog.entry(directory.as_str()).await?.removal().await?;
-                    unregister().await?;
-                    Ok::<_, DeploymentError>(removal.run().await?)
-                };
-                mount.catalog(machine, remove).await
-            }
         }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn machine(docker: &Docker) -> Machine {
-    match docker.host() {
-        zirbana_docker::Host::Ssh(client) => client.clone().into(),
-        _ => Machine::LOCAL,
     }
 }

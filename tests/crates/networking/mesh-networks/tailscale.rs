@@ -51,49 +51,49 @@ pub(crate) fn device(id: &str, address: &str) -> Value {
     json!({ "nodeId": id, "hostname": "web", "addresses": [address], "connectedToControl": true, "authorized": true, "tags": ["tag:shop"], "enabledRoutes": ["0.0.0.0/0"], "advertisedRoutes": [] })
 }
 
-pub(crate) fn tailnet() -> Result<Tailnet, ProviderError> { Ok(Client::connect(Credential::AccessToken("token"))?.tailnet("shop").tagged(["tag:shop".to_owned()].into())) }
+pub(crate) fn tailnet() -> Result<Tailnet, ProviderError> { Ok(Client::connect(Credential::AccessToken("token"))?.tailnet("shop", ["tag:shop".to_owned()].into())) }
 
 #[async_trait]
 impl Cloud for ControlPlane {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let mut state = self.state.lock();
         let body = http::parse::<Value>(request.body()).unwrap_or_default();
-        let path = request.uri().path().trim_start_matches("/api/v2/").to_owned();
-        let is_named = |record: &Value, field: &str| record.get(field).and_then(Value::as_str).is_some_and(|id| path.split('/').any(|segment| segment == id));
-        let response = match (request.method().as_str(), path.as_str()) {
-            ("GET", "tailnet/shop/keys") => json!({ "keys": state.keys }),
-            ("GET", path) if path.starts_with("tailnet/shop/keys/") => state.keys.iter().find(|key| is_named(key, "id")).cloned().unwrap_or_default(),
-            ("POST", "tailnet/shop/keys") => {
+        let path = request.uri().path().trim_start_matches("/api/v2/").split('/').collect::<Vec<_>>();
+        let missing = || reply(StatusCode::NOT_FOUND, "{}");
+        let response = match (request.method().as_str(), path.as_slice()) {
+            ("GET", ["tailnet", "shop", "keys"]) => json!({ "keys": state.keys }),
+            ("POST", ["tailnet", "shop", "keys"]) => {
                 let id = format!("k{}", state.revision);
                 state.revision += 1;
                 state.keys.push(json!({ "id": id, "keyType": "auth", "description": body.get("description"), "invalid": false }));
                 json!({ "id": id, "expires": "2027-01-01T00:00:00Z", "key": "tskey-auth-secret" })
             }
-            ("DELETE", path) if path.starts_with("tailnet/shop/keys/") => {
-                state.keys.retain(|key| !is_named(key, "id"));
+            ("DELETE", ["tailnet", "shop", "keys", id]) => {
+                state.keys.retain(|key| key["id"] != *id);
                 json!({})
             }
-            ("GET", "tailnet/shop/devices") => json!({ "devices": state.devices }),
-            ("GET", path) if path.starts_with("device/") => match state.devices.iter().find(|device| is_named(device, "nodeId")) {
-                Some(device) => device.clone(),
-                None => return reply(StatusCode::NOT_FOUND, "{}"),
-            },
-            ("POST", path) if path.ends_with("/name") => {
-                let name = body.get("name").cloned().unwrap_or_default();
-                state.devices.iter_mut().filter(|device| is_named(device, "nodeId")).for_each(|device| device["name"] = name.clone());
+            ("GET", ["tailnet", "shop", "devices"]) => json!({ "devices": state.devices }),
+            ("DELETE", ["device", id]) => {
+                state.devices.retain(|device| device["nodeId"] != *id);
                 json!({})
             }
-            ("POST", path) if path.ends_with("/routes") => {
-                let routes = body.get("routes").cloned().unwrap_or_default();
-                state.devices.iter_mut().filter(|device| is_named(device, "nodeId")).for_each(|device| device["enabledRoutes"] = routes.clone());
-                json!({})
+            (method, ["device", id, field @ ..]) => {
+                let Some(device) = state.devices.iter_mut().find(|device| device["nodeId"] == *id) else { return missing() };
+                match (method, field) {
+                    ("GET", []) => device.clone(),
+                    ("POST", ["name"]) => {
+                        device["name"] = json!(body.get("name"));
+                        json!({})
+                    }
+                    ("POST", ["routes"]) => {
+                        device["enabledRoutes"] = json!(body.get("routes"));
+                        json!({ "advertisedRoutes": device["advertisedRoutes"], "enabledRoutes": device["enabledRoutes"] })
+                    }
+                    _ => return missing(),
+                }
             }
-            ("DELETE", path) if path.starts_with("device/") => {
-                state.devices.retain(|device| !is_named(device, "nodeId"));
-                json!({})
-            }
-            ("GET", "tailnet/shop/settings") => json!({ "aclsExternallyManagedOn": state.is_external, "aclsExternalLink": "https://git.example.com/policy" }),
-            ("GET", "tailnet/shop/acl") => {
+            ("GET", ["tailnet", "shop", "settings"]) => json!({ "aclsExternallyManagedOn": state.is_external, "aclsExternalLink": "https://git.example.com/policy" }),
+            ("GET", ["tailnet", "shop", "acl"]) => {
                 let mut answer = reply(StatusCode::OK, state.policy.clone());
                 answer.headers_mut().insert(ETAG, HeaderValue::from(state.revision));
                 if let Some(edited) = state.edit_after_read.take() {
@@ -102,8 +102,8 @@ impl Cloud for ControlPlane {
                 }
                 return answer;
             }
-            ("POST", "tailnet/shop/acl/validate") => state.findings.clone().unwrap_or_else(|| json!({})),
-            ("POST", "tailnet/shop/acl") => {
+            ("POST", ["tailnet", "shop", "acl", "validate"]) => state.findings.clone().unwrap_or_else(|| json!({})),
+            ("POST", ["tailnet", "shop", "acl"]) => {
                 let is_current = request.headers().get("if-match") == Some(&HeaderValue::from(state.revision));
                 if !is_current {
                     return reply(StatusCode::PRECONDITION_FAILED, "{}");
@@ -112,7 +112,7 @@ impl Cloud for ControlPlane {
                 state.revision += 1;
                 return reply(StatusCode::OK, "");
             }
-            _ => return reply(StatusCode::NOT_FOUND, "{}"),
+            _ => return missing(),
         };
         reply(StatusCode::OK, response.to_string())
     }

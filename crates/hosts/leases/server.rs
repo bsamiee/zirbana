@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::future::ready;
-use core::ops::ControlFlow;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 
@@ -9,36 +8,47 @@ use jsonrpsee_types::Id;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::codec::{Framed, FramedRead, LinesCodec};
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::pool::Drain;
-use crate::protocol::{self, Call, Performance, Release};
+use crate::protocol::{self, Call, Command, Performance};
 use crate::{Handle, Lease, LeaseError, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub trait Broker {
     type Request: DeserializeOwned;
-    type Resource;
-    type Values: Serialize;
-    type Action: DeserializeOwned;
     type Status: Serialize;
     type Error: Error;
 
-    fn acquire(&self, request: Self::Request, departed: CancellationToken) -> impl Future<Output = Result<(Self::Resource, Self::Values), Self::Error>>;
-
-    fn perform(&self, resource: &mut Self::Resource, action: Self::Action) -> impl Future<Output = Result<(), Self::Error>>;
-
-    fn release(&self, resource: Self::Resource) -> impl Future<Output = Result<(), Unreleased<Self::Resource, Self::Error>>>;
+    fn lend(&self, request: Self::Request, offer: Offer<Self::Error>) -> impl Future<Output = Lent<Self::Error>>;
 
     fn status(&self) -> Self::Status;
 
     fn pools(&self) -> Vec<&dyn Drain<Self::Error>> { Vec::new() }
 
     fn refusal(error: &Self::Error) -> Refusal { Refusal::internal(error) }
+}
+
+pub trait Resource: Sized {
+    type Action: DeserializeOwned;
+    type Error;
+
+    fn perform(&mut self, action: Self::Action) -> impl Future<Output = Result<(), Self::Error>>;
+
+    fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, Self::Error>>>;
+}
+
+impl<E, End: AsyncFnOnce() -> Result<(), E>> Resource for End {
+    type Action = !;
+    type Error = E;
+
+    async fn perform(&mut self, action: !) -> Result<(), E> { match action {} }
+
+    async fn release(self) -> Result<(), Unreleased<Self, E>> { self().await.map_err(|error| Unreleased { left: None, error }) }
 }
 
 #[derive(Debug)]
@@ -66,120 +76,68 @@ impl Reply {
     fn refuse_handle(self) { self.refuse(protocol::invalid("this connection has no such lease", "handle")); }
 }
 
-enum Command<A> {
-    Perform(A),
-    Release,
+#[derive(derive_more::Debug)]
+#[debug("Offer({handle})")]
+#[must_use = "its caller waits until something is lent or refused"]
+pub struct Offer<E> {
+    handle: Handle,
+    reply: Reply,
+    commands: UnboundedReceiver<(Command, Reply)>,
+    departed: CancellationToken,
+    refusal: fn(&E) -> Refusal,
 }
 
-enum State<B: Broker> {
-    Requested { handle: Handle, request: B::Request, reply: Reply },
-    Held(B::Resource),
-    Performing { resource: B::Resource, action: B::Action, reply: Reply },
-    Releasing { resource: B::Resource, reply: Option<Reply> },
-}
+impl<E> Offer<E> {
+    pub fn departed(&self) -> CancellationToken { self.departed.clone() }
 
-impl<B: Broker> State<B> {
-    fn commanded(resource: B::Resource, command: Option<(Command<B::Action>, Reply)>) -> Self {
-        match command {
-            Some((Command::Perform(action), reply)) => Self::Performing { resource, action, reply },
-            Some((Command::Release, reply)) => Self::Releasing { resource, reply: Some(reply) },
-            None => Self::Releasing { resource, reply: None },
-        }
-    }
-
-    async fn next(self, broker: &B, commands: &mut UnboundedReceiver<(Command<B::Action>, Reply)>, departed: &CancellationToken) -> ControlFlow<Option<B::Error>, Self> {
-        match self {
-            Self::Requested { handle, request, reply } => match broker.acquire(request, departed.clone()).await {
+    pub async fn lend<R: Resource<Error = E>, V: Serialize>(self, acquiring: impl Future<Output = Result<(R, V), E>>) -> Lent<E> {
+        let Self { handle, reply, mut commands, refusal, .. } = self;
+        let leasing = async {
+            let mut resource = match acquiring.await {
                 Ok((resource, values)) => {
                     reply.send(Ok(&Lease { handle, values }));
-                    ControlFlow::Continue(Self::Held(resource))
+                    resource
                 }
                 Err(refused) => {
-                    reply.refuse(B::refusal(&refused));
-                    ControlFlow::Break(None)
+                    reply.refuse(refusal(&refused));
+                    return None;
                 }
-            },
-            Self::Held(resource) => ControlFlow::Continue(Self::commanded(resource, commands.recv().await)),
-            Self::Performing { mut resource, action, reply } => {
-                reply.send(broker.perform(&mut resource, action).await.as_ref().map_err(B::refusal));
-                ControlFlow::Continue(Self::Held(resource))
-            }
-            Self::Releasing { resource, reply } => match (broker.release(resource).await, reply) {
-                (released, None) => ControlFlow::Break(released.err().map(|unreleased| unreleased.error)),
-                (Ok(()), Some(reply)) => {
-                    reply.send(Ok(&()));
-                    ControlFlow::Break(None)
-                }
-                (Err(Unreleased { left, error }), Some(reply)) => {
-                    reply.refuse(B::refusal(&error));
-                    left.map_or(ControlFlow::Break(None), |left| ControlFlow::Continue(Self::Held(left)))
-                }
-            },
-        }
-    }
-}
-
-struct Acquisition<B: Broker> {
-    requested: State<B>,
-    commands: UnboundedReceiver<(Command<B::Action>, Reply)>,
-    departed: CancellationToken,
-}
-
-impl<B: Broker> Acquisition<B> {
-    async fn serve(self, broker: &B) -> Option<B::Error> {
-        let Self { requested: mut state, mut commands, departed } = self;
-        let unreleased = loop {
-            match state.next(broker, &mut commands, &departed).await {
-                ControlFlow::Continue(next) => state = next,
-                ControlFlow::Break(unreleased) => break unreleased,
+            };
+            loop {
+                resource = match commands.recv().await {
+                    None => break resource.release().await.err().map(|unreleased| unreleased.error),
+                    Some((Command::Perform(params), reply)) => {
+                        let performing = async {
+                            let Performance { handle: IgnoredAny, action } = protocol::decode(&params)?;
+                            resource.perform(action).await.map_err(|error| refusal(&error))
+                        };
+                        reply.send(performing.await.map(|()| &()));
+                        resource
+                    }
+                    Some((Command::Release, reply)) => match resource.release().await {
+                        Ok(()) => {
+                            reply.send(Ok(&()));
+                            break None;
+                        }
+                        Err(Unreleased { left, error }) => {
+                            reply.refuse(refusal(&error));
+                            left?
+                        }
+                    },
+                };
             }
         };
+        let unreleased = leasing.await;
         commands.close();
         while let Some((_, unanswered)) = commands.recv().await {
             unanswered.refuse_handle();
         }
-        unreleased
+        Lent(unreleased)
     }
 }
 
-// --- [CONNECTIONS]
-
-struct Connection<'broker, B: Broker> {
-    broker: &'broker B,
-    lines: UnboundedSender<String>,
-    acquisitions: UnboundedSender<Acquisition<B>>,
-    leases: BTreeMap<Handle, UnboundedSender<(Command<B::Action>, Reply)>>,
-    departed: DropGuard,
-}
-
-impl<B: Broker> Connection<'_, B> {
-    fn receive(&mut self, line: &str) {
-        let (id, call) = Call::decode(line);
-        let reply = Reply { id, lines: self.lines.clone() };
-        match call {
-            Ok(Call::Acquire(request)) => self.acquire(request, reply),
-            Ok(Call::Perform(Performance { handle, action })) => self.command(&handle, Command::Perform(action), reply),
-            Ok(Call::Release(Release { handle })) => self.command(&handle, Command::Release, reply),
-            Ok(Call::Status) => reply.send(Ok(&self.broker.status())),
-            Err(refusal) => reply.refuse(refusal),
-        }
-    }
-
-    fn acquire(&mut self, request: B::Request, reply: Reply) {
-        let (handle, (lease, commands)) = (Handle::next(), mpsc::unbounded_channel());
-        self.leases.retain(|_, lease| !lease.is_closed());
-        self.leases.insert(handle.clone(), lease);
-        drop(self.acquisitions.send(Acquisition { requested: State::Requested { handle, request, reply }, commands, departed: self.departed.token().clone() }));
-    }
-
-    fn command(&self, handle: &Handle, command: Command<B::Action>, reply: Reply) {
-        let left = match self.leases.get(handle) {
-            Some(lease) => lease.send((command, reply)).err().map(|unsent| unsent.0.1),
-            None => Some(reply),
-        };
-        left.into_iter().for_each(Reply::refuse_handle);
-    }
-}
+#[derive(Debug)]
+pub struct Lent<E>(Option<E>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -187,18 +145,35 @@ impl<B: Broker> Connection<'_, B> {
 
 pub async fn answer<B: Broker>(stream: impl AsyncRead + AsyncWrite, broker: &B, closed: impl Future) -> (Result<(), LeaseError>, Vec<B::Error>) {
     let (output, input) = Framed::new(stream, LinesCodec::new()).split::<String>();
-    let ((lines, replies), (acquisitions, acquiring)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel::<Acquisition<B>>());
+    let ((lines, replies), (requests, requested)) = (unbounded_channel(), unbounded_channel());
     let receiving = async move {
-        let mut connection = Connection { broker, lines, acquisitions, leases: BTreeMap::new(), departed: CancellationToken::new().drop_guard() };
-        input
-            .take_until(closed)
-            .try_for_each(|line| {
-                connection.receive(&line);
-                ready(Ok(()))
-            })
-            .await
+        let (departed, mut leases) = (CancellationToken::new().drop_guard(), BTreeMap::<Handle, UnboundedSender<_>>::new());
+        let receive = |line: String| {
+            let (id, call) = Call::decode(&line);
+            let reply = Reply { id, lines: lines.clone() };
+            match call {
+                Ok(Call::Acquire(request)) => {
+                    let (handle, (lease, commands)) = (Handle::next(), unbounded_channel());
+                    leases.retain(|_, lease| !lease.is_closed());
+                    leases.insert(handle.clone(), lease);
+                    drop(requests.send((request, Offer { handle, reply, commands, departed: departed.token().clone(), refusal: B::refusal })));
+                }
+                Ok(Call::Command(handle, command)) => {
+                    let unsent = match leases.get(&handle) {
+                        Some(lease) => lease.send((command, reply)).err().map(|unsent| unsent.0.1),
+                        None => Some(reply),
+                    };
+                    unsent.into_iter().for_each(Reply::refuse_handle);
+                }
+                Ok(Call::Status) => reply.send(Ok(&broker.status())),
+                Err(refusal) => reply.refuse(refusal),
+            }
+            ready(Ok(()))
+        };
+        input.take_until(closed).try_for_each(receive).await
     };
-    let leasing = UnboundedReceiverStream::new(acquiring).map(|acquisition| acquisition.serve(broker)).buffer_unordered(usize::MAX).filter_map(ready).collect::<Vec<_>>();
+    let lending = UnboundedReceiverStream::new(requested).map(|(request, offer)| broker.lend(request, offer)).buffer_unordered(usize::MAX);
+    let leasing = lending.filter_map(|Lent(unreleased)| ready(unreleased)).collect::<Vec<_>>();
     let replying = UnboundedReceiverStream::new(replies).map(Ok).forward(output);
     let (read, unreleased, written) = tokio::join!(receiving, leasing, replying);
     let served = match read.and(written).map_err(LeaseError::from) {

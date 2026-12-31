@@ -4,10 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
+from zirbana import _values
 lazy import zirbana
 lazy from zirbana._lists import ListOf
-lazy from typing import NotRequired, TypedDict
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
     "CloudSql",
@@ -60,7 +62,7 @@ class LocationZone(TypedDict, closed=True):
     zone: str
 
 
-class Compute(Declaration):
+class Compute(_values.Declaration):
     """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
@@ -83,14 +85,14 @@ def compute(
         credential: Credential variable prefix for Google Cloud.
         launch: Image and network of the instance to create.
     """
-    return build(
+    return _values.build(
         Compute,
         {"project": project, "zone": zone, "machineType": machine_type, "credential": credential, "launch": launch},
         tag="google.compute",
     )
 
 
-class Filestore(Declaration):
+class Filestore(_values.Declaration):
     """Filestore instance in a Google Cloud project."""
 
     __slots__ = ()
@@ -125,7 +127,7 @@ def filestore(
         size: Capacity. Required for a new instance. A larger size grows it.
         tier: Service tier as Google names it, such as `ENTERPRISE`. Omit for the regional tier in a region and the zonal one in a zone.
     """
-    return build(
+    return _values.build(
         Filestore,
         {
             "project": project,
@@ -144,7 +146,7 @@ def filestore(
     )
 
 
-class CloudSql(Declaration):
+class CloudSql(_values.Declaration):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
@@ -166,14 +168,14 @@ def cloud_sql(
         tier: The Cloud SQL instance tier.
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
-    return build(
+    return _values.build(
         CloudSql,
         {"project": project, "region": region, "tier": tier, "admits": admits, "credential": credential},
         tag="google.cloudSql",
     )
 
 
-class Vpc(Declaration):
+class Vpc(_values.Declaration):
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
 
     __slots__ = ()
@@ -181,10 +183,10 @@ class Vpc(Declaration):
 
 def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
-    return build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
+    return _values.build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
 
 
-class SecretManager(Declaration):
+class SecretManager(_values.Declaration):
     """A Google Secret Manager version holding a JSON object of string values."""
 
     __slots__ = ()
@@ -206,14 +208,14 @@ def secret_manager(
         endpoint: API endpoint for a regional secret. Omit to use the global endpoint.
         version: Version number or alias. Omit to read latest.
     """
-    return build(
+    return _values.build(
         SecretManager,
         {"secret": secret, "credential": credential, "endpoint": endpoint, "version": version},
         tag="google.secretManager",
     )
 
 
-class Storage(Declaration):
+class Storage(_values.Declaration):
     """Existing Google Cloud Storage bucket."""
 
     __slots__ = ()
@@ -226,10 +228,10 @@ def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return build(Storage, {"bucket": bucket, "credential": credential}, tag="google.storage")
+    return _values.build(Storage, {"bucket": bucket, "credential": credential}, tag="google.storage")
 
 
-class Dns(Declaration):
+class Dns(_values.Declaration):
     """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
 
     __slots__ = ()
@@ -257,7 +259,7 @@ def dns(
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(
+    return _values.build(
         Dns,
         {
             "id": f"zone:{domain}",

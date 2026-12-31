@@ -1,6 +1,5 @@
 use core::iter;
 
-use hex::FromHex;
 use jiff::Timestamp;
 #[cfg(feature = "storage")]
 use opentelemetry_proto::tonic::common::v1::any_value;
@@ -51,11 +50,11 @@ pub enum Severity {
 }
 
 impl Severity {
-    fn read(level: &Value) -> Option<Self> {
+    fn read(name: &str, level: &Value) -> Option<Self> {
         match level {
-            Value::String(name) => name.parse().ok(),
+            Value::String(level) => level.parse().ok(),
             Value::Number(rank) => match rank.as_i64()? {
-                pino @ (10 | 20 | 30 | 40 | 50 | 60) => Self::VARIANTS.get(usize::try_from(pino / 10).ok()?.checked_sub(1)?).copied(),
+                pino @ (10 | 20 | 30 | 40 | 50 | 60) if name != "/severity_number" => Self::VARIANTS.get(usize::try_from(pino / 10).ok()?.checked_sub(1)?).copied(),
                 number @ 1..=24 => Self::VARIANTS.iter().rfind(|severity| **severity as i64 <= number).copied(),
                 _ => None,
             },
@@ -94,7 +93,6 @@ impl From<OutputStream> for Severity {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: String, attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> LogRecord {
     LogRecord {
         time_unix_nano: unix_nanos(at),
@@ -107,16 +105,16 @@ pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: St
     }
 }
 
-#[must_use]
 pub fn output_record(at: Timestamp, stream: OutputStream, line: &str) -> LogRecord {
     let plain = uncolored(line);
     let document = Some(plain.trim()).filter(|line| line.starts_with('{')).and_then(|line| read_json::<Value>(line.as_bytes()).ok()).unwrap_or_default();
     let find = |names: &[&str]| names.iter().find_map(|name| document.pointer(name));
-    let severity = if document.is_null() { Severity::of_line(&plain) } else { find(LEVELS).and_then(Severity::read) };
+    let level = LEVELS.iter().find_map(|name| Some((name, document.pointer(name)?)));
+    let severity = if document.is_null() { Severity::of_line(&plain) } else { level.and_then(|(name, level)| Severity::read(name, level)) };
     let severity = severity.and_then(|severity| SeverityNumber::try_from(severity as i32).ok()).unwrap_or_default();
     let body = find(MESSAGES).and_then(Value::as_str).unwrap_or(line).to_owned();
-    let trace_id = find(TRACES).and_then(|id| <[u8; 16]>::from_hex(id.as_str()?).ok()).map_or_default(Vec::from);
-    let span_id = find(SPANS).and_then(|id| <[u8; 8]>::from_hex(id.as_str()?).ok()).map_or_default(Vec::from);
+    let identifier = |(names, length): (&[&str], usize)| find(names).and_then(|id| hex::decode(id.as_str()?).ok()).filter(|id| id.len() == length).unwrap_or_default();
+    let [trace_id, span_id] = [(TRACES, 16), (SPANS, 8)].map(identifier);
     let exception = EXCEPTIONS.into_iter().filter_map(|(key, names)| Some((key, names.iter().find_map(|name| document.pointer(name)?.as_str())?)));
     let exception = exception.map(|(key, value)| opentelemetry::KeyValue::new(key, value.to_owned()));
     let conventional = Attributes::from(iter::once(opentelemetry::KeyValue::new(LOG_IOSTREAM, <&str>::from(stream))).chain(exception));

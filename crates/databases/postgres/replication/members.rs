@@ -5,7 +5,7 @@ use itertools::chain;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{Lsn, MemberName, Position};
+use super::{LastPosition, Lsn, MemberName, Position};
 use crate::statistics::{Sample, WalReceiverStatus};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -13,20 +13,18 @@ use crate::statistics::{Sample, WalReceiverStatus};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Member {
     pub time: Timestamp,
-    pub name: Option<MemberName>,
+    pub name: Option<MemberName> = None,
     pub position: Position,
-    pub ancestors: BTreeMap<u32, Lsn>,
-    pub successors: BTreeMap<u32, Lsn>,
-    pub limits: BTreeMap<String, u64>,
-    pub is_held: bool,
+    pub ancestors: BTreeMap<u32, Lsn> = BTreeMap::new(),
+    pub successors: BTreeMap<u32, Lsn> = BTreeMap::new(),
+    pub limits: BTreeMap<String, u64> = BTreeMap::new(),
+    pub is_held: bool = false,
     pub role: Role,
 }
 
 impl Member {
-    #[must_use]
     pub fn end_of(&self, timeline: u32) -> Option<Lsn> { (timeline == self.position.timeline).then_some(self.position.lsn).or_else(|| self.ancestors.get(&timeline).copied()) }
 
-    #[must_use]
     pub fn is_settled(&self, timeline: u32) -> bool {
         match &self.role {
             Role::Writer { .. } => true,
@@ -65,18 +63,19 @@ impl Sample for Member {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Writer { slots: BTreeMap<String, Option<Lsn>> },
+    Writer { slots: BTreeMap<String, Option<Lsn>>, archived: Option<Lsn> },
     Standby(Standby),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Standby {
-    pub receiver: Option<WalReceiverStatus>,
-    pub received: Option<Lsn>,
+    pub receiver: Option<WalReceiverStatus> = None,
+    pub received: Option<Lsn> = None,
     pub replayed: Lsn,
     pub awaits_wal: bool,
-    pub is_paused: bool,
-    pub writer: Option<WriterPosition>,
+    pub is_paused: bool = false,
+    pub writer: Option<WriterPosition> = None,
+    pub saved: Option<LastPosition> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

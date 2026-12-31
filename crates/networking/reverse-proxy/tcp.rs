@@ -88,22 +88,18 @@ impl Dialer {
 
 pub async fn forward(listeners: impl IntoIterator<Item = TcpListener>, upstream: &watch::Receiver<Upstream>, patience: Duration) {
     let dialer = Dialer { upstream: upstream.clone(), patience, refusals: Mutex::new(Refusals { upstream: upstream.clone(), outage: None }) };
-    let accepted = listeners.into_iter().map(|bound| Box::pin(stream::unfold(bound, async |listener| Some((accept(&listener).await, listener)))));
-    let relayed = stream::select_all(accepted).for_each_concurrent(None, async |client| {
+    let accepted = stream::select_all(listeners.into_iter().map(|bound| stream::poll_fn(move |context| bound.poll_accept(context).map(Some))));
+    let clients = accepted.filter_map(async |accepted| match accepted {
+        Ok((client, _)) => Some(client),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => None,
+        Err(error) => {
+            tracing::warn!(%error, "could not accept a connection to forward");
+            sleep(Duration::from_secs(1)).await;
+            None
+        }
+    });
+    let relayed = clients.for_each_concurrent(None, async |client| {
         dialer.relay(client).await.unwrap_or_else(|error| tracing::debug!(%error, "a forwarded connection ended early"));
     });
     relayed.await;
-}
-
-async fn accept(listener: &TcpListener) -> TcpStream {
-    loop {
-        match listener.accept().await {
-            Ok((client, _)) => break client,
-            Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => (),
-            Err(error) => {
-                tracing::warn!(%error, "could not accept a connection to forward");
-                sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
 }

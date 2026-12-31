@@ -17,7 +17,7 @@ use super::volume::{Current, DataVolume, data_directory, parent};
 use super::{IsolatedServer, RecoveryEnd};
 use crate::docker::archiving::Program;
 use crate::docker::containers::{Storage, VOLUME};
-use crate::docker::programs::Session;
+use crate::docker::programs::{OfflineServer, Session};
 use crate::docker::restoration::{Planned, Reversible};
 use crate::docker::{Configuration, Container, Instance, answering, logins::RestoredLogins};
 use crate::errors::{Cause, PostgresError};
@@ -47,6 +47,7 @@ pub struct Serving {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecoveredLogins {
     pub ended: BTreeSet<String>,
     pub passwordless: BTreeSet<String>,
@@ -186,7 +187,6 @@ impl Successor {
         Ok(Self { id: Uuid::now_v7(), former, recovery, stage: Planned })
     }
 
-    #[must_use]
     pub fn along(&self, recovery: Recovery) -> Self { Self { recovery, ..self.clone() } }
 
     pub async fn run(&self, server: &Instance<'_>, configuration: &Configuration, logins: &ValidLogins<'_>, lock: &impl StanzaLock) -> Result<Successor<Serving>, PostgresError> {
@@ -198,9 +198,10 @@ impl Successor {
     }
 
     pub async fn stage(&self, server: &Instance<'_>, archiving: &Archiving) -> Result<Successor<Recovered>, PostgresError> {
-        const SETTLE: &[u8] = b"ALTER SYSTEM RESET restore_command;\nALTER SYSTEM RESET recovery_target_timeline;\n";
-        let staging = async |observed: Observed<'_>| match observed.record(self.id).and_then(|record| record.progress.end()) {
-            Some(end) => Ok(end),
+        const SETTLE: &[u8] = b"ALTER SYSTEM RESET restore_command;\nALTER SYSTEM RESET recovery_target_timeline;\nSELECT pg_current_xact_id();\n";
+        let staged = |record: &Record| Some(record.successor.at(Recovered { end: record.progress.end()? }));
+        let staging = async |observed: Observed<'_>| match observed.record(self.id).and_then(staged) {
+            Some(recovered) => Ok(recovered),
             None => {
                 self.require_former(&observed)?;
                 let (session, ends_source) = (observed.session, observed.record(self.id).is_some_and(|record| record.ends_source));
@@ -208,10 +209,10 @@ impl Successor {
                 let (mut postmaster, end) = self.recovery.replay(session, archiving, (&self.directory(), &self.former), None).await?;
                 postmaster.during(async |session| session.psql(SETTLE, &[]).await).await?;
                 postmaster.stop().await?;
-                Record { progress: Progress::Recovered(Recovered { end }), ..record }.keep(session).await.map(|_| end)
+                Record { progress: Progress::Recovered(Recovered { end }), ..record }.keep(session).await.map(|_| self.at(Recovered { end }))
             }
         };
-        self.advance(server, staging).await.map(|end| self.at(Recovered { end }))
+        self.advance(server, staging).await
     }
 }
 
@@ -270,7 +271,7 @@ impl Successor<Recovered> {
 
     async fn current_logins(&self, server: &Instance<'_>) -> Result<Option<BTreeMap<String, Login>>, PostgresError> {
         const LOGINS: &str = "SELECT rolname::text AS name, rolpassword AS secret, coalesce(rolvaliduntil::text, 'infinity') AS until FROM pg_catalog.pg_authid WHERE rolcanlogin";
-        let reading = server.with_cluster(server.administrator.database, None, async |connection| Ok(sqlx::query_as::<_, Login>(LOGINS).fetch_all(connection).await?));
+        let reading = server.with_cluster(server.administrator.database, async |connection| Ok(sqlx::query_as::<_, Login>(LOGINS).fetch_all(connection).await?));
         match reading.await {
             Err(lost) if lost.query().map(Cause::from) == Some(Cause::Unreachable) => Ok(None),
             logins => Ok(Some(logins?.into_iter().map(|login| (login.name.clone(), login)).collect())),
@@ -353,7 +354,6 @@ impl Successor<Serving> {
         self.advance(server, async |observed| observed.serves(&directory).ok_or_else(|| self.refused("no longer serves"))).await?;
         let successor = Container { data_directory: &directory, ..server.container() }.server(**server);
         successor.prepare_archive(lock).await?;
-        successor.push_missing_wal(&archiving.stanza).await?;
         if !successor.has_full_backup(&archiving.stanza).await? {
             successor.back_up(archiving, lock, Some(BackupKind::Full)).await?;
         }
@@ -377,7 +377,7 @@ impl Successor<Serving> {
             let mut postmaster = session.serve(&self.former, &self.recovery.backup().settings, &[]).await?;
             let working = async |session: Session<'_>| {
                 let captured = session.read::<Timestamp>(b"SELECT to_json(checkpoint_time) FROM pg_control_checkpoint()").await?;
-                work(IsolatedServer { session, backup: self.recovery.backup(), captured, end: None }).await
+                work(IsolatedServer { server: OfflineServer { session }, backup: self.recovery.backup(), captured, end: None }).await
             };
             let read = match postmaster.during(working).await {
                 Ok(read) => postmaster.stop().await.map(|()| read),
@@ -430,13 +430,10 @@ impl<S> Successor<S> {
 
     // --- [PATHS]
 
-    #[must_use]
     pub fn directory(&self) -> String { format!("{}/{}", parent(&self.former), self.id.simple()) }
 
-    #[must_use]
     pub fn former_directory(&self) -> &str { &self.former }
 
-    #[must_use]
     pub const fn recovery(&self) -> &Recovery { &self.recovery }
 
     fn record_path(&self) -> String { format!("{}.json", self.directory()) }
@@ -466,7 +463,7 @@ impl<S> Successor<S> {
     async fn advance<T>(&self, server: &Instance<'_>, change: impl AsyncFnOnce(Observed<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let (container, directory) = (server.container(), self.directory());
         let primary = container.primary_name();
-        container.docker.recover_replacements(container.project, |name| name == primary).await?;
+        container.docker.recover(|name| name == primary).await?;
         let volume = self.volume(server).await?;
         volume.end_run(&directory).await?;
         volume.with_directory(&directory, async |session| change(Observed::of(&volume, session, parent(&directory)).await?).await).await
@@ -477,7 +474,7 @@ impl<S> Successor<S> {
         match container.docker.container(&container.primary_name()).await? {
             Some(source) if !source.is_active() => {
                 container.docker.launch(&source.id).await?;
-                answering(async || server.with_cluster(server.administrator.database, None, async |_| Ok(())).await).await
+                answering(async || server.with_cluster(server.administrator.database, async |_| Ok(())).await).await
             }
             Some(_) | None => Ok(()),
         }

@@ -128,16 +128,18 @@ Volumes whose `lock` names no record are refused with `VolumeRefusal::Unreadable
 
 Files get their final path before a record names them, and nothing is renamed or written over. A machine that lost its lock in an outage therefore changes nothing when it returns: its last step goes through the lock and fails. `VolumeError::Superseded` says that another machine changed the record meanwhile, and `Unwritten` that this one may have lost its lock or its disk failed. Make the same call again after either. Leave the `lock` files where they are, as machines that wait for one would go on beside each other.
 
-Folders that no record names are left over from something that stopped. The next transfer into the volume deletes them, and so do `discard`, `retain` and a removal, as long as no transfer runs.
+Folders that no record names are left over from something that stopped. The next transfer into the volume deletes them, and so do `discard`, a `retain` that changes a version and a removal, as long as no transfer runs.
 
 ### [03.2]-[LOOK_AND_CHANGE]
 
 - `Mount::volumes` lists all volumes by UUID, with names, owners, folders, versions, snapshots and restores
 - That list takes no lock and changes nothing, so it can be one change behind. Decide nothing from it that writes
+- `Mount::volume` opens a volume by its UUID without the catalog, and answers `None` when its directory is gone
 - `OwnedEntry::rename` gives a volume another name and moves no file
 - `permit` changes `Permissions`. On data it changes the folder itself and none of its files, and restored data gets the same
 - On versions, `permit` counts for the next ones, as published files are shared
 - `Data::assign` gives the volume to the machine of this handle, and `unassign` to nobody. It stops no program by itself
+- `Data::claim` gives it to this machine unless another one has it, and answers whether this machine has it now
 - `Mount::directory` and `subpath` answer the paths of a UUID and a folder you stored, without a look
 - Reads share the lock of a volume, so they wait for changes alone
 
@@ -154,7 +156,9 @@ Folders that no record names are left over from something that stopped. The next
 - `Publication::publish` publishes exactly what was reviewed
 - `list` returns the versions with their size and time of publication
 - `tree` and `capture` read one of them, to copy or archive it. `Tree::path` is where programs mount it
-- `retain` takes the versions you need and a duration, and deletes those that nobody needed for that long
+- `retain` asks you which versions are needed and deletes those that nobody needed for the duration you state
+- While every version stays as it is, `retain` writes nothing
+- `renew` starts that duration again. Call it right before programs take an older version, so that no `retain` deletes it meanwhile
 - Versions mounted on this machine count as needed
 - Versions hold files, folders and links. A socket or device is refused with `VolumeError::SpecialFile`
 
@@ -206,7 +210,7 @@ Volumes with versions restore the same way, and `install` returns the version th
 
 `server::reconcile` exports directories of mounted disks to the machines you name, as in the [example](#01-publish_a_dataset).
 
-Give each project or environment that exports from a machine an owner UUID that stays the same. `reconcile` takes everything an owner exports from that machine, for one owner or more at once. Call it again to change directories, clients or the certificate, and with `None` to end the exports. Files stay in every case.
+Give each project or environment that exports from a machine an owner UUID that stays the same. `reconcile` takes everything an owner exports from that machine, for one owner or more at once. Call it again to change directories, clients or the certificate, and with `None` to end the exports. An owner that exports nothing there has nothing to end, so you can name each one that may have left. Files stay in every case.
 
 - Clients are named by the address the server sees. Open `server::PORT` in your firewall for these addresses alone
 - `Client::host` is the address or name of the server as this client dials it, and becomes `Export::host`
@@ -265,7 +269,7 @@ Programs go on with their open files and locks when all served disks of a machin
 
 ### [06.4]-[CLIENTS]
 
-`observe` returns the exports of an owner with their transport, whether the server and `tlshd` run as `reconcile` left them, and the sessions of its clients. A session has the name a client gives itself, the time since it last renewed its lease, and its `Presence`. `Confirmed` holds files or can take them, `Courtesy` has been silent for longer than its lease.
+`observe` returns the exports of an owner with their transport, whether the server and `tlshd` run as `reconcile` left them, and the sessions of its clients. `Observation::admits` compares the exports with the ones you want. A session has the name a client gives itself, the time since it last renewed its lease, and its `Presence`. `Confirmed` holds files or can take them, `Courtesy` has been silent for longer than its lease.
 
 NFS 4 reports sessions per server and not per directory. Unmount the clients that `observe` lists before you end their export or stop the machine, as a program with an open file cannot end while its server is away.
 
@@ -298,11 +302,11 @@ Exports and settings that others add later stay as they are, and count for the s
 use zirbana_accounts::Supplier;
 use zirbana_accounts::aws::Account;
 use zirbana_volumes::Locality;
-use zirbana_volumes::filesystems::{Files, MountTarget, MountTargetRequest, Redundancy, Request, Service, SharedFilesystem, Throughput};
+use zirbana_volumes::filesystems::{Files, MountTarget, MountTargetRequest, Redundancy, Request, SharedFilesystem, Throughput};
 
 async fn order(account: &Account, [owner, target]: [Uuid; 2], subnet: &str, machine: &Machine, place: &Locality) -> Result<Mount, Box<dyn Error>> {
     let (filesystems, targets): (&dyn Supplier<SharedFilesystem>, &dyn Supplier<MountTarget>) = (account, account);
-    let request = Request { redundancy: Redundancy::Regional, service: Service::Efs { throughput: Throughput::Elastic, automatic_backups: None } };
+    let request = Request { redundancy: Redundancy::Regional, throughput: Some(Throughput::Elastic), .. };
     let (_, filesystem) = filesystems.order(&request, owner, None, &[request], WITHIN).await?;
     targets.order(&MountTargetRequest { filesystem: &filesystem, subnet, security_groups: None }, target, None, &[], WITHIN).await?;
     let export = account.export(&filesystem, place).await?;
@@ -312,6 +316,14 @@ async fn order(account: &Account, [owner, target]: [Uuid; 2], subnet: &str, mach
 
 Store both UUIDs before the first call. A repeated order finds what the first one bought, also after a lost reply. The request is stated as a change as well, because EFS refuses connections without TLS only by a policy that a finished filesystem takes. Mount targets are refused until then.
 
+Each `Request` has the same settings, whatever the supplier. A setting you leave out is chosen by the supplier in an order and kept in a change. `Capabilities` name the settings that an order needs, those that are fixed by it and those that can change. Any other setting is refused before a request is sent. Where `Tls` can change, every request requires it.
+
+| [INDEX] | [SUPPLIER]  | [NEEDED]                 | [FIXED_BY_THE_ORDER]      | [CHANGEABLE]                      |
+| :-----: | :---------- | :----------------------- | :------------------------ | :-------------------------------- |
+|  [01]   | Amazon EFS  | None                     | Redundancy                | `throughput`, `automatic_backups` |
+|  [02]   | Filestore   | `capacity`, `connection` | Redundancy, tier, network | `capacity`, `iops`                |
+|  [03]   | Azure Files | `capacity`               | Redundancy                | `capacity`, `iops`, `throughput`  |
+
 | [INDEX] | [SUPPLIER]  | [MOUNT_TARGETS]      | [OWNER_OF_A_TARGET]                             | [ENCRYPTION] | [SNAPSHOTS] |
 | :-----: | :---------- | :------------------- | :---------------------------------------------- | :----------- | :---------- |
 |  [01]   | Amazon EFS  | One per zone         | Tag `owning-request/<subnet>` on its filesystem | Tunnel       | None        |
@@ -320,9 +332,11 @@ Store both UUIDs before the first call. A repeated order finds what the first on
 
 `Files::export` returns what a machine mounts. State its network and zone as a `Locality`: a mount target of another network is left out, and one in the same zone comes first. `SharedFilesystem::export_at` gives the export of a single target without a request. `Files::mount_targets` and `Files::snapshots` list what belongs to a filesystem.
 
-Each `Snapshot` is `ready` when its supplier has taken it, so programs can write again. `Snapshot::path` is its folder below the mount. Azure shows that folder about 30 seconds later, and only for a share that was mounted before the snapshot, so wait until it is there before you read it.
+Once `Observation::is_ready` holds for a `Snapshot`, its supplier has taken it and programs can write again. `Snapshot::path` is its folder below the mount. Azure shows that folder about 30 seconds later, and only for a share that was mounted before the snapshot, so wait until it is there before you read it.
 
 `automatic_backups` turns the daily backups that AWS makes of an EFS filesystem on or off. With `None`, AWS decides: it makes them for a new filesystem that is `Zonal`, and none for a `Regional` one. `compare` then names no difference, whatever the filesystem has. AWS keeps each backup for 35 days and charges for it, also after you turn them off or delete the filesystem. Reading a filesystem takes the right `elasticfilesystem:DescribeBackupPolicy`, and a change `elasticfilesystem:PutBackupPolicy`.
+
+Amazon EFS puts a `Zonal` filesystem into the zone of its account, which `Account::in_zone` takes as a name or an ID. EFS takes names alone, so an ID also needs the right `ec2:DescribeAvailabilityZones`.
 
 ### [07.1]-[PRICES_AND_LIMITS]
 
@@ -335,7 +349,7 @@ use zirbana_volumes::filesystems::Request;
 use zirbana_volumes::offers::{Offers, Order};
 
 async fn review(account: &Account, request: Request<'_>) -> Result<String, Box<dyn Error>> {
-    let offer = account.offer(Order::from(request), Timestamp::now()).await;
+    let offer = account.offer(Order::Filesystem { request, current: None }, Timestamp::now()).await;
     match offer.exceeded().next() {
         Some(quota) => Err(quota.to_string().into()),
         None => Ok(offer.to_string()),
@@ -343,7 +357,7 @@ async fn review(account: &Account, request: Request<'_>) -> Result<String, Box<d
 }
 ```
 
-`Order::from` takes a `Request` or a `MountTargetRequest`, and `Order::Snapshot` a filesystem. For a filesystem whose network does not exist yet, fill in a `FilesystemOrder`. With its `current`, it is a change: settings you leave out stay as they are, the price is the one after the change, and limits count what is added.
+`Order` is a filesystem, a mount target or a snapshot. It may lack what does not exist yet, such as the network of a `Request`. With its `current`, the order of a filesystem is a change: settings you leave out stay as they are, the price is the one after the change, and limits count what is added.
 
 | [INDEX] | [SUPPLIER]  | [FIXED]                                                | [BY_USE]                                                         |
 | :-----: | :---------- | :----------------------------------------------------- | :--------------------------------------------------------------- |
@@ -353,7 +367,7 @@ async fn review(account: &Account, request: Request<'_>) -> Result<String, Box<d
 
 - `Offer::estimate` is an [`Estimate`](../../cloud/costs/README.md#04-prices). `fixed` adds up what is due however much you use
 - `Estimate::metered` returns the rate of everything that follows from use. `Estimate::rate` has no answer while there is such a part
-- `Estimate::failures` name a price list that could not be read, and `omissions` what the list does not state
+- `Estimate::gaps` name a price list that could not be read as `Gap::Unread`, and what the list does not state as `Gap::Omitted`
 - `Offer::quotas` has a `Quota` or an error for each limit. Prices and limits are read apart, so one can fail without the other
 - Limits of a single filesystem name it, such as `Mount targets per Availability Zone euc1-az2 of fs-1`
 - Largest size or throughput of such a filesystem is listed only when the order goes beyond it
@@ -362,9 +376,9 @@ async fn review(account: &Account, request: Request<'_>) -> Result<String, Box<d
 What a supplier does by itself counts too:
 - AWS makes daily backups of a new filesystem in one zone and charges for them. Their price names `automaticBackups`, which turns them off
 - AWS takes off provisioned throughput what the stored files include, so the amount is the one of an empty filesystem
-- Azure picks `iops` and `throughput_mibps` that you leave out. The estimate asks it which
+- Azure picks `iops` and `throughput` that you leave out. The estimate asks it which
 - Snapshots of Filestore take their space from the instance and cost nothing beside it
-- Filestore rates that fall with the amount are named in `omissions`, as the amounts of all your instances count together
+- Filestore rates that fall with the amount are named in `gaps`, as the amounts of all your instances count together
 
 | [INDEX] | [SUPPLIER]   | [RIGHTS]                                                                                        |
 | :-----: | :----------- | :---------------------------------------------------------------------------------------------- |

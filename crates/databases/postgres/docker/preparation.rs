@@ -9,7 +9,7 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana_docker::{Docker, DockerError, Namespace};
+use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_registry::PinnedImage;
 use zirbana_terminal::process::CommandError;
 
@@ -120,8 +120,7 @@ impl Preparation {
 // --- [SANITIZED_ARCHIVES]
 
 pub async fn sanitize(
-    docker: &Docker,
-    namespace: &Namespace,
+    docker: &ProjectClient,
     image: &str,
     mut archive: impl AsyncRead + Unpin + Send + 'static,
     preparation: &Preparation,
@@ -132,37 +131,30 @@ pub async fn sanitize(
         let (copy, VerifiedRestore { excluded, .. }) = administrator.restore(&manifest, archive).await?;
         copy.sanitize(Snapshot { excluded, ..manifest.snapshot.clone() }, None, preparation, output).await
     };
-    let sanitized = TemporaryServer { image, settings: &manifest.snapshot.settings, storage: Storage::Unsynced }.with_server(docker, namespace, sanitizing).await;
+    let sanitized = TemporaryServer { image, settings: &manifest.snapshot.settings, storage: Storage::Unsynced }.with_server(docker, sanitizing).await;
     sanitized.map_err(PostgresError::without_rows)
 }
 
 impl ServerCopy<'_> {
-    pub async fn sanitize(
-        self,
-        docker: &Docker,
-        namespace: &Namespace,
-        image: &PinnedImage,
-        preparation: &Preparation,
-        output: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(Snapshot, Prepared), PostgresError> {
+    pub async fn sanitize(self, docker: &ProjectClient, image: &PinnedImage, preparation: &Preparation, output: &mut (impl AsyncWrite + Unpin)) -> Result<(Snapshot, Prepared), PostgresError> {
         let Self { connection, captured } = self;
         let id = docker.acquire(image, None).await?.id.to_string();
-        let available = available_extensions(docker, namespace, &id).await?;
+        let available = available_extensions(docker, &id).await?;
         let sanitizing = async |session: Session<'_>| {
             session.describe(None, HOSTED).await?.replica.excluded(&available)?;
             let system = session.read(b"SELECT system_identifier FROM pg_control_system()").await?;
             let snapshot = Snapshot { database: connection.database.to_owned(), captured, system, image: image.to_string(), settings: BTreeMap::new(), excluded: BTreeSet::new() };
             session.sanitize(snapshot, Some(&available), preparation, output).await
         };
-        connection.with_client(docker, namespace, id, sanitizing).await.map_err(PostgresError::without_rows)
+        connection.with_client(docker, id, sanitizing).await.map_err(PostgresError::without_rows)
     }
 }
 
 impl Connection<'_> {
-    pub async fn dump(&self, docker: &Docker, namespace: &Namespace, image: &PinnedImage, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
+    pub async fn dump(&self, docker: &ProjectClient, image: &PinnedImage, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
         let database = self.database;
         let id = docker.acquire(image, None).await?.id.to_string();
-        let available = available_extensions(docker, namespace, &id).await?;
+        let available = available_extensions(docker, &id).await?;
         let dumping = async |session: Session<'_>| {
             let exporting = self.with_session(async |connection| {
                 let (mut transaction, Exported { identity, captured, system }) = Exported::begin(connection).await?;
@@ -175,13 +167,13 @@ impl Connection<'_> {
             });
             exporting.await
         };
-        self.with_client(docker, namespace, id, dumping).await
+        self.with_client(docker, id, dumping).await
     }
 }
 
-async fn available_extensions(docker: &Docker, namespace: &Namespace, image: &str) -> Result<BTreeSet<String>, PostgresError> {
+async fn available_extensions(docker: &ProjectClient, image: &str) -> Result<BTreeSet<String>, PostgresError> {
     let server = TemporaryServer { image, settings: &BTreeMap::new(), storage: Storage::Memory };
-    server.with_server(docker, namespace, async |session| session.capabilities().await).await.map(|(_, available)| available)
+    server.with_server(docker, async |session| session.capabilities().await).await.map(|(_, available)| available)
 }
 
 impl Session<'_> {

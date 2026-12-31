@@ -9,10 +9,12 @@ type Reply = { Located: Located } | { Refused: { project: string; reason: string
 interface Located {
     folder: string;
     importsSource: boolean;
+    incompleteConfig: string | undefined;
 }
 
 interface Project {
     config: string;
+    checksScripts: boolean;
     importsSource: boolean;
     composite: boolean;
     rootDir: string;
@@ -69,12 +71,13 @@ function projectReader(entry: string): (config: string) => Project {
         },
     });
     return config => read.getOrInsertComputed(config, () => {
-        const { errors, fileNames, options: { allowImportingTsExtensions, composite = false, rewriteRelativeImportExtensions, rootDir = "/" }, projectReferences = [], raw } = api.parseConfigFile(config);
+        const { errors, fileNames, options: { allowImportingTsExtensions, checkJs = false, composite = false, rewriteRelativeImportExtensions, rootDir = "/" }, projectReferences = [], raw } = api.parseConfigFile(config);
         const faults = [api.readConfigFile(config).error ?? [], errors].flat().filter(({ code }) => code !== 18002 && code !== 18003);
         if (faults.length > 0) throw new Refusal(`is refused by TypeScript: ${formatDiagnostics(faults, api).trimEnd()}`, { cause: config });
         const { include } = (raw ?? {}) as { include?: readonly string[] | null };
         return {
             config,
+            checksScripts: checkJs,
             importsSource: allowImportingTsExtensions === true || rewriteRelativeImportExtensions === true,
             composite,
             rootDir,
@@ -121,10 +124,11 @@ function locate(file: string, folder: string, configs: readonly string[], readPr
         throw new Refusal(`has several projects that could compile \`${file}\`: ${names}. Reference them in a \`tsconfig.json\`, where the first one takes it`, { cause: folder });
     }
     const [[root, config] = []] = found;
-    const outside = own.find(({ config, rootDir }) => root === undefined && dirname(config) === folder && !containsPath(rootDir, folder));
+    const outside = own.find(known => root === undefined && dirname(known.config) === folder && !containsPath(known.rootDir, folder));
     if (outside !== undefined) throw new Refusal(`sets rootDir \`${outside.rootDir}\`, which holds no \`${join(folder, file)}\``, { cause: outside.config });
-    const importsSource = config === undefined ? own.every(project => project.importsSource) : readProject(config).importsSource;
-    return { folder: root ?? folder, importsSource };
+    const project = config === undefined ? undefined : readProject(config);
+    const importsSource = project?.importsSource ?? own.every(known => known.importsSource);
+    return { folder: root ?? folder, importsSource, incompleteConfig: project?.checksScripts === true && !importsSource ? config : undefined };
 }
 
 function answer([, workspace, file, folder, ...configs]: [string, string, string, string, ...string[]]): Reply {

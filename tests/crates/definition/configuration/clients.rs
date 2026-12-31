@@ -177,27 +177,17 @@ fn report_lints(folder: &Path) -> io::Result<()> {
     })
 }
 
-fn reader(language: Language, features: &[&str]) -> Reader {
-    let extension = if language == Language::TypeScript { "ts" } else { "js" };
-    Reader { path: Path::new("shop/zirbana/resources").with_extension(extension), language, features: features.iter().map(|&feature| feature.to_owned()).collect(), .. }
-}
+fn reader(language: Language, features: &[&str]) -> Reader { Reader { path: "shop/zirbana/resources.ts".into(), language, features: features.iter().map(|&feature| feature.to_owned()).collect(), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [HTTP]
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "ts'")]
-#[case::javascript(Language::JavaScript, "js'")]
 #[tokio::test]
-async fn a_program_calls_a_described_process_with_the_types_of_each_answer(
-    #[case] language: Language,
-    #[case] import: &str,
-    #[values(Library::Embedded, Library::Referenced)] library: Library,
-) -> Result<(), Box<dyn Error>> {
-    let program = include_str!("clients/orders.ts").replace(".ts'", &format!(".{import}"));
-    let project = project(&[("api/openapi.json", include_str!("clients/openapi.json")), ("shop/main.ts", &program)])?;
-    let reader = Reader { library, ..reader(language, &["allowImportingTsExtensions"]) };
+async fn a_program_calls_a_described_process_with_the_types_of_each_answer(#[values(Library::Embedded, Library::Referenced)] library: Library) -> Result<(), Box<dyn Error>> {
+    let project = project(&[("api/openapi.json", include_str!("clients/openapi.json")), ("shop/main.ts", include_str!("clients/orders.ts"))])?;
+    let reader = Reader { library, ..reader(Language::TypeScript, &["allowImportingTsExtensions"]) };
     assert_eq!(write_caller(project.path(), &reader, &json!({ "openapi": { "document": "openapi.json" } })).await?, Ok(()));
     check_types(project.path())?;
     let orders = Orders::start(project.path(), "server.js")?;
@@ -217,12 +207,11 @@ async fn a_failure_narrows_by_its_status_beside_a_range_and_a_default() -> Resul
 // --- [GRPC]
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "ts'")]
-#[case::javascript(Language::JavaScript, "js'")]
+#[case::typescript(Language::TypeScript)]
+#[case::javascript(Language::JavaScript)]
 #[tokio::test]
-async fn a_program_calls_a_grpc_service_through_the_official_client(#[case] language: Language, #[case] import: &str) -> Result<(), Box<dyn Error>> {
-    let program = include_str!("clients/stock.ts").replace(".ts'", &format!(".{import}"));
-    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM), ("shop/main.ts", &program)])?;
+async fn a_program_calls_a_grpc_service_through_the_official_client(#[case] language: Language) -> Result<(), Box<dyn Error>> {
+    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM), ("shop/main.ts", include_str!("clients/stock.ts"))])?;
     assert_eq!(write_caller(project.path(), &reader(language, &CONNECT), &json!({ "grpc": { "protos": "proto" } })).await?, Ok(()));
     check_types(project.path())?;
     run_command(Command::new("node").arg(project.path().join("shop/main.ts")))?;
@@ -263,7 +252,7 @@ async fn a_python_program_calls_a_process_blocking_and_awaited(
     ];
     let project = project(&sources)?;
     fs_err::os::unix::fs::symlink(format!("{ROOT}/.venv"), project.path().join(".venv"))?;
-    let reader = Reader { path: "shop/app_resources/__init__.py".into(), language: Language::Python, library, features: [distribution.to_owned()].into() };
+    let reader = Reader { path: "shop/app_resources/__init__.py".into(), language: Language::Python, library, features: [distribution.to_owned()].into(), .. };
     assert_eq!(write_caller(project.path(), &reader, &api).await?, Ok(()));
     run_command(&mut type_checker(&project.path().join("shop")))?;
     let orders = Orders::start(project.path(), server)?;

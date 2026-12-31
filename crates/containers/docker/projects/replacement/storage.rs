@@ -3,13 +3,14 @@ use std::path::{Path, PathBuf};
 
 use bollard::models::{ChangeType, ContainerCreateBody, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig};
 
-use crate::client::Docker;
+use super::records::Receipt;
+use crate::client::ProjectClient;
 use crate::containers::Container;
 use crate::containers::specification::ContainerSpec;
 use crate::containers::succession::{is_same_storage, paths_overlap};
 use crate::errors::{DockerError, decode};
 use crate::networks::joined;
-use crate::ownership::Project;
+use crate::ownership::{Label, Project};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -53,11 +54,14 @@ fn inherited_mounts<'host>(host: &'host mut HostConfig, storage: &[Mount], previ
 
 // --- [COPIES]
 
-pub(super) fn copied(container: &Container) -> Result<ContainerCreateBody, DockerError> {
+pub(super) fn copied(project: &Project, container: &Container, transaction: String) -> Result<ContainerCreateBody, DockerError> {
     let Container { id, name, inspection, .. } = container;
     let (config, host) = (inspection.config.clone().unwrap_or_default(), inspection.host_config.clone().unwrap_or_default());
     let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
     let defaults = decode(name, &serde_json::to_vec(&config)?)?;
+    let earlier = Receipt::read(project, container.labels()).map_or_default(|receipt| receipt.renews);
+    let receipt = Receipt { transaction, position: 0, keeps_predecessor: false, predecessor: None, renews: earlier.into_iter().chain([id.clone()]).collect() };
+    let labels = container.labels().cloned().into_iter().flatten().chain(project.namespace.keyed([(Label::Replacement, serde_json::to_string(&receipt)?)]));
     let previous = inspection.mounts.as_deref().unwrap_or_default();
     let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume"));
     let storage = volumes.map(|mount| Mount { typ: Some(MountType::VOLUME), target: mount.destination.clone(), ..Mount::default() }).collect::<Vec<_>>();
@@ -68,17 +72,18 @@ pub(super) fn copied(container: &Container) -> Result<ContainerCreateBody, Docke
         exposed_ports: config.exposed_ports.filter(|_| !borrows_network),
         entrypoint: Some(config.entrypoint.unwrap_or_default()),
         image: inspection.image.clone(),
+        labels: Some(labels.collect()),
         host_config: Some(host),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(container).collect()) }),
         ..defaults
     })
 }
 
-impl Docker {
-    pub(super) async fn copy(&self, project: &Project, Container { id, inspection, .. }: &Container, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
+impl ProjectClient {
+    pub(super) async fn copy(&self, Container { id, inspection, .. }: &Container, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let is_read_only = inspection.host_config.as_ref().is_some_and(|host| host.readonly_rootfs == Some(true));
         let previous = inspection.mounts.as_deref().unwrap_or_default();
-        let copy = self.create_named(project, &BTreeSet::new(), name, body).await?;
+        let copy = self.create_named(&BTreeSet::new(), name, body).await?;
         let copying = async {
             let changes = if is_read_only { None } else { self.api().container_changes(id).await? };
             let [folders, paths] = changed_paths(changes.as_deref().unwrap_or_default(), previous);

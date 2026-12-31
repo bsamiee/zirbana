@@ -67,7 +67,6 @@ pub struct DiskFilesystem {
 }
 
 impl DiskFilesystem {
-    #[must_use]
     pub fn read(device: &BlockDevice, format: Format) -> Option<Self> {
         let uuid = device.uuid.as_deref()?.parse().ok()?;
         (device.filesystem.as_deref()? == format.to_string()).then_some(Self { uuid, format })
@@ -85,11 +84,10 @@ impl DiskFilesystem {
                 linked=$(test ! "/dev/disk/by-uuid/$1" -ef "$device" || echo linked)
                 printf '%s\0' "$device" "$number" "$format" "$linked"
             done"#;
-        let reply = machine.exec(shell(DEVICES).args([self.uuid.to_string()])).await?;
-        let devices = machine.records::<4>("devices of a filesystem", &reply)?.into_iter().map(|[path, number, format, linked]| Device {
-            path: OsStr::from_bytes(path).into(),
-            number: String::from_utf8_lossy(number).into_owned(),
-            format: String::from_utf8_lossy(format).into_owned(),
+        let devices = machine.records::<4>("devices of a filesystem", shell(DEVICES).args([self.uuid.to_string()])).await?.into_iter().map(|[path, number, format, linked]| Device {
+            path: OsStr::from_bytes(&path).into(),
+            number: String::from_utf8_lossy_owned(number),
+            format: String::from_utf8_lossy_owned(format),
             is_linked: !linked.is_empty(),
         });
         Ok(devices.collect())

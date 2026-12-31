@@ -39,7 +39,9 @@ To hand a bucket over, state it as `existing` in the former app and apply. Then 
 
 `public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Public ACLs that somebody set on an adopted bucket or its objects no longer count. Plans report that a public bucket has no public route.
 
-`expire` sets a maximum age in whole days, including objects written before the rule. Plans show `data: deleted` when adding or shortening expiry or removing `lock`. [Protection](definition.md#022-protection) leaves expiry in effect. Expiry rules also schedule cleanup of multipart uploads unfinished for seven days.
+`expire` sets a maximum age in whole days, including objects written before the rule. Plans show `data: deleted` when adding or shortening expiry or removing `lock`. [Protection](definition.md#022-protection) leaves expiry in effect.
+
+Multipart uploads that stay unfinished for seven days end in every bucket that the engine makes, and their parts are deleted. An adopted bucket gets that with `expire` alone, and otherwise keeps its own rules. Plans show `unfinishedUploadDays` where the rule is missing.
 
 `origins` lists exact browser origins, for example `['https://shop.example.com']`. Supply scheme, host and any nondefault port. Wildcards are refused.
 
@@ -61,7 +63,7 @@ Server administrators can bypass governance retention. Root can remove the volum
 
 Bucket archives copy visible objects, their content headers, user metadata and supported tags. Each entry records a SHA-256 digest of the bytes and the source version ID when available. Earlier versions, delete markers, holds and unfinished multipart uploads stay outside the archive.
 
-[Select an archive](backup-and-movement.md#03-failure_and_retention) and [rehearse recovery](backup-and-movement.md#04-test) with `zirbana backup test production --resource bucket:media --archive "$ARCHIVE"`.
+[Select an archive](backup-and-movement.md#03-failure_and_retention) and [rehearse recovery](backup-and-movement.md#04-test) with `zirbana backup test production bucket:media "$ARCHIVE"`.
 
 ### [02.2]-[RESTORE_CONDITIONS]
 
@@ -69,7 +71,7 @@ Pause independent writers while a capture lists the bucket, or until it ends if 
 
 Captures read the objects of their listing. A bucket with `lock` keeps versions, so an object replaced or deleted after the listing is read as it was. In other buckets, a backup fails with the name of such an object.
 
-Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana backup restore production --resource bucket:media --archive "$ARCHIVE"`. Review the keys and conditions for the destination server before applying. Plans report the conditions as `supported` for the [catalog versions](../../crates/infrastructure/placement/images.toml) of SeaweedFS and RustFS. Recovery derives support from the selected software without probing the endpoint.
+Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana backup restore production bucket:media "$ARCHIVE"`. Review the keys and conditions for the destination server before applying. Plans report the conditions as `supported` for the [catalog versions](../../crates/infrastructure/placement/images.toml) of SeaweedFS and RustFS. Recovery derives support from the selected software without probing the endpoint.
 
 | [INDEX] | [CHANGE]                          | [REQUEST]                                | [CONDITION]                       |
 | :-----: | :-------------------------------- | :--------------------------------------- | :-------------------------------- |

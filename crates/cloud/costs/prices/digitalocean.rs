@@ -1,21 +1,13 @@
-use core::iter;
-
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::{Cache, Provider, ProviderError, digitalocean::Client, http::pages};
+use zirbana_accounts::{Cache, ProviderError, digitalocean::Client};
 
 use super::{Measure, Price, PriceList, Product, Query, Tier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Page {
-    skus: Vec<Sku>,
-    next_page_token: Option<String>,
-}
 
 #[derive(Deserialize)]
 struct Sku {
@@ -61,12 +53,9 @@ impl PriceList for Client {
     fn cache(&self) -> &Cache { &self.cache }
 
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
-        let skus = pages(Provider::Digitalocean, String::new(), async |token: String| {
-            let parameters = iter::once(("page_size", "100")).chain((!token.is_empty()).then_some(("page_token", token.as_str()))).collect::<Vec<_>>();
-            let page = self.get::<Page>(["catalog", "product-groups", query.service, "skus"], &parameters).await?;
-            Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()))))
-        });
-        let skus = skus.try_collect::<Vec<_>>().await?;
+        let mut first = self.url(["catalog", "product-groups", query.service, "skus"])?;
+        first.query_pairs_mut().append_pair("page_size", "100");
+        let skus = self.follow::<Sku>(first).try_collect::<Vec<_>>().await?;
         Ok(skus.into_iter().map(Product::from).filter(|product| query.selects(product)).collect())
     }
 }

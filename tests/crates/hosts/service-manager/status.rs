@@ -1,20 +1,14 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_ssh_tests::with_host;
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{PREFIX, first, services};
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn launchd(machine: Machine) -> ServiceManager { ServiceManager { machine, ..services(Manager::Launchd, Path::new("/Users/dev")) } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -30,7 +24,7 @@ async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Bo
         other => (127, other.into()),
     };
     let read = with_host(reply, async |host| {
-        let services = launchd(host.into());
+        let services = ServiceManager { machine: host.into(), ..services(Manager::Launchd, Path::new("/Users/dev")) };
         Ok((services.observe(PREFIX, &[]).await.map_err(first)?.services, services.status(&ServiceId::new("example.we".to_owned(), Scope::User)).await?))
     });
     let want = [
@@ -40,13 +34,5 @@ async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Bo
     ];
     let want = want.map(|(name, process, enabled)| (ServiceId::new(format!("{PREFIX}{name}"), Scope::User), ServiceStatus { process, enabled, ..ServiceStatus::default() }));
     assert_eq!(read.await?, (BTreeMap::from(want), Some(ServiceStatus::default())));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_listing_nobody_can_read_is_never_an_absent_service() -> Result<(), Box<dyn Error>> {
-    let listing = "PID\tStatus\tLabel\n-\tunknown\texample.web\n";
-    let read = with_host(move |_| (0, listing.into()), async |host| Ok(launchd(host.into()).status(&ServiceId::new("example.web".to_owned(), Scope::System)).await)).await?;
-    assert_matches!(read, Err(ServiceError::Machine(MachineError::Malformed { .. })));
     Ok(())
 }

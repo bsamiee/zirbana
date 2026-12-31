@@ -38,10 +38,8 @@ impl Access {
         Ok(Self(config))
     }
 
-    #[must_use]
     pub const fn server(&self) -> &Uri { &self.0.cluster_url }
 
-    #[must_use]
     pub fn namespace(&self) -> &str { &self.0.default_namespace }
 }
 
@@ -114,7 +112,6 @@ impl Cluster {
         Ok(Self::sending(config.cluster_url.clone(), kube::Client::new(service, config.default_namespace), None))
     }
 
-    #[must_use]
     pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Self {
         Self::sending(self.server, self.connection, Some(Arc::new(fence)))
     }
@@ -137,17 +134,14 @@ impl Cluster {
         Self { server, connection, client, clock }
     }
 
-    #[must_use]
     pub const fn server(&self) -> &Uri { &self.server }
 
-    #[must_use]
     pub const fn api(&self) -> &kube::Client { &self.client }
 
     pub(crate) fn server_time(&self, local: Timestamp) -> Timestamp { self.clock.at(local) }
 
     pub async fn version(&self) -> Result<Info, KubernetesError> { Ok(self.client.apiserver_version().await?) }
 
-    #[must_use]
     pub fn namespace(&self, name: impl Into<String>, owner: Owner) -> Namespace { Namespace { cluster: self.clone(), name: name.into(), owner } }
 }
 
@@ -168,19 +162,14 @@ impl Owner {
 
     pub(crate) fn read(labels: &BTreeMap<String, String>) -> Option<Self> { Self::new(labels.get(Self::MANAGER)?.clone(), labels.get(Self::PROJECT)?.clone()).ok() }
 
-    #[must_use]
     pub fn manager(&self) -> &str { &self.manager }
 
-    #[must_use]
     pub fn project(&self) -> &str { &self.project }
 
-    #[must_use]
     pub fn field_manager(&self) -> String { format!("{}:{}", self.manager, self.project) }
 
-    #[must_use]
     pub fn labels(&self) -> BTreeMap<String, String> { [(Self::MANAGER, &self.manager), (Self::PROJECT, &self.project)].into_iter().map(|(key, value)| (key.to_owned(), value.clone())).collect() }
 
-    #[must_use]
     pub fn owns(&self, labels: Option<&BTreeMap<String, String>>) -> bool {
         labels.is_some_and(|labels| labels.get(Self::MANAGER) == Some(&self.manager) && labels.get(Self::PROJECT) == Some(&self.project))
     }
@@ -194,16 +183,12 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    #[must_use]
     pub const fn cluster(&self) -> &Cluster { &self.cluster }
 
-    #[must_use]
     pub fn name(&self) -> &str { &self.name }
 
-    #[must_use]
     pub const fn owner(&self) -> &Owner { &self.owner }
 
-    #[must_use]
     pub fn objects<K: Resource<Scope: Scope, DynamicType = ()>>(&self) -> Api<K> { K::Scope::objects(self) }
 }
 

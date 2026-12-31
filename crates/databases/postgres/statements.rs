@@ -33,7 +33,6 @@ pub enum Type {
 }
 
 impl Type {
-    #[must_use]
     pub fn base(&self) -> &Self {
         match self {
             Self::Domain { base, .. } => base.base(),
@@ -41,7 +40,6 @@ impl Type {
         }
     }
 
-    #[must_use]
     pub fn is_nullable(&self) -> bool {
         match self {
             Self::Domain { base, is_nullable, .. } => *is_nullable && base.is_nullable(),

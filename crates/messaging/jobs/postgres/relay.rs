@@ -1,21 +1,20 @@
-use core::{hash::BuildHasher, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::{hash::BuildHasher, iter, time::Duration};
+use std::collections::BTreeMap;
 use std::error::Report;
 use std::hash::RandomState;
 use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use jiff::Timestamp;
-use serde::Deserialize;
 use serde_json::value::RawValue;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
-use sqlx::{Acquire, PgConnection, types::Json};
+use sqlx::{Acquire, PgConnection};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use super::schema::Schema;
-use super::{REQUEST_LIMIT, SILENCE_LIMIT, connect_listener, receive_notification, subscribe_channels, with_application_name, with_request_timeout};
+use super::{REQUEST_LIMIT, SILENCE_LIMIT, ask, connect_listener, receive_notification, subscribe_channels, with_application_name, with_request_timeout};
 use crate::errors::JobsError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -34,7 +33,6 @@ pub struct Clocks {
 }
 
 impl Clocks {
-    #[must_use]
     pub fn now() -> Self { Self { monotonic: Instant::now(), wall: Timestamp::now() } }
 
     fn since(self, earlier: Self) -> Duration {
@@ -48,38 +46,35 @@ pub struct Reconnection {
     seed: u64,
     outages: u8,
     refusals: u8,
-    connected: Option<Clocks>,
-}
-
-impl Reconnection {
-    #[must_use]
-    pub const fn new(seed: u64) -> Self { Self { seed, outages: 0, refusals: 0, connected: None } }
-
-    #[must_use]
-    pub const fn connected(self, now: Clocks) -> Self { Self { connected: Some(now), ..self } }
-
-    #[must_use]
-    pub fn interrupted(self, error: &JobsError, now: Clocks) -> (Self, Wait) {
-        let former = self.connected.filter(|&since| now.since(since) > REQUEST_LIMIT).map_or(self, |_| Self::new(self.seed));
-        let (next, failures, limit) = if error.is_transient() {
-            (Self { outages: former.outages.saturating_add(1), ..former }, former.outages, REQUEST_LIMIT)
-        } else {
-            (Self { refusals: former.refusals.saturating_add(1), ..former }, former.refusals, REFUSAL_LIMIT)
-        };
-        let delays = ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(limit / 2).with_jitter().with_jitter_seed(self.seed).without_max_times();
-        (Self { connected: None, ..next }, Wait { since: now, delay: delays.build().nth(failures.into()).unwrap_or(limit) })
-    }
+    connection: Connection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Wait {
-    since: Clocks,
-    delay: Duration,
+enum Connection {
+    Untried,
+    Open { since: Clocks },
+    Lost { at: Clocks, delay: Duration },
 }
 
-impl Wait {
-    #[must_use]
-    pub fn remaining(self, now: Clocks) -> Option<Duration> { self.delay.checked_sub(now.since(self.since)).filter(|remaining| !remaining.is_zero()) }
+impl Reconnection {
+    pub const fn new(seed: u64) -> Self { Self { seed, outages: 0, refusals: 0, connection: Connection::Untried } }
+
+    pub const fn connected(self, now: Clocks) -> Self { Self { connection: Connection::Open { since: now }, ..self } }
+
+    pub fn interrupted(self, error: &JobsError, now: Clocks) -> Self {
+        let has_held = matches!(self.connection, Connection::Open { since } if now.since(since) > REQUEST_LIMIT);
+        let mut next = if has_held { Self::new(self.seed) } else { self };
+        let (failures, limit) = if error.is_transient() { (&mut next.outages, REQUEST_LIMIT) } else { (&mut next.refusals, REFUSAL_LIMIT) };
+        let delays = ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(limit / 2).with_jitter().with_jitter_seed(self.seed).without_max_times();
+        let delay = delays.build().nth(usize::from(*failures)).unwrap_or(limit);
+        *failures = failures.saturating_add(1);
+        Self { connection: Connection::Lost { at: now, delay }, ..next }
+    }
+
+    pub fn remaining(self, now: Clocks) -> Option<Duration> {
+        let Connection::Lost { at, delay } = self.connection else { return None };
+        delay.checked_sub(now.since(at)).filter(|remaining| !remaining.is_zero())
+    }
 
     async fn elapsed(self) {
         while let Some(remaining) = self.remaining(Clocks::now()) {
@@ -90,57 +85,39 @@ impl Wait {
 
 // --- [RELAYS]
 
-#[derive(Debug)]
-struct Login {
-    options: PgConnectOptions,
-    schema: Schema,
+#[derive(Debug, Clone)]
+pub struct Login {
+    pub options: PgConnectOptions,
+    pub schema: Schema,
+}
+
+impl From<PgConnectOptions> for Login {
+    fn from(options: PgConnectOptions) -> Self { Self { options, schema: Schema::default() } }
 }
 
 #[derive(Debug)]
 pub struct OutboxRelay {
-    source: Login,
-    destinations: BTreeMap<String, Arc<Login>>,
-}
-
-impl OutboxRelay {
-    #[must_use]
-    pub const fn new(options: PgConnectOptions, schema: Schema) -> Self { Self { source: Login { options, schema }, destinations: BTreeMap::new() } }
-
-    #[must_use]
-    pub fn with_destination(mut self, destination: String, options: PgConnectOptions, schema: Schema) -> Self {
-        self.destinations.insert(destination, Arc::new(Login { options, schema }));
-        self
-    }
-
-    #[must_use]
-    pub const fn connections(transfers: usize) -> u64 { 2 + transfers as u64 }
-
-    #[must_use]
-    pub fn spawn(self) -> RunningRelay {
-        let (destinations, logins) = watch::channel(self.destinations);
-        let (reporting, failures) = watch::channel(BTreeMap::new());
-        let deliveries = TaskTracker::new();
-        let supervising = tokio::spawn(Arc::new(Source { login: self.source, failures: reporting, deliveries: deliveries.clone() }).supervise(logins));
-        RunningRelay { supervising: AbortOnDropHandle::new(supervising), deliveries, destinations, failures }
-    }
-}
-
-#[derive(Debug)]
-pub struct RunningRelay {
     supervising: AbortOnDropHandle<!>,
     deliveries: TaskTracker,
     destinations: watch::Sender<BTreeMap<String, Arc<Login>>>,
     failures: watch::Receiver<BTreeMap<String, JobsError>>,
 }
 
-impl RunningRelay {
-    pub fn connect(&self, destination: String, options: PgConnectOptions, schema: Schema) {
-        self.destinations.send_modify(|destinations| drop(destinations.insert(destination, Arc::new(Login { options, schema }))));
+impl OutboxRelay {
+    pub const fn connections(transfers: usize) -> u64 { 2 + transfers as u64 }
+
+    pub fn spawn(source: Login, destinations: impl IntoIterator<Item = (String, Login)>) -> Self {
+        let (destinations, logins) = watch::channel(destinations.into_iter().map(|(destination, login)| (destination, Arc::new(login))).collect());
+        let (reporting, failures) = watch::channel(BTreeMap::new());
+        let deliveries = TaskTracker::new();
+        let supervising = tokio::spawn(Arc::new(Source { login: source, failures: reporting, deliveries: deliveries.clone() }).supervise(logins));
+        Self { supervising: AbortOnDropHandle::new(supervising), deliveries, destinations, failures }
     }
+
+    pub fn connect(&self, destination: String, login: Login) { self.destinations.send_modify(|destinations| drop(destinations.insert(destination, Arc::new(login)))); }
 
     pub fn disconnect(&self, destination: &str) { self.destinations.send_if_modified(|destinations| destinations.remove(destination).is_some()); }
 
-    #[must_use]
     pub fn failures(&self) -> watch::Receiver<BTreeMap<String, JobsError>> { self.failures.clone() }
 
     pub async fn close(self) -> BTreeMap<String, JobsError> {
@@ -257,45 +234,39 @@ impl Source {
         subscribe_channels(sending, &mut source, &[None, Some(String::new())]).await?;
         let mut target = connect_listener(options).await?;
         subscribe_channels(receiving, &mut target, &[Some(String::new())]).await?;
+        let mut reply = None::<Reply>;
         loop {
-            let answer = with_request_timeout(sending.meet(Acquire::acquire(&mut source).await?, (receiving, Acquire::acquire(&mut target).await?), destination)).await?;
-            while !with_request_timeout(sending.open_routes(Acquire::acquire(&mut source).await?, &answer)).await? {}
-            let unserved = answer.unserved(destination)?;
-            *reconnection = reconnection.connected(Clocks::now());
-            unserved.iter().for_each(|error| tracing::warn!(destination, error = %Report::new(error), "Outbox messages wait for their queue"));
-            self.report(destination, unserved);
-            self.forward(destination, (&mut source, sending), (&mut target, receiving), &answer).await?;
-        }
-    }
-
-    async fn forward(&self, destination: &str, (source, sending): (&mut PgListener, &Schema), (target, receiving): (&mut PgListener, &Schema), answer: &Answer) -> Result<(), JobsError> {
-        let (mut answers, mut pause) = (None::<String>, Duration::ZERO);
-        loop {
-            let batch = with_request_timeout(sending.next_batch(Acquire::acquire(&mut *source).await?, destination, answer, answers.as_deref())).await?;
-            match timeout(batch.as_ref().map_or(REQUEST_LIMIT, |_| pause), answer.woken(source, target, batch.as_deref())).await {
-                Ok(Ok(Wake::Redefined)) => break Ok(()),
-                Ok(Err(error)) => break Err(error),
-                Ok(Ok(Wake::Sent)) | Err(_) => {}
-            }
-            let accepted = match &batch {
-                Some(batch) => with_request_timeout(receiving.accept(Acquire::acquire(&mut *target).await?, batch)).await?,
-                None => Accepted::default(),
+            let exchanged = sending.exchange(Acquire::acquire(&mut source).await?, (receiving, Acquire::acquire(&mut target).await?), destination, reply.as_ref());
+            let Some(next) = with_request_timeout(exchanged).await? else {
+                let is_redefined = timeout(REQUEST_LIMIT, changed(&mut source, &mut target)).await.unwrap_or(Ok(false))?;
+                reply = reply.filter(|_| !is_redefined);
+                continue;
             };
-            (answers, pause) = (Some(accepted.answers), accepted.pause);
+            if reply.as_ref().is_none_or(|former| (&former.missing, &former.foreign) != (&next.missing, &next.foreign)) {
+                let unserved = match next.unserved(destination, |_| true) {
+                    Some(refusal @ JobsError::UnexpectedReceiver { .. }) if !next.serves => break Err(refusal),
+                    unserved => unserved,
+                };
+                *reconnection = reconnection.connected(Clocks::now());
+                unserved.iter().for_each(|error| tracing::warn!(destination, error = %Report::new(error), "Outbox messages wait for their queue"));
+                self.report(destination, unserved);
+            }
+            sleep(next.pause()).await;
+            reply = Some(next);
         }
     }
 
     // --- [FAILURES]
 
     async fn wait(&self, destination: &str, error: JobsError, reconnection: Reconnection) -> Reconnection {
-        let (next, wait) = reconnection.interrupted(&error, Clocks::now());
+        let next = reconnection.interrupted(&error, Clocks::now());
         if error.is_transient() {
             tracing::warn!(destination, error = %Report::new(&error), "Outbox relay interrupted");
         } else {
             tracing::error!(destination, error = %Report::new(&error), "Outbox relay refused");
         }
         self.report(destination, Some(error));
-        wait.elapsed().await;
+        next.elapsed().await;
         next
     }
 
@@ -310,107 +281,62 @@ impl Source {
 
 // --- [EXCHANGES]
 
-enum Wake {
-    Sent,
-    Redefined,
-}
-
-#[derive(Debug)]
-pub(super) struct Answer {
-    text: Box<RawValue>,
-    queues: Answered,
-}
-
-#[derive(Debug, Deserialize)]
-struct Answered {
-    served: BTreeSet<String>,
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct Reply {
+    text: String,
+    serves: bool,
+    is_busy: bool,
     missing: Vec<String>,
     foreign: Vec<String>,
 }
 
-impl Answer {
-    fn unserved(&self, destination: &str) -> Result<Option<JobsError>, JobsError> {
+impl Reply {
+    pub(super) fn pause(&self) -> Duration { RETRY_INTERVAL * u32::from(self.is_busy) }
+
+    pub(super) fn unserved(&self, destination: &str, is_asked: impl Fn(&str) -> bool) -> Option<JobsError> {
+        let [foreign, missing] = [&self.foreign, &self.missing].map(|queues| queues.iter().filter(|queue| is_asked(queue)).cloned().collect::<Vec<_>>());
         let destination = destination.to_owned();
-        match &self.queues {
-            Answered { served, foreign, .. } if !foreign.is_empty() => {
-                let error = JobsError::UnexpectedReceiver { destination, queues: foreign.clone() };
-                if served.is_empty() { Err(error) } else { Ok(Some(error)) }
-            }
-            Answered { missing, .. } if !missing.is_empty() => Ok(Some(JobsError::MissingQueues { destination, queues: missing.clone() })),
-            Answered { .. } => Ok(None),
+        match (foreign.as_slice(), missing.as_slice()) {
+            ([_, ..], _) => Some(JobsError::UnexpectedReceiver { destination, queues: foreign }),
+            ([], [_, ..]) => Some(JobsError::MissingQueues { destination, queues: missing }),
+            ([], []) => None,
         }
     }
-
-    pub(super) fn serves(&self, queue: &str, destination: &str) -> Result<(), JobsError> {
-        let (destination, queues) = (destination.to_owned(), vec![queue.to_owned()]);
-        match &self.queues {
-            Answered { served, .. } if served.contains(queue) => Ok(()),
-            Answered { foreign, .. } if foreign.iter().any(|unserved| unserved == queue) => Err(JobsError::UnexpectedReceiver { destination, queues }),
-            Answered { .. } => Err(JobsError::MissingQueues { destination, queues }),
-        }
-    }
-
-    async fn woken(&self, source: &mut PgListener, target: &mut PgListener, waiting: Option<&RawValue>) -> Result<Wake, JobsError> {
-        loop {
-            tokio::select! {
-                biased;
-                redefined = receive_notification(target) => break Ok(redefined.map(|_| Wake::Redefined)?),
-                notified = receive_notification(source) => match notified?.payload() {
-                    "" => break Ok(Wake::Redefined),
-                    queue if waiting.is_none() && self.queues.served.contains(queue) => break Ok(Wake::Sent),
-                    _ => {}
-                },
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Accepted {
-    pub(super) answers: String,
-    pub(super) pause: Duration,
-}
-
-impl Default for Accepted {
-    fn default() -> Self { Self { answers: "{}".to_owned(), pause: Duration::ZERO } }
 }
 
 impl Schema {
-    pub(super) async fn elect_relay(&self, source: &mut PgConnection, destination: &str) -> Result<bool, JobsError> {
-        Ok(sqlx::query_scalar(self.sql("SELECT jobs.elect_relay($1)")).bind(destination).fetch_one(source).await?)
+    pub(super) async fn elect_relay(&self, source: &mut PgConnection, destination: &str) -> Result<bool, JobsError> { Ok(ask!(self, source, "jobs.elect_relay($1)", destination)) }
+
+    pub(super) async fn resign_relay(&self, source: &mut PgConnection, destination: &str) -> Result<bool, JobsError> {
+        Ok(ask!(self, source, "pg_advisory_unlock(jobs.lock_id('relay', $1))", destination))
     }
 
-    pub(super) async fn resign_relay(&self, source: &mut PgConnection, destination: &str) -> Result<(), JobsError> {
-        Ok(sqlx::query(self.sql("SELECT jobs.resign_relay($1)")).bind(destination).execute(source).await.map(drop)?)
-    }
-
-    pub(super) async fn meet(&self, source: &mut PgConnection, (receiving, target): (&Self, &mut PgConnection), destination: &str) -> Result<Answer, JobsError> {
-        let routes = sqlx::query_scalar::<_, Box<RawValue>>(self.sql("SELECT jobs.routes($1)")).bind(destination).fetch_one(source).await?;
-        let meet = "SELECT answer, json_build_object('served', ARRAY(SELECT json_object_keys(answer->'routes')), 'missing', answer->'missing', 'foreign', answer->'foreign')
-                    FROM jobs.receiver($1::json) answer";
-        let meeting = sqlx::query_as::<_, (Box<RawValue>, Json<Answered>)>(receiving.sql(meet));
-        let (text, Json(queues)) = meeting.bind(routes.get()).fetch_one(target).await?;
-        Ok(Answer { text, queues })
-    }
-
-    pub(super) async fn open_routes(&self, source: &mut PgConnection, answer: &Answer) -> Result<bool, JobsError> {
-        Ok(sqlx::query_scalar(self.sql("SELECT jobs.open_routes($1::json)")).bind(answer.text.get()).fetch_one(source).await?)
-    }
-
-    pub(super) async fn next_batch(&self, source: &mut PgConnection, destination: &str, answer: &Answer, answers: Option<&str>) -> Result<Option<Box<RawValue>>, JobsError> {
-        let next = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(self.sql("SELECT conflicts, batch FROM jobs.next_batch($1::json, $2::json)"));
-        let (conflicts, batch) = next.bind(answer.text.get()).bind(answers).fetch_one(source).await?;
+    pub(super) async fn exchange(&self, source: &mut PgConnection, (receiving, target): (&Self, &mut PgConnection), destination: &str, reply: Option<&Reply>) -> Result<Option<Reply>, JobsError> {
+        let next = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(self.sql("SELECT conflicts, batch FROM jobs.next_batch($1, $2::json)"));
+        let (conflicts, batch) = next.bind(destination).bind(reply.map(|reply| reply.text.as_str())).fetch_one(source).await?;
         conflicts.iter().for_each(|conflict| tracing::error!(destination, conflict, "Outbox message conflicted with an earlier receipt or was refused"));
-        Ok(batch)
-    }
-
-    pub(super) async fn accept(&self, target: &mut PgConnection, batch: &RawValue) -> Result<Accepted, JobsError> {
-        let accept = sqlx::query_as::<_, (String, bool)>(self.sql("SELECT answers::text, (answers->>'is_busy')::boolean FROM jobs.accept_messages($1::json) answers"));
-        let (answers, is_busy) = accept.bind(batch.get()).fetch_one(target).await?;
-        Ok(Accepted { answers, pause: if is_busy { RETRY_INTERVAL } else { Duration::ZERO } })
+        let Some(batch) = batch else { return Ok(None) };
+        let accept = sqlx::query_as::<_, Reply>(receiving.sql(
+            "SELECT r::text AS text, (r->>'is_busy')::boolean AS is_busy, a.* FROM jobs.accept_messages($1::json) r CROSS JOIN LATERAL (
+                 SELECT coalesce(bool_or(answer = 'served'), false) AS serves, coalesce(array_agg(queue) FILTER (WHERE answer = 'missing'), '{}') AS missing,
+                        coalesce(array_agg(queue) FILTER (WHERE answer = 'foreign'), '{}') AS \"foreign\" FROM json_populate_recordset(NULL::jobs.route, r->'routes')) a",
+        ));
+        Ok(Some(accept.bind(batch.get()).fetch_one(target).await?))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn seed(address: &str) -> u64 { RandomState::new().hash_one(address) }
+
+async fn changed(source: &mut PgListener, target: &mut PgListener) -> Result<bool, JobsError> {
+    tokio::select! {
+        biased;
+        redefined = receive_notification(target) => Ok(redefined.map(|_| true)?),
+        sent = receive_notification(source) => {
+            drop(sent?);
+            iter::from_fn(|| source.next_buffered()).for_each(drop);
+            Ok(false)
+        }
+    }
+}

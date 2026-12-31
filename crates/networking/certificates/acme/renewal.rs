@@ -4,11 +4,8 @@ use std::error::Report;
 
 use instant_acme::{CertificateIdentifier, RenewalInfo};
 use jiff::Timestamp;
-use rustls_pki_types::Der;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use x509_cert::der::{Decode, EncodeValue};
-use x509_cert::ext::pkix::AuthorityKeyIdentifier;
 
 use super::Account;
 use super::errors::RequestError;
@@ -27,12 +24,7 @@ impl TryFrom<&Certificate> for CertificateId {
     type Error = CertificateError;
 
     fn try_from(certificate: &Certificate) -> Result<Self, CertificateError> {
-        let parsed = x509_cert::Certificate::from_der(&certificate.leaf)?;
-        let contents = parsed.tbs_certificate();
-        let authority = contents.get_extension::<AuthorityKeyIdentifier>()?.and_then(|(_, extension)| extension.key_identifier).ok_or(CertificateError::NoAuthority)?;
-        let mut serial = Vec::new();
-        contents.serial_number().encode_value(&mut serial)?;
-        let CertificateIdentifier { authority_key_identifier, serial } = CertificateIdentifier::new(Der::from_slice(authority.as_bytes()), Der::from_slice(&serial));
+        let CertificateIdentifier { authority_key_identifier, serial } = CertificateIdentifier::try_from(&certificate.leaf).map_err(|_| CertificateError::NoAuthority)?;
         Ok(Self { authority: authority_key_identifier.into_owned(), serial: serial.into_owned() })
     }
 }

@@ -1,0 +1,27 @@
+{
+	"lockfileVersion": "13.0",
+	"settings": {"catalogs": {"default": {"left-pad": "1.3.0"}}},
+	"projects": {
+		".": {},
+		"apps/portfolio": {
+			"dependencies": {
+				"@studio/unrelated": {"specifier": "workspace:*", "injected": true},
+				"bar": {"specifier": "file:../../vendor/bar-1.0.0.tgz", "version": "file:vendor/bar-1.0.0.tgz"},
+				"foo": {"specifier": "file:../../vendor/foo", "version": "file:vendor/foo"},
+				"left-pad": "catalog:",
+			},
+			"optionalDependencies": {"ui": "workspace:@studio/ui@*"},
+		},
+		"packages/tokens": {},
+		"packages/ui": {"name": "@studio/ui", "devDependencies": {"@studio/tokens": "1.0.0"}},
+		"packages/unrelated": {"dependencies": {"@studio/ui": "workspace:*"}},
+	},
+	"packages": {
+		"@studio/tokens@1.0.0": {"integrity": "sha512-AAAA"},
+		"@studio/unrelated@file:packages/unrelated": {"dependencies": {"@studio/ui": {"specifier": "workspace:*", "version": "link:packages/ui"}}},
+		"bar@file:vendor/bar-1.0.0.tgz": {"resolution": {"tarball": "file:vendor/bar-1.0.0.tgz"}, "integrity": "sha512-AAAA"},
+		"foo@file:vendor/foo": {"dependencies": {"@studio/tokens": {"specifier": "workspace:*", "version": "link:packages/tokens"}}},
+		"left-pad@1.3.0": {"integrity": "sha512-AAAA", "dependencies": {"pad": "file:vendor/pad-1.0.0.tgz"}},
+		"pad@file:vendor/pad-1.0.0.tgz": {"resolution": {"tarball": "file:vendor/pad-1.0.0.tgz"}, "integrity": "sha512-AAAA"},
+	},
+}

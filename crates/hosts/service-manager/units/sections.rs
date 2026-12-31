@@ -76,7 +76,7 @@ impl Setting for Restart {
 
 impl Setting for BTreeMap<String, String> {
     fn encode(&self) -> Result<Vec<String>, String> {
-        let assignment = |(name, value): (&String, &String)| (!value.contains('\0')).ok_or_else(|| value.clone()).map(|()| quoted(&format!("{name}={value}")));
+        let assignment = |(name, value): (&String, &String)| (!value.contains('\0')).ok_or_else(|| format!("{name}, whose value holds NUL")).map(|()| quoted(&format!("{name}={value}")));
         self.iter().map(assignment).collect()
     }
 }
@@ -138,51 +138,22 @@ impl Setting for MountOptions {
 #[display("{_0}%")]
 pub struct Percent(pub NonZero<u32>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum ServiceType {
-    Simple,
-    Exec,
-    Forking,
-    Oneshot,
-    Dbus,
-    Notify,
-    NotifyReload,
-    Idle,
+macro_rules! choices {
+    ($($name:ident { $($choice:ident),+ })+) => { $(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+        #[display(rename_all = "kebab-case")]
+        pub enum $name {
+            $($choice),+
+        }
+    )+ };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum NotifyAccess {
-    None,
-    Main,
-    Exec,
-    All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum KillMode {
-    ControlGroup,
-    Mixed,
-    Process,
-    None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum IoSchedulingClass {
-    Realtime,
-    BestEffort,
-    Idle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum StandardOutput {
-    Inherit,
-    Journal,
-    Null,
+choices! {
+    IoSchedulingClass { Realtime, BestEffort, Idle }
+    KillMode { ControlGroup, Mixed, Process, None }
+    NotifyAccess { None, Main, Exec, All }
+    ServiceType { Simple, Exec, Forking, Oneshot, Dbus, Notify, NotifyReload, Idle }
+    StandardOutput { Inherit, Journal, Null }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]

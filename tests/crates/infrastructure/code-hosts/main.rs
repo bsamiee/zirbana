@@ -33,7 +33,7 @@ struct Repository<'run> {
 }
 
 impl Repository<'_> {
-    fn commit(&self, revision: &str) -> Outcome<Commit> { Ok(self.github.commit(&git(&self.hosts.repository("acme/shop"), &["rev-parse", revision])?)?) }
+    fn commit(&self, revision: &str) -> Outcome<Commit> { Ok(Commit { repository: self.github.id(), id: git(&self.hosts.repository("acme/shop"), &["rev-parse", revision])?.parse()? }) }
 
     async fn checkout(&self, commit: Commit, token: Option<&str>) -> Result<TempDir, GitHubError> { self.github.checkout(commit, token.map(SecretString::from).as_ref(), self.scratch).await }
 }
@@ -47,7 +47,7 @@ fn with_api(state: State, run: impl AsyncFnOnce(&Internet, &CodeHosts, &GitHub, 
     let hosts = CodeHosts::without_repositories(State { repositories: vec![("acme/shop", REPOSITORY), ("acme/store", REPOSITORY)], ..state });
     online(hosts.clone(), async |internet| {
         let github = open("shop").await?;
-        run(internet, &hosts, &github, github.commit(COMMIT)?).await
+        run(internet, &hosts, &github, Commit { repository: github.id(), id: COMMIT.parse()? }).await
     })
 }
 

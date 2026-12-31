@@ -17,9 +17,8 @@ use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_accounts::{google, http::parse};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, google_key, online, reply};
-use zirbana_backup::{Capture, Need, Repository, RestorePoint, Storage, StorageControl, Store, Versions};
-use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, a_lock_starts_with_the_upload_and_never_gets_shorter, an_archive_keeps_its_first_contents, capture, contents, file, prune, subject};
-use zirbana_faults::Failpoint;
+use zirbana_backup::{Capture, Need, Storage, StorageControl, Store, Versions};
+use zirbana_backup_tests::{Archives, a_lock_starts_with_the_upload_and_never_gets_shorter, a_store_keeps_what_a_backup_reports, contents};
 
 use crate::{object_name, query, remaining};
 
@@ -43,18 +42,11 @@ struct Retention {
 
 #[derive(Deserialize)]
 enum RetentionMode {
-    Unlocked,
     Locked,
 }
 
 impl From<Retention> for object::Retention {
-    fn from(Retention { mode, retain_until_time }: Retention) -> Self {
-        let mode = match mode {
-            RetentionMode::Unlocked => object::retention::Mode::Unlocked,
-            RetentionMode::Locked => object::retention::Mode::Locked,
-        };
-        Self::new().set_mode(mode).set_retain_until_time(date(retain_until_time))
-    }
+    fn from(Retention { mode: RetentionMode::Locked, retain_until_time }: Retention) -> Self { Self::new().set_mode(object::retention::Mode::Locked).set_retain_until_time(date(retain_until_time)) }
 }
 
 fn date(time: Timestamp) -> google_cloud_wkt::Timestamp { google_cloud_wkt::Timestamp::clamp(time.as_second(), time.subsec_nanosecond()) }
@@ -242,8 +234,7 @@ fn at_google<C: Cloud + 'static>(line: impl FnOnce(GoogleBucket) -> C, run: impl
 #[test]
 fn google_keeps_the_first_contents_and_the_lock_of_an_archive() -> Outcome {
     at_google(identity, async |store| {
-        an_archive_keeps_its_first_contents("sequence", store.clone()).await?;
-        a_cut_backup_keeps_what_it_reports(&Failpoint::off(), "kept", store.clone(), store.clone(), &contents(200_000)).await?;
+        a_store_keeps_what_a_backup_reports(store.clone(), &contents(200_000)).await?;
         a_lock_starts_with_the_upload_and_never_gets_shorter(store, b"archive").await
     })
 }
@@ -256,18 +247,14 @@ fn an_upload_to_google_goes_on_where_its_connection_broke() -> Outcome {
 #[test]
 fn an_archive_expires_once_its_lock_has_ended() -> Outcome {
     at_google(identity, async |store| {
-        let (repository, orders, source) = (Repository::new(store, "expiring"), subject("orders"), file(b"archive")?);
-        let (now, day) = (Timestamp::now(), SignedDuration::from_hours(24));
-        let save = async |second, retain_until| {
-            let captured = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second);
-            repository.save(Capture { captured, retain_until, ..capture(&orders, Uuid::new_v4(), source.path()) }).await
-        };
+        let (orders, now, day) = (Archives::new(store)?, Timestamp::now(), SignedDuration::from_hours(24));
+        let save = async |slot, retain_until| orders.save(Capture { retain_until, ..orders.capture(slot) }).await;
         let [ended, locked, newest] = [save(1, Some(now - day)).await?, save(2, Some(now + day)).await?, save(3, None).await?];
-        let pruned = prune(&repository, &orders, Duration::ZERO).await?;
+        let pruned = orders.expire().await?;
         let held = locked.hold.map(|hold| remaining(&locked, Need::Held(hold)));
-        assert_eq!(pruned.expired, [RestorePoint::from(&ended)]);
+        assert_eq!(pruned.expired, [ended]);
         assert_eq!(pruned.remaining, iter::once(remaining(&newest, Need::Recent)).chain(held).collect::<Vec<_>>());
-        assert_eq!(repository.list(Some(&orders), Versions::Current).await?.archives, [newest, locked]);
+        assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest, locked]);
         Ok(())
     })
 }

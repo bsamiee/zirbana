@@ -9,20 +9,22 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use itertools::Itertools;
 use jiff::Timestamp;
 use rstest::rstest;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::{process::Command, task::JoinSet};
 use uuid::Uuid;
 use walkdir::WalkDir;
-use zirbana::reference::Address;
+use zirbana::literal;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_deployment::state::Snapshot;
+use zirbana_deployment::state::record::{Credentials, Instance, ShareCredentials};
+use zirbana_deployment::state::work::Secrets;
 use zirbana_deployment::state::work::registration::{Daemon, Executable, Program, Registration};
-use zirbana_deployment::state::work::{self, Secrets, Work};
 use zirbana_faults::wire::served;
-use zirbana_provisioning::{graph::Action, outputs::Outputs};
+use zirbana_placement::catalog::Generated;
+use zirbana_provisioning::{outputs::Outputs, record};
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Service, ServiceId};
 use zirbana_state::StateKey;
@@ -142,9 +144,6 @@ fn guessable() -> Value {
 }
 
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
-    let shares = json!({ "shop_db": { "login": { "password": format!("{MARK}login") } } });
-    let rotated = json!({ "shop_db": { "user": "shop_db_next", "object": "shop_db", "password": format!("{MARK}rotated") } });
-    let server = json!({ "secrets": { "password": format!("{MARK}administrator") }, "shares": shares, "credentials": { "logins": rotated } });
     let object = json!({ "instance": "main", "share": "shop_db", "content": { "database": "shop_db" }, "has_certificate": false });
     let credential = json!({ "database": { "login": { "user": "login", "password": format!("{MARK}grant") }, "reader": null, "pool": null } });
     let login = json!({ "generation": Uuid::nil(), "server": object, "credential": credential, "readers": null, "stage": { "active": { "copies": 1, "reservedConnections": 1 } } });
@@ -163,15 +162,22 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
         "objectives": [{ "name": "site", "of": { "probe": { "endpoint": endpoint("objective"), "every": "1m" } }, "target": 0.99, "window": "1h" }],
         "overrides": [{ "app": "app:shop", "resources": { "db": { "endpoint": { "fields": { "url": format!("postgres://trial:{MARK}override@db.invalid/shop") }, "owner": "billing" } } } }]
     });
-    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "grants": grants, "declared": declared }))?;
-    let address = "app:shop/database:db".parse::<Address>()?;
-    let database = state.records.entry(address.clone()).or_default();
-    database.intend(&address, Action::Create, Work::None, None, None)?;
+    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "grants": grants, "declared": declared }))?;
+    let secret = |name: &str| SecretString::from(format!("{MARK}{name}"));
+    let rotated = json!({ "shop_db": { "user": "shop_db_next", "object": "shop_db", "password": format!("{MARK}rotated") } });
+    let server = Instance {
+        secrets: [(Generated::Password, secret("administrator"))].into(),
+        shares: [("shop_db".to_owned(), ShareCredentials::Login { password: secret("login") })].into(),
+        credentials: Credentials::deserialize(json!({ "logins": rotated }))?,
+        ..
+    };
+    state.services.instances.insert(literal!(Name, "main").into(), server);
     let environment = BTreeMap::from([("TOKEN".to_owned(), format!("{MARK}command"))]);
     let service = Service { id: ServiceId::new("sync".to_owned(), Scope::User), program: "/bin/sh".to_owned(), environment, .. };
     let executable = Executable::Daemon(Box::new(Daemon { service, program: Program::Installed }));
     let registration = Registration { registered: Timestamp::UNIX_EPOCH, credentials: BTreeSet::new(), target: None, schedule: None, timeout: None, executable };
-    database.complete(Outputs::default().with_secrets(Secrets::Process(work::workloads::Command { registration: Some(registration) })));
+    let outcome = record::Outcome { at: Timestamp::UNIX_EPOCH, result: Ok(Outputs::default().with_secrets(Secrets::Process(Some(registration)))) };
+    state.place(&"app:shop/database:db".parse()?, record::Request { outcome: Some(outcome), ..record::Request::completed((), ()) });
     Ok(())
 }
 

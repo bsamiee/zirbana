@@ -15,29 +15,35 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use zirbana::daemon::HostDuty;
 use zirbana::decoding::read;
+use zirbana::literal;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::hostinger::Client;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, reply};
 use zirbana_code_hosts_tests::committed;
+use zirbana_deployment::continuity::recovery::{Restore, server};
 use zirbana_deployment::host::progress::{Phase, Progress};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::requests::machines::{Replacement, SelectedArchive, SelectedSource};
 use zirbana_deployment::state::work::continuity::{Data, DataChange, Restoration, RestoreScope};
+use zirbana_deployment::state::work::recovery::{ReturnStage, ServerReturn};
 use zirbana_docker_tests::{Outage, engine_socket};
 use zirbana_faults::Fault;
 use zirbana_object_storage::REGION;
 use zirbana_postgres::installation::PORT;
 use zirbana_postgres_tests::{login, sqlstate};
+use zirbana_state::Scope;
+use zirbana_state_tests::holder;
 
 use super::backups::{in_an_hour, run_in};
 use super::continuity::recoverable;
 use super::lost_machines::till;
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, app, eventually, internet};
+use crate::support::deployment::{Deployment, app, eventually, internet};
 use crate::support::machines::Machine;
 use crate::support::services::{database_server, recorded_port};
-use crate::support::stores::{Answer, Tenant, archive_store, archive_store_on};
+use crate::support::stores::{Answer, Archives, Tenant, archive_store, archive_store_on};
 use crate::support::suppliers::Incus;
-use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded, variant};
+use crate::support::{BUSYBOX, Invocation, Report, WITHIN, interrupt_worker, signal_worker, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,23 +53,15 @@ const EDITOR: &str = "container:editor";
 
 const PUBLISHER: &str = "app:web/process:publish";
 
+const SALE: &str = "insert into sale default values returning number";
+
+const MARKS: &str = "select string_agg(timeline, ',' order by number) from sale";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct Resumed {
     applied: Report,
-}
-
-#[derive(Deserialize)]
-struct Replacement {
-    archives: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReturnedServer {
-    id: String,
-    former_directory: String,
 }
 
 #[derive(Debug)]
@@ -130,6 +128,52 @@ async fn programs(machine: &Machine) -> Outcome<BTreeSet<Address>> {
     Ok(components.into_keys().filter(|address| matches!(address.segments(), [Segment::App(_) | Segment::Container(_), ..])).collect())
 }
 
+async fn sell<const MACHINES: usize>(shop: &Deployment<MACHINES>, endpoint: &str, beside: Value) -> Outcome {
+    let environment = json!({
+        "instances": [{ "id": "instance:ledger", "service": "postgres", "serves": ["app:till"] }],
+        "backup": {
+            "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } },
+            "continuous": { "keep": "7d", "recoveryPointObjective": "1 min" }
+        }
+    });
+    shop.define(&json!([till(SALE)]), &with(beside, &environment))?;
+    shop.converge().await
+}
+
+async fn back_up<const MACHINES: usize>(shop: &Deployment<MACHINES>, on: &Machine) -> Outcome<BTreeSet<Address>> {
+    on.exec(&["systemctl", "start", "--no-block", &format!("{}{}.service", service_prefix(&shop.project), HostDuty::BaseBackup)])?;
+    recoverable(shop, |interval| interval.is_current).await?;
+    programs(on).await
+}
+
+async fn mistaken<const MACHINES: usize>(shop: &Deployment<MACHINES>, on: &Machine) -> Outcome<String> {
+    const MISTAKE: &str = "insert into sale (timeline) values ('before');
+        select to_json(clock_timestamp()) #>> '{}';
+        insert into sale (timeline) values ('after');
+        create role intruder";
+    let instant = on.query("till_db", MISTAKE).await?.trim().parse::<Timestamp>()?;
+    on.query("postgres", "select pg_switch_wal()").await?;
+    recoverable(shop, |interval| (interval.from..=interval.until).contains(&instant)).await?;
+    Ok(instant.to_string())
+}
+
+async fn cut<const MACHINES: usize>(shop: &Deployment<MACHINES>, command: &[&str]) -> Outcome {
+    let claim = shop.store.open(&literal!(Name, "production"), Scope::write(["operation/instance:ledger"]), &holder("another command")).await?;
+    let mut returning = shop.engine(command).spawn()?;
+    let exchanging = eventually(async || {
+        let state = shop.state().await?;
+        let mut stages = state.records.values().filter_map(|record| record.open()?.receipt_of::<ServerReturn>());
+        Ok(stages.any(|stage| matches!(stage, ReturnStage::Installing { .. })).ok_or("the return has not reached its exchange")?)
+    });
+    tokio::select! {
+        ended = returning.wait() => return Err(format!("the return ended before its exchange: {:?}", ended?).into()),
+        reached = exchanging => reached?,
+    }
+    signal_worker(returning.id(), Signal::KILL)?;
+    timeout(WITHIN, returning.wait()).await??;
+    Ok(claim.release().await?)
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -138,7 +182,7 @@ fn programs_of_a_lost_machine_wait_for_all_their_data_and_a_second_loss_in_betwe
     let shop = beside.block_on(Deployment::on("recovered", ["web", "second", "third"]))?;
     let [first, second, third] = &shop.machines;
     ordered(&shop, async || {
-        let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+        let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
         let run = async |arguments: &[&str]| execute(&shop, writer, arguments).await;
         let (command, keep) = (["tail", "-f", "/dev/null"], json!({ "stop": { "signal": "KILL" } }));
         let editor = json!({ "id": EDITOR, "image": BUSYBOX, "command": command, "mounts": { "/data": "volume:drafts" }, "keep": keep });
@@ -173,10 +217,15 @@ fn programs_of_a_lost_machine_wait_for_all_their_data_and_a_second_loss_in_betwe
         assert_eq!((replace().await?.archives.len(), programs(second).await?), (5, BTreeSet::new()), "nothing starts on an empty disk");
         let until = in_an_hour();
         let restore = ["backup", "restore", "production", "--keep-until", &until];
-        let review = async |plan: &str| -> Outcome<Restoration> { variant(succeeded(run(&[&restore[..], &["--json", "--out", plan]].concat()).await?)?.as_bytes()) };
+        let review = async |plan: &str| -> Outcome<Box<Restoration>> {
+            match variant(succeeded(run(&[&restore[..], &["--json", "--out", plan]].concat()).await?)?.as_bytes())? {
+                Restore::Data(restoration) => Ok(restoration),
+                other @ (Restore::Server(_) | Restore::Hosted(_)) => Err(format!("a restore of data: {other}").into()),
+            }
+        };
         let reviewed = review("all.json").await?;
-        assert_eq!((reviewed.scope, reviewed.entries.len()), (RestoreScope::MachineRecovery, 5), "a database, keys, a bucket and two volumes: {reviewed:?}");
-        succeeded(run(&[&restore[..], &["--resource", "volume:drafts", "--apply"]].concat()).await?)?;
+        assert_eq!((&reviewed.scope, reviewed.entries.len()), (&RestoreScope::MachineRecovery, 5), "a database, keys, a bucket and two volumes: {reviewed:?}");
+        succeeded(run(&[&restore[..], &["volume:drafts", "--apply"]].concat()).await?)?;
         assert_eq!((programs(second).await?, run_in(second, EDITOR, "cat /data/mark").await?.as_str()), (BTreeSet::from([EDITOR.parse()?]), "archived"), "the app needs more than the drafts");
         write(second, EDITOR, "revised").await?;
 
@@ -239,61 +288,102 @@ fn programs_of_a_lost_machine_wait_for_all_their_data_and_a_second_loss_in_betwe
 
 #[test]
 fn a_whole_server_returns_to_the_moment_before_a_mistake_and_after_the_loss_of_its_machine_to_the_last_sale() -> Outcome {
-    const SALE: &str = "insert into sale default values returning number";
-    const MISTAKE: &str = "insert into sale (timeline) values ('before');
-        select to_json(clock_timestamp()) #>> '{}';
-        insert into sale (timeline) values ('after')";
     const LAST: &str = "select to_json(clock_timestamp()) #>> '{}'; insert into sale (timeline) values ('last')";
-    const MARKS: &str = "select string_agg(timeline, ',' order by number) from sale";
     let beside = Runtime::new()?;
     let mut shop = beside.block_on(Deployment::on("returned", ["web", "second"]))?;
-    let (endpoint, [_, [(_, id), (_, secret)]], _joined) = beside.block_on(archive_store_on(&shop.network, "archives"))?;
+    let Archives { endpoint, deletion: [(_, id), (_, secret)], joined: _joined, .. } = beside.block_on(archive_store_on(&shop.network, "archives"))?;
     let engine = format!("unix://{}", engine_socket()?.display());
     let credentials = [("S3_ACCESS_KEY_ID", id), ("S3_SECRET_ACCESS_KEY", secret), ("HOSTINGER_API_TOKEN", "token"), ("DOCKER_HOST", engine.as_str())];
-    shop.credentials.extend(credentials.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    shop.author.credentials.extend(credentials.map(|(name, value)| (name.to_owned(), value.to_owned())));
     let [first, second] = &shop.machines;
     ordered(&shop, async || {
         let run = async |arguments: &[&str]| succeeded(timeout(WITHIN, shop.engine(arguments).envs(internet()).output()).await??);
-        let environment = json!({
-            "instances": [{ "id": "instance:ledger", "service": "postgres", "serves": ["app:till"] }],
-            "backup": {
-                "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } },
-                "continuous": { "keep": "7d", "recoveryPointObjective": "1 min" }
-            }
-        });
-        shop.define(&json!([till(SALE)]), &with(archiving(&endpoint), &environment))?;
-        shop.converge().await?;
-        let selling = programs(first).await?;
-        first.exec(&["systemctl", "start", "--no-block", &format!("{}{}.service", service_prefix(&shop.project), HostDuty::BaseBackup)])?;
-        recoverable(&shop, |interval| interval.is_current).await?;
+        sell(&shop, &endpoint, archiving(&endpoint)).await?;
+        let selling = back_up(&shop, first).await?;
 
-        let instant = first.query("till_db", MISTAKE).await?.trim().parse::<Timestamp>()?;
-        first.query("postgres", "create role intruder; select pg_switch_wal()").await?;
-        recoverable(&shop, |interval| (interval.from..=interval.until).contains(&instant)).await?;
-        let (at, until) = (instant.to_string(), (Timestamp::now() + Duration::from_secs(45)).to_string());
+        let at = mistaken(&shop, first).await?;
+        let until = (Timestamp::now() + Duration::from_secs(45)).to_string();
         let returned = run(&["backup", "restore", "production", "ledger", "--at", &at, "--keep-until", &until, "--apply", "--json"]).await?;
-        let ReturnedServer { id, former_directory } = variant(returned.as_bytes())?;
+        let server::Returned { recovery, former_directory, .. } = variant(returned.as_bytes())?;
         let intruders = first.query("postgres", "select count(*) from pg_roles where rolname = 'intruder'").await?;
         assert_eq!(
             (first.query("till_db", MARKS).await?.trim(), intruders.trim(), programs(first).await?),
             ("before", "0", selling.clone()),
-            "the server is as it was at {instant}, with its roles, and the app sells again"
+            "the server is as it was at {at}, with its roles, and the app sells again"
         );
         let is_kept = async || first.query("postgres", &format!("select (pg_stat_file('{former_directory}', true)).isdir is not null")).await;
         let kept = is_kept().await?;
-        eventually(async || run(&["backup", "forget", "production", &id, "--apply", "--json"]).await).await?;
+        eventually(async || run(&["backup", "forget", "production", &recovery.id.to_string(), "--apply", "--json"]).await).await?;
         assert_eq!((kept.trim(), is_kept().await?.trim()), ("t", "f"), "the data from before stays until its time is over and somebody forgets it");
 
         let last = first.query("till_db", LAST).await?.trim().parse::<Timestamp>()?;
         first.query("postgres", "select pg_switch_wal()").await?;
         recoverable(&shop, |interval| interval.until >= last).await?;
         lose(first).await?;
-        let Replacement { archives } = read(run(REPLACE).await?.as_bytes())?;
+        let Replacement { archives, .. } = read(run(REPLACE).await?.as_bytes())?;
         assert_eq!((archives.len(), programs(second).await?), (1, BTreeSet::new()), "the app waits for its database: {archives:?}");
         run(&["backup", "restore", "production", "--keep-until", &in_an_hour(), "--apply", "--json"]).await?;
         assert_eq!((second.query("till_db", MARKS).await?.trim(), programs(second).await?), ("before,last", selling), "no copy of the database was ever made: {archives:?}");
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn a_whole_server_serves_its_recovered_data_when_the_command_or_the_machine_dies_before_the_exchange() -> Outcome {
+    let mut shop = Deployment::start("exchanged").await?;
+    let Archives { endpoint, deletion: [(_, id), (_, secret)], joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
+    shop.author.credentials.extend([("S3_ACCESS_KEY_ID", id), ("S3_SECRET_ACCESS_KEY", secret)].map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let [web] = &shop.machines;
+    sell(&shop, &endpoint, json!({})).await?;
+    let selling = back_up(&shop, web).await?;
+
+    let at = mistaken(&shop, web).await?;
+    let command = ["backup", "restore", "production", "ledger", "--at", &at, "--apply"];
+    cut(&shop, &command).await?;
+    shop.engine(&command).text().await?;
+    assert_eq!((web.query("till_db", MARKS).await?.trim(), programs(web).await?), ("before", selling.clone()), "the repeated command goes on where the first one died");
+
+    let at = mistaken(&shop, web).await?;
+    let command = ["backup", "restore", "production", "ledger", "--at", &at, "--apply"];
+    cut(&shop, &command).await?;
+    let outage = web.interrupt(Outage::PowerLoss).await?;
+    let fenced = shop.engine(&["machine", "fence", "production", "machine:web", "--off"]).within(WITHIN).await?;
+    let promised = shop.engine(&command).within(WITHIN).await?;
+    outage.end().await?;
+    eventually(async || shop.engine(&["machine", "return", "production", "machine:web"]).text().await).await?;
+    assert_eq!((web.query("till_db", MARKS).await?.trim(), programs(web).await?), ("before,before", selling), "the machine came back to other data than was promised: {promised:?}, after {fenced:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_ordered_for_one_that_was_lost_during_its_return_serves_the_instant_that_was_asked_for() -> Outcome {
+    let mut shop = Deployment::on("recalled", []).await?;
+    let Archives { endpoint, deletion: [(_, id), (_, secret)], joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
+    let engine = format!("unix://{}", engine_socket()?.display());
+    let credentials = [("S3_ACCESS_KEY_ID", id), ("S3_SECRET_ACCESS_KEY", secret), ("DOCKER_HOST", engine.as_str())];
+    shop.author.credentials.extend(credentials.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    let incus = Incus::serve(&shop).await?;
+    sell(&shop, &endpoint, json!({ "machines": [incus.order("web")] })).await?;
+    let former = shop.machine(incus.server("web")?)?;
+    let selling = back_up(&shop, &former).await?;
+
+    let at = mistaken(&shop, &former).await?;
+    shop.engine(&["backup", "create", "production"]).text().await?;
+    cut(&shop, &["backup", "restore", "production", "ledger", "--at", &at, "--apply"]).await?;
+    incus.lose("web").await?;
+    let Replacement { archives, .. } = shop.answer(&["machine", "replace", "production", "machine:web"]).await?;
+    let previewed = archives.into_iter().map(|SelectedArchive { source, .. }| if let SelectedSource::Continuous { until, .. } = source { until.to_string() } else { source.to_string() });
+    let previewed = previewed.collect::<Vec<_>>();
+
+    shop.engine(REPLACE).text().await?;
+    shop.engine(&["backup", "restore", "production", "--apply"]).text().await?;
+    let server = shop.machine(incus.server("web")?)?;
+    assert_eq!(
+        (previewed, server.query("till_db", MARKS).await?.trim(), programs(&server).await?),
+        (vec![at], "before", selling),
+        "the preview names the instant of the open return and not the archive made after the mistake, and the new server serves it"
+    );
+    Ok(())
 }
 
 #[test]
@@ -304,11 +394,11 @@ fn an_app_that_lost_its_image_with_the_machine_starts_only_from_the_released_fil
     let shop = beside.block_on(Deployment::on("image-lost", ["web", "second"]))?;
     let [first, second] = &shop.machines;
     ordered(&shop, async || {
-        let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+        let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
         let run = async |arguments: &[&str]| execute(&shop, writer, arguments).await;
         let commit = |name: &str, version: &str| {
             let (recipe, files) = (format!("FROM {BUSYBOX}\nCOPY version /version\n"), ["Dockerfile", "version"].map(|file| format!("{name}/{file}")));
-            committed(shop.author.path(), &[(&files[0], &recipe), (&files[1], version)], &[])
+            committed(shop.root.path(), &[(&files[0], &recipe), (&files[1], version)], &[])
         };
         let resident = |volume: &str| json!({ "entry": ["tail", "-f", "/dev/null"], "mounts": { "/data": volume }, "keep": { "stop": { "signal": "KILL" } } });
         let built =
@@ -362,14 +452,14 @@ fn no_server_is_ordered_for_a_lost_one_while_one_of_its_databases_has_no_archive
     let shop = beside.block_on(Deployment::start("unarchived"))?;
     let [machine] = &shop.machines;
     ordered(&shop, async || {
-        let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+        let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
         let run = async |arguments: &[&str]| execute(&shop, writer, arguments).await;
         let serve = json!({ "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } });
         let apps = ["web", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": serve })));
         let rows = json!({ "id": "instance:rows", "service": "postgres", "serves": ["app:web", "app:desk"] });
         shop.define(&json!(apps), &with(archiving(&endpoint), &json!({ "instances": [rows] })))?;
         Report::read(&run(&["apply", "production", "--json"]).await?)?.whole()?;
-        succeeded(run(&["backup", "create", "production", "--instance", "rows", "--database", "web_db"]).await?)?;
+        succeeded(run(&["backup", "create", "production", "rows/web_db"]).await?)?;
 
         let supplier = lose(machine).await?;
         let refused = run(REPLACE).await?;
@@ -384,7 +474,7 @@ async fn a_restore_ends_the_login_of_a_copy_on_a_lost_machine_which_docker_start
     const WRITE: &str = "app:desk/process:write";
     let shop = Deployment::on("booting", ["north", "south"]).await?;
     let [north, south] = &shop.machines;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let desk = json!([app("desk", &json!({ "db": { "postgres": {} } }), &json!({ "write": { "entry": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } } }))]);
     let environment = json!({
         "networks": shop.networks(),
@@ -422,7 +512,7 @@ async fn a_restore_whose_program_and_machine_died_ends_by_itself_and_writers_els
     let shop = Deployment::on("bereft", ["north", "south", "west"]).await?.with_shared_state().await?;
     let [north, south, west] = &shop.machines;
     let incus = Incus::serve(&shop).await?;
-    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
     let desk = json!([app("desk", &json!({ "db": { "postgres": {} } }), &json!({ "write": { "entry": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } } }))]);
     let environment = json!({
         "machines": shop.machines.each_ref().map(|machine| incus.declaration(machine, "adopt")).as_slice(),

@@ -1,8 +1,8 @@
 # --- [VALUES] ---------------------------------------------------------------------------
 
 words=$(cat) && eval "$words" || exit
-reader=$1 own=${2:-$(id -u)} user=
-shift 2
+reader=$1 own=${2:-$(id -u)} list=$3 prefix=$4 user=
+shift 4
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
@@ -38,8 +38,6 @@ node() {
 paths() { for path do node "$path"; done; }
 
 folders() {
-    prefix=$1
-    shift
     for folder do
         absent -- "$folder/." && continue
         for path in "$folder"/* "$folder"/.*; do
@@ -51,4 +49,4 @@ folders() {
 # --- [ENTRY_POINTS] ---------------------------------------------------------------------
 
 set -e
-"$@"
+"$list" "$@"

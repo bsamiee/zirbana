@@ -24,13 +24,6 @@ create or replace function jobs.record_worker(worker jsonb, lease interval) retu
     select jobs.notify_workers(record_worker.worker->>'queue') where record_worker.lease = '0'
 $$;
 
-create or replace function jobs.drain(processes text[], releases text[], drains boolean default true) returns void language sql as $$
-    insert into jobs.draining_origin (process, release, drained_at) select o.process, o.release, jobs.now() from unnest(drain.processes, drain.releases) o (process, release) where drain.drains
-        on conflict (process, release) do update set drained_at = excluded.drained_at;
-    delete from jobs.draining_origin d using unnest(drain.processes, drain.releases) o (process, release) where not drain.drains and (d.process, d.release) = (o.process, o.release);
-    select jobs.notify_workers(w.queue) from (select distinct w.queue from jobs.worker w join unnest(drain.processes, drain.releases) o (process, release) on (w.process, w.release) = (o.process, o.release)) w
-$$;
-
 create or replace function jobs.open_work() returns setof jsonb language sql stable set enable_seqscan = off as $$
     with clock as materialized (select jobs.now() as at),
     run as (
@@ -45,6 +38,14 @@ create or replace function jobs.open_work() returns setof jsonb language sql sta
                               'next_visible', jobs.duration(greatest(n.next_visible - c.at, case when n.next_visible is not null then interval '0' end)),
                               'origins', jobs.origins(n.queue, n.stream_group, n.version))
     from counted n cross join clock c
+$$;
+
+create or replace function jobs.drain(leaving jsonb, returned jsonb default '[]') returns setof jsonb language sql as $$
+    delete from jobs.draining_origin d using jsonb_to_recordset(drain.returned) o (process text, release text) where (d.process, d.release) = (o.process, o.release);
+    insert into jobs.draining_origin (process, release, drained_at) select o.process, o.release, jobs.now() from jsonb_to_recordset(drain.leaving) o (process text, release text)
+        on conflict (process, release) do update set drained_at = excluded.drained_at;
+    select jobs.notify_workers(w.queue) from (select distinct w.queue from jobs.worker w join jsonb_to_recordset(drain.returned || drain.leaving) o (process text, release text) on (w.process, w.release) = (o.process, o.release)) w;
+    select w from jobs.open_work() w where drain.leaving <> '[]'
 $$;
 
 create or replace function jobs.unread_records(held jobs.consumer_group, out count bigint, out oldest timestamptz) language sql stable as $$
@@ -80,40 +81,28 @@ create or replace function jobs.statistics(queue_name text default null) returns
             (select count(*) from jobs.job j where j.queue = r.name and j.stream_group = r.stream_group and jobs.is_leased(j, clock.at)) as leased,
             (select count(*) from jobs.job j where j.queue = r.name and j.stream_group = r.stream_group and jobs.is_suspended(j, clock.at)) as suspended,
             (select count(*) from jobs.job j where j.queue = r.name and j.stream_group = r.stream_group and jobs.is_dead_letter(j, r.queue)) as dead) counts
+    ), relay as materialized (
+        select (l.classid::bigint << 32) | l.objid::bigint as id from pg_catalog.pg_locks l join pg_catalog.pg_database d on d.oid = l.database and d.datname = current_database()
+        where l.locktype = 'advisory' and l.granted and l.objsubid = 1
     )
     select json_build_object(
         'at', statement_timestamp(),
         'runs_schedules', (select i.schedules_from < 'infinity' from jobs.installation i),
-        'queues', (
-            select coalesce(json_agg(counts order by counts.name), '[]') from (
-                select r.name, r.paused, r.retired, r.ready, r.unfinished - r.ready - r.leased - r.suspended as delayed, r.leased, r.suspended, r.dead, r.oldest_ready from reader r where r.stream_group = ''
-            ) counts
-        ),
-        'streams', (
-            select coalesce(json_agg(counts order by counts.name), '[]') from (
-                select q.name, q.paused, q.retired, s.next_position, s.partition_size, (select count(*) from jobs.stream_buffer b where b.stream = q.name) as pending
-                from jobs.stream s join jobs.queue q on q.name = s.name where queue_name is null or q.name = queue_name
-            ) counts
-        ),
-        'consumer_groups', (
-            select coalesce(json_agg(counts order by counts.stream, counts.name), '[]') from (
-                select r.name as stream, r.stream_group as name, r.paused, (r.held).position, nullif(jobs.finished_through(r.held), (r.held).position) as oldest_unfinished,
-                       (r.held).dropped_records as dropped, r.leased, r.dead, (r.held).position >= jobs.feed_limit(r.held) as blocked,
-                       r.unfinished + greatest(s.next_position + (select count(*) from jobs.stream_buffer b where b.stream = s.name) - (r.held).position, 0) as lag
-                from reader r join jobs.stream s on s.name = r.name
-            ) counts
-        ),
-        'outboxes', (
-            select coalesce(json_agg(counts order by counts.queue), '[]') from (
-                select q.name as queue, q.destination, jobs.is_relayed(q.destination) as is_relayed, sent.pending, (select count(*) from jobs.outbox o where o.queue = q.name and o.conflicted_at is not null) as conflicts,
-                       jobs.duration(statement_timestamp() - sent.oldest) as oldest_pending
-                from jobs.queue q cross join lateral (
-                    select count(*) as pending, min(least(o.sent_at, statement_timestamp())) as oldest from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null
-                ) sent where (not q.stored or exists (select from jobs.outbox o where o.queue = q.name and o.conflicted_at is not null)) and (queue_name is null or q.name = queue_name)
-            ) counts
-        ),
-        'workers', (
-            select coalesce(json_agg(w.worker order by q.name, w.turn), '[]') from jobs.queue q cross join lateral jobs.present_workers(q.name) with ordinality w (worker, turn)
-            where queue_name is null or q.name = queue_name
-        ))
+        'queues', array(select row_to_json(counts) from (
+            select r.name, r.paused, r.retired, r.ready, r.unfinished - r.ready - r.leased - r.suspended as delayed, r.leased, r.suspended, r.dead, r.oldest_ready from reader r where r.stream_group = '') counts order by counts.name),
+        'streams', array(select row_to_json(counts) from (
+            select q.name, q.paused, q.retired, s.next_position, s.partition_size, (select count(*) from jobs.stream_buffer b where b.stream = q.name) as pending
+            from jobs.stream s join jobs.queue q on q.name = s.name where queue_name is null or q.name = queue_name) counts order by counts.name),
+        'consumer_groups', array(select row_to_json(counts) from (
+            select r.name as stream, r.stream_group as name, r.paused, (r.held).position, nullif(jobs.finished_through(r.held), (r.held).position) as oldest_unfinished,
+                   (r.held).dropped_records as dropped, r.leased, r.dead, (r.held).position >= jobs.feed_limit(r.held) as blocked,
+                   r.unfinished + greatest(s.next_position + (select count(*) from jobs.stream_buffer b where b.stream = s.name) - (r.held).position, 0) as lag
+            from reader r join jobs.stream s on s.name = r.name) counts order by counts.stream, counts.name),
+        'outboxes', array(select row_to_json(counts) from (
+            select q.name as queue, q.destination, jobs.lock_id('relay', q.destination) in (select r.id from relay r) as is_relayed, sent.pending, (select count(*) from jobs.outbox o where o.queue = q.name and o.conflicted_at is not null) as conflicts,
+                   jobs.duration(statement_timestamp() - sent.oldest) as oldest_pending
+            from jobs.queue q cross join lateral (
+                select count(*) as pending, min(least(o.sent_at, statement_timestamp())) as oldest from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null) sent
+            where (not q.stored or exists (select from jobs.outbox o where o.queue = q.name and o.conflicted_at is not null)) and (queue_name is null or q.name = queue_name)) counts order by counts.queue),
+        'workers', array(select w.worker from jobs.queue q cross join lateral jobs.present_workers(q.name) with ordinality w (worker, turn) where queue_name is null or q.name = queue_name order by q.name, w.turn))
 $$;

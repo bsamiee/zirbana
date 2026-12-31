@@ -63,37 +63,29 @@ fn assignments(text: &str) -> BTreeMap<String, String> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::branch("push", "refs/heads/release/1.2", Event::Push { branch: Some("release/1.2".to_owned()), commits: Vec::new() }, COMMIT)]
-#[case::tag("push", "refs/tags/v1", Event::Push { branch: None, commits: Vec::new() }, COMMIT)]
-#[case::pull_request("pull_request", "refs/pull/1/merge", Event::PullRequest { number: NonZero::<u64>::MIN }, HEAD)]
-#[case::pull_request_target("pull_request_target", "refs/heads/main", Event::PullRequestTarget { number: NonZero::<u64>::MIN }, HEAD)]
-#[case::merge_group("merge_group", "refs/heads/gh-readonly-queue/release/1.2/pr-1", Event::MergeGroup { base: "release/1.2".to_owned() }, COMMIT)]
-#[case::dispatch("workflow_dispatch", "refs/heads/main", Event::WorkflowDispatch { inputs: [("from".to_owned(), "staging".to_owned())].into() }, COMMIT)]
-#[case::unknown("release", "refs/tags/v1", Event::Other("release".to_owned()), COMMIT)]
-fn a_job_runs_for_the_commit_its_event_is_about(#[case] name: &str, #[case] reference: &str, #[case] event: Event, #[case] sha: &str) -> Outcome {
+#[case::branch("push", "refs/heads/release/1.2", |commits: [Commit; 2]| Event::Push { branch: Some("release/1.2".to_owned()), commits: commits.into() }, COMMIT)]
+#[case::tag("push", "refs/tags/v1", |commits: [Commit; 2]| Event::Push { branch: None, commits: commits.into() }, COMMIT)]
+#[case::pull_request("pull_request", "refs/pull/1/merge", |_: [Commit; 2]| Event::PullRequest { number: NonZero::<u64>::MIN }, HEAD)]
+#[case::pull_request_target("pull_request_target", "refs/heads/main", |_: [Commit; 2]| Event::PullRequestTarget { number: NonZero::<u64>::MIN }, HEAD)]
+#[case::merge_group("merge_group", "refs/heads/gh-readonly-queue/release/1.2/pr-1", |_: [Commit; 2]| Event::MergeGroup { base: "release/1.2".to_owned() }, COMMIT)]
+#[case::dispatch("workflow_dispatch", "refs/heads/main", |_: [Commit; 2]| Event::WorkflowDispatch { inputs: [("from".to_owned(), "staging".to_owned())].into() }, COMMIT)]
+fn a_job_runs_for_the_commit_its_event_is_about(#[case] name: &str, #[case] reference: &str, #[case] event: fn([Commit; 2]) -> Event, #[case] sha: &str) -> Outcome {
     in_job(name, reference, async |context, _| {
         let commit = |sha: &str| Ok::<_, Box<dyn Error>>(Commit { repository: REPOSITORY.try_into()?, id: sha.parse()? });
-        let expected = match event {
-            Event::Push { branch, .. } => Event::Push { branch, commits: vec![commit(HEAD)?, commit(COMMIT)?] },
-            event => event,
-        };
-        assert_eq!((&context.event, context.commit), (&expected, commit(sha)?), "{name} on {reference}");
+        assert_eq!((context.event, context.commit), (event([commit(HEAD)?, commit(COMMIT)?]), commit(sha)?), "{name} on {reference}");
         assert_eq!((context.run.attempt_url().as_str(), Attempt::from(&context.run)), ("https://github.com/acme/shop/actions/runs/173/attempts/2", Attempt::Repeated));
         Ok(())
     })
 }
 
-#[rstest]
-#[case::empty("")]
-#[case::json(r#"{"digest":"a<<b=c"}"#)]
-#[case::lines("first\n\nthird\n")]
-#[case::delimiters("EOF\nEOF_\nEOF____\nEOF")]
-fn an_output_keeps_its_value_and_the_outputs_after_it(#[case] value: &str) -> Outcome {
+#[test]
+fn an_output_keeps_its_value_and_the_outputs_after_it() -> Outcome {
     in_job("schedule", "refs/heads/main", async |context, output| {
-        context.set_output("plan", value).await?;
-        context.set_output("next", "1").await?;
-        let expected = [("plan", value), ("next", "1")].map(|(name, text)| (name.to_owned(), text.to_owned()));
-        assert_eq!(assignments(&fs_err::read_to_string(output)?), expected.into(), "{value:?}");
+        let values = [("empty", ""), ("json", r#"{"digest":"a<<b=c"}"#), ("lines", "first\n\nthird\n"), ("delimiters", "EOF\nEOF_\nEOF____\nEOF"), ("last", "1")];
+        for (name, value) in values {
+            context.set_output(name, value).await?;
+        }
+        assert_eq!(assignments(&fs_err::read_to_string(output)?), values.map(|(name, value)| (name.to_owned(), value.to_owned())).into());
         Ok(())
     })
 }

@@ -6,7 +6,7 @@ use zirbana_machine::MachineError;
 use zirbana_service_manager::ServiceError;
 
 use crate::listing::Difference;
-use crate::manager::Manager;
+use crate::owners::Manager;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ pub enum FirewallError {
     Machine(#[from] MachineError),
     #[error(transparent)]
     Service(#[from] ServiceError),
-    #[error("`{host}` would refuse the next SSH connection from {caller} to port {port}, where the present one comes from. Add that address to the operators")]
+    #[error("`{host}` would refuse the next SSH connection from {caller} to port {port}, where the present one comes from. Admit that address to it")]
     Excluded { host: String, caller: IpAddr, port: u16 },
     #[error("`{host}` runs {manager}, which refuses what this policy admits. Turn it off with `{}`, or leave the firewall of this host to it", manager.disabling())]
     Managed { host: String, manager: Manager },
@@ -28,7 +28,6 @@ pub enum FirewallError {
 }
 
 impl FirewallError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(source) => source.kind(),

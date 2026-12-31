@@ -73,7 +73,8 @@ Cargo builds a package once with the features of all its dependents, so a featur
 
 - Name a feature for its capability or supplier (`aws`), and activate its packages with `dep:<package>`, which makes no feature of them
 - Forward to an optional dependency with `<package>?/<feature>` (`object_store?/aws`). Without `?`, the line activates the dependency too
-- State `default-features = false` in the workspace table. A member can add features to an inherited dependency and cannot take the defaults away
+- State `default-features = false` in the workspace table, and beside it only features that nearly every member with that dependency needs
+- State any other feature in the member whose source needs it. A member can add to the table and takes nothing away from it
 - Gate code for one platform by its target, and its dependencies by the same `[target.'cfg(…)'.dependencies]`. Platforms are no features
 - Keep types that a definition or report holds outside the feature of the client, so that `definition/project` uses them without it
 - Gate a group of modules with its exports in one `cfg_select!` under `[MODULES]`, as [PostgreSQL](../../crates/databases/postgres/lib.rs) does

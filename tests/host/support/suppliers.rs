@@ -7,7 +7,7 @@ use std::sync::nonpoison::Mutex;
 use serde::Deserialize;
 use tokio::task::spawn_blocking;
 use zirbana::decoding::read;
-use zirbana_docker_tests::{Launch, Network, Outage, SystemContainer};
+use zirbana_docker_tests::{Launch, Network, Outage, SystemContainer, Volume};
 
 use super::deployment::Deployment;
 
@@ -48,7 +48,7 @@ impl<Id: Clone + Ord + Send + 'static> Servers<Id> {
         let UserData { users: [User { name: user, ssh_authorized_keys: [key] }] } = read(user_data.trim_start_matches("#cloud-config\n").as_bytes())?;
         let (network, options) = (self.network.clone(), Arc::clone(&self.options));
         let booting = spawn_blocking(move || {
-            let system = SystemContainer::boot(&network, Launch { hostname: &hostname, authorized_key: "", options: &options })?;
+            let system = SystemContainer::boot(&network, Launch { hostname: &hostname, authorized_key: "", options: &options, volume: Some(Volume::Images) })?;
             system.exec(&["sh", "-ec", SIGN_IN, "sh", &user], &key).inspect_err(|_| drop(system.remove()))?;
             Ok::<_, io::Error>(system)
         });

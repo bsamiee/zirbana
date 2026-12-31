@@ -207,29 +207,13 @@ impl<'de> Deserialize<'de> for Tree {
     }
 }
 
-impl Tree {
-    pub(crate) fn check_table(&self, at: Site) -> Vec<Refusal> {
-        let Self::Object(_) = self else { return vec![at.refuse("a TOML document is a table. Give `toml` an object")] };
-        let refused = self.nodes(at).filter_map(|(at, node)| match node {
-            Self::Null => Some(at.refuse("TOML has no `null`. Leave the key out")),
-            Self::Number(number) if number.is_u64() && !number.is_i64() => Some(at.refuse(format!("TOML has whole numbers up to {}. State a greater one as text", i64::MAX))),
-            Self::Object(_) | Self::Array(_) | Self::Number(_) | Self::Leaf(_) => None,
-        });
-        refused.collect()
-    }
-}
-
 impl<Leaf> Tree<Leaf> {
-    fn nodes(&self, at: Site) -> Box<dyn Iterator<Item = (Site, &Self)> + '_> {
-        let within: Box<dyn Iterator<Item = (Site, &Self)> + '_> = match self {
-            Self::Object(fields) => {
-                let at = at.key("object");
-                Box::new(fields.iter().flat_map(move |(key, value)| value.nodes(at.key(key))))
-            }
-            Self::Array(items) => Box::new(at.rows("array", items).flat_map(|(at, item)| item.nodes(at))),
-            Self::Number(_) | Self::Null | Self::Leaf(_) => Box::new(iter::empty()),
-        };
-        Box::new(iter::once((at, self)).chain(within))
+    pub(crate) fn unfit_for_toml(&self) -> Option<String> {
+        match self {
+            Self::Null => Some("TOML has no `null`. Leave the key out".to_owned()),
+            Self::Number(number) if number.is_u64() && !number.is_i64() => Some(format!("TOML has whole numbers up to {}. State a greater one as text", i64::MAX)),
+            Self::Object(_) | Self::Array(_) | Self::Number(_) | Self::Leaf(_) => None,
+        }
     }
 
     pub(crate) fn leaves(&self) -> Box<dyn Iterator<Item = &Leaf> + '_> {
@@ -241,14 +225,15 @@ impl<Leaf> Tree<Leaf> {
         }
     }
 
-    pub(crate) fn traverse<'tree, T>(&'tree self, at: Site, read: &impl Fn(Site, &'tree Leaf) -> Validated<T, Refusal>) -> Validated<Tree<T>, Refusal> {
+    pub(crate) fn traverse<'tree, T>(&'tree self, at: Site, unfit: fn(&Self) -> Option<String>, read: &impl Fn(Site, &'tree Leaf) -> Validated<T, Refusal>) -> Validated<Tree<T>, Refusal> {
         match self {
+            node if let Some(reason) = unfit(node) => Validated::fail(at.refuse(reason)),
             Self::Object(fields) => {
                 let at = at.key("object");
-                let fields = fields.iter().map(|(key, value)| value.traverse(at.key(key), read).map(|value| (key.clone(), value)));
+                let fields = fields.iter().map(|(key, value)| value.traverse(at.key(key), unfit, read).map(|value| (key.clone(), value)));
                 fields.collect::<Validated<_, _>>().map(Tree::Object)
             }
-            Self::Array(items) => at.rows("array", items).map(|(place, item)| item.traverse(place, read)).collect::<Validated<_, _>>().map(Tree::Array),
+            Self::Array(items) => at.rows("array", items).map(|(place, item)| item.traverse(place, unfit, read)).collect::<Validated<_, _>>().map(Tree::Array),
             Self::Number(number) => Validated::Good(Tree::Number(number.clone())),
             Self::Null => Validated::Good(Tree::Null),
             Self::Leaf(leaf) => read(at, leaf).map(Tree::Leaf),
@@ -271,5 +256,4 @@ impl<Leaf: fmt::Display> fmt::Display for Tree<Leaf> {
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use content::{Content, Field, Form, Source, Supplier};
-pub(crate) use view::Evaluation;
 pub use view::View;

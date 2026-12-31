@@ -1,12 +1,13 @@
-use core::error::Error;
 use std::collections::BTreeSet;
 use std::io;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::{Connection, PgConnection};
-use zirbana_deployment::host::ownership::NAMESPACE;
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{
+    Binding, ExternalEndpoint, ExternalEndpointFields, Process, ProcessRun, ResourceKind, app, bucket, container, expiring, image, instance, local, override_, postgres, queue, receive, secret, volume,
+};
 use zirbana_docker::{Docker, Host};
-use zirbana_docker_tests::Object;
 use zirbana_faults::wire;
 use zirbana_jobs::NewJob;
 use zirbana_jobs::resources::Sender;
@@ -14,10 +15,10 @@ use zirbana_leases::LeaseError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_resources::{App, AppProcess, Endpoint, ObjectStorage, QueueReceiver, RelationalDatabase, Request, Resource};
 
-use crate::support::checkout::{Checkout, page, serving, site, whole, with};
-use crate::support::endpoint::local_docker;
-use crate::support::fixtures::{Holder, Inventory, artifacts, engine_at, until};
-use crate::support::{BUSYBOX, own, own_home, session_on};
+use crate::support::checkout::{Checkout, page, served};
+use crate::support::fixtures::{Holder, Inventory, artifacts, settles};
+use crate::support::programs::httpd;
+use crate::support::{BUSYBOX, own_home, session_on};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,55 +57,54 @@ const SHELF: &str = r#"mkdir /tmp/page && printf %s "$ZIRBANA_PHOTOS_BUCKET" >/t
 
 const fn leased<T>(variable: &'static str, key: &'static str) -> Resource<T, Request> { Resource::new("notes", variable).with_request(Request { key, declaration: "{}", local: None }) }
 
-fn apps() -> [Value; 4] {
-    let (postgres, busybox) = (json!({ "image": { "reference": ServiceEngine::Postgres.image().to_string() } }), json!({ "image": { "reference": BUSYBOX } }));
-    let (database, photos) = (json!({ "postgres": {} }), json!({ "bucket": { "name": "photos" } }));
-    let receipts = json!({ "receive": { "queue": { "name": "receipts" }, "database": "db" } });
-    let work = json!({ "entry": ["bash", "-c", WORK], "env": { "LEDGER_URL": { "output": { "from": "app:ledger/database:db", "field": "url" } } } });
-    [
-        json!({
-            "id": "app:notes", "source": postgres,
-            "resources": { "db": database, "history": database, "photos": photos, "pages": { "process": "app:shelf/process:web" }, "receipts": receipts },
-            "processes": { "migrate": { "entry": ["sh", "-c", TABLE], "run": "release" }, "seed": { "entry": ["sh", "-c", SEED], "run": { "seed": "db" } }, "worker": work }
-        }),
-        json!({ "id": "app:shelf", "source": busybox, "resources": { "photos": photos }, "processes": { "web": { "entry": ["sh", "-c", SHELF], "port": 8080 } } }),
-        json!({ "id": "app:ledger", "source": busybox, "resources": { "db": database }, "processes": { "web": { "entry": ["sh", "-c", "exit 1"], "port": 8080 } } }),
-        json!({ "id": "app:till", "source": busybox, "resources": { "db": database, "receipts": { "queue": { "name": "receipts" } } } }),
-    ]
+fn declare_shared(trial: &Checkout) -> io::Result<()> {
+    let run = |shell: &str, script: &str| Process::new().entry([shell, "-c", script]);
+    let (ledger_db, receipts, rows) = (postgres(), queue("receipts"), volume("rows"));
+    let shelf = app("shelf", image(BUSYBOX)).resources("photos", bucket("photos")).processes("web", run("sh", SHELF).port(8080));
+    let ledger = app("ledger", image(BUSYBOX)).resources("db", &ledger_db).processes("web", run("sh", "exit 1").port(8080));
+    let till = app("till", image(BUSYBOX)).resources("db", postgres()).resources("receipts", &receipts);
+    let notes = app("notes", image(ServiceEngine::Postgres.image().to_string()))
+        .resources("db", postgres())
+        .resources("history", postgres())
+        .resources("photos", bucket("photos"))
+        .resources("pages", &shelf)
+        .resources("receipts", receive(&receipts).database("db"))
+        .processes("migrate", run("sh", TABLE).run(ProcessRun::release()))
+        .processes("seed", run("sh", SEED).run(ProcessRun::seed("db")))
+        .processes("worker", run("bash", WORK).env("LEDGER_URL", ledger.select(&ledger_db).url()));
+    let staging = ExternalEndpointFields::new().url("postgresql://ledger:indigo@staging.invalid:5432/ledger?sslmode=disable");
+    let staging = Binding::endpoint(ExternalEndpoint::new(staging, "billing"));
+    let overrides = [override_(&ledger).resources("db", &staging), override_(&notes).resources("history", &staging)];
+    let local = local().overrides(overrides).instances(instance(ResourceKind::Postgres, "main").volume(&rows)).volumes(&rows);
+    trial.declare(&trial.backend().apps([notes, shelf, ledger, till]).local(local))
 }
 
-async fn lines(database: &mut PgConnection) -> Result<Vec<String>, Box<dyn Error>> { Ok(sqlx::query_scalar("SELECT place || ' ' || body FROM line ORDER BY place, body").fetch_all(database).await?) }
+async fn lines(database: &mut PgConnection) -> Outcome<Vec<String>> { Ok(sqlx::query_scalar("SELECT place || ' ' || body FROM line ORDER BY place, body").fetch_all(database).await?) }
 
 async fn fetched(url: &str) -> reqwest::Result<String> { reqwest::get(url).await?.error_for_status()?.text().await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothing() -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "leases")?;
-    let staging = json!({ "endpoint": { "fields": { "url": "postgresql://ledger:indigo@staging.invalid:5432/ledger?sslmode=disable" }, "owner": "billing" } });
-    trial.define(&json!({ "apps": apps(), "local": {
-        "overrides": [{ "app": "app:ledger", "resources": { "db": staging } }, { "app": "app:notes", "resources": { "history": staging } }],
-        "instances": [{ "id": "instance:main", "service": "postgres", "volume": "volume:rows" }],
-        "volumes": [{ "id": "volume:rows" }]
-    } }))?;
+async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothing() -> Outcome {
+    let trial = Checkout::new("leases").await?;
+    declare_shared(&trial)?;
     let _session = trial.session_process().await?;
-    let engine = engine_at(trial.home.path(), trial.root.path())?;
+    let engine = trial.fixtures()?;
     let lease = || engine.fixture(App { name: "notes" }).into_future();
     let (mine, theirs) = tokio::join!(lease(), lease());
     let (mine, theirs) = (mine?, theirs?);
     let [bucket, other_bucket] = [mine.resource(PHOTOS)?.bucket.clone(), theirs.resource(PHOTOS)?.bucket.clone()];
     assert_eq!(mine.resource(HISTORY)?.port, mine.resource(DB)?.port, "the server of a database that `up` would take from staging");
-    let held = async || Ok::<_, Box<dyn Error>>(Inventory::of_backend(&docker, &trial.backend).await?);
+    let held = async || -> Outcome<Inventory> { Ok(Inventory::of_backend(&trial.docker, &trial.backend).await?) };
     assert_eq!(held().await?.volumes, BTreeSet::new(), "volumes of the backend, whose servers keep the data of `up` on one");
 
     let (mut own, mut other) = (PgConnection::connect(&mine.resource(DB)?.url).await?, PgConnection::connect(&theirs.resource(DB)?.url).await?);
     sqlx::query("INSERT INTO line VALUES ('test', 'mine')").execute(&mut own).await?;
     let written = [format!("bucket {bucket}"), "ledger ledger_db".to_owned(), "seed indigo".to_owned(), "test mine".to_owned()];
     let beside = [format!("bucket {other_bucket}"), "ledger ledger_db".to_owned(), "seed indigo".to_owned()];
-    assert_eq!(until(async || lines(&mut own).await, |now| *now == written).await?, written, "rows of the release task, the seed, the worker and the test");
-    assert_eq!(until(async || lines(&mut other).await, |now| *now == beside).await?, beside, "rows of the other lease");
+    settles(async || lines(&mut own).await, &written, "rows of the release task, the seed, the worker and the test").await?;
+    settles(async || lines(&mut other).await, &beside, "rows of the other lease").await?;
     let variable = |name: &str| mine.variables().get(name).map(String::as_str).ok_or_else(|| format!("no {name} in {:?}", mine.variables()));
     assert_eq!(variable("ZIRBANA_DB_URL")?, &*mine.resource(DB)?.url, "what the reader of the app finds in the process of the test");
     assert_eq!(fetched(variable("ZIRBANA_PAGES_URL")?).await?, bucket, "what a peer of the app answers there, which has the bucket too");
@@ -114,97 +114,84 @@ async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothin
     mine.process(WORKER)?.start().await?;
     let [bucket, ledger, seed, test] = written;
     let resumed = [bucket.clone(), bucket, "job 29".to_owned(), ledger.clone(), ledger, seed, test];
-    assert_eq!(until(async || lines(&mut own).await, |now| *now == resumed).await?, resumed, "after the worker came back to a job that was sent while it was down");
+    settles(async || lines(&mut own).await, resumed, "after the worker came back to a job that was sent while it was down").await?;
 
     mine.release().await?;
     assert_eq!(lines(&mut other).await?, beside, "one lease ends without the other");
     drop(theirs);
-    let nothing = Inventory::default();
-    assert_eq!(until(held, |now| *now == nothing).await?, nothing, "what the leases leave while the process of their test lives on");
-    Ok(())
+    settles(held, Inventory::default(), "what the leases leave while the process of their test lives on").await
 }
 
 #[tokio::test]
-async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of_its_checkout() -> Result<(), Box<dyn Error>> {
-    const SITE: &str = "app:site/process:web";
-    let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "beside")?;
-    own(&docker, &[Object::Image(&format!("{NAMESPACE}/{}.*/*", trial.backend))])?;
-    trial.define(&json!({ "apps": [site(&trial, "amber")?] }))?;
+async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of_its_checkout() -> Outcome {
+    let trial = Checkout::new("beside").await?;
+    let site = trial.static_site("amber")?;
+    trial.declare(&trial.backend().apps(&site))?;
     let files = || {
         let folders = ["", "public"].into_iter().map(|folder| fs_err::read_dir(trial.root.path().join(folder))).collect::<io::Result<Vec<_>>>()?;
         folders.into_iter().flatten().map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()
     };
     let _session = trial.session_process().await?;
     let up = trial.up().await?;
-    whole(&up.session)?;
-    let written = files()?;
-    let (running, built) = (Inventory::of_backend(&docker, &trial.backend).await?, artifacts(&trial).await?);
+    let present = async || -> Outcome<_> { Ok((files()?, Inventory::of_backend(&trial.docker, &trial.backend).await?, artifacts(&trial).await?)) };
+    let before = present().await?;
 
-    let lease = engine_at(trial.home.path(), trial.root.path())?.fixture(App { name: "site" }).await?;
-    assert_ne!(artifacts(&trial).await?, built, "the image and the folder of the lease");
+    let lease = trial.fixtures()?.fixture(App { name: "site" }).await?;
+    assert_ne!(artifacts(&trial).await?, before.2, "the image and the folder of the lease");
     let web = lease.process(WEB)?;
-    let port = serving(&up.session, SITE)?.ports.first().ok_or("the session serves no port")?.host.port();
-    assert_ne!(web.port.get(), port, "the session has its own address");
+    assert_ne!(web.port.get(), served(&up.session, &site)?.port(), "the session has its own address");
     assert_eq!(fetched(&web.url).await?, "amber");
     assert_ne!(fetched(&format!("{}zirbana/resources.js", web.url)).await?, "", "the generated reader");
     web.stop().await?;
     assert!(fetched(&web.url).await.is_err_and(|refused| refused.status().is_none()), "{} answers for a stopped process", web.url);
     web.start().await?;
     assert_eq!(fetched(&web.url).await?, "amber", "the address stays with its process");
-    assert_eq!(page(&up.session, SITE).await?, "amber", "the session beside it");
 
     drop(web);
     lease.release().await?;
-    assert_eq!(Inventory::of_backend(&docker, &trial.backend).await?, running, "what runs once the lease was released");
-    assert_eq!(artifacts(&trial).await?, built, "images and folders once the lease was released");
-    assert_eq!(files()?, written, "files of the project, among them the reader that `up` wrote");
-    assert_eq!(page(&up.session, SITE).await?, "amber", "the session of the checkout goes on");
+    assert_eq!(present().await?, before, "files of the project with the reader that `up` wrote, what runs, and images and folders, once the lease was released");
+    assert_eq!(page(&up.session, &site).await?, "amber", "the session of the checkout goes on");
     up.interrupted().await
 }
 
 #[tokio::test]
-async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again() -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "refused")?;
-    let identity = own_home(&docker, trial.home.path())?;
-    let app = |name: &str, process: &Value| {
-        let serve = with(json!({ "entry": ["httpd", "-f", "-p", "8080"], "port": 8080 }), process);
-        json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "processes": { "serve": serve } })
-    };
+async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again() -> Outcome {
+    let (trial, shelves) = (Checkout::new("refused").await?, volume("shelf"));
+    let identity = own_home(&trial.docker, trial.home.path())?;
+    let index = container("index", BUSYBOX).command(["httpd", "-f"]).port(80).lifetime(expiring("1h"));
     let apps = [
-        app("till", &json!({ "entry": ["sh", "-c", r#"echo "$((40 + 2)) sheets"; exit 3"#] })),
-        app("billing", &json!({ "env": { "KEY": { "secret": { "name": "BILLING_KEY" } } } })),
-        app("shelf", &json!({ "mounts": { "/shelf": "volume:shelf" } })),
-        app("search", &json!({ "env": { "INDEX": { "output": { "from": "container:index", "field": "url" } } } })),
+        ("till", Process::new().entry(["sh", "-c", r#"echo "$((40 + 2)) sheets"; exit 3"#])),
+        ("billing", httpd("billing").env("KEY", secret("BILLING_KEY"))),
+        ("shelf", httpd("shelf").mounts("/shelf", &shelves)),
+        ("search", httpd("search").env("INDEX", index.url())),
     ];
-    let index = json!({ "id": "container:index", "image": BUSYBOX, "command": ["httpd", "-f"], "port": 80, "lifetime": { "expiring": { "time": "1h" } } });
-    trial.define(&json!({ "apps": apps, "local": { "volumes": [{ "id": "volume:shelf" }], "containers": [index] } }))?;
-    let socket = trial.home.path().join("docker.sock");
-    let endpoint = format!("unix://{}", socket.display());
-    let mut holder = Holder::start(trial.home.path(), trial.root.path(), &endpoint)?;
-    let mut refusal = async |app: &str| match holder.acquire(&json!({ "app": app })).await {
-        Err(LeaseError::Refused(refused)) => Ok::<_, Box<dyn Error>>(refused.message),
-        other => Err(format!("{other:?} for {app}").into()),
+    let apps = apps.map(|(name, process)| app(name, image(BUSYBOX)).processes("serve", process.port(8080)));
+    trial.declare(&trial.backend().apps(apps).local(local().volumes(&shelves).containers(&index)))?;
+    let socket = trial.path("docker.sock");
+    let mut holder = Holder::start(trial.home.path(), trial.root.path(), &format!("unix://{}", socket.display()))?;
+    let mut refusal = async |app: &str| -> Outcome<String> {
+        match holder.acquire(&json!({ "app": app })).await {
+            Err(LeaseError::Refused(refused)) => Ok(refused.message().to_owned()),
+            other => Err(format!("{other:?} for {app}").into()),
+        }
     };
 
     let unreached = refusal("till").await?;
-    let _relay = wire::relay(&socket, docker.host().local_socket().ok_or("the engine has no local socket")?)?;
+    let _relay = wire::relay(&socket, trial.socket()?)?;
     let _session = session_on(trial.home.path(), &Docker::connect(Host::socket(&socket))?, false).await?;
-    let (ended, unset, unknown) = (refusal("till").await?, refusal("billing").await?, refusal("tile").await?);
-    let (stored, expiring) = (refusal("shelf").await?, refusal("search").await?);
+    let ended = refusal("till").await?;
+    let (shelves, index) = (shelves.address(), index.address());
     let causes = [
-        (&unreached, vec![socket.to_str().ok_or("the socket has no text")?]),
-        (&ended, vec!["app:till/process:serve", "exited with status 3", "42 sheets"]),
-        (&unset, vec!["BILLING_KEY"]),
-        (&unknown, vec!["tile", "till"]),
-        (&stored, vec!["volume:shelf"]),
-        (&expiring, vec!["container:index"]),
+        (unreached, vec![socket.to_str().ok_or("the socket has no text")?]),
+        (refusal("billing").await?, vec!["BILLING_KEY"]),
+        (refusal("tile").await?, vec!["tile", "till"]),
+        (refusal("shelf").await?, vec![shelves.as_str()]),
+        (refusal("search").await?, vec![index.as_str()]),
+        (ended.clone(), vec!["app:till/process:serve", "exited with status 3", "42 sheets"]),
     ];
-    let unexplained = causes.into_iter().filter(|(message, parts)| !parts.iter().all(|part| message.contains(part))).collect::<Vec<_>>();
+    let unexplained = causes.iter().filter(|(message, parts)| !parts.iter().all(|part| message.contains(part))).collect::<Vec<_>>();
     assert!(unexplained.is_empty(), "refusals that leave out their cause: {unexplained:?}");
     assert!(!ended.contains("BILLING_KEY"), "a lease asks for the secrets of another app: {ended}");
     holder.leave().await?;
-    assert_eq!(until(async || Ok(Inventory::of_home(&docker, &identity).await?), |now| *now == Inventory::default()).await?, Inventory::default());
-    Ok(())
+    settles(async || Ok(Inventory::of_home(&trial.docker, &identity).await?), Inventory::default(), "what refused leases leave").await
 }

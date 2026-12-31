@@ -76,12 +76,11 @@ impl<T: Disclosable + ?Sized> Disclosable for NonNull<T> {}
 impl<Secret: Zeroize + ?Sized> !Disclosable for SecretBox<Secret> {}
 
 pub trait Disclose {
-    #[must_use]
     fn disclosed(self) -> Self;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display, schemars::JsonSchema)]
-#[serde(from = "T", bound(deserialize = "T: Rewrite + Disclosable + Deserialize<'de>"))]
+#[serde(from = "T", bound(deserialize = "Withheld<T>: From<T>, T: Deserialize<'de>"))]
 pub struct Withheld<T>(T);
 
 impl<T> Printable for Withheld<T> {}

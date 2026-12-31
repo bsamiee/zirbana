@@ -4,7 +4,7 @@ use itertools::Itertools;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Call, Objects, json_reply, merged, text};
+use super::{Call, Objects, array, json_reply, merged, text};
 use crate::proxy::Reply;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -19,6 +19,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", ["operations"]) => done(&json!({ "running": objects.values("operations").collect_vec() })),
         ("GET", ["operations", _]) => done(objects.resources.get(&place).or_else(|| objects.template("operations")).unwrap_or(&Value::Null)),
         ("GET", ["profiles"]) => done(&json!([objects.template("profiles")])),
+        ("GET", ["resources"]) => done(objects.resources.get(&place).or_else(|| objects.template("resources")).unwrap_or(&Value::Null)),
+        ("GET", ["projects", _, "state"]) => done(objects.resources.get(&place).unwrap_or(&json!({ "resources": {} }))),
         ("GET", [.., collection]) if objects.template(collection).is_some() => {
             let is_whole = call.parameter("recursion").is_some();
             done(&json!(objects.rows(&place).map(|(path, _)| if is_whole { json!(resource(objects, path)) } else { json!(format!("/1.0/{path}")) }).collect_vec()))
@@ -59,11 +61,21 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
 fn resource(objects: &Objects, place: &str) -> Option<Value> {
     let snapshots = objects.values(&format!("{place}/snapshots")).collect_vec();
     let held = objects.resources.get(place)?;
-    let expanded = ["config", "devices"].into_iter().filter_map(|field| {
-        let inherited = format!("expanded_{field}");
-        Some((inherited.clone(), merged(held.get(&inherited)?.clone(), &held[field])))
-    });
-    Some(merged(merged(held.clone(), &json!({ "snapshots": snapshots })), &Value::Object(expanded.collect())))
+    let inherited = ["config", "devices"].into_iter().filter_map(|field| Some((format!("expanded_{field}"), expanded(held, field)?)));
+    let holders = array(held, "/used_by").iter().cloned().chain(users(objects, place)).unique_by(ToString::to_string).collect_vec();
+    let derived = [("snapshots".to_owned(), json!(snapshots)), ("used_by".to_owned(), json!(holders))];
+    Some(merged(held.clone(), &Value::Object(inherited.chain(derived).collect())))
+}
+
+fn expanded(held: &Value, field: &str) -> Option<Value> { Some(merged(held.get(format!("expanded_{field}"))?.clone(), &held[field])) }
+
+fn users(objects: &Objects, place: &str) -> impl Iterator<Item = Value> {
+    let volume = place.strip_prefix("storage-pools/").and_then(|volume| volume.split_once("/volumes/custom/"));
+    objects.rows("instances").filter_map(move |(instance, held)| {
+        let devices = expanded(held, "devices")?;
+        let holds = devices.as_object()?.values().any(|device| volume == Some((text(device, "/pool"), text(device, "/source"))));
+        holds.then(|| json!(format!("/1.0/{instance}")))
+    })
 }
 
 fn cleared(stated: &Value) -> Value { Value::Object(stated.as_object().into_iter().flat_map(Map::keys).map(|field| (field.clone(), Value::Null)).collect()) }

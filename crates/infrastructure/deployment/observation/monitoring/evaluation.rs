@@ -1,55 +1,105 @@
-use core::{fmt::Display, iter, num::NonZero, pin::pin, time::Duration};
+use core::{fmt::Display, iter, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::{OptionFuture, join_all};
-use futures::stream::{self, Stream, StreamExt};
+use futures::future::join_all;
+use futures::stream::{Stream, StreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry_semantic_conventions::attribute::{HOST_NAME, SYSTEM_FILESYSTEM_MODE};
 use opentelemetry_semantic_conventions::metric::SYSTEM_FILESYSTEM_UTILIZATION;
 use reqwest::{Client, StatusCode, redirect::Policy};
-use serde_json::{Value, json};
-use tokio::time::{Instant, MissedTickBehavior, interval};
+use serde::Serialize;
 use zirbana::monitoring::DefaultAlert;
-use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, Evaluation, Occurrence, Rule, Severity};
-use zirbana_monitoring::probes::{CheckResult, HttpRequest, ProbeIdentity, Target};
-use zirbana_monitoring::storage::StoreError;
+use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, Evaluation, Occurrence, Rule};
+use zirbana_monitoring::probes::{HttpRequest, ProbeIdentity, Target};
+use zirbana_monitoring::storage::RetentionSubject;
 use zirbana_monitoring::thresholds::{Limit, MetricRule, Reading, Side, Threshold, ThresholdState};
 use zirbana_monitoring::{InvalidSetting, Probe};
+use zirbana_provisioning::record::Waiting;
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_telemetry::storage::{Query, Sample, SeriesFilter, StoredSeries, TelemetryStore};
+use zirbana_telemetry::storage::{Query, Sample, SeriesFilter, StoredSeries};
 
 use super::heartbeat::{self, EVALUATION, Machines};
-use super::turns::{RENEWAL, Turn, Turns};
-use super::{Measurements, Monitor, NOTIFY_TIMEOUT, Question, ROUTES, Route};
+use super::roles::Turn;
+use super::turns::{RENEWAL, Turns};
+use super::{DEFAULT_RETENTION, Measurements, Monitor, NOTIFY_TIMEOUT, Question, ROUTES, Route, evaluation, raised};
+use crate::DeploymentError;
 use crate::errors::both;
-use crate::observation::FRESH_PERIODS;
-use crate::observation::service::Settings;
-use crate::plan::inventory::each;
-use crate::{DeploymentError, host::Run};
+use crate::host::{Run, each};
+use crate::observation::metrics::machine_service;
+use crate::observation::{FRESH_PERIODS, Source, before, ticks};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CERTIFICATE_REMAINING: f64 = 1.0 / 6.0;
 const SILENT_PERIODS: u32 = 5;
-const SOURCE: &str = "collection.source";
 const TARGET: &str = "collection.target";
 const WATCH: &str = "monitor";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Attempts(Vec<StoredSeries>);
-
 #[derive(Clone, Copy)]
-pub(super) enum Absence {
-    Off,
-    Silent { is_reached: bool },
+struct Subject<'name> {
+    label: &'static str,
+    name: &'name str,
+    source: Source,
 }
 
-#[derive(Clone, Copy)]
-enum Source<'name> {
-    Host(&'name str),
-    Scrape(&'name str),
+impl Subject<'_> {
+    fn labels(self) -> BTreeMap<String, String> { BTreeMap::from([(self.label.to_owned(), self.name.to_owned())]) }
+}
+
+struct Contact<'monitor> {
+    measurements: &'monitor Measurements,
+    attempts: Vec<StoredSeries>,
+    machines: Machines,
+    period: Duration,
+    through: Timestamp,
+}
+
+impl Contact<'_> {
+    fn subjects(&self) -> impl Iterator<Item = Subject<'_>> {
+        let hosts = self.measurements.hosts.iter().map(|name| Subject { label: HOST_NAME, name, source: Source::Host });
+        hosts.chain(self.measurements.scrapes.iter().map(|name| Subject { label: TARGET, name, source: Source::Prometheus }))
+    }
+
+    fn since(&self, periods: u32) -> Timestamp { before(self.through, self.period, periods) }
+
+    fn readings(&self, subject: Subject<'_>) -> impl Iterator<Item = (&StoredSeries, &Sample)> {
+        self.attempts.iter().filter(move |series| series.has(subject.label, subject.name)).filter_map(|series| Some((series, series.samples.last()?)))
+    }
+
+    fn latest(&self, subject: Subject<'_>) -> Option<Timestamp> { self.readings(subject).filter(|(series, _)| series.has(Source::LABEL, subject.source.into())).map(|(_, sample)| sample.at).max() }
+
+    fn unread(&self, subject: Subject<'_>) -> BTreeSet<BTreeMap<String, String>> {
+        let Some(attempted) = self.latest(subject).filter(|at| *at >= self.since(FRESH_PERIODS)) else { return BTreeSet::from([subject.labels()]) };
+        let failed = self.readings(subject).filter(|(_, sample)| sample.at >= attempted && sample.value != Some(1.0));
+        let of_series = |series: &StoredSeries| series.subject().into_iter().filter(|(label, _)| label != Source::LABEL && !label.starts_with("metric")).collect();
+        failed.map(|(series, _)| if subject.source == Source::Host { of_series(series) } else { subject.labels() }).collect()
+    }
+
+    fn silence(&self, latest: Option<Timestamp>, counted: Timestamp) -> AlertState {
+        let age = |since: Timestamp| Duration::try_from(self.through.duration_since(since)).unwrap_or_default();
+        let is_silent = age(latest.map_or(counted, |at| at.max(counted))) >= self.period.saturating_mul(SILENT_PERIODS);
+        AlertState::decided(is_silent, latest.is_none_or(|at| age(at) > self.period.saturating_mul(FRESH_PERIODS)))
+    }
+
+    fn absent(&self, own: &str) -> BTreeMap<String, Option<DefaultAlert>> {
+        let others = self.subjects().filter(|subject| subject.source == Source::Host && subject.name != own);
+        let absent = others.filter_map(|subject| {
+            let (host, latest) = (subject.name, self.latest(subject));
+            let silent = || latest.is_none_or(|at| at < self.since(FRESH_PERIODS)).then(|| self.machines.silence(host));
+            Some((host.to_owned(), if self.machines.is_off(host, latest) { None } else { Some(silent()?) }))
+        });
+        absent.collect()
+    }
+}
+
+#[derive(Serialize)]
+struct Silence<'machines> {
+    latest: Option<Timestamp>,
+    period: Duration,
+    recovery: Option<&'machines Waiting>,
 }
 
 impl<'settings> Monitor<'settings> {
@@ -59,37 +109,29 @@ impl<'settings> Monitor<'settings> {
 
     pub(super) fn definition(&self, category: impl Display) -> String { format!("{}/{WATCH}/{category}", self.scope()) }
 
-    pub(super) fn rule(&self, default: DefaultAlert) -> Option<String> { super::rule(Some(&self.alerting.disabled), &self.alerting.rules, default) }
-
-    pub(super) fn origin(&self) -> ServiceIdentity {
-        ServiceIdentity { namespace: Some(self.settings.backend.to_string()), environment: Some(self.settings.environment.to_string()), ..ServiceIdentity::default() }
-    }
+    pub(super) fn origin(&self) -> ServiceIdentity { machine_service(&self.settings.backend, &self.settings.environment, None) }
 
     pub(super) fn probe_identity(&self, name: &'settings str) -> ProbeIdentity<'settings> {
         ProbeIdentity { namespace: self.settings.backend.as_ref(), environment: self.settings.environment.as_ref(), name, location: self.settings.host.as_ref() }
     }
 
-    fn metrics(&self) -> Result<Vec<(MetricRule, ServiceIdentity)>, InvalidSetting> {
-        let period = self.settings.period;
-        let (fresh_for, window) = (period.saturating_mul(FRESH_PERIODS), period.saturating_mul(SILENT_PERIODS));
-        let instant = Duration::ZERO;
+    fn metrics(&self) -> Result<Vec<MetricRule>, InvalidSetting> {
+        let (period, origin) = (self.settings.period, self.origin());
+        let (fresh_for, window, instant) = (period.saturating_mul(FRESH_PERIODS), period.saturating_mul(SILENT_PERIODS), Duration::ZERO);
         let defaults = [
-            (DefaultAlert::DiskFull, Severity::Warning, SYSTEM_FILESYSTEM_UTILIZATION, Reading::Value, Side::Above, 0.9, period),
-            (DefaultAlert::RelayStuck, Severity::Error, "queue.outbox.oldest_pending", Reading::Value, Side::Above, window.as_secs_f64(), instant),
-            (DefaultAlert::RestartLoop, Severity::Error, "container.restarts", Reading::Increase, Side::Above, 2.0, window),
-            (DefaultAlert::RestartLoop, Severity::Error, "daemon.restarts", Reading::Increase, Side::Above, 2.0, window),
-            (DefaultAlert::DatabaseUnreachable, Severity::Critical, "postgres.up", Reading::Value, Side::Below, 0.5, instant),
-            (DefaultAlert::CertificateExpiring, Severity::Warning, "route.certificate.remaining", Reading::Value, Side::Below, CERTIFICATE_REMAINING, instant),
+            (DefaultAlert::DiskFull, SYSTEM_FILESYSTEM_UTILIZATION, Reading::Value, Side::Above, 0.9, period),
+            (DefaultAlert::RelayStuck, "queue.outbox.oldest_pending", Reading::Value, Side::Above, window.as_secs_f64(), instant),
+            (DefaultAlert::RestartLoop, "container.restarts", Reading::Increase, Side::Above, 2.0, window),
+            (DefaultAlert::RestartLoop, "daemon.restarts", Reading::Increase, Side::Above, 2.0, window),
+            (DefaultAlert::DatabaseUnreachable, "postgres.up", Reading::Value, Side::Below, 0.5, instant),
+            (DefaultAlert::CertificateExpiring, "route.certificate.remaining", Reading::Value, Side::Below, CERTIFICATE_REMAINING, instant),
         ];
-        let archived =
-            |objective: Duration| (DefaultAlert::RecoveryPointLate, Severity::Error, "postgresql.archiver.recovery_point.age", Reading::Value, Side::Above, objective.as_secs_f64(), instant);
-        let defaults = defaults.into_iter().chain(self.alerting.recovery_point.map(archived)).filter_map(|(default, severity, metric, reading, side, limit, held)| {
-            let name = self.rule(default)?;
-            let except = [(SYSTEM_FILESYSTEM_MODE.to_owned(), "ro".to_owned())].into();
-            let condition = Limit::new(side, limit, held, fresh_for).map(Threshold::Limit);
-            Some(condition.map(|condition| (MetricRule { rule: Rule { name, severity, condition }, metric: metric.to_owned(), reading, except }, self.origin())))
+        let archived = |objective: Duration| (DefaultAlert::RecoveryPointLate, "postgresql.archiver.recovery_point.age", Reading::Value, Side::Above, objective.as_secs_f64(), instant);
+        let defaults = defaults.into_iter().chain(self.alerting.recovery_point.map(archived)).filter(|(default, ..)| self.alerting.defaults.contains(default));
+        let defaults = defaults.map(|(default, metric, reading, side, limit, held)| {
+            let rule = Rule { name: default.to_string(), severity: default.severity(), condition: Threshold::Limit(Limit::new(side, limit, held, fresh_for)?) };
+            Ok(MetricRule { rule, metric: metric.to_owned(), origin: origin.clone(), reading, except: [(SYSTEM_FILESYSTEM_MODE.to_owned(), "ro".to_owned())].into() })
         });
-        let origin = self.origin();
         defaults.chain(self.alerting.rules.iter().map(|alert| Ok(super::metric(alert, &origin)))).collect()
     }
 
@@ -98,18 +140,17 @@ impl<'settings> Monitor<'settings> {
     pub(super) async fn watch(&self, run: &Run) -> Result<(), DeploymentError> {
         let Self { settings, alerting, alerts, receivers, .. } = self;
         let (started, scope) = (Timestamp::now(), &self.scope());
-        alerts.retain_alerts(alerting.retain).await?;
-        alerts.retain_checks(alerting.objectives.iter().map(|declared| Duration::from(declared.window)).fold(super::DEFAULT_RETENTION, Duration::max)).await?;
+        let window = alerting.objectives.iter().map(|declared| Duration::from(declared.window)).fold(DEFAULT_RETENTION, Duration::max);
+        alerts.retain([(RetentionSubject::Alerts, alerting.retain), (RetentionSubject::Checks, window)], started).await?;
         alerts.retain_definitions(&format!("{scope}/{WATCH}"), &alerting.definitions.iter().map(|category| self.definition(category)).collect(), started).await?;
         let client = &Client::builder().timeout(NOTIFY_TIMEOUT).redirect(Policy::none()).build().map_err(heartbeat::unreachable)?;
         let (metrics, objectives) = (self.metrics()?, self.objectives()?);
         let turns = &Turns::default();
         self.renew(turns, client).await?;
 
-        let cycle = |turn, period| turns.during(turn, move || ticks(period));
-        let renewals = repeated(cycle(Turn::Always, RENEWAL), async |_| self.renew(turns, client).await);
-        let evaluations = repeated(cycle(Turn::Judging, settings.period), async |_| self.judge(&metrics, started).await);
-        let routes = repeated(cycle(Turn::Probing, settings.period), async |_| self.routes(run).await);
+        let renewals = repeated(ticks(RENEWAL), async |_| self.renew(turns, client).await);
+        let evaluations = repeated(turns.during(Turn::Judging, || ticks(settings.period)), async |_| self.judge(&metrics, started).await);
+        let routes = repeated(turns.during(Turn::Probing, || ticks(settings.period)), async |_| self.routes(run).await);
         let deliveries = receivers.iter().map(async |receiver| {
             let mut reports = pin!(alerts.deliver_when_due(scope, receiver));
             while let Some(report) = reports.next().await {
@@ -123,85 +164,80 @@ impl<'settings> Monitor<'settings> {
             }
         });
         let objectives = objectives.into_iter().map(|objective| objective.watch(self, turns));
-        let heartbeats = alerting.report.iter().map(|report| repeated(cycle(Turn::Judging, report.policy.every.into()), async move |_| self.ping(report, client, started).await));
+        let heartbeats = alerting.report.iter().map(async |report| {
+            let every = report.policy.every.into();
+            repeated(turns.during(Turn::Judging, || ticks(every)), async |_| self.ping(report, client, started).await).await;
+        });
         tokio::join!(renewals, evaluations, routes, join_all(deliveries), join_all(objectives), join_all(heartbeats));
         Ok(())
     }
 
-    async fn judge(&self, metrics: &[(MetricRule, ServiceIdentity)], started: Timestamp) -> Result<(), DeploymentError> {
+    async fn judge(&self, metrics: &[MetricRule], started: Timestamp) -> Result<(), DeploymentError> {
         let Self { alerting, receivers, .. } = self;
-        let measured = OptionFuture::from(alerting.measurements.as_ref().map(|sources| self.measure(sources, metrics, started))).await.unwrap_or(Ok(true));
-        let unaccepted = self.merging().unaccepted(receivers, alerting.accept_within, Timestamp::now()).await.map_err(DeploymentError::from);
+        let measured = self.measure(metrics, started).await;
+        let unaccepted = self.alerts.unaccepted(receivers, alerting.accept_within, Timestamp::now()).await.map_err(DeploymentError::from);
         let unheard = unaccepted.map(|alerts| {
             alerts.iter().for_each(|Occurrence { id, alert, .. }| tracing::warn!(occurrence = %id, rule = %alert.rule, "no receiver accepted this alert"));
             !alerts.is_empty()
         });
         let is_healthy = both(measured, unheard).map(|(is_healthy, is_unheard)| is_healthy && !is_unheard);
-        let has_receivers = receivers.len() == alerting.receivers.len();
+        let has_receivers = receivers.len() == alerting.receivers.declaration.len();
         let reported = self.report(EVALUATION.to_owned(), Timestamp::now(), has_receivers && matches!(is_healthy, Ok(true))).await;
         both(is_healthy, reported).map(drop)
     }
 
-    async fn measure(&self, measurements: &Measurements, metrics: &[(MetricRule, ServiceIdentity)], started: Timestamp) -> Result<bool, DeploymentError> {
-        let Self { settings: Settings { host, period, database, .. }, alerts: store, observations, receivers, .. } = self;
-        let (through, own): (_, &str) = (Timestamp::now(), host.as_ref());
-        let attempts = measurements.attempts(observations, self.origin(), *period, through).await?;
-        let fresh = self.fresh(through);
+    async fn measure(&self, metrics: &[MetricRule], started: Timestamp) -> Result<bool, DeploymentError> {
+        let Self { alerts: store, observations, receivers, .. } = self;
+        let (through, own): (_, &str) = (Timestamp::now(), self.settings.host.as_ref());
+        let Some(contact) = self.contact(through).await? else { return Ok(true) };
 
         let definition = self.definition("metrics");
-        let evaluated = stream::iter(metrics).then(async |(metric, origin)| store.evaluate_metric(&definition, metric, observations, origin, through, through).await).collect::<Vec<_>>().await;
-        let (alerts, failures): (Vec<_>, Vec<_>) = evaluated.into_iter().partition_result();
-        let unread = measurements.sources().flat_map(|source| attempts.unread(source, fresh)).chain(failures.iter().map(|_| BTreeMap::new())).collect();
-        let coverage = Coverage::Except(unread);
-        let is_judged = |alert: &Alert<_>| measurements.include(&alert.subject) && !(is_absence(alert) && coverage.is_unread(&alert.subject));
-        let alerts = alerts.into_iter().flatten().filter(is_judged).collect();
-        let rules = metrics.iter().map(|(metric, _)| metric.rule.name.clone()).collect();
-        store.observe(&definition, &Evaluation { rules, alerts, coverage }, through, receivers).await?;
+        let (measured, failures) = store.evaluate_metrics(&definition, metrics, observations, through).await?;
+        let coverage = Coverage::Except(contact.subjects().flat_map(|subject| contact.unread(subject)).chain(failures.iter().map(|_| BTreeMap::new())).collect());
+        let is_judged = |alert: &Alert<_>| contact.measurements.include(&alert.subject) && !(is_absence(alert) && coverage.is_unread(&alert.subject));
+        let alerts = measured.alerts.into_iter().filter(is_judged).collect();
+        store.observe(&definition, &Evaluation { alerts, coverage, ..measured }, through, receivers).await?;
 
-        let machines = Machines::read(database, fresh).await?;
-        let rules = [(DefaultAlert::MachineSilent, Severity::Error, false), (DefaultAlert::CollectionLate, Severity::Warning, true)];
-        let rules = rules.into_iter().filter_map(|(default, severity, is_reached)| Some((self.rule(default)?, severity, is_reached))).collect_vec();
-        let others = measurements.hosts.iter().filter(|host| host.as_str() != own);
-        let alerts = others.cartesian_product(&rules).map(|(host, (rule, severity, is_reached))| {
-            let (source, last_off) = (Source::Host(host), machines.last_off(host));
-            let latest = attempts.latest(source);
-            let is_concerned = !machines.is_off(host, latest) && machines.reached.contains(host.as_str()) == *is_reached;
-            let state = if is_concerned { attempts.silence(source, *period, last_off.map_or(started, |at| at.max(started)), through) } else { AlertState::Clear };
-            let evidence = json!({ "latest": latest, "period": period, "recovery": machines.waiting.get(host.as_str()) });
-            Alert { rule: rule.clone(), subject: source.subject(), state, severity: *severity, since: latest.max(last_off), evidence }
+        let silences = [DefaultAlert::MachineSilent, DefaultAlert::CollectionLate];
+        let others = contact.subjects().filter(|subject| subject.source == Source::Host && subject.name != own);
+        let alerts = others.cartesian_product(silences).map(|(subject, rule)| {
+            let (latest, last_off) = (contact.latest(subject), contact.machines.last_off(subject.name));
+            let is_concerned = !contact.machines.is_off(subject.name, latest) && contact.machines.silence(subject.name) == rule;
+            let state = if is_concerned { contact.silence(latest, last_off.map_or(started, |at| at.max(started))) } else { AlertState::Clear };
+            let evidence = Silence { latest, period: contact.period, recovery: contact.machines.waiting.get(subject.name) };
+            Alert { since: latest.max(last_off), ..raised(rule, [(HOST_NAME, subject.name.to_owned())], state, evidence) }
         });
-        let silences = Evaluation { alerts: alerts.collect(), rules: rules.iter().map(|(rule, ..)| rule.clone()).collect(), coverage: Coverage::default() };
-        store.observe(&self.definition("machines"), &silences, through, receivers).await?;
+        let evaluation = evaluation(&self.alerting.defaults, silences, alerts, Coverage::default());
+        store.observe(&self.definition("machines"), &evaluation, through, receivers).await?;
 
-        let excused = self.excused(through).await?;
-        let is_read = measurements.sources().all(|source| matches!(source, Source::Host(host) if excused.contains(host)) || attempts.unread(source, fresh).is_empty());
+        let excused = self.excused(contact.absent(own));
+        let is_read = contact.subjects().all(|subject| subject.source == Source::Host && excused.contains(subject.name) || contact.unread(subject).is_empty());
         let is_healthy = is_read && failures.is_empty();
         DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
         Ok(is_healthy)
     }
 
-    fn fresh(&self, through: Timestamp) -> Timestamp { through.saturating_sub(self.settings.period.saturating_mul(FRESH_PERIODS)).unwrap_or(Timestamp::MIN) }
-
-    pub(super) async fn absent(&self, through: Timestamp) -> Result<BTreeMap<&str, Absence>, DeploymentError> {
-        let Some(measurements) = &self.alerting.measurements else { return Ok(BTreeMap::new()) };
-        let (own, fresh): (&str, _) = (self.settings.host.as_ref(), self.fresh(through));
-        let attempts = measurements.attempts(&self.observations, self.origin(), self.settings.period, through).await?;
-        let machines = Machines::read(&self.settings.database, fresh).await?;
-        let absent = measurements.hosts.iter().map(String::as_str).filter(|host| *host != own).filter_map(|host| {
-            let latest = attempts.latest(Source::Host(host));
-            let is_reached = machines.reached.contains(host);
-            let silent = || latest.is_none_or(|at| at < fresh).then_some(Absence::Silent { is_reached });
-            Some((host, if machines.is_off(host, latest) { Absence::Off } else { silent()? }))
-        });
-        Ok(absent.collect())
+    async fn contact(&self, through: Timestamp) -> Result<Option<Contact<'settings>>, DeploymentError> {
+        let Some(measurements) = &self.alerting.measurements else { return Ok(None) };
+        let period = self.settings.period;
+        let query = Query {
+            origin: self.origin(),
+            since: Some(before(through, period, FRESH_PERIODS + SILENT_PERIODS)),
+            until: Some(through),
+            ..Query::from(SeriesFilter { metric: Some("collection.success".to_owned()), ..SeriesFilter::default() })
+        };
+        let attempts = self.observations.read(&query, through).await?.records;
+        let machines = Machines::read(&self.settings.database, before(through, period, FRESH_PERIODS)).await?;
+        Ok(Some(Contact { measurements, attempts, machines, period, through }))
     }
 
-    pub(super) async fn excused(&self, through: Timestamp) -> Result<BTreeSet<&str>, DeploymentError> {
-        let is_excused = |absence: &Absence| match absence {
-            Absence::Off => true,
-            Absence::Silent { is_reached } => self.rule(if *is_reached { DefaultAlert::CollectionLate } else { DefaultAlert::MachineSilent }).is_some(),
-        };
-        Ok(self.absent(through).await?.into_iter().filter(|(_, absence)| is_excused(absence)).map(|(host, _)| host).collect())
+    pub(super) async fn absent(&self, through: Timestamp) -> Result<BTreeMap<String, Option<DefaultAlert>>, DeploymentError> {
+        Ok(self.contact(through).await?.map_or_default(|contact| contact.absent(self.settings.host.as_ref())))
+    }
+
+    pub(super) fn excused(&self, absent: BTreeMap<String, Option<DefaultAlert>>) -> BTreeSet<String> {
+        let is_reported = |alert: &Option<DefaultAlert>| alert.is_none_or(|alert| self.alerting.defaults.contains(&alert));
+        absent.into_iter().filter(|(_, alert)| is_reported(alert)).map(|(host, _)| host).collect()
     }
 
     async fn routes(&self, run: &Run) -> Result<(), DeploymentError> {
@@ -209,39 +245,35 @@ impl<'settings> Monitor<'settings> {
             return Ok(());
         }
         let through = Timestamp::now();
-        let unreachable = self.rule(DefaultAlert::RouteUnreachable);
-        let expiring = self.alerting.measurements.is_none().then(|| self.rule(DefaultAlert::CertificateExpiring)).flatten();
         let checked = each(&self.alerting.routes, run.parallel, async |Route { endpoint, target, question }| {
             let asked = match question {
                 Question::Page => Target::Http(HttpRequest { answer_limit: 0, expected: StatusCode::OK..=StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, ..HttpRequest::from(endpoint.clone()) }),
                 Question::Health { service } => Target::Grpc { endpoint: endpoint.clone(), service: service.clone() },
             };
             let check = Probe::new(self.probe_identity(endpoint.as_str()), asked, &[], self.settings.period)?.timeout(NOTIFY_TIMEOUT).check().await;
-            self.alerts.record_checks(check.probe, &[CheckResult::from(&check)]).await?;
-            let subject = BTreeMap::from([("endpoint", endpoint.to_string()), ("target", target.to_string())].map(|(label, value)| (label.to_owned(), value)));
+            let subject = || [("endpoint", endpoint.to_string()), ("target", target.to_string())];
             let expiry = check.certificate.map_or(AlertState::Undetermined, |validity| (validity.left(check.started) < CERTIFICATE_REMAINING).into());
-            let expiring = expiring.iter().filter(|_| endpoint.scheme() == "https").map(|rule| (rule, expiry, Severity::Warning));
-            let judged = unreachable.iter().map(|rule| (rule, check.failure.is_some().into(), Severity::Critical)).chain(expiring);
-            Ok::<_, DeploymentError>(
-                judged.map(|(rule, state, severity)| Alert { rule: rule.clone(), subject: subject.clone(), state, severity, since: None, evidence: json!(check) }).collect::<Vec<_>>(),
-            )
+            let expiring = (endpoint.scheme() == "https").then(|| raised(DefaultAlert::CertificateExpiring, subject(), expiry, check.clone()));
+            let unreachable = raised(DefaultAlert::RouteUnreachable, subject(), check.failure.is_some().into(), check);
+            Ok::<_, DeploymentError>(iter::once(unreachable).chain(expiring).collect::<Vec<_>>())
         });
         let (alerts, failures): (Vec<_>, Vec<_>) = checked.await.into_iter().partition_result();
+        let judged = iter::once(DefaultAlert::RouteUnreachable).chain(self.alerting.measurements.is_none().then_some(DefaultAlert::CertificateExpiring));
         let coverage = Coverage::Except(failures.iter().map(|_| BTreeMap::new()).collect());
-        let evaluation = Evaluation { rules: unreachable.iter().chain(&expiring).cloned().collect(), alerts: alerts.into_iter().flatten().collect(), coverage };
+        let evaluation = evaluation(&self.alerting.defaults, judged, alerts.concat(), coverage);
         let probed = both(self.conclude(ROUTES, &evaluation, through).await, DeploymentError::all(failures));
         let reported = self.report(ROUTES.to_owned(), Timestamp::now(), probed.is_ok()).await;
         both(probed, reported).map(drop)
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn ticks(period: Duration) -> impl Stream<Item = Instant> {
-    let mut clock = interval(period);
-    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    stream::poll_fn(move |context| clock.poll_tick(context).map(Some))
+impl Measurements {
+    fn include(&self, subject: &BTreeMap<String, String>) -> bool {
+        subject.get(HOST_NAME).is_none_or(|host| self.hosts.contains(host)) && subject.get(TARGET).is_none_or(|target| self.scrapes.contains(target))
+    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn repeated<Event>(events: impl Stream<Item = Event>, mut work: impl AsyncFnMut(Event) -> Result<(), DeploymentError>) {
     let mut events = pin!(events);
@@ -252,72 +284,4 @@ pub(super) async fn repeated<Event>(events: impl Stream<Item = Event>, mut work:
     }
 }
 
-// --- [METRICS]
-
 const fn is_absence(alert: &Alert<ThresholdState>) -> bool { matches!(alert.evidence.threshold, Threshold::Absent { .. }) }
-
-impl Measurements {
-    fn sources(&self) -> impl Iterator<Item = Source<'_>> { iter::chain(self.hosts.iter().map(|host| Source::Host(host)), self.scrapes.iter().map(|target| Source::Scrape(target))) }
-
-    async fn attempts(&self, telemetry: &TelemetryStore, origin: ServiceIdentity, period: Duration, through: Timestamp) -> Result<Attempts, StoreError> {
-        let query = Query {
-            origin,
-            since: Some(through.saturating_sub(period.saturating_mul(FRESH_PERIODS + SILENT_PERIODS)).unwrap_or(Timestamp::MIN)),
-            until: Some(through),
-            limit: Some(NonZero::<u32>::MAX),
-            ..Query::from(SeriesFilter { metric: Some("collection.success".to_owned()), ..SeriesFilter::default() })
-        };
-        Ok(Attempts(telemetry.read(&query, through).await?.records))
-    }
-
-    fn include(&self, subject: &BTreeMap<String, String>) -> bool {
-        subject.get(HOST_NAME).is_none_or(|host| self.hosts.contains(host)) && subject.get(TARGET).is_none_or(|target| self.scrapes.contains(target))
-    }
-}
-
-impl Source<'_> {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Host(_) => HOST_NAME,
-            Self::Scrape(_) => TARGET,
-        }
-    }
-
-    fn subject(self) -> BTreeMap<String, String> {
-        let (Self::Host(name) | Self::Scrape(name)) = self;
-        BTreeMap::from([(self.label().to_owned(), name.to_owned())])
-    }
-
-    fn readings(self, attempts: &Attempts) -> impl Iterator<Item = (&StoredSeries, &Sample)> {
-        let (Self::Host(name) | Self::Scrape(name)) = self;
-        attempts.0.iter().filter(move |series| states(series, self.label(), name)).filter_map(|series| Some((series, series.samples.last()?)))
-    }
-}
-
-impl Attempts {
-    fn latest(&self, source: Source<'_>) -> Option<Timestamp> {
-        let marker = match source {
-            Source::Host(_) => "host",
-            Source::Scrape(_) => "prometheus",
-        };
-        source.readings(self).filter(|(series, _)| states(series, SOURCE, marker)).map(|(_, sample)| sample.at).max()
-    }
-
-    fn unread(&self, source: Source<'_>, fresh: Timestamp) -> BTreeSet<BTreeMap<String, String>> {
-        let Some(attempted) = self.latest(source).filter(|at| *at >= fresh) else { return BTreeSet::from([source.subject()]) };
-        let failed = source.readings(self).filter(|(_, sample)| sample.at >= attempted && sample.value != Some(1.0));
-        let subjects = failed.map(|(series, _)| match source {
-            Source::Host(_) => series.subject().into_iter().filter(|(label, _)| label != SOURCE && !label.starts_with("metric")).collect(),
-            Source::Scrape(_) => source.subject(),
-        });
-        subjects.collect()
-    }
-
-    fn silence(&self, source: Source<'_>, period: Duration, counted: Timestamp, through: Timestamp) -> AlertState {
-        let latest = self.latest(source);
-        let age = |since: Timestamp| Duration::try_from(through.duration_since(since)).unwrap_or_default();
-        AlertState::decided(age(latest.map_or(counted, |at| at.max(counted))) >= period.saturating_mul(SILENT_PERIODS), latest.is_none_or(|at| age(at) > period.saturating_mul(FRESH_PERIODS)))
-    }
-}
-
-fn states(series: &StoredSeries, key: &str, text: &str) -> bool { series.resource.get(key).and_then(Value::as_str) == Some(text) }

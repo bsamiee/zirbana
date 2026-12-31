@@ -65,7 +65,7 @@ impl<'home> Guest<'home> {
     pub(super) async fn machine(&self) -> Result<Machine, DeploymentError> {
         let Login { address, port, user, identity, known_hosts } = self.lima.login(LIMA_INSTANCE).await?;
         let key = private_key(&SecretString::from(fs_err::tokio::read_to_string(identity).await?), None)?;
-        let trust = HostKeys::read([known_hosts], address.as_str().into(), port).await?.into();
+        let trust = HostKeys::read([known_hosts], address.as_str().into(), port).await?;
         Ok(Client::open(ClientConfig { host: address.into(), port, user: user.into(), auth: key.into(), trust, .. }).await?.into())
     }
 
@@ -141,7 +141,7 @@ impl<'home> Guest<'home> {
             Some(change) => self.interrupted(change).await,
             None => Vec::new(),
         };
-        let agent = self.home.services().plan(&service_name("lima"), &self.agents(requests().find_map(|docker| docker.start))?).await?;
+        let agent = self.home.services().plan(&service_name("lima"), &self.agents(requests())?).await?;
         Ok(local::guest(!is_installed, change.as_ref(), &interrupted, &shared).into_iter().chain(local::supervised("daemon", &agent)).collect())
     }
 
@@ -162,7 +162,7 @@ impl<'home> Guest<'home> {
                 let size = largest(requests(), self.lima.capabilities().await?.allocation);
                 let plan = self.lima.plan(LIMA_INSTANCE, Ready::within().into(), &template(size)).await?;
                 self.apply(run, plan).await?;
-                let agents = self.agents(requests().find_map(|docker| docker.start))?;
+                let agents = self.agents(requests())?;
                 Ok(self.home.services().reconcile(&service_name("lima"), &agents, |_| true, run.parallel).await?)
             }
         }
@@ -170,26 +170,26 @@ impl<'home> Guest<'home> {
 
     // --- [LOGIN]
 
-    fn agents(&self, start: Option<DockerStart>) -> Result<Vec<Service>, DeploymentError> { start.map(|DockerStart::Login| self.agent()).into_iter().collect() }
-
-    fn agent(&self) -> Result<Service, DeploymentError> {
+    fn agents<'checkout>(&self, requests: impl IntoIterator<Item = &'checkout zirbana::local::Docker>) -> Result<Vec<Service>, DeploymentError> {
         let (command, lock) = (self.lima.start_command(LIMA_INSTANCE), self.home.path(Location::DockerLock));
         let start = command.as_std();
         let text = |word: &OsStr| word.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
-        Ok(Service {
-            id: ServiceId::new(service_name("lima"), Scope::User),
-            program: "/usr/bin/lockf".to_owned(),
-            arguments: iter::chain([OsStr::new("-k"), lock.as_os_str(), start.get_program()], start.get_args()).map(text).collect::<Result<_, _>>()?,
-            environment: start.get_envs().map(|(key, value)| Ok((text(key)?, text(value.unwrap_or_default())?))).collect::<Result<_, DeploymentError>>()?,
-            trigger: Trigger::Continuous { restart: Restart::OnFailure, .. },
-            ..
-        })
+        let agent = requests.into_iter().find_map(|docker| docker.start).map(|DockerStart::Login| {
+            Ok(Service {
+                id: ServiceId::new(service_name("lima"), Scope::User),
+                program: "/usr/bin/lockf".to_owned(),
+                arguments: iter::chain([OsStr::new("-k"), lock.as_os_str(), start.get_program()], start.get_args()).map(text).collect::<Result<_, _>>()?,
+                environment: start.get_envs().map(|(key, value)| Ok((text(key)?, text(value.unwrap_or_default())?))).collect::<Result<_, DeploymentError>>()?,
+                trigger: Trigger::Continuous { restart: Restart::OnFailure, .. },
+                ..
+            })
+        });
+        agent.into_iter().collect()
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn largest<'checkout>(requests: impl IntoIterator<Item = &'checkout zirbana::local::Docker>, default: Allocation) -> Allocation {
     let sizes = requests.into_iter().map(|request| Allocation { cpus: request.cpus.unwrap_or(default.cpus), memory: request.memory.map_or(default.memory, |Size(bytes)| bytes) });
     sizes.reduce(|left, right| Allocation { cpus: left.cpus.max(right.cpus), memory: left.memory.max(right.memory) }).unwrap_or(default)

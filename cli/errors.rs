@@ -5,8 +5,6 @@ use std::{io, process};
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
 use zirbana_deployment::{DeploymentError, FailureClass};
-use zirbana_jobs::bindings::ServeError;
-use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
 
 use crate::arguments::CompiledDefinition;
@@ -22,31 +20,24 @@ pub(crate) enum CliError {
     #[error("invalid log filter in `--log` or `ZIRBANA_LOG`")]
     Log(#[from] ParseError),
     #[error(transparent)]
-    Transport(#[from] TransportError),
-    #[error(transparent)]
-    Worker(#[from] ServeError),
-    #[error(transparent)]
     Deployment(#[from] DeploymentError),
 }
 
 impl CliError {
     pub(crate) fn during(operation: &'static str) -> impl Fn(io::Error) -> Self + Copy { move |source| DeploymentError::from(source).during(operation).into() }
-
-    pub(crate) fn class(&self) -> Option<FailureClass> {
-        match self {
-            Self::MissingHome | Self::Input | Self::Log(_) => None,
-            Self::Transport(TransportError::Serve(source)) if source.is_panic() => Some(FailureClass::Defect),
-            Self::Transport(_) => Some(FailureClass::Unavailable),
-            Self::Worker(ServeError::Connection { source }) => Some(source.into()),
-            Self::Worker(ServeError::Protocol { .. }) => Some(FailureClass::Refused),
-            Self::Worker(ServeError::Worker(failure)) => Some(failure.into()),
-            Self::Deployment(error) => Some(error.class()),
-        }
-    }
 }
 
 impl From<TerminalError> for CliError {
     fn from(value: TerminalError) -> Self { Self::Deployment(value.into()) }
+}
+
+impl From<CliError> for DeploymentError {
+    fn from(error: CliError) -> Self {
+        match error {
+            CliError::Deployment(error) => error,
+            usage @ (CliError::MissingHome | CliError::Input | CliError::Log(_)) => Self::reported(FailureClass::Refused, usage.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -64,14 +55,14 @@ impl Error for CommandFailure {
 impl program::Failure for CommandFailure {
     fn exit_code(&self) -> process::ExitCode {
         const WAITING_FOR_A_PERSON: u8 = 3;
-        match self.error.class() {
-            None => ExitCode::Usage.into(),
-            Some(FailureClass::Paused) => WAITING_FOR_A_PERSON.into(),
-            Some(FailureClass::Refused) => ExitCode::DataErr.into(),
-            Some(FailureClass::Unavailable) => ExitCode::Unavailable.into(),
-            Some(FailureClass::Defect) => ExitCode::Software.into(),
-            Some(FailureClass::Retry) => ExitCode::TempFail.into(),
-            Some(FailureClass::Forbidden) => ExitCode::NoPerm.into(),
+        let CliError::Deployment(error) = self.error.as_ref() else { return ExitCode::Usage.into() };
+        match error.class() {
+            FailureClass::Paused => WAITING_FOR_A_PERSON.into(),
+            FailureClass::Refused => ExitCode::DataErr.into(),
+            FailureClass::Unavailable => ExitCode::Unavailable.into(),
+            FailureClass::Defect => ExitCode::Software.into(),
+            FailureClass::Retry => ExitCode::TempFail.into(),
+            FailureClass::Forbidden => ExitCode::NoPerm.into(),
         }
     }
 

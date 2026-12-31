@@ -16,7 +16,7 @@ const decoding = {
         if (typeof form === "object") {
             const prefix = variable && `${variable}_`;
             const fields = Object.entries(form).map(([name, field]) =>
-                Array.isArray(field) ? { name, part: field[1], ...decoding.decode(values, prefix + field[0], field[1], field[2]) } : { name, part: undefined, value: field, faults: [] });
+                Array.isArray(field) ? { name, part: field[1], ...decoding.decode(values, prefix + field[0], field[1], field[2] === "absent" ? null : undefined) } : { name, part: undefined, value: field, faults: [] });
             const properties = fields.map(({ name, part, value }) => [name, part === "secret" ? { get: () => value } : { enumerable: true, value }]);
             return { value: Object.freeze(Object.defineProperties({}, Object.fromEntries(properties))), faults: fields.flatMap(({ faults }) => faults) };
         }

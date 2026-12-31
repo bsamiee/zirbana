@@ -1,28 +1,32 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::error::Report;
 use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
 use tokio::time::{Instant, sleep};
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_docker::projects::plan::at_once;
 use zirbana_machine::Machine;
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::{self, ReplicatedServer};
 use zirbana_postgres::installation::ADMINISTRATOR;
-use zirbana_postgres::replication::{DefaultLimits, LimitChange, Member, MemberName, Mode, Policy, Quorum, StandbyLogin};
+use zirbana_postgres::replication::{Member, MemberName, Mode, Policy, Quorum, Role, Standby, StandbyLogin};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_state::records::Fingerprint;
 
 use super::Deploying;
 use super::hosts::Runtime;
-use crate::continuity;
+use crate::application::Platform;
 use crate::errors::{both, refused};
 use crate::host::ownership::ServiceRole;
+use crate::machines::daemons::UnitName;
 use crate::services::ServiceTarget;
-use crate::services::members::{Attendance, Attended, Limits, Members, Seat, dismiss};
-use crate::services::ports::{Installing, Operations};
+use crate::services::hosts::Services;
+use crate::services::members::{Attendance, Attended, Members};
+use crate::services::operations::{Installing, OperationPart, Operations};
 use crate::state::Snapshot;
 use crate::state::record::{self, Location, Login, MemberDuty};
 use crate::state::replication::ReplicationClaim;
@@ -41,7 +45,6 @@ const PATIENCE: Duration = Duration::from_mins(2);
 struct Replicating<'step, 'run> {
     deploying: &'step Deploying<'run>,
     instance: &'step Instance<Hosting>,
-    owners: BTreeSet<Address>,
     deadline: Instant,
 }
 
@@ -52,35 +55,54 @@ impl Deploying<'_> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
         let deadline = Instant::now() + step.remaining()?.saturating_sub(PATIENCE);
         let settled = |on: &Id<{ Kind::Machine }>| step.settle_part(&instance.address().child(Segment::Machine(on.name().clone())), Ok(Outputs::default()));
-        Replicating { deploying: self, instance, owners: BTreeSet::from([instance.address()]), deadline }.converge(&settled).await
+        Replicating { deploying: self, instance, deadline }.converge(&settled).await
     }
 }
 
 impl Replicating<'_, '_> {
     async fn converge(&self, settled: &impl Fn(&Id<{ Kind::Machine }>)) -> Result<(), DeploymentError> {
-        self.issue_credentials().await?;
+        let name = self.instance.name();
+        let admitting = self.deploying.claimed.claim.update(|next| {
+            next.services.instances.entry(name.clone().into()).or_default().credentials.admit_members();
+            Ok::<_, DeploymentError>(())
+        });
+        admitting.await?;
+
+        // --- [WRITER]
+
         let state = self.current().await?;
         let writer = &self.writer(&state)?;
-        OptionFuture::from(state.replication(self.instance.name()).is_none().then(|| self.found(writer))).await.transpose()?;
-        let state = self.current().await?;
-        if !self.has_data(&state, writer) {
+        let founding = state.replication(name).is_none().then(|| {
+            self.replicating(async |replicating| {
+                let installing = self.place(writer, true).await?;
+                self.runtime(writer)?.docker.launch(&self.server()).await?;
+                self.record(installing, writer, Some(replicating)).await
+            })
+        });
+        OptionFuture::from(founding).await.transpose()?;
+        if !self.has_data(&*self.current().await?, writer) {
             self.enroll(writer, true).await?;
             self.write(writer).await?;
         }
-        self.issue_logins(writer).await?;
+        let state = self.current().await?;
+        let target = self.target(&state, writer)?;
+        let (server, credentials) = (target.postgres()?, &target.stored.instance.credentials);
+        let replication = credentials.replication.as_ref().map(|Login { user, password, .. }| StandbyLogin { user: user.clone(), password: password.clone() });
+        OptionFuture::from(replication.as_ref().map(|login| server.issue_replication_login(login))).await.transpose()?;
+        OptionFuture::from(credentials.router.as_ref().map(|Login { user, password, .. }| server.issue_router_login(user, password))).await.transpose()?;
 
         // --- [STANDBYS]
 
         let state = self.current().await?;
         let (following, joining): (Vec<_>, Vec<_>) = self.standbys(&state, writer).partition(|on| self.has_data(&state, on));
         for on in &following {
-            self.follow(on, writer).await?;
+            self.follow(on).await?;
             settled(on);
         }
         let state = self.current().await?;
         let is_unencrypted = !joining.is_empty() && self.members(&state, |members| members.lacks_certificate(writer));
         OptionFuture::from(is_unencrypted.then(|| self.write(writer))).await.transpose()?;
-        let joined = join_all(joining.iter().map(async |on| self.follow(on, writer).await.map(|()| settled(on)))).await;
+        let joined = join_all(joining.iter().map(async |on| self.follow(on).await.map(|()| settled(on)))).await;
         DeploymentError::all(joined.into_iter().filter_map(Result::err))?;
 
         // --- [CLUSTER]
@@ -92,7 +114,15 @@ impl Replicating<'_, '_> {
         self.enforce(writer).await?;
         self.lower_limits(writer).await?;
         self.release().await?;
-        OptionFuture::from(self.instance.hosting.sole_machine().map(|on| self.stand_alone(on))).await.transpose()?;
+        let standing_alone = self.instance.hosting.sole_machine().map(|on| {
+            self.replicating(async |replicating| {
+                UnitName::Member(name.to_string()).dismiss(self.runtime(on)?.connection.clone().into(), &self.deploying.claimed.project).await?;
+                self.enroll(on, false).await?;
+                let installing = self.place(on, false).await?;
+                self.record(installing, on, Some(replicating)).await
+            })
+        });
+        OptionFuture::from(standing_alone).await.transpose()?;
         settled(writer);
         Ok(())
     }
@@ -118,30 +148,19 @@ impl Replicating<'_, '_> {
         self.instance.hosting.machines().filter(move |on| *on != writer && is_reached(on) && !is_fenced(on))
     }
 
-    async fn found(&self, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let Deploying { claim, .. } = self.deploying;
-        let founding = claim.replicating(&self.owners, async |replicating| {
-            let installing = self.place(writer, Limits::Default(BTreeMap::new()), true).await?;
-            self.runtime(writer)?.docker.launch(&self.server()).await?;
-            self.record(installing, writer, Some(replicating)).await
-        });
-        founding.await
-    }
-
     async fn write(&self, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let Deploying { claim, deployment, .. } = self.deploying;
-        let DefaultLimits(limits) = docker::sample::<DefaultLimits>(&self.runtime(writer)?.docker, &self.server()).await.unwrap_or_default();
-        let installing = claim.replicating(&self.owners, async |_| self.place(writer, Limits::Default(limits), true).await).await?;
+        let Deploying { claimed, deployment, .. } = self.deploying;
+        let installing = self.replicating(async |_| self.place(writer, true).await).await?;
         self.settle(writer, Mode::Writing).await?;
         self.record(installing, writer, None).await?;
         let state = self.current().await?;
         let archived = deployment.artifacts.archiving.get(self.instance.name()).map(|archiving| Ok::<_, DeploymentError>((self.target(&state, writer)?, archiving))).transpose()?;
-        continuity::archiving::prepare(&self.deploying.operator, self.deploying.named, archived).await
+        claimed.prepare_archives(archived).await
     }
 
     async fn enforce(&self, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let address = self.instance.address();
-        let enforcing = self.deploying.claim.replicating(&self.owners, async |replicating| {
+        let enforcing = self.replicating(async |replicating| {
             let state = self.current().await?;
             let policy = self.members(&state, |members| members.policy(writer))?;
             let recorded = state.replication(self.instance.name()).and_then(|replication| replication.quorum.as_ref());
@@ -155,77 +174,63 @@ impl Replicating<'_, '_> {
     }
 
     async fn lower_limits(&self, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        while let Some(change) = self.limit_change(writer).await? {
-            match change {
-                LimitChange::Restart { member, .. } => {
-                    let state = self.current().await?;
-                    let on = self.standbys(&state, writer).find(|on| self.members(&state, |members| members.name(on.name())).is_ok_and(|name| name == member));
-                    let on = on.ok_or_else(|| refused(&self.instance.address(), format!("has no standby `{member}` to restart with other limits")))?;
-                    self.follow(on, writer).await?;
-                }
-                LimitChange::Wait { member } => {
-                    let reason = || format!("{}: `{member}` has yet to replay what its writer wrote before its limits can fall. Apply again once it has", self.instance.address());
-                    (Instant::now() < self.deadline).ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, reason()))?;
-                    sleep(INTERVAL).await;
-                }
-            }
+        let (state, Member { limits, position, .. }) = (self.current().await?, self.sample(writer).await?);
+        let is_equal = |member: &Member| member.limits == limits;
+        let has_replayed = |member: &Member| matches!(member.role, Role::Standby(Standby { replayed, .. }) if replayed >= position.lsn);
+        for on in self.standbys(&state, writer) {
+            self.until(on, "has yet to replay what its writer wrote before its limits can fall", |member| is_equal(member) || has_replayed(member)).await?;
+            let restarting = self.replicating(async |_| {
+                let member = self.sample(on).await?;
+                let stopping = (!is_equal(&member) && has_replayed(&member)).then_some(&self.runtime(on)?.docker);
+                Ok(OptionFuture::from(stopping.map(async |docker| docker.stop(&self.server()).await)).await.transpose()?)
+            });
+            restarting.await?;
+            self.until(on, "does not run with the limits of its writer yet", is_equal).await?;
         }
         Ok(())
     }
 
-    async fn limit_change(&self, writer: &Id<{ Kind::Machine }>) -> Result<Option<LimitChange>, DeploymentError> {
-        let state = self.current().await?;
-        let wanted = self.sample(writer).await?;
-        let answers = join_all(self.standbys(&state, writer).map(async |on| Ok::<_, DeploymentError>((self.members(&state, |members| members.name(on.name()))?, self.sample(on).await)))).await;
-        let limits = wanted.limits.clone();
-        let own = (self.members(&state, |members| members.name(writer.name()))?, Ok(wanted));
-        Ok(LimitChange::next(&limits, &answers.into_iter().chain([Ok(own)]).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?))
-    }
-
     // --- [MEMBERS]
 
-    async fn follow(&self, on: &Id<{ Kind::Machine }>, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let limits = self.sample(writer).await?.limits;
-        let installing = self.deploying.claim.replicating(&self.owners, async |_| self.place(on, Limits::Least(limits), true).await).await?;
+    async fn follow(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+        let installing = self.replicating(async |_| self.place(on, true).await).await?;
         self.settle(on, Mode::Following).await?;
         self.record(installing, on, None).await?;
         self.enroll(on, true).await
     }
 
-    async fn place(&self, on: &Id<{ Kind::Machine }>, limits: Limits, is_member: bool) -> Result<Installing, DeploymentError> {
-        let (deploying, address) = (self.deploying, self.instance.address());
+    async fn place(&self, on: &Id<{ Kind::Machine }>, is_member: bool) -> Result<Installing, DeploymentError> {
+        let (deploying, claimed, address) = (self.deploying, &self.deploying.claimed, self.instance.address());
         let (host, runtime, state) = (deploying.host(on.name())?, self.runtime(on)?, self.current().await?);
-        let (services, refusals) = deploying.services(host);
+        let (requests, refusals) = deploying.requests(host);
         DeploymentError::all(refusals.into_iter().filter(|(owner, _)| *owner == address).map(|(_, error)| error))?;
-        let seat = is_member.then(|| {
-            let membership = self.members(&state, |members| members.membership(on, members.policy_with_data(on)?, None))?;
-            Ok::<_, DeploymentError>(Seat { membership, limits })
-        });
-        let services = services.select(|owner| *owner == address).seated(seat.transpose()?.as_ref());
-        let operations = deploying.drawn(host, &services, &BTreeSet::new(), (Some(&self.owners), &BTreeSet::new()), deploying.kept_units()).await?;
-        let operations = Operations { plan: operations.plan.without_removals(), ..operations };
-        let Operations { plan, mut instances, unread, .. } = operations.of(|owner| *owner == address)?;
-        DeploymentError::all(unread.into_iter().map(|(_, error)| error))?;
+        let membership = is_member.then(|| self.members(&state, |members| members.membership(on, members.policy_with_data(on)?, None)));
+        let requests = requests.into_iter().filter(|request| request.source.address() == address).collect();
+        let services = Services { membership: membership.transpose()?, ..deploying.services(host, requests)? };
+        let observed = runtime.docker.observe().await?;
+        let operations = services.operations(claimed.claim.into(), &observed, &BTreeSet::new(), |owner| *owner == address).await?;
+        let Operations { plan, mut parts, .. } = operations.of(|owner| *owner == address)?;
+        let (plan, OperationPart { server: installing, failures, .. }) = (plan.without_removals(), parts.remove(&address).unwrap_or_default());
+        DeploymentError::all(failures)?;
 
         // --- [REPLACEMENT]
 
-        let server = self.server();
-        let is_replaced = plan.steps.iter().flat_map(|step| step.change.members()).any(|member| member.predecessor.is_some() && member.spec.name == server);
+        let is_replaced = plan.replacement(&self.server()).is_some();
         let machine = Machine::from(runtime.connection.clone());
-        let attendance = OptionFuture::from(is_replaced.then(|| Attendance::read(&machine, &deploying.operator.project, self.instance.name()))).await.transpose()?.flatten();
+        let attendance = OptionFuture::from(is_replaced.then(|| Attendance::read(&machine, &claimed.project, self.instance.name()))).await.transpose()?.flatten();
         if let Some(attendance) = &attendance {
             OptionFuture::from((self.writer(&state)? == *on).then(|| self.require_followers(&state, on))).await.transpose()?;
             attendance.pause(machine.clone()).await?;
         }
-        let applied = runtime.docker.apply_plan(plan, deploying.bound).await.map(drop).map_err(DeploymentError::from);
+        let applied = runtime.docker.apply(plan, at_once).await.into_result().map(drop).map_err(DeploymentError::from);
         let resumed = OptionFuture::from(attendance.map(|_| self.attend(on, None))).await.transpose().map(drop);
         both(applied, resumed)?;
-        stamp(deploying.claim, &runtime.docker, Some(on.name())).await?;
-        instances.remove(&address).ok_or_else(|| refused(&self.address(on), "has nothing to install"))
+        stamp(claimed.claim, &runtime.docker, Some(on.name())).await?;
+        installing.ok_or_else(|| refused(&self.address(on), "has nothing to install"))
     }
 
     async fn attend(&self, on: &Id<{ Kind::Machine }>, policy: Option<Policy>) -> Result<(Fingerprint, bool), DeploymentError> {
-        let (state, runtime, project) = (self.current().await?, self.runtime(on)?, &self.deploying.operator.project);
+        let (state, runtime, project) = (self.current().await?, self.runtime(on)?, &self.deploying.claimed.project);
         let is_fenced = state.condition(on.name()).is_some_and(|condition| condition.fences.contains_key(&self.address(on)));
         (!is_fenced).ok_or_else(|| refused(&self.address(on), "is fenced, as another server took its place"))?;
         let (destination, version) = runtime.installed.as_ref().ok_or_else(|| refused(&on.into(), "has no engine that could attend its server"))?;
@@ -248,8 +253,8 @@ impl Replicating<'_, '_> {
     }
 
     async fn settle(&self, on: &Id<{ Kind::Machine }>, expected: Mode) -> Result<(), DeploymentError> {
-        let (settings, is_replaceable) = self.deploying.claim.replicating(&self.owners, async |_| self.attend(on, None).await).await?;
-        let (machine, project) = (Machine::from(self.runtime(on)?.connection.clone()), &self.deploying.operator.project);
+        let (settings, is_replaceable) = self.replicating(async |_| self.attend(on, None).await).await?;
+        let (machine, project) = (Machine::from(self.runtime(on)?.connection.clone()), &self.deploying.claimed.project);
         let (mut failing, mut pending) = (None::<(String, Instant)>, "starts".to_owned());
         while Instant::now() < self.deadline {
             let attended = Attended::read(&machine, project, self.instance.name()).await?.filter(|attended| attended.settings == settings);
@@ -287,18 +292,15 @@ impl Replicating<'_, '_> {
     // --- [DEPARTURES]
 
     async fn expel(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let expelling = self.deploying.claim.replicating(&self.owners, async |replicating| {
-            self.withdraw_vote(on, replicating).await?;
+        let address = self.instance.address();
+        let expelling = self.replicating(async |replicating| {
+            let state = self.current().await?;
+            let name = self.members(&state, |members| members.name(on.name()))?;
+            let quorum = state.replication(self.instance.name()).and_then(|replication| Some(replication.quorum.as_ref()?.without(&name)));
+            OptionFuture::from(quorum.map(|quorum| replicating.record_quorum(&address, quorum))).await.transpose()?;
             self.enroll(on, false).await
         });
         expelling.await
-    }
-
-    async fn withdraw_vote(&self, on: &Id<{ Kind::Machine }>, replicating: ReplicationClaim<'_>) -> Result<(), DeploymentError> {
-        let state = self.current().await?;
-        let name = self.members(&state, |members| members.name(on.name()))?;
-        let (address, quorum) = (self.instance.address(), state.replication(self.instance.name()).and_then(|replication| Some(replication.quorum.as_ref()?.without(&name))));
-        Ok(OptionFuture::from(quorum.map(|quorum| replicating.record_quorum(&address, quorum))).await.unwrap_or(Ok(()))?)
     }
 
     async fn release(&self) -> Result<(), DeploymentError> {
@@ -306,7 +308,7 @@ impl Replicating<'_, '_> {
         let members = state.services.members(self.instance.name()).filter_map(|server| Some((server.machine?, server.member.slot.as_deref()?)));
         let (staying, leaving): (Vec<_>, Vec<_>) = members.filter(|(on, _)| self.runtime(on).is_ok()).partition(|(on, _)| self.instance.hosting.runs_on(on.name()));
         for (on, slot) in leaving {
-            let releasing = self.deploying.claim.replicating(&self.owners, async |_| {
+            let releasing = self.replicating(async |_| {
                 self.end(on).await?;
                 let slot = slot.parse::<MemberName>().map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))?;
                 let released = join_all(staying.iter().map(async |(on, _)| Ok::<_, DeploymentError>(self.target(&state, on)?.postgres()?.release_wal(&slot).await?))).await;
@@ -319,48 +321,22 @@ impl Replicating<'_, '_> {
     }
 
     async fn end(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let (runtime, project) = (self.runtime(on)?, &self.deploying.operator.project);
-        dismiss(runtime.connection.clone().into(), project, self.instance.name()).await?;
-        let units = [ServiceRole::Server, ServiceRole::Pooler].map(|role| role.container_name(project, self.instance.name()));
-        for unit in units {
-            runtime.remove(project, &unit, self.deploying.bound).await?;
+        let (runtime, claimed) = (self.runtime(on)?, &self.deploying.claimed);
+        UnitName::Member(self.instance.name().to_string()).dismiss(runtime.connection.clone().into(), &claimed.project).await?;
+        for role in [ServiceRole::Server, ServiceRole::Pooler] {
+            runtime.remove(&role.container_name(&claimed.project, self.instance.name())).await?;
         }
         Ok(())
     }
 
-    async fn stand_alone(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let standing = self.deploying.claim.replicating(&self.owners, async |replicating| {
-            dismiss(self.runtime(on)?.connection.clone().into(), &self.deploying.operator.project, self.instance.name()).await?;
-            self.enroll(on, false).await?;
-            let installing = self.place(on, Limits::Default(BTreeMap::new()), false).await?;
-            self.record(installing, on, Some(replicating)).await
-        });
-        standing.await
-    }
-
     // --- [RECORDS]
 
-    async fn issue_credentials(&self) -> Result<(), DeploymentError> {
-        let issuing = self.deploying.claim.update(|next| {
-            next.services.instances.entry(self.instance.name().clone().into()).or_default().credentials.admit_members();
-            Ok::<_, DeploymentError>(())
-        });
-        issuing.await
-    }
-
-    async fn issue_logins(&self, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let state = self.current().await?;
-        let target = self.target(&state, writer)?;
-        let (server, credentials) = (target.postgres()?, &target.stored.instance.credentials);
-        let replication = credentials.replication.as_ref().map(|Login { user, password, .. }| StandbyLogin { user: user.clone(), password: password.clone() });
-        OptionFuture::from(replication.as_ref().map(|login| server.issue_replication_login(login))).await.transpose()?;
-        OptionFuture::from(credentials.router.as_ref().map(|Login { user, password, .. }| server.issue_router_login(user, password))).await.transpose()?;
-        Ok(())
+    async fn replicating<T>(&self, work: impl AsyncFnOnce(ReplicationClaim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        self.deploying.claimed.claim.replicating(&BTreeSet::from([self.instance.address()]), work).await
     }
 
     async fn record(&self, installing: Installing, on: &Id<{ Kind::Machine }>, replicating: Option<ReplicationClaim<'_>>) -> Result<(), DeploymentError> {
-        let Deploying { claim, .. } = self.deploying;
-        installing.record((&self.runtime(on)?.docker, &self.deploying.operator.project, self.deploying.bound), claim, replicating).await
+        installing.record(&self.runtime(on)?.docker, self.deploying.claimed.claim, replicating).await
     }
 
     async fn enroll(&self, on: &Id<{ Kind::Machine }>, has_data: bool) -> Result<(), DeploymentError> {
@@ -374,7 +350,7 @@ impl Replicating<'_, '_> {
     }
 
     async fn revise(&self, on: &Id<{ Kind::Machine }>, change: impl FnOnce(&mut record::Member)) -> Result<(), DeploymentError> {
-        let revising = self.deploying.claim.update(|next| {
+        let revising = self.deploying.claimed.claim.update(|next| {
             if let Some(member) = next.services.instances.get_mut(self.instance.name()).and_then(|held| held.members.get_mut(&Location::from(Some(on)))) {
                 change(member);
             }
@@ -385,22 +361,34 @@ impl Replicating<'_, '_> {
 
     // --- [READING]
 
-    async fn current(&self) -> Result<Arc<Snapshot>, DeploymentError> { Ok(self.deploying.claim.current().await?) }
+    async fn current(&self) -> Result<Arc<Snapshot>, DeploymentError> { Ok(self.deploying.claimed.claim.current().await?) }
 
     async fn sample(&self, on: &Id<{ Kind::Machine }>) -> Result<Member, DeploymentError> { Ok(docker::sample::<Member>(&self.runtime(on)?.docker, &self.server()).await?) }
 
-    fn members<T>(&self, state: &Snapshot, read: impl FnOnce(Members<'_>) -> T) -> T { read(Members::new(self.instance, &self.deploying.connectivity_with(state, |_| None))) }
+    async fn until(&self, on: &Id<{ Kind::Machine }>, pending: &str, holds: impl Fn(&Member) -> bool) -> Result<(), DeploymentError> {
+        loop {
+            let reason = match self.sample(on).await {
+                Ok(member) if holds(&member) => return Ok(()),
+                Ok(_) => pending.to_owned(),
+                Err(silent) => format!("does not answer: {}", Report::new(silent)),
+            };
+            (Instant::now() < self.deadline).ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, format!("{} {reason}. Apply again once that is over", self.address(on))))?;
+            sleep(INTERVAL).await;
+        }
+    }
 
-    fn has_data(&self, state: &Snapshot, on: &Id<{ Kind::Machine }>) -> bool { state.services.member(self.instance.name(), Some(on.name())).is_ok_and(|server| server.member.slot.is_some()) }
+    fn members<T>(&self, state: &Snapshot, read: impl FnOnce(Members<'_>) -> T) -> T { read(Members::new(self.instance, &self.deploying.connectivity(state))) }
+
+    fn has_data(&self, state: &Snapshot, on: &Id<{ Kind::Machine }>) -> bool { state.services.has_data(self.instance.name(), on.name()) }
 
     fn runtime(&self, on: &Id<{ Kind::Machine }>) -> Result<&Runtime, DeploymentError> { self.deploying.host(on.name())?.ready() }
 
     fn target<'state>(&'state self, state: &'state Snapshot, on: &'state Id<{ Kind::Machine }>) -> Result<ServiceTarget<'state>, DeploymentError> {
         let stored = state.services.member(self.instance.name(), Some(on.name()))?;
-        Ok(ServiceTarget { docker: &self.runtime(on)?.docker, project: &self.deploying.operator.project, stored, bound: self.deploying.bound })
+        Ok(ServiceTarget { docker: &self.runtime(on)?.docker, stored })
     }
 
-    fn server(&self) -> String { ServiceRole::Server.container_name(&self.deploying.operator.project, self.instance.name()) }
+    fn server(&self) -> String { ServiceRole::Server.container_name(&self.deploying.claimed.project, self.instance.name()) }
 
     fn address(&self, on: &Id<{ Kind::Machine }>) -> Address { self.instance.address().child(Segment::Machine(on.name().clone())) }
 }

@@ -1,4 +1,4 @@
-use core::{fmt, iter};
+use core::fmt;
 #[cfg(feature = "storage")]
 use std::collections::BTreeMap;
 
@@ -12,69 +12,58 @@ use serde::{Deserialize, Serialize};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "storage", derive(sqlx::FromRow), sqlx(default))]
-pub struct ServiceIdentity {
-    pub namespace: Option<String>,
-    pub environment: Option<String>,
+macro_rules! service_identity {
+    ($($(#[$attribute:meta])* $field:ident = $key:expr,)+) => {
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(feature = "storage", derive(sqlx::FromRow), sqlx(default))]
+        pub struct ServiceIdentity {
+            $($(#[$attribute])* pub $field: Option<String>,)+
+        }
+
+        impl ServiceIdentity {
+            pub(crate) fn find<'value>(value: impl Fn(&str) -> Option<&'value str>) -> Self { Self { $($field: value($key).map(str::to_owned),)+ } }
+
+            pub(crate) fn pairs(&self) -> impl Iterator<Item = (&'static str, &str)> {
+                [$(($key, self.$field.as_deref()),)+].into_iter().filter_map(|(key, value)| Some((key, value?)))
+            }
+        }
+    };
+}
+
+service_identity! {
+    namespace = SERVICE_NAMESPACE,
+    environment = DEPLOYMENT_ENVIRONMENT_NAME,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkout: Option<String>,
+    checkout = "zirbana.checkout",
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    session = SESSION_ID,
     #[serde(rename = "service")]
     #[cfg_attr(feature = "storage", sqlx(rename = "service"))]
-    pub name: Option<String>,
+    name = SERVICE_NAME,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub process: Option<String>,
+    process = "zirbana.process",
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
+    container = CONTAINER_NAME,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
+    instance = SERVICE_INSTANCE_ID,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
+    host = HOST_NAME,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
+    version = SERVICE_VERSION,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub deployment: Option<String>,
+    deployment = DEPLOYMENT_ID,
 }
 
 impl ServiceIdentity {
-    const KEYS: [&'static str; 11] = [
-        SERVICE_NAMESPACE,
-        DEPLOYMENT_ENVIRONMENT_NAME,
-        "zirbana.checkout",
-        SESSION_ID,
-        SERVICE_NAME,
-        "zirbana.process",
-        CONTAINER_NAME,
-        SERVICE_INSTANCE_ID,
-        HOST_NAME,
-        SERVICE_VERSION,
-        DEPLOYMENT_ID,
-    ];
-
-    #[must_use]
     pub fn new(namespace: &str, environment: &str, name: &str) -> Self {
         let [namespace, environment, name] = [namespace, environment, name].map(|part| Some(part.to_owned()));
         Self { namespace, environment, name, ..Self::default() }
     }
 
-    #[must_use]
     pub fn read(attributes: &[KeyValue]) -> Self { Self::find(|key| text(attributes, key)) }
 
-    pub(crate) fn find<'value>(value: impl Fn(&str) -> Option<&'value str>) -> Self {
-        let [namespace, environment, checkout, session, name, process, container, instance, host, version, deployment] = Self::KEYS.map(|key| value(key).map(str::to_owned));
-        Self { namespace, environment, checkout, session, name, process, container, instance, host, version, deployment }
-    }
-
     pub fn attributes(&self) -> impl Iterator<Item = opentelemetry::KeyValue> { self.pairs().map(|(key, value)| opentelemetry::KeyValue::new(key, value.to_owned())) }
-
-    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let Self { namespace, environment, checkout, session, name, process, container, instance, host, version, deployment } = self;
-        let values = [namespace, environment, checkout, session, name, process, container, instance, host, version, deployment];
-        iter::zip(Self::KEYS, values).filter_map(|(key, value)| Some((key, value.as_deref()?)))
-    }
 }
 
 impl fmt::Display for ServiceIdentity {
@@ -93,7 +82,6 @@ pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
 }
 
-#[must_use]
 pub fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes str> {
     match attribute(attributes, key)? {
         Value::StringValue(value) if !value.is_empty() => Some(value),
@@ -138,7 +126,6 @@ fn any_value(value: serde_json::Value) -> AnyValue {
 
 pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
 
-#[must_use]
 pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
     let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), RESERVED), utf8_percent_encode(&pair.value.as_str(), RESERVED)));
     pairs.collect::<Vec<_>>().join(",")

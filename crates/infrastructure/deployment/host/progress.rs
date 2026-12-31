@@ -80,7 +80,7 @@ pub enum Progress {
         url: Url,
     },
     Failed {
-        failure: Failure<()>,
+        failure: Failure,
     },
     Settled,
     Resend(Resend),
@@ -97,7 +97,6 @@ pub enum Progress {
 }
 
 impl Progress {
-    #[must_use]
     pub const fn is_live(&self) -> bool { matches!(self, Self::Activity { .. } | Self::Output { .. }) }
 
     pub(super) fn in_directory(self, directory: Option<&Path>) -> Self {
@@ -211,7 +210,7 @@ pub enum Phase {
     Advanced { activity: Activity },
     Completed,
     Pending { reason: String },
-    Failed { failure: Failure<()> },
+    Failed { failure: Failure },
     Withheld { needs: BTreeMap<Producer, Wait> },
 }
 
@@ -343,7 +342,6 @@ pub struct Steps {
 }
 
 impl Steps {
-    #[must_use]
     pub const fn new(address: Address) -> Self { Self { address, running: Vec::new(), reported: None } }
 
     pub fn advance(&mut self, zirbana_docker::progress::Progress { step, event }: zirbana_docker::progress::Progress, at: Timestamp) -> Option<Progress> {
@@ -530,7 +528,7 @@ pub struct Session {
     pub files: BTreeSet<PathBuf>,
     #[schemars(with = "Option<String>")]
     pub telemetry: Option<Url>,
-    pub failure: Option<Failure<()>>,
+    pub failure: Option<Failure>,
     #[serde(skip)]
     has_failed: bool,
 }
@@ -661,7 +659,6 @@ impl Run {
         self.progressed(Progress::Activity { address: address.clone(), activity: Some(activity) });
     }
 
-    #[must_use]
     pub(crate) fn observer(&self, address: &Address) -> Observer {
         let (progress, steps) = (self.progress.clone(), Mutex::new(Steps::new(address.clone())));
         Arc::new(move |report| {
@@ -691,7 +688,6 @@ impl Run {
         }
     }
 
-    #[must_use]
     pub fn with_terminal<Guard: Send + 'static>(self, release: impl Fn() -> Guard + Send + Sync + 'static) -> Self {
         let release = move || -> Box<dyn Send> { Box::new(release()) };
         Self { terminal: Some(Arc::new(release)), ..self }

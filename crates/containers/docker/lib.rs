@@ -3,7 +3,7 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod client;
+mod client;
 pub mod containers;
 pub mod devices;
 mod errors;
@@ -15,14 +15,14 @@ mod ownership;
 pub mod ports;
 pub mod progress;
 pub mod projects;
-#[cfg(feature = "ssh")]
+#[cfg(feature = "relay")]
 pub mod relay;
 pub mod statistics;
 pub mod volumes;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::{Daemon, Docker, Gateway, Host};
+pub use client::{Daemon, Docker, Gateway, Host, ProjectClient, hosts};
 pub use containers::specification::ContainerSpec;
 pub use errors::{ConnectionError, DockerError, NotReady};
-pub use ownership::{Conflict, ConflictOwner, Label, Namespace, Owner, Project, Resource, SharedNetwork};
+pub use ownership::{Conflict, ConflictReason, Label, Namespace, Owner, Project, Resource, SharedNetwork};

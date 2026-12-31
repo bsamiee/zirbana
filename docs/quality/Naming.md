@@ -17,7 +17,7 @@ Use the words of the capability or protocol, and one word for a concept in the R
 - Name an operation that returns a value for its result (`extent`) and one that acts with a verb (`write`)
 - Rename every reference, string, file and folder in one change
 
-GitHub sends `state`. The [code host client](../../crates/infrastructure/code-hosts/github.rs) decodes that field into `PullRequest::is_open`.
+GitHub sends `closed_at`. The [code host client](../../crates/infrastructure/code-hosts/github.rs) decodes that field into `PullRequest::closed`.
 
 ## [02]-[TRADE_TERMS]
 

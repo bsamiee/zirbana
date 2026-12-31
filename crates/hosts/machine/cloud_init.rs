@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use serde::Deserialize;
-use tokio::sync::Mutex;
-use tokio::time::Instant;
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::commands::shell;
@@ -43,36 +41,27 @@ struct Report {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn wait(machine: &mut Machine, within: Duration) -> Result<CloudInit, MachineError> {
-    let (host, deadline) = (machine.host().into_owned(), Instant::now() + within);
-    let connection = Mutex::new(machine);
-    poll(host, "cloud-init", within, || attempt(&connection, deadline), is_pending).await
-}
-
-async fn attempt(connection: &Mutex<&mut Machine>, deadline: Instant) -> Result<CloudInit, MachineError> {
-    let mut machine = connection.lock().await;
-    **machine = machine.current().await?;
-    status(&machine, deadline.saturating_duration_since(Instant::now())).await
+pub async fn wait(machine: &Machine, within: Duration) -> Result<CloudInit, MachineError> {
+    poll(machine.host().into_owned(), "cloud-init", within, async || status(&machine.current().await?, within).await, is_pending).await
 }
 
 fn is_pending(failure: &MachineError) -> bool {
     match failure {
         MachineError::Timeout { .. } => true,
         MachineError::Command { source, .. } => matches!(source.status, ExitStatus::Signalled(_)),
-        #[cfg(feature = "ssh")]
-        MachineError::Ssh(failure) => failure.is_login_refused() || failure.is_retryable(),
+        MachineError::Connection(failure) => failure.is_login_refused() || failure.is_retryable(),
         MachineError::Malformed { .. } | MachineError::Failed { .. } | MachineError::Io(_) => false,
     }
 }
 
-async fn status(machine: &Machine, left: Duration) -> Result<CloudInit, MachineError> {
+async fn status(machine: &Machine, within: Duration) -> Result<CloudInit, MachineError> {
     const ABSENT: ExitStatus = ExitStatus::Exited(66);
     const STATUS: &str = r#"
         command -v cloud-init >/dev/null || exit 66
         timeout "$1" cloud-init status --wait >/dev/null 2>&1
         exec cloud-init status --format=json"#;
     let failed = |status, diagnostic| MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status".to_owned(), status, diagnostic } };
-    let output = machine.run(shell(STATUS).args([left.as_secs().max(1).to_string()])).await?;
+    let output = machine.run(shell(STATUS).args([within.as_secs().max(1).to_string()])).await?;
     let status = match output.status {
         ABSENT => return Ok(CloudInit::Absent),
         status @ ExitStatus::Exited(0..=2) if !output.stdout.trim_ascii().is_empty() => status,

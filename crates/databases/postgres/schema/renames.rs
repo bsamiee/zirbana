@@ -5,8 +5,8 @@ use itertools::{Either, Itertools, chain};
 use serde::{Deserialize, Serialize};
 
 use self::columns::ColumnEntry;
-use super::catalog::{Catalog, Column, ColumnValue, Detail, Id, Kind, Object, Rule, RuleClass, View, Work};
-use super::changes::Step;
+use super::catalog::{Catalog, Column, ColumnValue, Detail, Id, Kind, Object, Rule, RuleClass, View, Work, lineage};
+use super::changes::{Mode, Step};
 use super::versions::{ColumnRename, Records};
 use crate::errors::PostgresError;
 use crate::hazards::{Renames, split_path};
@@ -111,7 +111,7 @@ fn renamed_objects<'name>(table: &str, columns: impl Iterator<Item = &'name str>
 
 fn trigger_function(name: &str, body: &str) -> String { format!("CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS {}", literal(body)) }
 
-fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step::Transaction { statements, work: Work::Definition }) }
+fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
 
 impl Catalog {
     fn held(&self, kind: Kind, path: &str) -> Option<(&Id, &Object)> { self.objects.get_key_value(&Id { kind, path: path.to_owned() }) }
@@ -120,13 +120,12 @@ impl Catalog {
 
     fn own_default(&self, id: &Id) -> Option<&str> {
         self.held(Kind::Default, &id.path)?;
-        if let Some(ColumnValue::Default { expression, .. }) = &self.get(id)?.column()?.value { Some(expression) } else { None }
+        if let ColumnValue::Default { expression, .. } = &self.get(id)?.column()?.value { Some(expression) } else { None }
     }
 
     fn rules(&self, table: &str) -> impl Iterator<Item = (&Id, &Rule, &Object)> {
-        let is_part = move |parent: &Id| parent.kind == Kind::Table && parent.path == table || parent.kind == Kind::Column && split_path(&parent.path).is_some_and(|[path, ..]| path == table);
-        let parts = self.objects.iter().filter(move |(_, object)| object.parent.as_ref().is_some_and(is_part));
-        parts.filter_map(|(id, object)| Some((id, object.rule.as_ref()?, object))).filter(|(_, rule, _)| rule.is_enforced())
+        let is_part = move |id: &Id| lineage(&self.objects, id).any(|held| held.kind == Kind::Table && held.path == table);
+        self.objects.iter().filter_map(|(id, object)| Some((id, object.rule.as_ref()?, object))).filter(move |(id, rule, _)| rule.is_enforced() && is_part(id))
     }
 
     fn constraints(&self, table: &str) -> impl Iterator<Item = (&Id, &Rule, &Object)> {
@@ -137,7 +136,6 @@ impl Catalog {
 impl Records {
     pub fn functions(&self) -> impl Iterator<Item = String> { self.renames.values().filter_map(|renamed| renamed.trigger.as_ref()).map(|trigger| trigger_function(&trigger.function, &trigger.body)) }
 
-    #[must_use]
     pub fn renamed(&self) -> BTreeSet<Id> {
         self.renames.iter().flat_map(|(table, renamed)| renamed_objects(table, renamed.columns.iter().flat_map(|column| [column.former.as_str(), column.current.as_str()]))).collect()
     }
@@ -172,7 +170,7 @@ impl<'schema> Transition<'schema> {
         let moves = moves.into_iter().flatten().chain(self.returning()).collect_vec();
         let tables = self.tables(&moves, renamings.into_iter().flatten().chain(self.returning_columns()).into_group_map());
 
-        let differing = tables.values().flat_map(|table| table.pairs.iter().filter_map(|pair| Some(refused(&format!("{}.{}", table.path, pair.former.name), pair.differing_defaults()?))));
+        let differing = tables.values().flat_map(|table| table.pairs.iter().filter_map(|pair| Some(refused(&format!("{}.{}", table.path, pair.former.name()), pair.differing_defaults()?))));
         PostgresError::all(differing)?;
         let opening = self.opening(&moves, &tables)?;
         let opening = Due { limitations: chain!(absent, unknown, opening.limitations).collect(), ..opening };
@@ -192,7 +190,7 @@ impl<'schema> Transition<'schema> {
     fn former_views(&self) -> impl Iterator<Item = FormerView<'schema>> {
         self.undeclared_views().filter_map(|(id, object, view)| {
             let base = view.base.as_ref().or_else(|| object.needs.iter().find(|need| need.kind == Kind::MaterializedView))?;
-            let is_former = self.records.versions.values().any(|version| version.interface.relation_kind(&id.path) == Some(base.kind));
+            let is_former = self.records.versions.values().any(|version| version.interface.holds(&Id { kind: base.kind, path: id.path.clone() }));
             is_former.then_some(FormerView { id, view, base })
         })
     }

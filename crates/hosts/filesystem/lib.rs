@@ -52,5 +52,5 @@ pub fn digest(source: impl io::Read) -> io::Result<[u8; 32]> {
 pub use cache::Cache;
 #[cfg(feature = "downloads")]
 pub use downloads::{Artifact, Download, DownloadError, fetch};
-pub use ownership::Owner;
+pub use ownership::{Owner, Ownership};
 pub use replacement::replace;

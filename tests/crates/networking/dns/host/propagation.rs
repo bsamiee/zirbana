@@ -3,7 +3,7 @@ use core::{assert_matches, time::Duration};
 use futures::future::join;
 use hickory_resolver::{TokioResolver, proto::rr::Name};
 use itertools::Itertools;
-use uuid::Uuid;
+use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_accounts_tests::Outcome;
 use zirbana_dns::capabilities::Capabilities;
 use zirbana_dns::challenges::{Alias, ChallengeLocation};
@@ -11,21 +11,19 @@ use zirbana_dns::delegation::{Delegation, Share};
 use zirbana_dns::propagation::{Expectation, Propagation};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Visibility, ZoneClient};
-use zirbana_dns::{DnsError, Publication, Stage};
+use zirbana_dns::{DnsError, Publication};
 use zirbana_dns_tests::{Hierarchy, Impairment, Symptom};
 use zirbana_docker_tests::Network;
 
-use crate::publications::{InMemoryProvider, SHOP};
+use crate::publications::{InMemoryProvider, Publisher, SETS, SHOP, WITHIN};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const WITHIN: Duration = Duration::from_secs(60);
 
 fn record(name: &str, kind: &str, text: &str) -> Result<RecordSet, DnsError> { RecordSet::parse(name, kind, Ttl::Seconds(300), [text]) }
 
 async fn copy(domain: &str, server: &str, resolver: &TokioResolver) -> Result<ZoneClient, DnsError> {
-    let capabilities = Capabilities { flattens_cnames: true, proxies: true, ..Capabilities::default() };
-    Ok(InMemoryProvider::new(domain, Visibility::Public, &[server], capabilities).client().await?.with_resolver(resolver.clone()))
+    let capabilities = Capabilities { flattens_cnames: true, proxies: true, ..SETS };
+    Ok(InMemoryProvider::for_zone(domain, Visibility::Public, &[server], capabilities).client().await?.with_resolver(resolver.clone()))
 }
 
 async fn proven(zone: &ZoneClient, expected: Vec<Expectation>) -> Result<Vec<bool>, DnsError> { Ok(zone.propagation(expected).await?.iter().map(Propagation::is_proven).collect()) }
@@ -85,20 +83,35 @@ async fn every_server_the_parent_names_has_to_answer_for_a_record() -> Outcome {
 async fn answers_a_server_makes_up_prove_what_the_zone_holds() -> Outcome {
     let hierarchy = Hierarchy::start(&Network::create()?, ["ns.own.test"])?;
     let [own] = &hierarchy.servers;
-    let many = (1..=40).map(|number| format!("many A 198.51.100.{number}")).join("\n");
-    own.serve("shop.test", &format!("@ NS ns.own.test.\nalias 3600 CNAME www.example.net.\nedge A 104.16.0.1\n*.any A 203.0.113.7\nown.any A 203.0.113.9\nsub NS ns.example.net.\n{many}"))?;
+    let addresses = (1..=40).map(|number| format!("198.51.100.{number}")).collect_vec();
+    let records = [
+        "@ NS ns.own.test.",
+        "alias 3600 CNAME www.example.net.",
+        "edge A 104.16.0.1",
+        "*.any A 203.0.113.7",
+        "own.any A 203.0.113.9",
+        "sub 3600 NS ns.example.net.",
+        "text TXT other",
+        &addresses.iter().format_with("\n", |address, line| line(&format_args!("many A {address}"))).to_string(),
+    ];
+    own.serve("shop.test", &records.join("\n"))?;
     hierarchy.delegate("shop NS ns.own.test.\ncdn A 104.16.0.1\ncdn A 104.16.0.2")?;
     let zone = copy("shop.test", "ns.own.test", &hierarchy.resolver()?).await?;
-    let addresses = (1..=40).map(|number| format!("198.51.100.{number}")).collect_vec();
+    let proxied = |origin: &str| RecordSet::parse("edge.shop.test", "A", Ttl::Proxied, [origin]);
     let expected = [
         (Expectation::Withdrawn(record("old.any.shop.test", "A", "203.0.113.7")?), true),
         (Expectation::Withdrawn(record("own.any.shop.test", "A", "203.0.113.9")?), false),
+        (Expectation::Withdrawn(record("text.shop.test", "TXT", "proof")?), true),
         (Expectation::Published(record("edge.shop.test", "CNAME", "cdn.test.")?), true),
         (Expectation::Published(record("edge.shop.test", "CNAME", "a.nic.test.")?), false),
         (Expectation::Published(record("edge.shop.test", "CNAME", "none.test.")?), false),
+        (Expectation::Published(proxied("203.0.113.7")?), true),
+        (Expectation::Published(proxied("104.16.0.1")?), false),
         (Expectation::Published(record("alias.shop.test", "CNAME", "www.example.net.")?), false),
         (Expectation::Published(record("sub.shop.test", "NS", "ns.example.net.")?), true),
         (Expectation::Published(RecordSet::parse("many.shop.test", "A", Ttl::Seconds(300), addresses.iter().map(String::as_str))?), true),
+        (Expectation::Published(record("many.shop.test", "A", "198.51.100.1")?), false),
+        (Expectation::Withdrawn(RecordSet::parse("many.shop.test", "A", Ttl::Seconds(300), ["198.51.100.1", "203.0.113.7"])?), false),
     ];
     let (expectations, verdicts): (Vec<_>, Vec<_>) = expected.into_iter().unzip();
     let proofs = zone.propagation(expectations).await?;
@@ -107,23 +120,27 @@ async fn answers_a_server_makes_up_prove_what_the_zone_holds() -> Outcome {
 }
 
 #[tokio::test]
-async fn a_publication_ends_once_the_servers_answer_with_it() -> Outcome {
+async fn a_publication_ends_once_no_server_gives_a_former_answer() -> Outcome {
     let hierarchy = Hierarchy::start(&Network::create()?, ["ns.own.test"])?;
     let [own] = &hierarchy.servers;
-    own.serve("shop.test", "@ NS ns.own.test.\nwww A 203.0.113.7")?;
+    let serve = |records: &str| own.serve("shop.test", &format!("@ NS ns.own.test.\n{records}"));
+    serve("")?;
     hierarchy.delegate("shop NS ns.own.test.")?;
-    let zone = ZoneClient::external("shop.test", hierarchy.resolver()?).await?;
-    let mut publication = Publication::new(zone.zone().clone(), SHOP, [record("www.shop.test", "A", "203.0.113.7")?]);
-    let proxied = RecordSet::parse("www.shop.test", "CNAME", Ttl::Automatic, ["origin.example.net."])?.proxied()?;
-    for (desired, records) in [(vec![record("www.shop.test", "A", "203.0.113.9")?], "www A 203.0.113.9"), (vec![proxied], "www A 104.16.0.1"), (Vec::new(), "")] {
-        let revised = publication.revised(desired);
-        let convergence = zone.convergence(&revised).await?;
-        assert!(!convergence.propagation.iter().all(Propagation::is_proven) && !convergence.cached.is_empty(), "the former answer is still served:\n{convergence}");
-        let serve = async { own.serve("shop.test", &format!("@ NS ns.own.test.\n{records}")) };
-        let (served, edited) = join(zone.publish(revised, WITHIN, async |_: &Publication| Ok::<_, DnsError>(())), serve).await;
-        edited?;
-        publication = served?;
-        assert_eq!(publication.stage, Stage::Served);
+    let [direct, moved] = ["203.0.113.7", "203.0.113.9"].try_map(|address| record("www.shop.test", "A", address))?;
+    let proxied = RecordSet::parse("www.shop.test", "CNAME", Ttl::Proxied, ["origin.example.net."])?;
+    let mut shop = Publisher::new(ZoneClient::external("shop.test", hierarchy.resolver()?).await?, [proxied.clone()]);
+    for (desired, former, present) in [
+        (vec![direct], "www A 203.0.113.7\nwww AAAA 2606:4700::1", "www A 203.0.113.7"),
+        (vec![moved], "www A 203.0.113.7", "www A 203.0.113.9"),
+        (vec![proxied], "www A 203.0.113.9", "www A 104.16.0.1"),
+        (Vec::new(), "www A 104.16.0.1", ""),
+    ] {
+        serve(former)?;
+        let convergence = shop.zone.convergence(&shop.stored.clone().revised(desired.clone())).await?;
+        assert!(!convergence.propagation.iter().all(Propagation::is_proven) && !convergence.cached.is_empty(), "a former answer is still served:\n{convergence}");
+        let (published, served) = join(shop.publish(desired), async { serve(present) }).await;
+        served?;
+        published?;
     }
     Ok(())
 }
@@ -166,6 +183,25 @@ async fn a_copy_answers_for_itself_while_the_parent_sends_visitors_to_another() 
     Ok(silence.end()?)
 }
 
+#[tokio::test]
+async fn a_zone_stays_while_a_server_of_its_parent_names_one_of_its_servers() -> Outcome {
+    let hierarchy = Hierarchy::start(&Network::create()?, ["ns.own.test", "ns.next.test"])?;
+    let provider = InMemoryProvider::for_zone("shop.test", Visibility::Public, &["ns.own.test"], SETS);
+    let zone = provider.client().await?.with_resolver(hierarchy.resolver()?);
+    zone.check_removal().await?;
+    for delegation in ["shop NS ns.own.test.", "shop NS ns.own.test.\nshop NS ns.next.test."] {
+        hierarchy.delegate(delegation)?;
+        let refused = zone.check_removal().await;
+        assert_matches!(refused, Err(DnsError::Provider(ProviderError::Refused { refusal: Refusal::State(_), .. })), "visitors arrive through {delegation}");
+    }
+    hierarchy.delegate("shop NS ns.next.test.")?;
+    zone.check_removal().await?;
+
+    let beside = InMemoryProvider::for_zone("shop.test", Visibility::Public, &["a.nic.test", "b.nic.test"], SETS);
+    hierarchy.parent.iter().try_for_each(|server| server.serve("shop.test", "@ NS a.nic.test.\n@ NS b.nic.test."))?;
+    Ok(beside.client().await?.with_resolver(hierarchy.resolver()?).check_removal().await?)
+}
+
 // --- [CHALLENGES]
 
 #[tokio::test]
@@ -195,8 +231,8 @@ async fn a_proof_belongs_where_the_aliases_of_its_name_lead() -> Outcome {
     assert_matches!(broken, Err(DnsError::Protocol { operation, .. }) if operation.ends_with("at proofs.broken.test."));
 
     let zone = ZoneClient::external("team.test", resolver).await?;
-    let missing = zone.convergence(&zone.challenge(Uuid::nil(), &location, ["apex", "missing"])?).await?;
+    let missing = zone.convergence(&zone.challenge(SHOP, &location, ["apex", "missing"])?).await?;
     assert!(!missing.propagation.iter().all(Propagation::is_proven), "one of the proofs is not served:\n{missing}");
-    zone.publish(zone.challenge(Uuid::nil(), &location, ["apex", "wildcard"])?, WITHIN, async |_: &Publication| Ok::<_, DnsError>(())).await?;
+    zone.publish(zone.challenge(SHOP, &location, ["apex", "wildcard"])?, WITHIN, async |_: &Publication| Ok::<_, DnsError>(())).await?;
     Ok(())
 }

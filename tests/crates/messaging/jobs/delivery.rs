@@ -1,638 +1,469 @@
-use core::fmt::{Debug, Display};
-use core::mem::{replace, take};
-use core::{num::NonZero, time::Duration};
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use core::{cell::RefCell, mem::replace, num::NonZero, time::Duration};
+use std::collections::{BTreeMap, btree_map::Entry};
 
-use jiff::Timestamp;
 use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::sample::{Index, select};
+use proptest::test_runner::{TestCaseError, TestCaseResult};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_jobs::{
-    DeadLetter, DeadLetterCause, Delivery, ErrorCode, GroupChange, JobStatus, JobsError, Lease, NewJob, Occurrence, Operation, Outcome, Pause, PositiveDuration, Replay, RetryPolicy, SignalResult,
-    StepError, Worker, WorkerActivity, WorkerConfig,
+    DeadLetterCause, Delivery, EffectOutcome, ErrorCode, JobStatus, JobsError, NewJob, Outcome, Pause, PendingEffect, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig,
 };
 
-use crate::{Counts, Failed, Store, work};
+use crate::store::{LEASE, Store};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TICK: Duration = Duration::from_millis(1);
 const TIME_STEP: Duration = Duration::from_secs(30);
-const LEASE: Duration = Duration::from_hours(24);
+const LONGEST_WAIT: u32 = 5;
 const ATTEMPTS: NonZero<u32> = NonZero::new(2).unwrap();
 const BACKOFF: Duration = Duration::from_mins(1);
-const PARTITION_SIZE: usize = 4;
-const LIMIT: Duration = Duration::from_secs(20);
-const OPERATION_NAMES: &[&str] = &["paid", "packed"];
+const CHARGE: &str = "charge";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [COMMANDS]
 
 #[derive(Debug, Clone)]
-pub enum Command {
-    Send { key: Option<&'static str>, delay: u32, deadline: Option<u32> },
+pub struct History(Vec<Command>);
+
+#[derive(Debug, Clone)]
+enum Command {
+    Send { key: Option<Key>, delay: u32, deadline: Option<u32> },
     Take { worker: usize },
-    Settle { lease: Leased, outcome: Outcome },
-    Drop { lease: Leased },
-    Operate { lease: Leased, operation: Operation, is_replaying: bool, has_result: bool },
+    Settle { held: Index, outcome: Outcome },
+    Operate { held: Index, operation: Operation, steps: u32 },
     Signal { name: &'static str },
     Replay { letter: Index },
     Cancel { job: Index },
-    Complete { lease: Leased },
-    MoveGroup { to: Option<u64> },
-    Pass { steps: u32 },
-    Lapse,
+    Pass { time: Duration },
     Stop { worker: usize },
-    Maintain,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum Leased {
-    InHand(Index),
-    Ever(Index),
+struct Key {
+    name: &'static str,
+    retention: u32,
 }
 
-// --- [STATE]
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    Waiting,
-    Held {
-        delivery: Uuid,
-    },
-    Done {
-        delivery: Uuid,
-    },
-    Cancelled,
-    Dead(DeadLetterCause),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Operation {
+    Step(&'static str),
+    Charge,
+    Sleep,
+    Wait(&'static str),
 }
 
-#[derive(Debug, Clone)]
-struct Step {
-    operation: Operation,
-    number: u32,
-    delivery: Uuid,
-    deadline: Option<Duration>,
-    result: Option<String>,
+impl History {
+    pub fn drawn() -> impl Strategy<Value = Self> { select(vec![1_u32, 12, 24]).prop_flat_map(|workflow| vec(command(workflow), 1..100)).prop_map(Self) }
+
+    pub async fn ends_each_job_once(&self, store: &impl Store) -> TestCaseResult {
+        let workers = [(); 2].map(|()| store.worker(worker_config()));
+        let mut run = Run { store, workers, now: Duration::ZERO, turn: 0, jobs: Vec::new(), held: Vec::new(), signals: BTreeMap::new(), charges: RefCell::default() };
+        for command in &self.0 {
+            run.apply(command).await?;
+        }
+        run.finish().await
+    }
 }
 
-#[derive(Debug, Clone, Default)]
+// --- [JOBS]
+
+#[derive(Debug)]
 struct Job {
-    number: u32,
-    id: Option<Uuid>,
+    id: Uuid,
     key: Option<&'static str>,
-    position: Option<usize>,
-    due: Duration,
-    lifetime: Option<Duration>,
-    deadline: Option<Duration>,
-    attempt: u32,
-    steps: Vec<Step>,
-    state: State,
-    was_suspended: bool,
+    key_retention: Duration,
+    lifetime: Option<PositiveDuration>,
+    deadline: Option<Duration> = None,
+    due: Duration = Duration::ZERO,
+    attempt: u32 = 0,
+    holder: Option<Uuid> = None,
+    steps: BTreeMap<(usize, Operation), Step> = BTreeMap::new(),
+    end: Option<Result<(), DeadLetterCause>> = None,
+    key_until: Duration = Duration::ZERO,
+}
+
+#[derive(Debug)]
+struct Step {
+    turn: u32,
+    until: Duration,
+    answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Elapsed,
+    Value(u32),
 }
 
 impl Job {
-    const fn is_open(&self) -> bool { matches!(self.state, State::Waiting | State::Held { .. }) }
+    fn holds(&self, delivery: Uuid) -> bool { self.end.is_none() && self.holder == Some(delivery) }
 
-    fn is_suspended(&self) -> bool { self.state == State::Waiting && self.was_suspended }
+    fn is_leased(&self, now: Duration) -> bool { self.holder.is_some() && self.due > now }
 
-    fn is_suspended_for(&self, signal: &str, now: Duration) -> bool {
-        let is_awaited = |step: &Step| step.result.is_none() && matches!(&step.operation, Operation::Wait { name, .. } if name == signal) && step.deadline >= Some(now);
-        self.state == State::Waiting && self.due > now && self.steps.iter().any(is_awaited)
+    fn is_late(&self, now: Duration) -> bool { self.deadline.is_some_and(|deadline| deadline <= now) }
+
+    fn is_spent(&self, now: Duration) -> bool { self.attempt == ATTEMPTS.get() && !self.is_leased(now) }
+
+    fn claims(&self, key: Option<&str>, now: Duration) -> bool { key.is_some() && self.key == key && (self.end.is_none() || self.key_until > now) }
+
+    fn open_charges(&self) -> impl Iterator<Item = u32> { self.steps.iter().filter(|((_, operation), step)| *operation == Operation::Charge && step.answer.is_none()).map(|(_, step)| step.turn) }
+
+    fn is_letter(&self) -> bool { self.open_charges().next().is_some() || self.end.is_some_and(|end| end.is_err_and(|cause| cause != DeadLetterCause::Cancelled)) }
+
+    fn finish(&mut self, end: Result<(), DeadLetterCause>, now: Duration) { (self.end, self.key_until) = (Some(end), now + self.key_retention); }
+
+    fn enqueue(&mut self, now: Duration, delay: Duration) {
+        (self.attempt, self.end, self.deadline) = (0, None, self.lifetime.map(|length| now + length.get()));
+        self.requeue(now + delay);
     }
 
-    fn has_unread_steps(&self, delivery: Uuid) -> bool { self.steps.iter().any(|step| step.delivery != delivery || step.result.is_none()) }
-
-    fn settle(&mut self, outcome: &Outcome, now: Duration) -> Result<(), ErrorCode> {
-        let State::Held { delivery } = self.state else { return Err(ErrorCode::LeaseExpired) };
-        match outcome {
-            Outcome::Completed if self.has_unread_steps(delivery) => {
-                self.state = State::Dead(DeadLetterCause::Diverged);
-                return Err(ErrorCode::NonDeterministic);
-            }
-            Outcome::Completed => self.state = State::Done { delivery },
-            Outcome::Failed { .. } => self.state = State::Dead(DeadLetterCause::Failed),
-            Outcome::Diverged => self.state = State::Dead(DeadLetterCause::Diverged),
-            Outcome::Retry { .. } if self.is_past(now) => self.state = State::Dead(DeadLetterCause::Expired),
-            Outcome::Retry { .. } if self.attempt >= ATTEMPTS.get() => self.state = State::Dead(DeadLetterCause::Attempts),
-            Outcome::Retry { delay, .. } => self.requeue(now + delay.unwrap_or(BACKOFF)),
-        }
-        Ok(())
-    }
-
-    fn is_past(&self, now: Duration) -> bool { self.deadline.is_some_and(|deadline| deadline <= now) }
-
-    fn requeue(&mut self, due: Duration) { (self.state, self.due, self.was_suspended) = (State::Waiting, self.deadline.map_or(due, |deadline| deadline.min(due)), false); }
+    fn requeue(&mut self, due: Duration) { (self.holder, self.due) = (None, self.deadline.map_or(due, |deadline| deadline.min(due))); }
 
     fn release(&mut self, due: Duration) {
         self.attempt -= 1;
         self.requeue(due);
     }
-}
 
-#[derive(Debug, Clone, Default)]
-struct Model {
-    now: Duration,
-    jobs: Vec<Job>,
-    signals: BTreeMap<&'static str, (Duration, u32)>,
-    log: Vec<(u32, Option<&'static str>)>,
-    group: Option<usize>,
-}
-
-impl Model {
-    fn open(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|job| job.is_open()) }
-
-    fn is_blocked(&self, job: &Job) -> bool {
-        let is_ahead = |other: &Job| matches!(other.state, State::Held { .. }) || other.position < job.position;
-        let is_held = matches!(job.state, State::Held { .. });
-        !is_held && job.position.is_some() && job.key.is_some() && self.open().any(|other| other.key == job.key && other.position != job.position && is_ahead(other))
-    }
-
-    fn job(&mut self, number: u32) -> Option<&mut Job> { self.jobs.iter_mut().find(|job| job.number == number) }
-
-    fn select_job(&self, index: Index) -> Option<(u32, Uuid)> {
-        let known = self.jobs.iter().filter_map(|job| Some((job.number, job.id?))).collect::<Vec<_>>();
-        (!known.is_empty()).then(|| *index.get(&known))
-    }
-
-    fn holder(&mut self, delivery: Uuid) -> Option<&mut Job> { self.jobs.iter_mut().find(|job| job.state == State::Held { delivery }) }
-
-    fn finished_through(&self) -> usize { self.open().filter_map(|job| job.position).min().or(self.group).unwrap_or_default() }
-
-    fn feed(&mut self) -> bool {
-        let start = *self.group.get_or_insert_default();
-        let end = self.log.len().min(self.finished_through() + PARTITION_SIZE);
-        for (position, (number, key)) in self.log.iter().copied().enumerate().take(end).skip(start) {
-            let is_behind = key.is_some() && self.jobs.iter().any(|job| job.is_open() && job.key == key);
-            let due = if is_behind { Duration::MAX } else { self.now };
-            self.jobs.push(Job { number, key, position: Some(position), due, ..Job::default() });
-        }
-        self.group = Some(end.max(start));
-        end > start
-    }
-
-    fn expire(&mut self, is_renewed: bool) {
-        let now = self.now;
-        let is_over = |job: &Job| match job.state {
-            State::Held { .. } if is_renewed => job.is_past(now.saturating_sub(TICK)),
-            State::Held { .. } => job.is_past(now) && job.due <= now,
-            State::Waiting => job.is_past(now),
-            State::Done { .. } | State::Cancelled | State::Dead(_) => false,
-        };
-        self.jobs.iter_mut().filter(|job| is_over(job)).for_each(|job| job.state = State::Dead(DeadLetterCause::Expired));
-    }
-
-    fn unblock(&mut self) {
-        let now = self.now;
-        let freed = self.open().filter(|job| job.due == Duration::MAX && !self.is_blocked(job)).map(|job| job.number).collect::<BTreeSet<_>>();
-        self.jobs.iter_mut().filter(|job| freed.contains(&job.number)).for_each(|job| job.due = now);
-    }
-
-    fn lease(&mut self, is_stream: bool) -> Vec<u32> {
-        loop {
-            let mut due = self.open().filter(|job| job.due <= self.now && !self.is_blocked(job)).map(|job| (job.due, job.number)).collect::<Vec<_>>();
-            due.sort_unstable();
-            match due.first().copied() {
-                Some((_, number)) if let Some(spent) = self.job(number).filter(|job| job.attempt >= ATTEMPTS.get()) => {
-                    spent.state = State::Dead(DeadLetterCause::Attempts);
-                    self.unblock();
-                }
-                Some((first, _)) => break due.into_iter().take_while(|(at, _)| *at == first).map(|(_, number)| number).collect(),
-                None if is_stream && self.feed() => {}
-                None => break Vec::new(),
-            }
-        }
-    }
-
-    fn operate(&mut self, delivery: Uuid, operation: &Operation, result: Option<String>) -> Result<Option<String>, ErrorCode> {
-        let (now, signal) = (self.now, self.signals.get(operation.name()).copied());
-        let job = self.holder(delivery).ok_or(ErrorCode::LeaseExpired)?;
-        let passed = job.steps.iter().filter(|step| step.operation.to_string() == operation.to_string() && step.delivery == delivery && step.result.is_some());
-        let number = passed.fold(1, |number, _| number + 1);
-        let step = match job.steps.iter_mut().find(|step| step.operation.to_string() == operation.to_string() && step.number == number) {
-            Some(step) => step,
-            None => {
-                let deadline = match operation {
-                    Operation::Sleep { duration: delay } | Operation::Wait { timeout: delay, .. } => Some(now + *delay),
-                    Operation::Step { .. } | Operation::Effect { .. } | Operation::Completion => None,
-                };
-                job.steps.push_mut(Step { operation: operation.clone(), number, delivery, deadline, result: None })
-            }
-        };
-        step.delivery = delivery;
-        let is_past = step.deadline.is_some_and(|deadline| deadline <= now);
-        let read = step.result.take().or_else(|| match operation {
-            Operation::Step { .. } | Operation::Effect { .. } | Operation::Completion => result,
-            Operation::Sleep { .. } => is_past.then(|| "true".to_owned()),
-            Operation::Wait { .. } => signal.filter(|(sent, _)| step.deadline >= Some(*sent)).map(|(_, payload)| payload.to_string()).or_else(|| is_past.then(|| "timeout".to_owned())),
+    fn read(&mut self, place: (usize, Operation), until: Duration, now: Duration, turn: u32, signals: &BTreeMap<&'static str, (Duration, u32)>) -> Option<Answer> {
+        let is_known = self.steps.contains_key(&place);
+        let step = self.steps.entry(place).or_insert(Step { turn, until, answer: None });
+        let (turn, until, elapsed) = (step.turn, step.until, (step.until <= now).then_some(Answer::Elapsed));
+        step.answer = step.answer.or_else(|| match place.1 {
+            Operation::Step(_) => Some(Answer::Value(turn)),
+            Operation::Charge => is_known.then_some(Answer::Value(turn)),
+            Operation::Sleep => elapsed,
+            Operation::Wait(name) => signals.get(name).filter(|(sent, _)| *sent <= until).map(|(_, payload)| Answer::Value(*payload)).or(elapsed),
         });
-        step.result.clone_from(&read);
-        let resumes = step.deadline.map(|deadline| deadline.max(now));
-        resumes.filter(|_| read.is_none()).into_iter().for_each(|due| {
-            job.release(due);
-            job.was_suspended = true;
-        });
-        Ok(read)
-    }
-
-    fn signal(&mut self, name: &'static str, payload: u32) -> usize {
-        let now = self.now;
-        let Entry::Vacant(signal) = self.signals.entry(name) else { return 0 };
-        signal.insert((now, payload));
-        self.jobs.iter_mut().filter(|job| job.is_suspended_for(name, now)).map(|job| job.due = now).count()
-    }
-
-    fn move_group(&mut self, to: Option<u64>) -> GroupChange {
-        let target = match to {
-            Some(u64::MAX) => Some(self.log.len()),
-            position => position.map(|value| usize::try_from(value).unwrap_or(usize::MAX)),
-        };
-        match self.group {
-            None => GroupChange::Absent,
-            Some(_) if self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > self.now) => GroupChange::Busy,
-            Some(_) if self.jobs.iter().any(|job| matches!(job.state, State::Dead(_)) && job.position >= target) => GroupChange::HeldDeadLetters,
-            Some(_) => {
-                self.jobs.retain(|job| !job.is_open() && job.position < target);
-                self.group = target;
-                GroupChange::Applied
-            }
+        let answer = step.answer;
+        match (answer, place.1) {
+            (Some(_), _) => {}
+            (None, Operation::Charge) => self.requeue(now + BACKOFF),
+            (None, Operation::Step(_) | Operation::Sleep | Operation::Wait(_)) => self.release(until),
         }
-    }
-
-    fn counts(&self, is_stream: bool) -> Counts {
-        let count = |of: fn(&Job) -> bool| self.open().filter(|job| job.due > self.now && of(job)).count();
-        let held = count(|job| matches!(job.state, State::Held { .. }));
-        if is_stream {
-            let lag = self.group.map_or(0, |group| self.log.len().saturating_sub(group) + self.open().count());
-            return Counts { leased: held, finished_through: self.finished_through(), lag, ..Counts::default() };
-        }
-        let ready = self.open().filter(|job| job.due <= self.now).count();
-        let dead = self.jobs.iter().filter(|job| matches!(job.state, State::Dead(_))).count();
-        Counts { ready, delayed: count(|job| job.state == State::Waiting && !job.is_suspended()), leased: held, suspended: count(Job::is_suspended), dead, ..Counts::default() }
+        answer
     }
 }
 
-// --- [DELIVERIES]
+// --- [RUNS]
 
-#[derive(Debug)]
-struct Interrupted;
-
-#[derive(Debug)]
 struct Held {
     worker: usize,
-    lease: Lease,
-    delivery: Option<Delivery<'static>>,
-    is_active: bool,
-    is_unfinished: bool,
-}
-
-impl Held {
-    fn resume(&mut self, resumed: Result<(Delivery<'static>, String), Pause>) -> Result<Option<String>, JobsError> {
-        match resumed {
-            Ok((delivery, result)) => {
-                self.delivery = Some(delivery);
-                Ok(Some(result))
-            }
-            Err(Pause::Suspended) => Ok(None),
-            Err(Pause::Failed(error)) => Err(error),
-        }
-    }
+    delivery: Delivery<'static>,
+    read: Vec<(usize, Operation)>,
 }
 
 struct Run<'store, S> {
     store: &'store S,
-    model: Model,
     workers: [Worker; 2],
+    now: Duration,
+    turn: u32,
+    jobs: Vec<Job>,
     held: Vec<Held>,
-    sent: u32,
+    signals: BTreeMap<&'static str, (Duration, u32)>,
+    charges: RefCell<BTreeMap<Uuid, u32>>,
 }
 
 impl<S: Store> Run<'_, S> {
-    fn held(&mut self, chosen: Leased) -> Option<&mut Held> {
-        let (index, mut held) = match chosen {
-            Leased::InHand(index) => (index, self.held.iter_mut().filter(|held| held.is_active).collect::<Vec<_>>()),
-            Leased::Ever(index) => (index, self.held.iter_mut().collect()),
-        };
-        (!held.is_empty()).then(|| held.swap_remove(index.index(held.len())))
-    }
-
-    async fn send(&mut self, key: Option<&'static str>, delay: u32, deadline: Option<u32>) -> Result<(), Failed> {
-        self.sent += 1;
-        let number = self.sent;
-        let length = |steps: u32| PositiveDuration::new(TIME_STEP * steps).filter(|_| !S::IS_STREAM);
-        let sending = key.into_iter().fold(NewJob::new(&number)?, |job, key| job.with_key(key.to_owned()));
-        let sending = length(delay).into_iter().fold(sending, NewJob::with_delay);
-        let lifetime = deadline.and_then(length);
-        let id = self.store.send(&lifetime.into_iter().fold(sending, NewJob::with_deadline)).await?;
-        if S::IS_STREAM {
-            self.model.log.push((number, key));
-            return Ok(());
-        }
-        let (now, holder) = (self.model.now, self.model.open().find(|job| key.is_some() && job.key == key).and_then(|job| job.id));
-        let lifetime = lifetime.map(PositiveDuration::get);
-        match holder {
-            Some(held) => compare(&(id == held), &S::ANSWERS_SENDERS, format_args!("a send of {number} under the key of an open job answers its ID"))?,
-            None => {
-                let sent = self.model.jobs.push_mut(Job { number, id: Some(id), key, lifetime, deadline: lifetime.map(|length| now + length), ..Job::default() });
-                sent.requeue(now + TIME_STEP * delay);
-            }
-        }
-        Ok(())
-    }
-
-    async fn take(&mut self, worker: usize) -> Result<(), Failed> {
-        let mut leased = self.model.clone();
-        let expected = leased.lease(S::IS_STREAM);
-        let (Some(client), false) = (self.workers.get(worker), expected.is_empty()) else { return Ok(()) };
-        let delivery = timeout(LIMIT, work(client)).await.map_err(|_late| Failed::Unlike(format!("{expected:?} is due, and no worker gets it")))??;
-        let envelope = delivery.envelope();
-        let number = envelope.decode::<u32>()?;
-        compare(&expected.contains(&number), &true, format_args!("{number} is handed over where {expected:?} is next"))?;
-        self.model = leased;
-        let now = self.model.now;
-        if let Some(job) = self.model.job(number) {
-            (job.attempt, job.due, job.state) = (job.attempt + 1, now + LEASE, State::Held { delivery: envelope.lease.delivery });
-            let id = job.id.get_or_insert(envelope.lease.id);
-            let known = (*id, job.attempt, job.position.and_then(|at| i64::try_from(at).ok()));
-            compare(&(envelope.lease.id, envelope.lease.attempt.get(), envelope.position), &known, format_args!("the delivery of {number}"))?;
-        }
-        compare(&self.held.iter().any(|earlier| earlier.lease.delivery == envelope.lease.delivery), &false, format_args!("the attempt of {number} reuses a delivery"))?;
-        self.held.push(Held { worker, lease: envelope.lease, delivery: Some(delivery), is_active: true, is_unfinished: false });
-        Ok(())
-    }
-
-    async fn settle(&mut self, chosen: Leased, outcome: &Outcome) -> Result<(), Failed> {
-        let Some(held) = self.held(chosen) else { return Ok(()) };
-        let Some(delivery) = held.delivery.take() else { return Ok(()) };
-        let (lease, is_active) = (held.lease, take(&mut held.is_active));
-        let is_unfinished = held.is_unfinished && *outcome == Outcome::Completed;
-        let answer = delivery.complete(outcome.clone()).await;
-        let now = self.model.now;
-        let is_repeated = is_active && *outcome == Outcome::Completed && self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery });
-        let expected = match self.model.holder(lease.delivery).filter(|_| is_active) {
-            Some(job) if is_unfinished => job.settle(&Outcome::Retry { delay: None, reason: None }, now).and(Err(ErrorCode::InvalidArgument)),
-            Some(job) => job.settle(outcome, now),
-            None => is_repeated.ok_or(ErrorCode::LeaseExpired),
-        };
-        compare(&answer.map_err(|error| error.code()), &expected.map_err(Some), format_args!("{outcome:?} of {lease:?}"))
-    }
-
-    async fn abandon(&mut self, chosen: Leased) -> Result<(), Failed> {
-        let Some(&mut Held { worker, lease, .. }) = self.held(chosen) else { return Ok(()) };
-        self.abandon_job(worker, lease.id).await
-    }
-
-    async fn abandon_job(&mut self, worker: usize, id: Uuid) -> Result<(), Failed> {
-        let held = self.held.iter_mut().filter(|held| (held.worker, held.lease.id) == (worker, id));
-        let dropped = held.filter_map(|held| {
-            drop(held.delivery.take());
-            take(&mut held.is_active).then_some(held.lease.delivery)
-        });
-        let dropped = dropped.collect::<Vec<_>>();
-        let (Some(client), [_, ..]) = (self.workers.get(worker), dropped.as_slice()) else { return Ok(()) };
-        let is_gone = |activity: &WorkerActivity| !activity.handling.contains_key(&id) && !activity.settling.contains(&id);
-        let ended = timeout(LIMIT, client.activity().wait_for(is_gone)).await.map(|activity| activity.map(drop));
-        ended.map_err(|_late| Failed::Unlike(format!("job {id} stays with a worker that has no delivery of it")))?.map_err(|_stopped| Failed::Stopped)?;
-        let now = self.model.now;
-        dropped.into_iter().try_for_each(|delivery| {
-            let settled = self.model.holder(delivery).map(|job| job.settle(&Outcome::Retry { delay: None, reason: None }, now));
-            compare(&settled.unwrap_or(Ok(())), &Ok(()), format_args!("the end of {delivery} without an outcome"))
-        })
-    }
-
-    async fn operate(&mut self, chosen: Leased, declared: &Operation, is_replaying: bool, result: Option<String>) -> Result<(), Failed> {
-        let Some(&mut Held { worker, lease, is_active, is_unfinished, .. }) = self.held(chosen) else { return Ok(()) };
-        let steps = self.model.holder(lease.delivery).map_or_default(|job| job.steps.as_slice());
-        let operation = steps.iter().find(|step| is_replaying && step.delivery != lease.delivery).map_or(declared, |step| &step.operation).clone();
-        let Some(held) = self.held.iter_mut().find(|held| held.lease == lease) else { return Ok(()) };
-        let Some(mut delivery) = held.delivery.take() else { return Ok(()) };
-        let answer = match &operation {
-            Operation::Step { name } | Operation::Effect { name } => {
-                let recorded = delivery.step(name, async |_| result.clone().ok_or(Interrupted)).await;
-                held.delivery = Some(delivery);
-                match recorded {
-                    Ok(recorded) => Ok(Some(recorded)),
-                    Err(StepError::Handler(Interrupted)) => Ok(None),
-                    Err(StepError::Worker(error)) => Err(error),
-                    Err(other) => return Err(Failed::Unlike(format!("{operation} of {lease:?}: {other}"))),
-                }
-            }
-            Operation::Sleep { duration } => held.resume(delivery.sleep(*duration).await.map(|delivery| (delivery, "true".to_owned()))),
-            Operation::Wait { name, timeout } => held.resume(delivery.wait(name, positive(*timeout)).await.map(|(delivery, received)| match received {
-                SignalResult::Signal(payload) => (delivery, payload.get().to_owned()),
-                SignalResult::Timeout => (delivery, "timeout".to_owned()),
-            })),
-            Operation::Completion => Err(JobsError::UnsupportedOperation { operation: "complete outside a transaction" }),
-        };
-        let expected = match (is_active, is_unfinished) {
-            (false, _) => Err(ErrorCode::LeaseExpired),
-            (true, true) => Err(ErrorCode::InvalidArgument),
-            (true, false) => self.model.operate(lease.delivery, &operation, result),
-        };
-        held.is_unfinished |= expected == Ok(None);
-        held.is_active &= self.model.holder(lease.delivery).is_some() || expected == Err(ErrorCode::InvalidArgument);
-        let is_dropped = held.delivery.is_none() && expected.is_err();
-        compare(&answer.map_err(|error| error.code()), &expected.map_err(Some), format_args!("{operation} of {lease:?}"))?;
-        if is_dropped { self.abandon_job(worker, lease.id).await } else { Ok(()) }
-    }
-
-    async fn replay(&mut self, letter: Index) -> Result<(), Failed> {
-        let Some((number, id)) = self.model.select_job(letter) else { return Ok(()) };
-        let now = self.model.now;
-        let key = self.model.job(number).and_then(|job| job.key.filter(|_| job.position.is_none()));
-        let is_taken = self.model.open().any(|job| key.is_some() && job.key == key);
-        let expected = match self.model.job(number).filter(|job| matches!(job.state, State::Dead(_))) {
-            None => Replay::Unavailable,
-            Some(_) if is_taken => Replay::KeyInUse,
-            Some(job) => {
-                (job.attempt, job.deadline) = (0, job.lifetime.map(|length| now + length));
-                job.requeue(now);
-                let (ordering_key, position) = (job.key, job.position);
-                let behind = self.model.jobs.iter_mut().filter(|job| job.is_open() && ordering_key.is_some() && job.key == ordering_key && job.position > position);
-                behind.min_by_key(|job| job.position).into_iter().filter(|job| job.state == State::Waiting).for_each(|job| job.due = Duration::MAX);
-                Replay::Queued
-            }
-        };
-        let occurrence = self.store.dead_letters().await?.iter().find(|dead| dead.id == id).map(DeadLetter::occurrence);
-        let absent = format!("{}/{id}", Timestamp::UNIX_EPOCH).parse::<Occurrence>().map_err(|error| Failed::Unlike(error.to_string()))?;
-        compare(&self.store.replay(occurrence.unwrap_or(absent)).await?, &expected, format_args!("replay of {number}"))
-    }
-
-    async fn cancel(&mut self, chosen: Index) -> Result<(), Failed> {
-        let Some((number, id)) = self.model.select_job(chosen) else { return Ok(()) };
-        let Some(answer) = self.store.cancel(id).await? else { return Ok(()) };
-        let open = self.model.job(number).filter(|job| job.is_open());
-        compare(&answer, &open.map(|job| job.state = State::Cancelled).is_some(), format_args!("cancelling {number}"))
-    }
-
-    async fn complete(&mut self, chosen: Leased) -> Result<(), Failed> {
-        let Some(&mut Held { lease, .. }) = self.held(chosen) else { return Ok(()) };
-        let Some(answer) = self.store.complete(&lease).await else { return Ok(()) };
-        let now = self.model.now;
-        let is_repeated = self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery });
-        let expected = match self.model.holder(lease.delivery) {
-            Some(job) if job.has_unread_steps(lease.delivery) => Err(ErrorCode::NonDeterministic),
-            Some(job) => job.settle(&Outcome::Completed, now).map(|()| true),
-            None => is_repeated.then_some(false).ok_or(ErrorCode::LeaseExpired),
-        };
-        compare(&answer.map_err(|error| error.code()), &expected.map_err(Some), format_args!("completing {lease:?} outside its worker"))
-    }
-
-    async fn restart(&mut self, worker: usize) -> Result<(), Failed> {
-        let Some(current) = self.workers.get_mut(worker) else { return Ok(()) };
-        replace(current, self.store.worker(worker_config())).close().await?;
-        let now = self.model.now;
-        for held in self.held.iter_mut().filter(|held| held.worker == worker) {
-            held.delivery = None;
-            let is_active = take(&mut held.is_active);
-            self.model.holder(held.lease.delivery).filter(|_| is_active).into_iter().for_each(|job| job.release(now));
-        }
-        Ok(())
-    }
-
-    async fn pass(&mut self, time: Duration) -> Result<(), Failed> {
-        self.model.now += time;
-        self.store.pass(time).await?;
-        let renewed = self.model.now + LEASE;
-        self.model.jobs.iter_mut().filter(|job| S::IS_RENEWED && matches!(job.state, State::Held { .. })).for_each(|job| job.due = renewed);
-        self.model.expire(S::IS_RENEWED);
-        let handles = |held: &Held| self.workers.get(held.worker).is_some_and(|worker| worker.activity().borrow().handling.contains_key(&held.lease.id));
-        self.held.iter_mut().filter(|_| S::IS_RENEWED).for_each(|held| held.is_active &= self.model.holder(held.lease.delivery).is_some() || handles(held));
-        Ok(())
-    }
-
-    async fn apply(&mut self, command: &Command) -> Result<(), Failed> {
-        self.pass(TICK).await?;
+    async fn apply(&mut self, command: &Command) -> TestCaseResult {
+        self.turn += 1;
         match command {
             Command::Send { key, delay, deadline } => self.send(*key, *delay, *deadline).await?,
             Command::Take { worker } => self.take(*worker).await?,
-            Command::Settle { lease, outcome } => self.settle(*lease, outcome).await?,
-            Command::Drop { lease } => self.abandon(*lease).await?,
-            Command::Operate { lease, operation, is_replaying, has_result } if !S::IS_STREAM => {
-                self.sent += 1;
-                self.operate(*lease, operation, *is_replaying, has_result.then(|| self.sent.to_string())).await?;
-            }
-            Command::Signal { name } if !S::IS_STREAM => {
-                self.sent += 1;
-                let woken = self.model.signal(name, self.sent);
-                compare(&self.store.signal(name, self.sent).await?, &if S::ANSWERS_SENDERS { woken } else { 0 }, format_args!("jobs woken by {name}"))?;
-            }
+            Command::Settle { held, outcome } => self.settle(pick(*held, self.held.len()), outcome).await?,
+            Command::Operate { .. } | Command::Signal { .. } if self.store.window().is_some() => {}
+            Command::Operate { held, operation, steps } => self.operate(pick(*held, self.held.len()), *operation, TIME_STEP * *steps).await?,
+            Command::Signal { name } => self.signal(name).await?,
             Command::Replay { letter } => self.replay(*letter).await?,
             Command::Cancel { job } => self.cancel(*job).await?,
-            Command::Complete { lease } => self.complete(*lease).await?,
-            Command::MoveGroup { to } if S::IS_STREAM => compare(&self.store.move_group(*to).await?, &self.model.move_group(*to), format_args!("moving the group to {to:?}"))?,
-            Command::Pass { steps } => self.pass(TIME_STEP * *steps).await?,
-            Command::Lapse => self.pass(LEASE).await?,
-            Command::Stop { worker } => self.restart(*worker).await?,
-            Command::Maintain => self.store.maintain().await?,
-            Command::Operate { .. } | Command::Signal { .. } | Command::MoveGroup { .. } => {}
+            Command::Pass { time } => self.pass(*time).await?,
+            Command::Stop { worker } => self.stop(*worker).await?,
         }
-        self.model.expire(S::IS_RENEWED);
-        self.model.unblock();
-        self.compare_state(command).await
+        self.observe().await
     }
 
-    async fn compare_state(&self, command: &Command) -> Result<(), Failed> {
-        let letters = self.store.dead_letters().await?;
-        let dead = letters.iter().map(|letter| letter.decode::<u32>().map(|number| (number, (letter.attempt, letter.cause)))).collect::<Result<BTreeMap<_, _>, _>>()?;
-        let expected = self.model.jobs.iter().filter_map(|job| if let State::Dead(cause) = job.state { Some((job.number, (job.attempt, cause))) } else { None }).collect();
-        compare(&dead, &expected, format_args!("dead letters after {command:?}"))?;
-        self.store.counts().await?.map_or(Ok(()), |counts| compare(&counts, &self.model.counts(S::IS_STREAM), format_args!("counts after {command:?}")))
+    // --- [JOBS]
+
+    async fn send(&mut self, key: Option<Key>, delay: u32, deadline: Option<u32>) -> TestCaseResult {
+        let (now, number, is_stream) = (self.now, self.jobs.len(), self.store.window().is_some());
+        let length = |steps: u32| PositiveDuration::new(TIME_STEP * steps).filter(|_| !is_stream);
+        let (delay, lifetime, retention) = (length(delay), deadline.and_then(length), key.and_then(|key| length(key.retention)));
+        let job = NewJob::new(&number)?;
+        let job = match (key, retention) {
+            (Some(key), Some(retention)) => job.with_retained_key(key.name.to_owned(), retention),
+            (Some(key), None) => job.with_key(key.name.to_owned()),
+            (None, _) => job,
+        };
+        let job = delay.into_iter().fold(job, NewJob::with_delay);
+        let id = self.store.send(&lifetime.into_iter().fold(job, NewJob::with_deadline)).await?;
+        let key = key.map(|key| key.name);
+        let twin = self.jobs.iter().position(|job| !is_stream && job.claims(key, now));
+        prop_assert_eq!(self.jobs.iter().position(|job| job.id == id), twin, "the job that answers send {} under the key {:?}", number, key);
+        self.jobs.extend(twin.is_none().then(|| {
+            let mut job = Job { id, key, key_retention: retention.map_or(Duration::ZERO, PositiveDuration::get), lifetime, .. };
+            job.enqueue(now, delay.map_or(Duration::ZERO, PositiveDuration::get));
+            job
+        }));
+        Ok(())
     }
 
-    async fn drain(&mut self) -> Result<(), Failed> {
-        self.apply(&Command::Send { key: None, delay: 0, deadline: None }).await?;
-        let last = self.sent;
-        while !matches!(self.model.job(last), Some(Job { state: State::Held { .. }, .. })) && !self.model.clone().lease(S::IS_STREAM).is_empty() {
-            self.apply(&Command::Take { worker: 0 }).await?;
+    fn open(&self) -> impl Iterator<Item = (usize, &Job)> { self.jobs.iter().enumerate().filter(move |(_, job)| job.end.is_none() && !job.is_spent(self.now)) }
+
+    fn due(&self) -> Vec<usize> {
+        let is_stream = self.store.window().is_some();
+        let is_behind = |number: usize, job: &Job| {
+            let mut others = self.open().filter(|&(other, ahead)| other != number && ahead.key == job.key);
+            is_stream && job.key.is_some() && job.holder.is_none() && others.any(|(other, ahead)| other < number || ahead.holder.is_some())
+        };
+        let ready = self.open().filter(|&(number, job)| job.due <= self.now && !job.is_late(self.now) && !is_behind(number, job)).collect::<Vec<_>>();
+        let first = ready.iter().map(|(_, job)| job.due).min();
+        ready.into_iter().filter(|(_, job)| is_stream || Some(job.due) == first).map(|(number, _)| number).collect()
+    }
+
+    async fn take(&mut self, worker: usize) -> TestCaseResult {
+        let (due, window) = (self.due(), self.store.window());
+        let limit = self.open().next().zip(window).map(|((first, _), window)| first + window);
+        let is_reached = due.iter().any(|&number| limit.is_none_or(|limit| number < limit));
+        let Some(client) = self.workers.get(worker).filter(|_| is_reached) else { return Ok(()) };
+        let polled = timeout(Duration::from_secs(20), client.poll(1)).await.map_err(|_late| TestCaseError::fail(format!("no worker gets any of {due:?}")))?;
+        let delivery = polled?.ok_or(JobsError::WorkerStopped { source: None })?;
+        let envelope = delivery.envelope();
+        let (number, lease, position) = (envelope.decode::<usize>()?, envelope.lease, envelope.position);
+        prop_assert!(due.contains(&number), "job {} is handed over where {:?} come first", number, due);
+        let Some(job) = self.jobs.get_mut(number) else { return Ok(()) };
+        job.id = position.map_or(job.id, |_| lease.id);
+        job.attempt += 1;
+        let handed = (lease.id, lease.attempt.get(), position.and_then(|position| usize::try_from(position).ok()));
+        prop_assert_eq!(handed, (job.id, job.attempt, window.map(|_| number)), "the ID, attempt and position of job {}", number);
+        (job.holder, job.due) = (Some(lease.delivery), self.now.saturating_add(S::HOLDS));
+        self.held.push(Held { worker, delivery, read: Vec::new() });
+        Ok(())
+    }
+
+    async fn cancel(&mut self, job: Index) -> TestCaseResult {
+        let mut taken = self.jobs.iter_mut().filter(|job| job.attempt > 0).collect::<Vec<_>>();
+        let Some(job) = pick(job, taken.len()).and_then(|at| taken.get_mut(at)) else { return Ok(()) };
+        let is_cancelled = self.store.cancel(job.id).await?;
+        prop_assert_eq!(is_cancelled, job.end.is_none(), "cancelling {:?}", job);
+        if is_cancelled {
+            job.finish(Err(DeadLetterCause::Cancelled), self.now);
         }
-        let [idle, _] = &self.workers;
-        let unexpected = timeout(Duration::from_millis(20), work(idle)).await;
-        compare(&(unexpected.is_ok() && self.model.clone().lease(S::IS_STREAM).is_empty()), &false, format_args!("{unexpected:?} is handed over with nothing due"))?;
-        for job in &self.model.jobs {
-            let Some(status) = self.store.status(job.id.unwrap_or_default()).await? else { continue };
-            let is_agreed = match (&job.state, &status) {
-                (State::Waiting, JobStatus::Pending { leased: false }) | (State::Done { .. }, JobStatus::Completed { .. }) | (State::Cancelled, JobStatus::Cancelled { .. }) => true,
-                (State::Held { .. }, JobStatus::Pending { leased }) => *leased == (job.due > self.model.now),
-                (State::Dead(cause), JobStatus::Failed { cause: reported, .. }) => cause == reported,
-                _ => false,
-            };
-            compare(&is_agreed, &true, format_args!("{status:?} of {job:?}"))?;
+        Ok(())
+    }
+
+    async fn replay(&mut self, letter: Index) -> TestCaseResult {
+        let (now, letters) = (self.now, self.store.dead_letters().await?);
+        let Some(letter) = pick(letter, letters.len()).and_then(|at| letters.get(at)) else { return Ok(()) };
+        let dead = self.jobs.iter().find(|job| job.id == letter.id);
+        prop_assert_eq!(dead.and_then(|job| job.end), Some(Err(letter.cause)), "how {:?} ended", letter);
+        let key = dead.and_then(|job| job.key).filter(|_| self.store.window().is_none());
+        let is_in_use = self.jobs.iter().any(|job| job.id != letter.id && job.claims(key, now));
+        let expected = match (letter.cause == DeadLetterCause::Cancelled, is_in_use) {
+            (true, _) => Replay::Unavailable,
+            (false, true) => Replay::KeyInUse,
+            (false, false) => Replay::Queued,
+        };
+        prop_assert_eq!(self.store.replay(letter.occurrence()).await?, expected, "replaying {:?}", letter);
+        self.jobs.iter_mut().filter(|job| job.id == letter.id && expected == Replay::Queued).for_each(|job| job.enqueue(now, Duration::ZERO));
+        Ok(())
+    }
+
+    // --- [DELIVERIES]
+
+    async fn settle(&mut self, held: Option<usize>, outcome: &Outcome) -> TestCaseResult {
+        let Some(Held { delivery, read, .. }) = held.map(|at| self.held.swap_remove(at)) else { return Ok(()) };
+        let (now, lease) = (self.now, delivery.envelope().lease);
+        let answer = delivery.complete(outcome.clone()).await.map_err(|error| error.code());
+        let Some(job) = self.jobs.iter_mut().find(|job| job.holds(lease.delivery)) else {
+            prop_assert_eq!(answer, Err(Some(ErrorCode::LeaseExpired)), "{:?} of {:?}, which lost its job", outcome, lease);
+            return Ok(());
+        };
+        let has_skipped = *outcome == Outcome::Completed && job.steps.keys().any(|place| !read.contains(place));
+        prop_assert_eq!(answer, if has_skipped { Err(Some(ErrorCode::NonDeterministic)) } else { Ok(()) }, "{:?} of {:?}", outcome, job);
+        match outcome {
+            Outcome::Retry { delay, .. } => job.requeue(now + delay.unwrap_or(BACKOFF)),
+            Outcome::Failed { .. } => job.finish(Err(DeadLetterCause::Failed), now),
+            Outcome::Completed if !has_skipped => job.finish(Ok(()), now),
+            Outcome::Completed | Outcome::Diverged => job.finish(Err(DeadLetterCause::Diverged), now),
         }
+        Ok(())
+    }
+
+    async fn operate(&mut self, held: Option<usize>, declared: Operation, length: Duration) -> TestCaseResult {
+        let Some(Held { worker, mut delivery, mut read }) = held.map(|at| self.held.swap_remove(at)) else { return Ok(()) };
+        let (now, turn, lease) = (self.now, self.turn, delivery.envelope().lease);
+        let job = self.jobs.iter_mut().find(|job| job.holds(lease.delivery));
+        let unread = job.as_ref().and_then(|job| job.steps.keys().find(|place| !read.contains(place)));
+        let operation = unread.map_or(declared, |&(_, operation)| operation);
+        let place = (read.iter().filter(|(_, earlier)| *earlier == operation).count(), operation);
+        let charges = &self.charges;
+        let answer = match operation {
+            Operation::Charge => {
+                let lookup = async |key: Uuid, receipt: Option<&str>| {
+                    let charge = charges.borrow().get(&key).copied().filter(|charge| receipt == Some(charge.to_string().as_str()));
+                    Ok::<_, JobsError>(charge.map_or(EffectOutcome::Absent, |result| EffectOutcome::Applied { result, receipt: None }))
+                };
+                let dispatch = async |key: Uuid| {
+                    charges.borrow_mut().insert(key, turn);
+                    Ok(EffectOutcome::Unknown { receipt: Some(turn.to_string()) })
+                };
+                let charged = delivery.step_external(CHARGE, lookup, dispatch).await;
+                match charged.map_err(JobsError::from) {
+                    Ok(value) => Ok((delivery, Answer::Value(value))),
+                    Err(unknown @ JobsError::ExternalUnknown { .. }) => delivery.complete(unknown.into()).await.map_err(Pause::Failed).and(Err(Pause::Suspended)),
+                    Err(refused) => Err(Pause::Failed(refused)),
+                }
+            }
+            Operation::Step(name) => {
+                let recorded = delivery.step(name, async |_| Ok::<_, JobsError>(turn)).await;
+                recorded.map(|value| (delivery, Answer::Value(value))).map_err(|error| Pause::Failed(error.into()))
+            }
+            Operation::Sleep => delivery.sleep(length).await.map(|resumed| (resumed, Answer::Elapsed)),
+            Operation::Wait(name) => delivery.wait(name, positive(length)).await.map(|(resumed, received)| match received {
+                SignalResult::Signal(payload) => (resumed, payload.get().parse().map_or(Answer::Elapsed, Answer::Value)),
+                SignalResult::Timeout => (resumed, Answer::Elapsed),
+            }),
+        };
+        let (answer, resumed) = match answer {
+            Ok((delivery, answer)) => (Ok(Some(answer)), Some(delivery)),
+            Err(Pause::Suspended) => (Ok(None), None),
+            Err(Pause::Failed(error)) => (Err(error.code()), None),
+        };
+        let expected = job.map(|job| job.read(place, now + length, now, turn, &self.signals)).ok_or(Some(ErrorCode::LeaseExpired));
+        prop_assert_eq!(answer, expected, "{:?} of {:?}", place, lease);
+        read.push(place);
+        self.held.extend(resumed.map(|delivery| Held { worker, delivery, read }));
+        Ok(())
+    }
+
+    async fn signal(&mut self, name: &'static str) -> TestCaseResult {
+        let (now, turn) = (self.now, self.turn);
+        self.store.signal(name, turn).await?;
+        let Entry::Vacant(first) = self.signals.entry(name) else { return Ok(()) };
+        first.insert((now, turn));
+        let awaits = |job: &Job| job.steps.iter().any(|((_, operation), step)| *operation == Operation::Wait(name) && step.answer.is_none() && step.until >= now);
+        self.jobs.iter_mut().filter(|job| job.end.is_none() && job.holder.is_none() && awaits(job)).for_each(|job| job.due = job.due.min(now));
+        Ok(())
+    }
+
+    async fn stop(&mut self, worker: usize) -> TestCaseResult {
+        let (now, Some(current)) = (self.now, self.workers.get_mut(worker)) else { return Ok(()) };
+        replace(current, self.store.worker(worker_config())).close().await?;
+        for Held { delivery, .. } in self.held.extract_if(.., |held| held.worker == worker) {
+            self.jobs.iter_mut().filter(|job| job.holds(delivery.envelope().lease.delivery)).for_each(|job| job.release(now));
+        }
+        Ok(())
+    }
+
+    // --- [OBSERVATIONS]
+
+    async fn pass(&mut self, time: Duration) -> TestCaseResult {
+        self.now += time + TICK;
+        Ok(self.store.pass(time).await?)
+    }
+
+    async fn observe(&mut self) -> TestCaseResult {
+        let now = self.now;
+        for job in self.jobs.iter_mut().filter(|job| job.end.is_none() && (job.is_late(now) || job.is_spent(now))) {
+            let Some(end) = ended(self.store.status(job.id).await?.as_ref()) else { continue };
+            let is_right = end == Err(DeadLetterCause::Expired) && job.is_late(now) || end == Err(DeadLetterCause::Attempts) && job.is_spent(now);
+            prop_assert!(is_right, "the store gave {:?} to {:?} at {:?}", end, job, now);
+            job.finish(end, now);
+        }
+        let Some(counted) = self.store.statistics().await? else { return Ok(()) };
+        let count = |is_counted: fn(&Job, Duration) -> bool| self.jobs.iter().map(|job| u64::from(is_counted(job, now))).sum::<u64>();
+        let ready = count(|job, now| job.end.is_none() && !job.is_leased(now) && job.due <= now);
+        let waiting = count(|job, now| job.end.is_none() && !job.is_leased(now) && job.due > now);
+        let leased = count(|job, now| job.end.is_none() && job.is_leased(now));
+        prop_assert_eq!([counted.ready, counted.delayed + counted.suspended, counted.leased], [ready, waiting, leased], "ready, waiting and leased jobs of {:?}", &self.jobs);
+        Ok(())
+    }
+
+    async fn finish(mut self) -> TestCaseResult {
+        while !self.held.is_empty() {
+            self.settle(Some(0), &Outcome::Completed).await?;
+        }
+        self.pass(TIME_STEP * LONGEST_WAIT).await?;
+        self.send(None, 0, None).await?;
+        self.observe().await?;
+        while !self.due().is_empty() {
+            self.take(0).await?;
+            self.settle(self.held.len().checked_sub(1), &Outcome::Completed).await?;
+            self.observe().await?;
+        }
+        for job in &self.jobs {
+            prop_assert!(job.end.is_some(), "{:?} is open and nothing is due", job);
+            prop_assert_eq!(ended(self.store.status(job.id).await?.as_ref()), job.end, "how {:?} ended", job);
+        }
+        self.store.outlast_retention().await?;
+        for job in &self.jobs {
+            prop_assert_eq!(self.store.status(job.id).await?.is_some(), job.is_letter(), "whether {:?} is kept past its retention", job);
+        }
+        let letters = self.store.dead_letters().await?.into_iter().map(|letter| (letter.id, (Some(letter.cause), letter.attempt, letter.pending_effects)));
+        let charges = self.charges.borrow();
+        let expected = self.jobs.iter().filter(|job| job.is_letter()).map(|job| {
+            let open = charges.iter().filter(|(_, charge)| job.open_charges().any(|sent| sent == **charge));
+            let open = open.map(|(&key, charge)| PendingEffect { key, name: CHARGE.to_owned(), parent: None, receipt: Some(charge.to_string()) });
+            (job.id, (job.end.and_then(Result::err), job.attempt, open.collect::<Vec<_>>()))
+        });
+        prop_assert_eq!(letters.collect::<BTreeMap<_, _>>(), expected.collect::<BTreeMap<_, _>>(), "the cause, the attempts and the open charges of each dead letter");
         Ok(())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+const fn ended(status: Option<&JobStatus>) -> Option<Result<(), DeadLetterCause>> {
+    match status {
+        Some(JobStatus::Completed { .. }) => Some(Ok(())),
+        Some(JobStatus::Cancelled { .. }) => Some(Err(DeadLetterCause::Cancelled)),
+        Some(JobStatus::Failed { cause, .. }) => Some(Err(*cause)),
+        Some(JobStatus::Pending { .. }) | None => None,
+    }
+}
+
+fn pick(index: Index, count: usize) -> Option<usize> { (count > 0).then(|| index.index(count)) }
+
+fn positive(length: Duration) -> PositiveDuration { PositiveDuration::new(length).unwrap_or(PositiveDuration::MAX) }
+
 fn worker_config() -> WorkerConfig {
     let retry = RetryPolicy { attempts: ATTEMPTS, initial: positive(BACKOFF), ..RetryPolicy::default() };
     WorkerConfig { lease: positive(LEASE), poll_interval: positive(TICK), grace_period: positive(TICK), retry, ..WorkerConfig::default() }
 }
 
-fn compare<T: PartialEq + Debug>(actual: &T, expected: &T, subject: impl Display) -> Result<(), Failed> {
-    (actual == expected).ok_or_else(|| Failed::Unlike(format!("{subject}: got {actual:?}, expected {expected:?}")))
-}
-
-fn positive(length: Duration) -> PositiveDuration { PositiveDuration::new(length).unwrap_or(PositiveDuration::MAX) }
-
-pub async fn follows<S: Store>(store: &S, commands: &[Command]) -> Result<(), Failed> {
-    let workers = [(); 2].map(|()| store.worker(worker_config()));
-    let mut run = Run { store, model: Model::default(), workers, held: Vec::new(), sent: 0 };
-    for command in commands {
-        run.apply(command).await?;
-    }
-    run.drain().await
-}
-
-fn leased() -> impl Strategy<Value = Leased> { prop_oneof![5 => any::<Index>().prop_map(Leased::InHand), 1 => any::<Index>().prop_map(Leased::Ever)] }
-
 fn outcome() -> impl Strategy<Value = Outcome> {
     prop_oneof![
-        5 => Just(Outcome::Completed),
-        6 => Just(Outcome::Retry { delay: None, reason: None }),
+        4 => Just(Outcome::Completed),
+        8 => Just(Outcome::Retry { delay: None, reason: None }),
         1 => (0_u32..4).prop_map(|steps| Outcome::Retry { delay: Some(TIME_STEP * steps), reason: None }),
-        2 => Just(Outcome::Failed { reason: None }),
+        1 => Just(Outcome::Failed { reason: None }),
         1 => Just(Outcome::Diverged),
     ]
 }
 
-fn operation() -> impl Strategy<Value = Operation> {
-    let delays = || (1_u32..5).prop_map(|steps| TIME_STEP * steps);
+fn command(workflow: u32) -> impl Strategy<Value = Command> {
+    let deadline = prop_oneof![2 => Just(None), 1 => select(vec![1_u32, 2, 4]).prop_map(Some)];
+    let keys = select(vec![None, None, Some(Key { name: "order", retention: 0 }), Some(Key { name: "refund", retention: 2 })]);
+    let sending = (keys, select(vec![0_u32, 0, 0, 1, 3]), deadline);
+    let operation = prop_oneof![
+        3 => select(vec![Operation::Step("pack"), Operation::Step("ship")]),
+        1 => Just(Operation::Sleep),
+        2 => select(vec![Operation::Wait("paid"), Operation::Wait("packed")]),
+        2 => Just(Operation::Charge),
+    ];
+    let time = prop_oneof![5 => (1..=LONGEST_WAIT).prop_map(|steps| TIME_STEP * steps), 4 => Just(LEASE)];
     prop_oneof![
-        3 => select(OPERATION_NAMES).prop_map(|name| Operation::Step { name: name.to_owned() }),
-        1 => delays().prop_map(|duration| Operation::Sleep { duration }),
-        2 => (select(OPERATION_NAMES), delays()).prop_map(|(name, timeout)| Operation::Wait { name: name.to_owned(), timeout }),
-    ]
-}
-
-pub fn commands() -> impl Strategy<Value = Vec<Command>> { (select(vec![1_u32, 8, 24]), select(vec![1_u32, 4])).prop_flat_map(|(workflow, disruption)| vec(command(workflow, disruption), 1..60)) }
-
-fn command(workflow: u32, disruption: u32) -> impl Strategy<Value = Command> {
-    let worker = 0_usize..2;
-    prop_oneof![
-        8 => (select(vec![None, None, Some("order"), Some("refund")]), select(vec![0_u32, 0, 0, 1, 3]), select(vec![None, None, None, Some(1_u32), Some(2), Some(4)]))
-            .prop_map(|(key, delay, deadline)| Command::Send { key, delay, deadline }),
-        10 => worker.clone().prop_map(|worker| Command::Take { worker }),
-        8 => (leased(), outcome()).prop_map(|(lease, outcome)| Command::Settle { lease, outcome }),
-        1 => leased().prop_map(|lease| Command::Drop { lease }),
-        workflow => (leased(), operation(), select(vec![true, true, true, true, false]), select(vec![true, true, true, false]))
-            .prop_map(|(lease, operation, is_replaying, has_result)| Command::Operate { lease, operation, is_replaying, has_result }),
-        workflow.div_ceil(6) => select(OPERATION_NAMES).prop_map(|name| Command::Signal { name }),
-        3 => any::<Index>().prop_map(|letter| Command::Replay { letter }),
-        6 => (1_u32..5).prop_map(|steps| Command::Pass { steps }),
-        disruption => prop_oneof![
-            2 => Just(Command::Lapse),
-            1 => any::<Index>().prop_map(|job| Command::Cancel { job }),
-            2 => leased().prop_map(|lease| Command::Complete { lease }),
-            2 => select(vec![None, Some(0), Some(2), Some(7), Some(u64::MAX)]).prop_map(|to| Command::MoveGroup { to }),
-            2 => worker.prop_map(|worker| Command::Stop { worker }),
-            2 => Just(Command::Maintain),
-        ],
+        6 => sending.prop_map(|(key, delay, deadline)| Command::Send { key, delay, deadline }),
+        14 => (0_usize..2).prop_map(|worker| Command::Take { worker }),
+        6 => (any::<Index>(), outcome()).prop_map(|(held, outcome)| Command::Settle { held, outcome }),
+        workflow => (any::<Index>(), operation, 1..=LONGEST_WAIT).prop_map(|(held, operation, steps)| Command::Operate { held, operation, steps }),
+        workflow.div_ceil(6) => select(vec!["paid", "packed"]).prop_map(|name| Command::Signal { name }),
+        4 => any::<Index>().prop_map(|letter| Command::Replay { letter }),
+        3 => any::<Index>().prop_map(|job| Command::Cancel { job }),
+        8 => time.prop_map(|time| Command::Pass { time }),
+        1 => (0_usize..2).prop_map(|worker| Command::Stop { worker }),
     ]
 }

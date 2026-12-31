@@ -2,19 +2,17 @@ use std::{collections::BTreeMap, sync::Arc, sync::nonpoison::Mutex};
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::primitives::SdkBody;
-use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
-use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
-use http::{Method, Request, StatusCode};
+use aws_types::SdkConfig;
+use http::{Method, StatusCode};
 use serde_json::{Value, json};
-use zirbana_accounts::{aws_sdk::AccessKey, http::parse};
-use zirbana_accounts_tests::{Bytes, Cloud, Reply, reply};
-use zirbana_object_storage::{Endpoint, ObjectStorage};
+use zirbana_accounts::{Provider, http::parse};
+use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, reply};
+use zirbana_object_storage::servers::{Engine, Server};
+use zirbana_object_storage::{ObjectStorage, REGION};
+
+use crate::{BUCKET, KEY, STORE, client};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const BUCKET: &str = "files";
-pub(crate) const KEY: AccessKey<'static> = AccessKey { id: "current", secret: "secret", session_token: None };
 
 pub(crate) const NATIVE: &str = "native";
 
@@ -28,7 +26,6 @@ struct State {
     documents: BTreeMap<String, String>,
     unread: Option<(String, StatusCode, &'static str)>,
     writes_left: Option<usize>,
-    conflicts: usize,
 }
 
 impl BucketStore {
@@ -47,18 +44,37 @@ impl BucketStore {
 
     pub(crate) fn stop_after(&self, writes: Option<usize>) { self.0.lock().writes_left = writes; }
 
-    pub(crate) fn conflict(&self, times: usize) { self.0.lock().conflicts = times; }
-
-    pub(crate) fn storage(&self) -> ObjectStorage {
+    fn config(&self) -> SdkConfig {
         let store = self.clone();
-        let client = http_client_fn(move |_, _| SharedHttpConnector::new(store.clone()));
-        ObjectStorage::compatible(&Endpoint::compatible("http://store.example", "us-east-1"), KEY).configured(|config| config.http_client(client).retry_config(RetryConfig::disabled()))
+        KEY.config(STORE, REGION).http_client(client(move |request| Some(store.respond(request)))).retry_config(RetryConfig::disabled()).build()
+    }
+
+    pub(crate) fn storage(&self) -> ObjectStorage { ObjectStorage::open(Provider::S3Compatible, &self.config()) }
+
+    pub(crate) fn server(&self) -> Server { Server::new(Engine::Rustfs, &self.config()) }
+
+    fn respond(&self, request: &Request<Bytes>) -> Reply {
+        let body = str::from_utf8(request.body()).unwrap_or_default();
+        let (method, path, query) = (request.method(), request.uri().path(), request.uri().query().unwrap_or_default());
+        let mut state = self.0.lock();
+        let (status, answer) = match path.split('/').nth(1) {
+            Some("client") => (StatusCode::OK, state.cloudflare(method, path, body).to_string()),
+            Some("b2api") => {
+                let (status, answer) = state.backblaze(path, body);
+                (status, answer.to_string())
+            }
+            _ if !state.admits(method) => (StatusCode::FORBIDDEN, fault("AccessDenied")),
+            Some("") => (StatusCode::OK, format!("<ListAllMyBucketsResult><Buckets><Bucket><Name>{BUCKET}</Name></Bucket></Buckets></ListAllMyBucketsResult>")),
+            Some("rustfs") => state.administration(method, path, body),
+            _ => state.setting(method, query, body),
+        };
+        reply(status, answer)
     }
 }
 
 impl State {
-    fn admits(&mut self, method: &str) -> bool {
-        let is_read = matches!(method, "GET" | "HEAD");
+    fn admits(&mut self, method: &Method) -> bool {
+        let is_read = method.is_safe();
         let is_open = is_read || self.writes_left != Some(0);
         self.writes_left = self.writes_left.map(|left| left.saturating_sub(usize::from(!is_read)));
         is_open
@@ -66,7 +82,17 @@ impl State {
 
     fn contains(&self, name: &str, text: &str) -> bool { self.documents.get(name).is_some_and(|document| document.contains(text)) }
 
-    fn setting(&mut self, method: &str, query: &str, body: &str) -> (StatusCode, String) {
+    fn administration(&mut self, method: &Method, path: &str, body: &str) -> (StatusCode, String) {
+        match *method {
+            Method::GET => (StatusCode::NOT_FOUND, fault("NoSuchKey")),
+            _ => {
+                self.documents.insert(path.to_owned(), body.to_owned());
+                (StatusCode::OK, String::new())
+            }
+        }
+    }
+
+    fn setting(&mut self, method: &Method, query: &str, body: &str) -> (StatusCode, String) {
         let name = query.split(['&', '=']).next().unwrap_or_default();
         let missing = match name {
             "" | "versions" | "uploads" | "list-type" => None,
@@ -79,18 +105,18 @@ impl State {
             "publicAccessBlock" => Some((StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration")),
             _ => Some((StatusCode::NOT_IMPLEMENTED, "NotImplemented")),
         };
-        let refused = self.unread.as_ref().filter(|(unread, ..)| unread == name && method == "GET").map(|(_, status, code)| (*status, *code));
+        let refused = self.unread.as_ref().filter(|(unread, ..)| unread == name && method == Method::GET).map(|(_, status, code)| (*status, *code));
         match (method, refused.or(missing), self.contradiction(name, body)) {
-            ("HEAD", ..) => (StatusCode::OK, String::new()),
+            (&Method::HEAD, ..) => (StatusCode::OK, String::new()),
             (_, None, _) => (StatusCode::OK, listing(name)),
             (_, Some((status, code)), _) if refused.is_some() => (status, fault(code)),
-            ("GET", Some((status, code)), _) => match self.documents.get(name) {
+            (&Method::GET, Some((status, code)), _) => match self.documents.get(name) {
                 Some(document) => (StatusCode::OK, document.clone()),
                 None if status == StatusCode::OK => (status, code.to_owned()),
                 None => (status, fault(code)),
             },
-            ("PUT", _, Some((status, code))) => (status, fault(code)),
-            ("PUT", _, None) => {
+            (&Method::PUT, _, Some((status, code))) => (status, fault(code)),
+            (&Method::PUT, _, None) => {
                 self.documents.insert(name.to_owned(), body.to_owned());
                 (StatusCode::OK, String::new())
             }
@@ -102,14 +128,13 @@ impl State {
     }
 
     fn contradiction(&self, name: &str, body: &str) -> Option<(StatusCode, &'static str)> {
-        let is_empty = |rule: &str| !body.contains(rule);
         match name {
             "versioning" if body.contains("Suspended") && self.documents.contains_key("object-lock") => Some((StatusCode::CONFLICT, "InvalidBucketState")),
             "object-lock" if !self.contains("versioning", "Enabled") => Some((StatusCode::CONFLICT, "InvalidBucketState")),
             "policy" if is_open(body) && self.contains("publicAccessBlock", "<BlockPublicPolicy>true") => Some((StatusCode::FORBIDDEN, "AccessDenied")),
-            "lifecycle" if is_empty("<Rule>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
-            "cors" if is_empty("<CORSRule>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
-            "tagging" if is_empty("<Tag>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
+            "lifecycle" if !body.contains("<Rule>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
+            "cors" if !body.contains("<CORSRule>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
+            "tagging" if !body.contains("<Tag>") => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
             _ => None,
         }
     }
@@ -141,10 +166,6 @@ impl State {
                 (StatusCode::OK, json!({ "accountId": "account", "authorizationToken": "token", "apiInfo": { "storageApi": api } }))
             }
             "b2_list_buckets" => (StatusCode::OK, json!({ "buckets": [native] })),
-            "b2_update_bucket" if self.conflicts > 0 => {
-                self.conflicts -= 1;
-                (StatusCode::CONFLICT, json!({ "code": "conflict", "status": 409, "message": "another revision" }))
-            }
             "b2_update_bucket" => {
                 let mut changes = parse::<Value>(body.as_bytes()).unwrap_or_default();
                 let is_locked = changes.get("fileLockEnabled").cloned();
@@ -165,32 +186,9 @@ impl State {
     }
 }
 
-impl HttpConnector for BucketStore {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let body = request.body().bytes().and_then(|bytes| str::from_utf8(bytes).ok()).unwrap_or_default();
-        let query = request.uri().split_once('?').map_or("", |(_, query)| query);
-        let mut state = self.0.lock();
-        let (status, answer) = if state.admits(request.method()) { state.setting(request.method(), query, body) } else { (StatusCode::FORBIDDEN, fault("AccessDenied")) };
-        HttpConnectorFuture::ready(Ok(HttpResponse::new(status.into(), SdkBody::from(answer))))
-    }
-}
-
 #[async_trait]
 impl Cloud for BucketStore {
-    async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let body = str::from_utf8(request.body()).unwrap_or_default();
-        let (path, query) = (request.uri().path(), request.uri().query().unwrap_or_default());
-        let mut state = self.0.lock();
-        if path.starts_with("/client/v4/") {
-            return reply(StatusCode::OK, state.cloudflare(request.method(), path, body).to_string());
-        }
-        if path.starts_with("/b2api/") {
-            let (status, answer) = state.backblaze(path, body);
-            return reply(status, answer.to_string());
-        }
-        let (status, answer) = state.setting(request.method().as_str(), query, body);
-        reply(status, answer)
-    }
+    async fn answer(&self, request: Request<Bytes>) -> Reply { self.respond(&request) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

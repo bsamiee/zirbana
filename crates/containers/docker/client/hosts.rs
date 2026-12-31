@@ -2,10 +2,7 @@ use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio_util::task::task_tracker::TaskTrackerToken;
-#[cfg(feature = "ssh")]
 use zirbana_machine::Machine;
-#[cfg(feature = "ssh")]
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 
 use crate::client::Docker;
@@ -18,41 +15,26 @@ pub const SYSTEM_SOCKET: &str = "/var/run/docker.sock";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum Host {
-    Socket(Arc<Path>),
-    VirtualMachine(Arc<Path>),
-    #[cfg(feature = "ssh")]
-    Ssh(zirbana_ssh::Client),
+pub struct Host {
+    pub machine: Machine,
+    pub socket: Arc<Path>,
+    pub is_virtual: bool = false,
+}
+
+impl From<Machine> for Host {
+    fn from(machine: Machine) -> Self { Self { machine, socket: Path::new(SYSTEM_SOCKET).into(), .. } }
 }
 
 impl Host {
-    #[must_use]
-    pub fn socket(path: &Path) -> Self { Self::Socket(path.into()) }
+    pub fn socket(path: &Path) -> Self { Self { machine: Machine::LOCAL, socket: path.into(), .. } }
 
-    #[must_use]
-    pub fn local_socket(&self) -> Option<&Path> {
-        match self {
-            Self::Socket(path) | Self::VirtualMachine(path) => Some(path),
-            #[cfg(feature = "ssh")]
-            Self::Ssh(_) => None,
-        }
-    }
+    pub fn virtual_machine(path: &Path) -> Self { Self { is_virtual: true, ..Self::socket(path) } }
 
-    #[must_use]
+    pub fn local_socket(&self) -> Option<&Path> { self.machine.is_local().then_some(&self.socket) }
+
     pub fn engine_socket(&self) -> &Path {
-        match self {
-            Self::Socket(path) if cfg!(target_os = "linux") => path,
-            _ => Path::new(SYSTEM_SOCKET),
-        }
-    }
-
-    pub(super) fn background_task(&self) -> Option<TaskTrackerToken> {
-        match self {
-            Self::Socket(_) | Self::VirtualMachine(_) => None,
-            #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Some(client.background_task()),
-        }
+        let is_translated = self.is_virtual || self.machine.is_local() && !cfg!(target_os = "linux");
+        if is_translated { Path::new(SYSTEM_SOCKET) } else { &self.socket }
     }
 
     pub async fn answer(self, within: Duration) -> Result<Docker, DockerError> {
@@ -60,26 +42,18 @@ impl Host {
         docker.answers(within).await.map(|()| docker)
     }
 
-    #[cfg(feature = "ssh")]
-    pub async fn prepare(client: zirbana_ssh::Client, receipt: &Path, within: Duration) -> Result<zirbana_ssh::Client, DockerError> {
+    pub async fn prepare(machine: Machine, receipt: &Path, within: Duration) -> Result<Machine, DockerError> {
         let answering = async |release: Option<&_>| {
-            let machine = Machine::from(client.clone());
             let installation = Installation::observe(&machine, GROUP).await?;
             let release = release.or(installation.release.as_ref()).unwrap_or(&RELEASE).clone();
-            let machine = installation.prepare(machine, &release, receipt, within).await?;
-            let client = machine.client().unwrap_or(&client).clone();
-            Docker::connect(Self::Ssh(client.clone()))?.daemon().await.map(|_| client)
+            let prepared = installation.prepare(machine.clone(), &release, receipt, within).await?;
+            Docker::connect(prepared.clone().into())?.daemon().await.map(|_| prepared)
         };
         match answering(None).await {
             Err(DockerError::Outdated { .. }) => answering(Some(&RELEASE)).await,
             settled => settled,
         }
     }
-}
-
-#[cfg(feature = "ssh")]
-impl From<&zirbana_ssh::Client> for Host {
-    fn from(client: &zirbana_ssh::Client) -> Self { Self::Ssh(client.clone()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -97,7 +71,6 @@ pub fn configured() -> Result<Option<PathBuf>, DockerError> {
     }
 }
 
-#[must_use]
 pub fn desktop(home: &Path) -> PathBuf {
     home.join(cfg_select! {
         target_os = "macos" => ".docker/run/docker.sock",
@@ -105,7 +78,6 @@ pub fn desktop(home: &Path) -> PathBuf {
     })
 }
 
-#[must_use]
 pub fn rootless() -> PathBuf {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|path| path.is_absolute());
     runtime.unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()))).join("docker.sock")

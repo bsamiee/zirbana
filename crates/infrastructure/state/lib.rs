@@ -1,4 +1,4 @@
-#![feature(associated_type_defaults, default_field_values, mut_restriction)]
+#![feature(associated_type_defaults, default_field_values, error_reporter, mut_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -10,7 +10,6 @@ mod encryption;
 mod errors;
 pub mod exchange;
 mod head;
-mod journal;
 mod lease;
 mod object;
 mod partition;
@@ -21,14 +20,14 @@ mod tree;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use attachments::{Attachments, Blob};
+pub use attachments::Blob;
 pub use claim::Claim;
 pub use document::Document;
 pub use encryption::{Readers, Sealed, StateKey};
-pub use errors::{KeyFault, StateFailure};
+pub use errors::{KeyFault, StateFailure, Unreleased};
 pub use partition::{Inspection, Partition};
 pub use records::{Address, Snapshot, Value};
 pub use scope::{Holder, Scope};
 #[cfg(feature = "postgres")]
 pub use store::Postgres;
-pub use store::{Files, Store};
+pub use store::{Files, Replaceable, Store};

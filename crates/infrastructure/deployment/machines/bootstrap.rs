@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero};
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -82,7 +82,6 @@ impl EngineFiles {
         Ok(Self { engines, current, services: installed? })
     }
 
-    #[must_use]
     pub fn unused(&self, home: EngineHome<'_>) -> BTreeSet<String> {
         let Self { engines, current, services } = self;
         let is_readable = services.iter().all(|service| service.command.is_some());
@@ -142,7 +141,7 @@ pub(crate) async fn install(services: &ServiceManager, release: &Release, scopes
         let home = EngineHome::new(scope, &services.home);
         let placing = async {
             release.install(&services.machine.with_privilege(scope.into()), home).await?;
-            Ok(services.reconcile(&cleanup_name(home), &[timer(home, services.manager)?], |_| true, NonZero::<usize>::MIN).await?)
+            Ok(services.install(&timer(home, services.manager)?).await?)
         };
         while_locked(&services.machine, home, placing).await
     });

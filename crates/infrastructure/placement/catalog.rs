@@ -64,7 +64,7 @@ impl ServiceEngine {
             Self::Seaweedfs | Self::Rustfs => Server {
                 serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: &[zirbana_object_storage::PORT],
-                secrets: Some(&[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey]),
+                secrets: Some(&[Generated::KeyEncryptionKey]),
                 ..
             },
             Self::Traefik => Server { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, secrets: Some(&[]), .. },
@@ -75,11 +75,9 @@ impl ServiceEngine {
 
     // --- [RELEASE]
 
-    #[must_use]
     #[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine")]
     pub fn image(self) -> &'static ImageDigest { IMAGES.engines.get(&self).expect("a pinned OCI image") }
 
-    #[must_use]
     #[expect(clippy::expect_used, reason = "Each release image is pinned to a tag beginning with a nonzero release major")]
     pub fn major(self) -> NonZero<u16> {
         let tag = self.image().reference.tag().and_then(|tag| tag.trim_start_matches('v').split(|letter: char| !letter.is_ascii_digit()).next());
@@ -88,22 +86,20 @@ impl ServiceEngine {
 
     // --- [SERVICE]
 
-    #[must_use]
     pub fn serves(self, category: ServiceKind) -> bool { self.server().serves.iter().any(|(served, _)| *served == category) }
 
-    #[must_use]
     pub fn memory(self, category: ServiceKind) -> Option<Size> { self.server().serves.iter().find(|(served, _)| *served == category).and_then(|(_, memory)| *memory) }
 
-    #[must_use]
+    pub fn fixed_memory(self, category: ServiceKind) -> Option<Size> { self.memory(category).filter(|_| matches!(self, Self::Valkey | Self::Redis)) }
+
     pub const fn ports(self) -> &'static [NonZero<u16>] { self.server().ports }
 
-    #[must_use]
     pub const fn tls_port(self) -> Option<NonZero<u16>> { self.server().tls_port }
 
-    #[must_use]
+    pub const fn serves_tls(self) -> bool { self.tls_port().is_some() || matches!(self, Self::Postgres | Self::Traefik) }
+
     pub const fn secrets(self) -> Option<&'static [Generated]> { self.server().secrets }
 
-    #[must_use]
     pub const fn is_runnable(self) -> bool { self.secrets().is_some() }
 }
 
@@ -146,7 +142,6 @@ pub struct Interface {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
         ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=max_login_length(), .. },
@@ -159,16 +154,12 @@ pub fn interface(category: ServiceKind) -> Interface {
     }
 }
 
-#[must_use]
 pub fn file_tools() -> &'static ImageDigest { &IMAGES.file_tools }
 
-#[must_use]
 pub fn database_images() -> [&'static ImageDigest; 4] { [&IMAGES.postgres_spatial, ServiceEngine::Postgres.image(), ServiceEngine::Valkey.image(), ServiceEngine::Redis.image()] }
 
-#[must_use]
 pub fn postgres_image(installation: &Installation) -> &'static ImageDigest { if installation.is_spatial() { &IMAGES.postgres_spatial } else { ServiceEngine::Postgres.image() } }
 
-#[must_use]
 #[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]
 pub fn instance(category: ServiceKind) -> Name {
     let word = if category == ServiceKind::Resource(ResourceKind::Postgres) { "main".to_owned() } else { category.to_string() };

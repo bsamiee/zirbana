@@ -5,16 +5,16 @@ use heck::{AsSnakeCase, ToSnakeCase};
 use http::Method;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use itertools::Itertools;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use url::Url;
+use zirbana::errors::grouped;
 use zirbana::resource::message::Reference;
+use zirbana_bindings::unique_names;
 
-use crate::names::unique_names;
 use crate::openapi::documents::{Documents, Node, Place};
 use crate::openapi::schemas::{Kind, Schemas, Variant};
 use crate::openapi::{
-    Answer, AnswerContent, Body, Description, Encoding, Event, EventData, Field, FieldContent, Location, Omission, Operation, Parameter, PathPart, Payload, Reason, RequestContent, Results, Status,
-    StreamContent,
+    Answer, Body, Content, Description, Encoding, Events, Field, FieldContent, Location, Omission, Operation, Parameter, Payload, Reason, RequestContent, Results, Status, StreamContent,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,8 +34,7 @@ enum Format {
 
 impl Format {
     fn new(media_type: &str) -> Option<Self> {
-        let essence = media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        match essence.split_once('/')? {
+        match essence(media_type).split_once('/')? {
             ("application" | "text", "json") => Some(Self::Json),
             ("application", "jsonl" | "ndjson" | "x-jsonlines" | "x-ndjson") => Some(Self::Lines),
             ("application", "x-www-form-urlencoded") => Some(Self::Form),
@@ -211,7 +210,10 @@ impl<'doc> Reading<'doc> {
         })?;
         self.leave(&offers, &taken.iter().map(|(offer, _)| *offer).collect_vec())?;
         let (description, is_required) = (node.text("description")?.map(str::to_owned), node.flag("required")?.unwrap_or_default());
-        Ok(taken.map(|(_, payload)| Body { description, is_required, payload }))
+        Ok(taken.map(|(_, Payload { media_type, content })| {
+            let media_type = if content == RequestContent::Text { format!("{}; charset=utf-8", essence(&media_type)) } else { media_type };
+            Body { description, is_required, payload: Payload { media_type, content } }
+        }))
     }
 
     fn fields(&mut self, operation: &str, media: &Node<'doc>, format: Format) -> Result<Vec<Field>, Omission> {
@@ -226,14 +228,10 @@ impl<'doc> Reading<'doc> {
             let variants = Variant::all(self.documents, &node)?;
             let is_repeated = !variants.is_empty() && variants.iter().all(|variant| variant.kind() == Kind::List);
             let items = variants.first().filter(|_| is_repeated).map(|variant| variant.child("items").unwrap_or_else(|| node.any()));
-            Ok(Field {
-                name: name.to_owned(),
-                description: node.text("description")?.map(str::to_owned),
-                is_required: form.is_required(name),
-                is_repeated,
-                media_type: media_type.filter(|media_type| !media_type.contains(['*', ','])).map(str::to_owned),
-                content: self.field_content(Reference::new([operation, "body", name]), items.unwrap_or(node), media_type, format)?,
-            })
+            let description = node.text("description")?.map(str::to_owned);
+            let content = self.field_content(Reference::new([operation, "body", name]), items.unwrap_or(node), media_type, format)?;
+            let media_type = media_type.filter(|media_type| !media_type.contains(['*', ','])).or(matches!(content, FieldContent::Json(_)).then_some("application/json"));
+            Ok(Field { name: name.to_owned(), description, is_required: form.is_required(name), is_repeated, media_type: media_type.map(str::to_owned), content })
         });
         fields.collect()
     }
@@ -290,7 +288,7 @@ impl<'doc> Reading<'doc> {
             let offers = offered(*status, answer).map_or(Ok(Vec::new()), |answer| self.offers(&answer))?;
             let payload = self.first(&offers, |reading, format, media| {
                 let whole = reading.whole(Reference::new([name.as_str(), &status.name(), "body"]), format, media);
-                Ok(whole.or(matches!(format, Format::Lines | Format::Events).then_some(AnswerContent::Text)))
+                Ok(whole.or(matches!(format, Format::Lines | Format::Events).then_some(Content::Text)))
             })?;
             self.leave(&offers, &payload.iter().map(|(offer, _)| *offer).collect_vec())?;
             Ok(Answer { status: *status, description: answer.text("description")?.map(str::to_owned), payload: payload.map(|(_, payload)| payload) })
@@ -306,11 +304,11 @@ impl<'doc> Reading<'doc> {
         Ok((iter::chain(NEVec::try_from_vec(whole).map(Results::Whole), stream).collect(), failures))
     }
 
-    fn whole(&mut self, place: Reference, format: Format, media: &Node<'doc>) -> Option<AnswerContent> {
+    fn whole(&mut self, place: Reference, format: Format, media: &Node<'doc>) -> Option<Content> {
         match format {
-            Format::Json => Some(AnswerContent::Json(self.answers.schema(place, media.schema("schema")))),
-            Format::Text => Some(AnswerContent::Text),
-            Format::Bytes => Some(AnswerContent::Bytes),
+            Format::Json => Some(Content::Json(self.answers.schema(place, media.schema("schema")))),
+            Format::Text => Some(Content::Text),
+            Format::Bytes => Some(Content::Bytes),
             Format::Multipart | Format::Form | Format::Lines | Format::Events => None,
         }
     }
@@ -333,34 +331,31 @@ impl<'doc> Reading<'doc> {
         Ok(media.child("itemSchema").or(media.child("x-oai-itemSchema")).or(listed))
     }
 
-    fn events(&mut self, operation: &str, media: &Node<'doc>) -> Result<NEVec<Event>, Omission> {
+    fn events(&mut self, operation: &str, media: &Node<'doc>) -> Result<Events, Omission> {
         let item = self.item(media)?;
         let variants = item.as_ref().map(|item| Variant::all(self.documents, item)).transpose()?.unwrap_or_default();
         let described = variants.iter().filter_map(|variant| Some((variant.properties().remove("event").unwrap_or_default(), variant.properties().remove("data")?)));
         let described = described.map(|(names, data)| {
             let names = names.iter().map(|name| Variant::all(self.documents, name)).flatten_ok().map_ok(|variant| variant.words()).flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
             let names = iter::chain(names.first().is_none().then_some(None), names.iter().copied().map(Some));
-            Ok(names.map(|name| (name, data.clone())).collect_vec())
+            Ok(names.map(|name| (name, [data.clone()])).collect_vec())
         });
         let described = described.collect::<Result<Vec<_>, Omission>>()?.concat();
-        let events = described.iter().map(|(name, _)| *name).unique().map(|name| {
-            let alternatives = described.iter().filter(|(other, _)| *other == name).map(|(_, data)| data.as_slice()).collect_vec();
-            Ok(Event { name: name.map(str::to_owned), data: self.event_data(Reference::new([operation, name.unwrap_or("event")]), &alternatives)? })
-        });
-        let events = events.collect::<Result<Vec<_>, Omission>>()?;
-        let unnamed = |data| Event { name: None, data };
-        match (NEVec::try_from_vec(events), item.or(media.child("schema"))) {
-            (Some(events), _) => Ok(events),
-            (None, Some(data)) => Ok(nev![unnamed(self.event_data(Reference::new([operation, "event"]), &[&[data]])?)]),
-            (None, None) => Ok(nev![unnamed(EventData::Text)]),
-        }
+        let whole = item.or(media.child("schema")).filter(|_| described.is_empty()).map(|data| (None, [vec![data]]));
+        let mut events = grouped::<_, _, Vec<_>>(described.into_iter().chain(whole))
+            .into_iter()
+            .map(|(name, alternatives)| Ok((name, self.event_data(Reference::new([operation, name.unwrap_or("event")]), &alternatives)?)))
+            .collect::<Result<BTreeMap<_, _>, Omission>>()?;
+        let is_undescribed = events.is_empty();
+        let others = events.remove(&None).or(is_undescribed.then_some(Content::Text));
+        Ok(Events { named: events.into_iter().filter_map(|(name, data)| Some((name?.to_owned(), data))).collect(), others })
     }
 
-    fn event_data(&mut self, place: Reference, alternatives: &[&[Node<'doc>]]) -> Result<EventData, Omission> {
+    fn event_data(&mut self, place: Reference, alternatives: &[Vec<Node<'doc>>]) -> Result<Content, Omission> {
         let schemas = alternatives.iter().map(|nodes| self.event_schema(nodes)).collect::<Result<Vec<_>, _>>()?;
         let other = iter::zip(alternatives, &schemas).find(|(_, schema)| schema.is_some() != schemas.iter().any(Option::is_some));
         other.and_then(|(nodes, _)| nodes.last()).map_or(Ok(()), |text| Err(text.omit(Reason::Event)))?;
-        Ok(NEVec::try_from_vec(schemas.into_iter().flatten().collect()).map_or(EventData::Text, |schemas| EventData::Json(self.answers.any_of(place, &schemas))))
+        Ok(NEVec::try_from_vec(schemas.into_iter().flatten().collect()).map_or(Content::Text, |schemas| Content::Json(self.answers.any_of(place, &schemas))))
     }
 
     fn event_schema(&self, nodes: &[Node<'doc>]) -> Result<Option<Node<'doc>>, Omission> {
@@ -469,15 +464,13 @@ fn base_path(owners: &[&Node<'_>]) -> Result<String, Omission> {
     Ok(origin.path().trim_end_matches('/').to_owned())
 }
 
-fn path(base: &str, template: &str, parameters: &[Parameter]) -> Result<Vec<PathPart>, Reason> {
-    let declared = parameters.iter().filter(|parameter| parameter.location == Location::Path).map(|parameter| (parameter.name.as_str(), parameter)).collect::<BTreeMap<_, _>>();
+fn path(base: &str, template: &str, parameters: &[Parameter]) -> Result<String, Reason> {
     let address = format!("{base}{template}");
-    let (texts, names): (Vec<_>, Vec<_>) = address.split('}').map(|piece| piece.split_once('{').map_or((piece, None), |(text, name)| (text, Some(name)))).unzip();
-    let unplaced = declared.keys().find(|name| !names.contains(&Some(**name)));
-    unplaced.map_or(Ok(()), |name| Err(Reason::Unplaced((*name).to_owned())))?;
-    let parts = iter::zip(texts, names).flat_map(|(text, name)| {
-        let argument = name.map(|name| declared.get(name).map(|parameter| PathPart::Argument(parameter.argument.clone())).ok_or_else(|| Reason::Undeclared(name.to_owned())));
-        iter::chain((!text.is_empty()).then(|| Ok(PathPart::Text(text.to_owned()))), argument)
-    });
-    parts.collect()
+    let placed = address.split('}').filter_map(|piece| Some(piece.split_once('{')?.1)).collect::<BTreeSet<_>>();
+    let declared = parameters.iter().filter(|parameter| parameter.location == Location::Path).map(|parameter| parameter.name.as_str()).collect::<BTreeSet<_>>();
+    let unplaced = declared.difference(&placed).next().map(|name| Reason::Unplaced((*name).to_owned()));
+    let refused = unplaced.or_else(|| placed.difference(&declared).next().map(|name| Reason::Undeclared((*name).to_owned())));
+    refused.map_or(Ok(address), Err)
 }
+
+fn essence(media_type: &str) -> String { media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase() }

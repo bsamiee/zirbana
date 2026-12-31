@@ -1,14 +1,9 @@
+use core::fmt;
+
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
-#[serde(transparent)]
-pub struct Company {
-    pub name: &'static str,
-    #[serde(skip)]
-    pub ignores_case: bool = false,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -40,20 +35,18 @@ pub enum Provider {
     #[display("SeaweedFS")]
     Seaweedfs,
     Tailscale,
-    #[display("{}", _0.name)]
+    #[display("{_0}")]
     #[serde(untagged, skip_deserializing)]
-    Other(&'static Company),
+    Other(#[serde(skip_deserializing)] &'static str),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl Provider {
+    pub fn name(self) -> String { fmt::from_fn(|formatter| self.serialize(formatter)).to_string() }
+}
 
-pub(crate) fn azure_name(name: &str) -> impl Iterator<Item = char> { name.chars().filter(|character| *character != ' ').map(|character| character.to_ascii_lowercase()) }
-
-#[must_use]
-pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
-    match provider {
-        Provider::Azure => azure_name(left).eq(azure_name(right)),
-        Provider::Other(Company { ignores_case: true, .. }) => left.eq_ignore_ascii_case(right),
-        _ => left == right,
-    }
+#[derive(Debug, Clone)]
+pub enum Login {
+    AccessKey { id: String, secret: SecretString },
+    ServiceAccount(SecretString),
+    Machine,
 }

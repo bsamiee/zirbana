@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
-use super::pty;
+use crate::open_terminal;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ fn named_pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> {
     Ok([near, open(&path, OFlags::WRONLY, Mode::empty())?])
 }
 
-fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(pty::open().map(<[_; 2]>::from)?) }
+fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(open_terminal().map(<[_; 2]>::from)?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

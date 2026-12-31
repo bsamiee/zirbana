@@ -14,7 +14,9 @@ use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, conne
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::work::servers::{HostedDetails, HostedServer, ReplacementStage};
 use zirbana_deployment::state::work::{self, Supplied};
-use zirbana_provisioning::{graph::Action, outputs::Outputs, record::Record};
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::record::{self, Record};
 
 use super::{CommandOutput, Project};
 
@@ -42,7 +44,12 @@ impl Cloud for RestrictedCluster {
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 enum Restore {
     HostedBackups { backups: [Backup; 1] },
-    Withdrawn { server: Uuid },
+    Restored(Withdrawn),
+}
+
+#[derive(Debug, Deserialize)]
+struct Withdrawn {
+    server: Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +81,7 @@ fn a_hosted_restore_reuses_its_order_and_is_given_up_with_the_original_in_servic
     let serving = HostedServer::deserialize(json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "consumers": [], "origin": {} }))?;
     let recording = project.update_state("production", |state| {
         let held = state.records.entry(runtime.clone()).or_default();
-        held.intend(&runtime, Action::Create, serving.into(), None, None)?;
+        held.intend(&runtime, record::Request::new(Action::Create, serving))?;
         held.complete(Outputs::new(work::Outputs::HostedServer(Supplied {
             object: source.clone(),
             origin: Origin::Create,
@@ -134,7 +141,7 @@ fn a_hosted_restore_reuses_its_order_and_is_given_up_with_the_original_in_servic
         let (withdrawn, deleted) = run(restore, &["--withdraw", "--apply"])?;
         let ended = state()?;
         let is_open = ended.record(&order).is_some_and(|record| record.open().is_some());
-        assert_matches!(withdrawn.report::<Restore>(ExitCode::Ok)?, Restore::Withdrawn { server: SERVER }, "the server the service stays on: {withdrawn:?}");
+        assert_matches!(withdrawn.report::<Restore>(ExitCode::Ok)?, Restore::Restored(Withdrawn { server: SERVER }), "the server the service stays on: {withdrawn:?}");
         assert_eq!((deleted, is_open, ended.object(&runtime)), (1, false, Some(&source)), "the replacement alone goes: {withdrawn:?}");
         let (absent, untouched) = run(restore, &["--withdraw", "--apply"])?;
         assert_eq!((&absent.status, untouched), (&Ok(ExitCode::DataErr), 0), "{absent:?}");

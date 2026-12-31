@@ -47,10 +47,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    #[must_use]
     pub const fn tree(&self) -> ObjectId { self.tree }
 
-    #[must_use]
     pub fn repository(&self) -> &Path { self.store.folder.path() }
 
     pub(crate) async fn open<T: Send + 'static>(&self, work: impl FnOnce(Repository, ObjectId) -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> {

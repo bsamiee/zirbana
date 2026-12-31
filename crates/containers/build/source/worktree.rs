@@ -12,7 +12,7 @@ use itertools::Itertools;
 use tokio::io::empty;
 use tokio::process::Command;
 use zirbana_filesystem::existing;
-use zirbana_terminal::process::{Process, line};
+use zirbana_terminal::process::Process;
 
 use crate::source::archive::recorded_refusals;
 use crate::source::refusals::{Refusal, SourceError};
@@ -101,6 +101,5 @@ fn without_lfs(mut repository: Repository) -> Result<ThreadSafeRepository, Sourc
 async fn run_jj(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, SourceError> {
     let mut command = Command::new("jj");
     command.arg("--repository").arg(root).args(arguments);
-    let output = Process::spawn(&mut command)?.output(empty()).await?;
-    Ok(output.success(|| line(iter::once(command.as_std().get_program()).chain(command.as_std().get_args())))?)
+    Process::<SourceError>::spawn(command)?.success(empty()).await
 }

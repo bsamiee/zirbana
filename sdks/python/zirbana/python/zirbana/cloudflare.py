@@ -4,14 +4,17 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
+from zirbana import _values
 lazy import zirbana
 lazy from zirbana._lists import ListOf
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["ObjectStorage", "R2", "Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
 
 
-class Tunnel(Declaration):
+class Tunnel(_values.Declaration):
     """Publish the route through a Cloudflare tunnel."""
 
     __slots__ = ()
@@ -38,7 +41,7 @@ def tunnel(
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(
+    return _values.build(
         Tunnel,
         {
             "adopt": adopt,
@@ -53,7 +56,7 @@ def tunnel(
     )
 
 
-class ObjectStorage(Declaration):
+class ObjectStorage(_values.Declaration):
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
 
     __slots__ = ()
@@ -61,10 +64,10 @@ class ObjectStorage(Declaration):
 
 def object_storage() -> ObjectStorage:
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
-    return build(ObjectStorage, {}, tag="cloudflare.objectStorage")
+    return _values.build(ObjectStorage, {}, tag="cloudflare.objectStorage")
 
 
-class R2(Declaration):
+class R2(_values.Declaration):
     """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
 
     __slots__ = ()
@@ -77,10 +80,10 @@ def r2(bucket: str, /, *, credential: str | None = None) -> R2:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return build(R2, {"bucket": bucket, "credential": credential}, tag="cloudflare.r2")
+    return _values.build(R2, {"bucket": bucket, "credential": credential}, tag="cloudflare.r2")
 
 
-class Zone(Declaration):
+class Zone(_values.Declaration):
     """Cloudflare zone located by exact domain and optional account."""
 
     __slots__ = ()
@@ -109,7 +112,7 @@ def zone(
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(
+    return _values.build(
         Zone,
         {
             "id": f"zone:{domain}",

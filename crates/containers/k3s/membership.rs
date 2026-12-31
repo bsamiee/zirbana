@@ -1,6 +1,7 @@
-use core::fmt;
+use core::error::Error;
 use core::hash::Hash;
 use core::net::{IpAddr, SocketAddr};
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
@@ -8,11 +9,12 @@ use jiff::Timestamp;
 use k8s_openapi::api::core::v1::NodeSystemInfo;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Deserializer, de};
+use zirbana_firewall::Admission;
 use zirbana_kubernetes::nodes::{self, Occupant, Readiness};
 
 use crate::configuration::{Cluster, Join, Node, NodeName, Phase, ReservedOption, Role, Token, TokenHash};
-use crate::members::{Activity, BootstrapKey, Database, Expiration, Host, Member};
-use crate::release::{InvalidVersion, Release, Skew, UnsupportedStep, Version};
+use crate::members::{Activity, BootstrapKey, Database, Expiration, Host, Member, Started};
+use crate::release::{InvalidVersion, Release, UnsupportedStep, Version};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,41 +24,47 @@ use crate::release::{InvalidVersion, Release, Skew, UnsupportedStep, Version};
 pub struct Topology {
     pub mut(self) cluster: Cluster,
     pub mut(self) release: Release,
-    pub(crate) servers: BTreeMap<NodeName, Member<{ Role::Server }>>,
-    pub(crate) agents: BTreeMap<NodeName, Member<{ Role::Agent }>>,
-    nodes: (NEVec<Node>, Vec<Node>),
+    pub(crate) members: Vec<Member>,
+    founder: Option<NodeName>,
 }
 
 impl Topology {
     pub fn new(cluster: Cluster, release: Release, servers: NEVec<Node>, agents: Vec<Node>) -> Result<Self, InvalidTopology> {
-        let repeated = servers.iter().chain(&agents).map(|node| &node.name).duplicates().next().cloned();
+        let founder = Some(servers.first().name.clone());
+        let nodes = iter::chain(servers.into_iter().map(|node| (Role::Server, node)), agents.into_iter().map(|node| (Role::Agent, node)));
+        let members = nodes.map(|(role, node)| Ok(Member { role, configuration: cluster.configuration(&node)?, node })).collect::<Result<Vec<_>, ReservedOption>>()?;
+        let repeated = members.iter().map(|member| &member.node.name).duplicates().next().cloned();
         repeated.map_or(Ok(()), |name| Err(InvalidTopology::Repeated(name)))?;
-        (release.version >= Version::OLDEST).then_some(()).ok_or(InvalidTopology::TooOld(release.version))?;
-        Ok(Self::build(cluster, release, (servers, agents))?)
+        (release.version >= Version::OLDEST).ok_or(InvalidTopology::TooOld(release.version))?;
+        Ok(Self { cluster, release, members, founder })
     }
 
-    pub(crate) fn with_token(&self, token: Token) -> Result<Self, ReservedOption> { Self::build(Cluster { token, ..self.cluster.clone() }, self.release.clone(), self.nodes.clone()) }
+    pub fn founded(self) -> Self { Self { founder: None, ..self } }
 
-    fn build(cluster: Cluster, release: Release, nodes: (NEVec<Node>, Vec<Node>)) -> Result<Self, ReservedOption> {
-        let (servers, agents) = (members(&cluster, &release, &nodes.0)?, members(&cluster, &release, &nodes.1)?);
-        Ok(Self { cluster, release, servers, agents, nodes })
+    pub fn without(mut self, node: &NodeName) -> Option<Self> {
+        self.members.retain(|member| member.node.name != *node);
+        let first = self.servers().next()?.clone();
+        Some(Self { founder: self.founder.map(|_| first), ..self })
     }
 
-    #[must_use]
-    pub fn revision(&self, node: &NodeName) -> Option<&str> {
-        let revision = self.servers.get(node).map(|server| &server.configuration.revision).or_else(|| self.agents.get(node).map(|agent| &agent.configuration.revision));
-        revision.map(String::as_str)
+    pub fn admissions(&self, node: &NodeName) -> BTreeSet<Admission> {
+        let others = self.members.iter().filter(|member| member.node.name != *node).map(|member| (member.role, &member.node));
+        self.role(node).map_or_default(|role| self.cluster.admissions(role, others))
     }
 
-    pub(crate) fn role(&self, node: &NodeName) -> Option<Role> { self.servers.get(node).map(|_| Role::Server).or_else(|| self.agents.get(node).map(|_| Role::Agent)) }
+    pub fn revision(&self, node: &NodeName) -> Option<&str> { self.member(node).map(|member| member.configuration.revision.as_str()) }
 
-    fn is_current(&self, node: &NodeName, host: &Host) -> bool {
-        self.servers.get(node).is_some_and(|server| host.is_current(server)) || self.agents.get(node).is_some_and(|agent| host.is_current(agent))
+    pub(crate) fn member(&self, node: &NodeName) -> Option<&Member> { self.members.iter().find(|member| member.node.name == *node) }
+
+    pub(crate) fn role(&self, node: &NodeName) -> Option<Role> { self.member(node).map(|member| member.role) }
+
+    pub(crate) fn servers(&self) -> impl Iterator<Item = &NodeName> { self.members.iter().filter(|member| member.role == Role::Server).map(|member| &member.node.name) }
+
+    pub(crate) fn is_current(&self, node: &NodeName, host: &Host) -> bool {
+        let is_declared = |token: &Token| token.hash() == self.cluster.token.hash();
+        let is_started = |started: &Started| started.release == Ok(self.release.version) && Some(started.revision.as_str()) == self.revision(node) && is_declared(&started.token);
+        host.started.as_ref().is_some_and(is_started) && host.configured.as_ref().is_some_and(is_declared) && (host.activity != Activity::Running || host.token.as_ref().is_none_or(is_declared))
     }
-}
-
-fn members<'node, const ROLE: Role>(cluster: &Cluster, release: &Release, nodes: impl IntoIterator<Item = &'node Node>) -> Result<BTreeMap<NodeName, Member<ROLE>>, ReservedOption> {
-    nodes.into_iter().map(|node| Ok((node.name.clone(), Member { configuration: cluster.configuration(node)?, release: release.clone() }))).collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,10 +86,8 @@ pub struct Quorum {
 }
 
 impl Quorum {
-    #[must_use]
     pub const fn needed(self) -> usize { self.voters / 2 + 1 }
 
-    #[must_use]
     pub const fn tolerated(self) -> usize { self.voters.saturating_sub(self.needed()) }
 }
 
@@ -127,7 +133,6 @@ pub enum Installation {
 }
 
 impl Installation {
-    #[must_use]
     pub fn host(&self) -> Option<&Host> {
         match self {
             Self::None(_) => None,
@@ -175,7 +180,6 @@ pub struct EtcdMember {
 }
 
 impl EtcdMember {
-    #[must_use]
     pub fn node(&self) -> Option<NodeName> { NodeName::of_member(&self.name) }
 }
 
@@ -264,16 +268,16 @@ impl ControlPlane {
         let ready = self.voters.iter().filter(|(_, voter)| voter.is_ready).map(|(node, voter)| (node, voter.member.address, host(node))).collect::<Vec<_>>();
         let has_quorum = ready.len() >= Quorum { voters: self.voters.len() }.needed();
         let key = ready.iter().filter_map(|(.., host)| (*host)?.database.store()?.key.as_ref()).max();
-        let (node, server, host) = ready.into_iter().filter(|_| has_quorum).max_by_key(|(.., host)| host.map(|host| host.accepts(declared)))?;
+        let (node, server, host) = ready.into_iter().filter(|_| has_quorum).max_by_key(|(.., host)| host.map(|host| (host.accepts(declared), host.activity == Activity::Running)))?;
         let authority = host.and_then(|host| host.token.as_ref()?.authority.clone());
-        Some(Gateway { node, join: Join { server, authority }, is_open: host.is_some_and(|host| host.accepts(declared)), key })
+        Some(Gateway { node, host, join: Join { server, authority }, key })
     }
 }
 
 struct Gateway<'view> {
     node: &'view NodeName,
+    host: Option<&'view Host>,
     join: Join,
-    is_open: bool,
     key: Option<&'view BootstrapKey>,
 }
 
@@ -334,7 +338,6 @@ pub enum Step {
 pub struct Command(Action);
 
 impl Command {
-    #[must_use]
     pub const fn action(&self) -> &Action { &self.0 }
 
     pub(crate) fn into_action(self) -> Action { self.0 }
@@ -344,22 +347,18 @@ impl Command {
 pub enum Action {
     #[display("start a new cluster on `{_0}`")]
     Found(NodeName),
-    #[display("start K3s on {}", listed(nodes))]
-    Start { nodes: BTreeSet<NodeName>, role: Role },
+    #[display("start K3s on {}{}", listed(nodes), cause.iter().format_with("", |cause, output| output(&format_args!(", as {cause}"))))]
+    Start { nodes: BTreeSet<NodeName>, role: Role, cause: Option<Expiration> },
     #[display("join `{node}` to the cluster through `{through}`")]
     Join { node: NodeName, through: NodeName, join: Join },
-    #[display("take what `{_0}` joined with out of its configuration, as it votes now")]
-    Confirm(NodeName),
     #[display("lead `{node}` to the cluster through `{through}`")]
     Redirect { node: NodeName, through: NodeName, join: Join },
     #[display("give the cluster its declared token through `{through}`")]
     Rotate { through: NodeName, login: Token, former: Token },
     #[display("restart K3s on `{node}` with the token of hash {}, which opens its database", token.hash())]
     Open { node: NodeName, token: Token },
-    #[display("restart K3s on `{node}`, as {cause}")]
-    Update { node: NodeName, join: Option<Join>, cause: Cause },
-    #[display("restart K3s on {} at once, as their certificates ended and with them the quorum", listed(_0))]
-    Renew(BTreeSet<NodeName>),
+    #[display("restart K3s on `{node}` with its declared release and settings")]
+    Update { node: NodeName, join: Option<Join> },
     #[display("move the pods of `{_0}` to other nodes")]
     Drain(NodeName),
     #[display("let `{_0}` take pods again")]
@@ -374,18 +373,16 @@ pub enum Action {
     Forget { node: NodeName, uid: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Cause {
-    #[display("its release or settings are not the declared ones")]
-    Declaration,
-    #[display("{_0}")]
-    Expiration(Expiration),
+impl Action {
+    pub const fn new_member(&self) -> Option<&NodeName> { if let Self::Found(node) | Self::Join { node, .. } = self { Some(node) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Reason {
     #[display("nothing answers on {}", listed(_0))]
     Unanswered(BTreeSet<NodeName>),
+    #[display("no server is left that holds the state of the cluster. Go back to a snapshot")]
+    Stateless,
     #[display("the control plane has no quorum{}", causes(away, failure.as_ref()))]
     NoQuorum {
         away: BTreeSet<NodeName>,
@@ -425,10 +422,13 @@ pub enum Reason {
         node: NodeName,
         version: String,
     },
+    #[display("{_0}")]
+    Withheld(String),
 }
 
+impl Error for Reason {}
+
 impl Reason {
-    #[must_use]
     pub const fn is_transient(&self) -> bool {
         match self {
             Self::Unanswered(_)
@@ -439,8 +439,9 @@ impl Reason {
             | Self::Joining(_)
             | Self::Margin { .. }
             | Self::Occupied { .. }
-            | Self::Reporting(_) => true,
-            Self::Needed(_) | Self::Unfenced(_) | Self::UnknownToken(_) | Self::Release(_) | Self::Unreadable { .. } => false,
+            | Self::Reporting(_)
+            | Self::Withheld(_) => true,
+            Self::Stateless | Self::Needed(_) | Self::Unfenced(_) | Self::UnknownToken(_) | Self::Release(_) | Self::Unreadable { .. } => false,
         }
     }
 }
@@ -492,7 +493,7 @@ impl Topology {
             None => return Step::Wait(Reason::NoQuorum { away: control_plane.away(), failure: None }),
             Some(gateway) => Situation { hosts, fenced, control_plane, gateway },
         };
-        let nodes = self.servers.keys().chain(self.agents.keys()).chain(hosts.keys()).chain(control_plane.voters.keys()).chain(control_plane.nodes.keys());
+        let nodes = self.members.iter().map(|member| &member.node.name).chain(hosts.keys()).chain(control_plane.voters.keys()).chain(control_plane.nodes.keys());
         let nodes = nodes.cloned().chain(control_plane.joining.iter().filter_map(EtcdMember::node)).collect::<BTreeSet<_>>();
         let unnamed = control_plane.joining.iter().filter(|member| member.node().is_none()).map(|_| (Turn::Repair, Step::Wait(Reason::Joining(None))));
         let rotation = self.rotation(&situation).map(|step| (Turn::Repair, step));
@@ -515,9 +516,10 @@ impl Topology {
         let holders = holders.collect::<BTreeMap<_, _>>();
         let members = holders.values().filter_map(|host| host.database.store()).flat_map(|store| &store.members);
         let away = members.filter(|node| !holders.contains_key(*node)).cloned().collect::<BTreeSet<_>>();
-        let unanswered = || self.servers.keys().filter(|node| !hosts.contains_key(*node)).chain(silent).cloned().collect::<BTreeSet<_>>();
+        let unanswered = || self.servers().filter(|node| !hosts.contains_key(*node)).chain(silent).cloned().collect::<BTreeSet<_>>();
         let nodes = |is_included: fn(&Host) -> bool| holders.iter().filter(|(_, host)| is_included(host)).map(|(node, _)| (*node).clone()).collect::<BTreeSet<_>>();
         let (stopped, expired) = (nodes(|host| host.activity == Activity::Stopped), nodes(Host::has_expired));
+        let cause = holders.values().filter_map(|host| host.expiration).min();
         let sealed = holders.iter().filter_map(|(node, host)| Some((*node, host.sealed()?)));
         let (openable, unopened): (Vec<_>, Vec<_>) = sealed.partition_map(|(node, key)| match self.known(hosts, key) {
             Some(token) => Either::Left(Action::Open { node: node.clone(), token }),
@@ -528,9 +530,9 @@ impl Topology {
         let correctable = holders.iter().find(|(node, host)| self.is_correctable(node, host)).map(|(node, _)| (*node).clone());
         match (open, correctable, unknown) {
             (Some(open), ..) => run(open),
-            _ if !stopped.is_empty() => run(Action::Start { nodes: stopped, role: Role::Server }),
-            _ if !expired.is_empty() => run(Action::Renew(expired)),
-            (None, Some(node), _) => run(Action::Update { node, join: None, cause: Cause::Declaration }),
+            _ if !stopped.is_empty() => run(Action::Start { nodes: stopped, role: Role::Server, cause: None }),
+            _ if !expired.is_empty() => run(Action::Start { nodes: expired, role: Role::Server, cause }),
+            (None, Some(node), _) => run(Action::Update { node, join: None }),
             (None, None, Some(key)) => Step::Wait(Reason::UnknownToken(key)),
             (None, None, None) if !holders.is_empty() && has_quorum => Step::Wait(Reason::NotReady(holders.into_iter().map(|(node, host)| (node.clone(), host.failure.clone())).collect())),
             (None, None, None) if !holders.is_empty() => Step::Wait(Reason::NoQuorum { away, failure: failure.cloned() }),
@@ -540,11 +542,12 @@ impl Topology {
     }
 
     fn found(&self, hosts: &BTreeMap<NodeName, Installation>) -> Step {
+        let Some(first) = &self.founder else { return Step::Wait(Reason::Stateless) };
         let installed = || hosts.iter().filter_map(|(node, installation)| Some((node, installation.host()?)));
-        let first = &self.nodes.0.first().name;
+        let is_server = |node: &NodeName| self.role(node) == Some(Role::Server);
         match installed().find(|(_, host)| host.phase == Phase::Founding) {
-            Some((node, host)) if host.activity != Activity::Stopped && host.failure.is_none() && (!self.servers.contains_key(node) || self.is_current(node, host)) => not_ready(node, host),
-            Some((node, _)) if self.servers.contains_key(node) => run(Action::Found(node.clone())),
+            Some((node, host)) if host.activity != Activity::Stopped && host.failure.is_none() && (!is_server(node) || self.is_current(node, host)) => not_ready(node, host),
+            Some((node, _)) if is_server(node) => run(Action::Found(node.clone())),
             Some((node, _)) => run(Action::Remove(node.clone())),
             None if installed().any(|(node, host)| node == first && host.role == Role::Agent) => run(Action::Remove(first.clone())),
             None => run(Action::Found(first.clone())),
@@ -554,7 +557,7 @@ impl Topology {
     fn is_correctable(&self, node: &NodeName, host: &Host) -> bool {
         let is_supported = matches!(started(host), Ok(Some(version)) if is_same_minor(version, self.release.version) && version <= self.release.version);
         let opens_database = host.database.store().and_then(|store| store.key.as_ref()).is_none_or(|key| key.token == self.cluster.token.hash());
-        is_supported && opens_database && host.failure.is_some() && self.servers.contains_key(node) && !self.is_current(node, host)
+        is_supported && opens_database && host.failure.is_some() && self.role(node) == Some(Role::Server) && !self.is_current(node, host)
     }
 
     // --- [TOKENS]
@@ -578,10 +581,12 @@ impl Topology {
     }
 
     fn enter(&self, action: Action, situation: &Situation<'_>) -> Step {
-        match self.rotation(situation) {
-            Some(step) => step,
-            None if situation.gateway.is_open => run(action),
-            None => situation.admit(self.cluster.token.clone()),
+        let Gateway { node, host, .. } = &situation.gateway;
+        match (self.rotation(situation), host.filter(|host| host.accepts(&self.cluster.token))) {
+            (Some(step), _) => step,
+            (None, Some(host)) if host.activity == Activity::Running => run(action),
+            (None, Some(host)) => not_ready(node, host),
+            (None, None) => situation.admit(self.cluster.token.clone()),
         }
     }
 
@@ -591,7 +596,7 @@ impl Topology {
             (Some(_), Some(token), _) => run(Action::Open { node: node.clone(), token }),
             (Some(_), None, Some(voter)) if control_plane.absence(node, Departure::Final).is_ok() => expel(node, &voter.member),
             (Some(_), None, _) => Step::Wait(Reason::UnknownToken(key.clone())),
-            (None, ..) if host.activity == Activity::Stopped || host.has_expired() => start(node, host.role),
+            (None, ..) if host.activity == Activity::Stopped || host.has_expired() => start(node, host),
             (None, ..) => not_ready(node, host),
         })
     }
@@ -604,13 +609,10 @@ impl Topology {
         let host = installation.and_then(Installation::host);
         match (self.role(node), control_plane.joining(node), control_plane.voters.get(node)) {
             (Some(Role::Server), Some(member), _) => Some((Turn::Repair, match host {
-                Some(host) if host.activity == Activity::Stopped && host.database.holds(&member.name) => start(node, host.role),
+                Some(host) if host.activity == Activity::Stopped && host.database.holds(&member.name) => start(node, host),
                 Some(_) | None => Step::Wait(Reason::Joining(Some(node.clone()))),
             })),
-            (Some(Role::Agent) | None, Some(member), _) => Some((Turn::Repair, match host {
-                Some(host) if host.may_join_again() => run(Action::Confirm(node.clone())),
-                Some(_) | None => expel(node, member),
-            })),
+            (Some(Role::Agent) | None, Some(member), _) => Some((Turn::Repair, expel(node, member))),
             (Some(Role::Server), None, Some(Voter { member, is_ready: false })) => Some((Turn::Repair, match (installation, host) {
                 (None, _) => unanswered(node),
                 (Some(_), Some(host)) if host.database.holds(&member.name) => self.settle(node, host, situation)?.1,
@@ -618,7 +620,8 @@ impl Topology {
             })),
             (Some(Role::Server), None, Some(Voter { is_ready: true, .. })) => match host {
                 None => Some((Turn::Servers(Progress::Outdated), unanswered(node))),
-                Some(host) if host.phase != Phase::Voting => Some((Turn::Enrollment, run(Action::Confirm(node.clone())))),
+                Some(host) if host.activity != Activity::Running => Some((Turn::Repair, self.settle(node, host, situation)?.1)),
+                Some(host) if host.phase != Phase::Voting => Some((Turn::Enrollment, self.settle(node, host, situation)?.1)),
                 Some(host) => self.settle(node, host, situation).map(|(progress, step)| (Turn::Servers(progress), step)),
             },
             (Some(Role::Server), None, None) => Some((Turn::Enrollment, self.enroll(node, Role::Server, situation)?)),
@@ -642,7 +645,7 @@ impl Topology {
 
     fn enroll(&self, node: &NodeName, role: Role, situation: &Situation<'_>) -> Option<Step> {
         let Situation { hosts, control_plane, gateway, .. } = situation;
-        let others = self.servers.keys().filter(|other| role == Role::Server && *other != node);
+        let others = self.servers().filter(|other| role == Role::Server && *other != node);
         let mut others = others.filter_map(|other| Some((other, hosts.get(other)?.host()?)));
         match (hosts.get(node), control_plane.nodes.get(node)) {
             (None, _) => Some(unanswered(node)),
@@ -668,9 +671,17 @@ impl Topology {
     fn settle(&self, node: &NodeName, host: &Host, situation: &Situation<'_>) -> Option<(Progress, Step)> {
         let Situation { hosts, control_plane, gateway, .. } = situation;
         let registration = control_plane.nodes.get(node);
-        let is_ready = registration.is_some_and(Registration::is_ready) && control_plane.voters.get(node).is_none_or(|voter| voter.is_ready);
-        let expiration = host.expiration.filter(|_| is_ready || host.has_expired());
-        let cause = (!self.is_current(node, host)).then_some(Cause::Declaration).or(expiration.map(Cause::Expiration));
+        let is_ready = host.activity == Activity::Running && registration.is_some_and(Registration::is_ready) && control_plane.voters.get(node).is_none_or(|voter| voter.is_ready);
+        let update = || match host.role {
+            Role::Server => run(Action::Update { node: node.clone(), join: None }),
+            Role::Agent => self.enter(Action::Update { node: node.clone(), join: Some(gateway.join.clone()) }, situation),
+        };
+        let may_enter_again = is_ready && host.role == Role::Server && host.phase != Phase::Voting;
+        let change = match host.expiration {
+            _ if may_enter_again || !self.is_current(node, host) => Some(update()),
+            Some(_) if is_ready || host.has_expired() => Some(start(node, host)),
+            Some(_) | None => None,
+        };
         let replaces_kubelet = matches!(started(host), Ok(Some(version)) if !is_same_minor(version, self.release.version));
         let has_pods = registration.is_some_and(|registration| !registration.is_drained()) && (is_ready || !host.has_expired());
         let must_drain = replaces_kubelet && host.failure.is_none() && has_pods;
@@ -680,15 +691,11 @@ impl Topology {
             let (progress, led) = if is_ready { (Progress::Outdated, control_plane.led(hosts)) } else { (Progress::Unsettled, Ok(())) };
             (progress, supported.and(led).map_or_else(Step::Wait, |()| step))
         };
-        let update = |cause| match host.role {
-            Role::Server => run(Action::Update { node: node.clone(), join: None, cause }),
-            Role::Agent => self.enter(Action::Update { node: node.clone(), join: Some(gateway.join.clone()), cause }, situation),
-        };
         let unsealed = self.unseal(node, host, situation).map(|step| (Progress::Unsettled, step));
-        unsealed.or_else(|| match (cause, host.activity) {
-            (Some(cause), _) if !must_drain => Some(permitted(update(cause))),
+        unsealed.or_else(|| match (change, host.activity) {
+            (Some(change), _) if !must_drain => Some(permitted(change)),
             (Some(_), _) if is_ready => Some(permitted(run(Action::Drain(node.clone())))),
-            (_, Activity::Stopped) => Some((Progress::Unsettled, start(node, host.role))),
+            (_, Activity::Stopped) => Some((Progress::Unsettled, start(node, host))),
             _ if !is_ready => Some((Progress::Unsettled, not_ready(node, host))),
             (_, Activity::Starting | Activity::Running | Activity::Stopping) =>
                 registration.filter(|registration| registration.is_withdrawn()).map(|_| (Progress::Unsettled, run(Action::Readmit(node.clone())))),
@@ -699,14 +706,9 @@ impl Topology {
         let Situation { control_plane: ControlPlane { voters, nodes, .. }, gateway, .. } = situation;
         gateway.join.authority.is_some().ok_or_else(|| Reason::Unanswered([gateway.node.clone()].into()))?;
         let members = nodes.keys().chain(voters.keys()).collect::<BTreeSet<_>>();
-        let versions = members.into_iter().filter_map(|node| Some(situation.running(node).transpose()?.map(|version| (voters.contains_key(node), version))));
+        let versions = members.into_iter().filter_map(|node| Some(situation.running(node).transpose()?.map(|version| (if voters.contains_key(node) { Role::Server } else { Role::Agent }, version))));
         let versions = versions.collect::<Result<Vec<_>, _>>()?;
-        let (servers, agents): (Vec<_>, Vec<_>) = versions.into_iter().partition_map(|(is_server, version)| if is_server { Either::Left(version) } else { Either::Right(version) });
-        let supported = Skew::new(servers, agents).map_or(Ok(()), |skew| match role {
-            Role::Server => skew.server(from, self.release.version),
-            Role::Agent => skew.agent(self.release.version),
-        });
-        supported.map_err(Reason::Release)
+        self.release.version.supports(role, from, versions).map_err(Reason::Release)
     }
 }
 
@@ -719,7 +721,6 @@ fn leave(node: &NodeName, Situation { hosts, fenced, control_plane, .. }: &Situa
         None => voter.is_some_and(|voter| voter.is_ready),
     };
     match (voter, installation, control_plane.nodes.get(node)) {
-        (Some(_), Some(Installation::K3s(host)), _) if host.may_join_again() => Some(run(Action::Confirm(node.clone()))),
         (_, _, Some(registration)) if is_running && registration.is_ready() && !registration.is_drained() =>
             Some(control_plane.led(hosts).map_or_else(Step::Wait, |()| run(Action::Drain(node.clone())))),
         (Some(Voter { member, .. }), ..) => Some(control_plane.absence(node, Departure::Final).map_or_else(Step::Wait, |_| expel(node, member))),
@@ -754,7 +755,7 @@ fn unreadable(node: &NodeName, InvalidVersion(version): InvalidVersion) -> Reaso
 
 const fn run(action: Action) -> Step { Step::Run(Command(action)) }
 
-fn start(node: &NodeName, role: Role) -> Step { run(Action::Start { nodes: [node.clone()].into(), role }) }
+fn start(node: &NodeName, host: &Host) -> Step { run(Action::Start { nodes: [node.clone()].into(), role: host.role, cause: host.expiration }) }
 
 fn expel(node: &NodeName, member: &EtcdMember) -> Step { run(Action::Expel { node: node.clone(), member: member.clone() }) }
 

@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::{IpNet, Ipv4Net};
@@ -7,7 +8,7 @@ use nonempty_collections::nebts;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_firewall::{Admission, Protocol};
-use zirbana_mesh_networks::wireguard::{Member, Network, Peer, RangeFull, Settings, free_range};
+use zirbana_mesh_networks::wireguard::{Member, Network, Peer, RangeFull, Settings, admissions, free_range};
 use zirbana_mesh_networks::{Mesh, MeshError, Prerequisite};
 use zirbana_reachability::networks::{self, Attachment, Host, Interface, NetworkIdentity};
 
@@ -32,11 +33,6 @@ const HOSTED: Site = Site { public: &["203.0.113.1"], egress: Some(&["203.0.113.
 
 const HUB: Site = Site { relays: true, ..HOSTED };
 
-fn known(address: &str) -> Result<Attachment, Box<dyn Error>> {
-    let address = address.parse::<IpAddr>()?;
-    Ok(Attachment { range: address.into(), address: Some(address) })
-}
-
 fn member(name: &str, site: Site) -> Result<Member, Box<dyn Error>> {
     let attached = |network: &str, range: &str, identity: Option<NetworkIdentity>, address: &str| {
         let range = range.parse::<IpNet>()?;
@@ -50,14 +46,13 @@ fn member(name: &str, site: Site) -> Result<Member, Box<dyn Error>> {
     let addresses = interfaces.iter().filter_map(|interface| interface.attachment.address).collect();
     let egress = site.egress.map(|addresses| addresses.iter().map(|address| address.parse::<IpAddr>().map(IpNet::from)).collect::<Result<BTreeSet<_>, _>>()).transpose()?;
     let host = Host { id: name.to_owned(), addresses, egress, interfaces };
-    let public = site.public.iter().map(|address| known(address)).collect::<Result<BTreeSet<_>, _>>()?;
+    let public = site.public.iter().map(|address| address.parse()).collect::<Result<_, _>>()?;
     Ok(Member { host, public, key: None, machine: None, relays: site.relays })
 }
 
-fn network(sites: &[(&str, Site)]) -> Result<Network, Box<dyn Error>> {
-    let members = sites.iter().map(|&(name, site)| member(name, site)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Network::new(Settings { id: Uuid::nil(), ranges: nebts![RANGE], .. }, members, &BTreeMap::new())?)
-}
+fn members(sites: &[(&str, Site)]) -> Result<Vec<Member>, Box<dyn Error>> { sites.iter().map(|&(name, site)| member(name, site)).collect() }
+
+fn network(sites: &[(&str, Site)]) -> Result<Network, Box<dyn Error>> { Ok(Network::new(Settings { id: Uuid::nil(), ranges: nebts![RANGE], .. }, members(sites)?, &BTreeMap::new())?) }
 
 async fn prerequisites(network: Network) -> Result<BTreeSet<Prerequisite>, MeshError> { Mesh::from(network).prerequisites().await }
 
@@ -75,7 +70,7 @@ fn unconnected(one: &str, other: &str) -> BTreeSet<Prerequisite> { [Prerequisite
 #[case::none_without_a_way_to_the_internet(HOSTED, Site { .. }, [None, None])]
 fn a_machine_dials_the_closest_address(#[case] web: Site, #[case] data: Site, #[case] want: [Option<&str>; 2]) -> Result<(), Box<dyn Error>> {
     let network = network(&[("web", web), ("data", data)])?;
-    let dialed = [("web", "data"), ("data", "web")].map(|(from, to)| network.peers(from).remove(to).map(|peer| peer.endpoint.and_then(|endpoint| endpoint.address)));
+    let dialed = [("web", "data"), ("data", "web")].map(|(from, to)| network.peers(from).remove(to).map(|peer| peer.endpoint));
     let want = want.try_map(|address| address.map(str::parse::<IpAddr>).transpose().map(Some))?;
     assert_eq!(dialed, want, "{web:?} to {data:?} and back");
     Ok(())
@@ -86,7 +81,7 @@ async fn machines_without_an_address_for_each_other_meet_at_the_relay_or_are_nam
     let sites = |hub| [("hub", hub), ("left", BEHIND_NAT), ("right", BEHIND_NAT)];
     let relayed = network(&sites(HUB))?;
     let carried = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect::<BTreeSet<_>>();
-    let hub = Peer { endpoint: Some(known("203.0.113.1")?), carries: carried(&["hub", "right"]) };
+    let hub = Peer { endpoint: Some("203.0.113.1".parse()?), carries: carried(&["hub", "right"]) };
     let spokes = ["left", "right"].map(|name| (name, Peer { endpoint: None, carries: carried(&[name]) }));
     assert_eq!((relayed.peers("left"), relayed.peers("hub")), ([("hub", hub)].into(), spokes.into()));
     assert_eq!((relayed.callers("hub"), relayed.callers("left")), (["left", "right"].into(), BTreeSet::new()));
@@ -98,10 +93,10 @@ async fn machines_without_an_address_for_each_other_meet_at_the_relay_or_are_nam
 #[tokio::test]
 async fn a_port_admits_the_addresses_of_its_callers_and_names_a_caller_whose_address_is_unknown() -> Result<(), Box<dyn Error>> {
     let sites = [("hub", Site { office: Some("10.0.0.4"), ..HUB }), ("beside", Site { office: Some("10.0.0.5"), .. }), ("home", BEHIND_NAT), ("unknown", Site { egress: None, .. })];
-    let network = network(&sites)?;
-    let admitted = ["10.0.0.5/32", "198.51.100.7/32"].map(|source| source.parse().map(|source| Admission { source, protocol: Protocol::Udp, ports: PORT..=PORT }));
-    assert_eq!(network.admissions("hub"), admitted.into_iter().collect::<Result<BTreeSet<_>, _>>()?);
-    assert_eq!(prerequisites(network).await?, [Prerequisite::Egress("unknown".to_owned())].into());
+    let admitted = ["10.0.0.5/32", "198.51.100.7/32"].map(|source| source.parse().map(|source| Admission { source, protocol: Protocol::Udp, first_port: PORT, last_port: PORT }));
+    let port = NonZero::new(PORT).ok_or("a port")?;
+    assert_eq!(admissions(members(&sites)?, port).remove("hub"), Some(admitted.into_iter().collect::<Result<BTreeSet<_>, _>>()?));
+    assert_eq!(prerequisites(network(&sites)?).await?, [Prerequisite::Egress("unknown".to_owned())].into());
     Ok(())
 }
 

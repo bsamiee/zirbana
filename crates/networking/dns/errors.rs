@@ -5,11 +5,11 @@ use hickory_resolver::proto::rr::RecordType;
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::StatusCode;
-use zirbana_accounts::{Operation, ProviderError};
+use zirbana_accounts::ProviderError;
 
 use crate::capabilities::Unsupported;
-use crate::records::{RecordKey, RecordSet};
-use crate::{delegation::Delegation, moves::Copies, propagation::Propagation};
+use crate::records::RecordKey;
+use crate::{delegation::Delegation, moves::Copies, propagation::Propagation, zones::Content};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,9 +26,9 @@ pub enum DnsError {
     #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|proof| write!(lines, "\n{proof}"))))]
     Unconfirmed { zone: String, unproven: Vec<Propagation>, source: Option<Box<Self>> },
     #[error("the provider made a part of the changes ({}), and another one failed: {source}", completed.iter().format(", "))]
-    Partial { completed: Vec<RecordKey>, operations: Vec<Operation>, source: Box<Self> },
+    Partial { completed: Vec<RecordKey>, source: Box<Self> },
     #[error("{key} differs between both copies. The source holds {}, the destination {}. Give both the same", content(copies.source.as_ref()), content(copies.destination.as_ref()))]
-    Diverged { key: RecordKey, copies: Box<Copies<Option<RecordSet>>> },
+    Diverged { key: RecordKey, copies: Box<Copies<Option<Content>>> },
     #[error("{zone} cannot move to its other provider as it is:{}", fmt::from_fn(|lines| reasons.iter().try_for_each(|reason| write!(lines, "\n{reason}"))))]
     Unmovable { zone: String, reasons: Vec<Self> },
     #[error("every server of the parent zone has to name {} and no others:\n{delegation}", servers.iter().format(", "))]
@@ -47,7 +47,8 @@ impl DnsError {
 
     pub(crate) fn refused(subject: impl fmt::Display, reason: &'static str) -> Self { Self::Refused { subject: subject.to_string(), reason } }
 
-    #[must_use]
+    pub(crate) fn unsupported(key: &RecordKey) -> impl Fn(Unsupported) -> Self { move |reason| Self::Unsupported { key: key.clone(), reason, source: None } }
+
     pub const fn is_rejected(&self) -> bool {
         match self {
             Self::Provider(source) => source.is_rejected(),
@@ -56,7 +57,6 @@ impl DnsError {
         }
     }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Provider(source) => source.kind(),
@@ -67,10 +67,8 @@ impl DnsError {
         }
     }
 
-    #[must_use]
     pub fn status(&self) -> Option<StatusCode> { self.provider_error()?.status() }
 
-    #[must_use]
     pub fn retry_after(&self) -> Option<Duration> { self.provider_error()?.retry_after() }
 
     fn provider_error(&self) -> Option<&ProviderError> {
@@ -86,9 +84,9 @@ impl DnsError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn content(records: Option<&RecordSet>) -> impl fmt::Display {
-    fmt::from_fn(move |text| match records {
-        Some(records) => write!(text, "{records}"),
+fn content(held: Option<&Content>) -> impl fmt::Display {
+    fmt::from_fn(move |text| match held {
+        Some(content) => write!(text, "{content}"),
         None => text.write_str("nothing"),
     })
 }

@@ -21,29 +21,26 @@ required-features = ["aws", "azure", "digitalocean", "google"]
 
 [features]
 aws = ["dep:aws-sdk-ec2", "dep:thiserror", "zirbana-accounts/aws-compute"]
-azure = ["dep:azure_core", "dep:reqwest", "zirbana-accounts/azure"]
-digitalocean = ["dep:reqwest", "zirbana-accounts/digitalocean"]
+azure = ["dep:reqwest", "zirbana-accounts/azure"]
+digitalocean = ["dep:reqwest"]
 google = ["dep:google-cloud-compute-v1", "uuid/std", "zirbana-accounts/google-compute"]
 
 [dependencies]
-aws-sdk-ec2 = { workspace = true, optional = true }
-azure_core = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["addresses", "firewalls", "instances", "networks", "region-network-firewall-policies", "routers", "routes", "subnetworks"], optional = true }
-
 async-trait.workspace = true
-derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "from", "from_str", "try_into"] }
-futures = { workspace = true, features = ["alloc"] }
-ipnet = { workspace = true, features = ["serde", "schemars1"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
+aws-sdk-ec2 = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["deref", "deref_mut", "from", "from_str", "try_into"] }
+futures.workspace = true
+google-cloud-compute-v1 = { workspace = true, features = ["firewalls", "networks", "region-network-firewall-policies", "routers", "routes", "subnetworks"], optional = true }
+ipnet = { workspace = true, features = ["schemars1", "serde"] }
+itertools.workspace = true
+jiff.workspace = true
 reqwest = { workspace = true, optional = true }
-schemars = { workspace = true, features = ["derive", "std"] }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
 strum.workspace = true
 thiserror = { workspace = true, optional = true }
-tokio-util.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts.workspace = true
 zirbana-provisioning = { workspace = true, features = ["suppliers"] }
@@ -51,7 +48,8 @@ zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 [dev-dependencies]
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["rt"] }
+tokio-util.workspace = true
 zirbana-accounts-tests.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true

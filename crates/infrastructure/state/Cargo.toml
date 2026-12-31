@@ -18,34 +18,36 @@ bench   = false
 postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres"]
 
 [dependencies]
-schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 age.workspace = true
 async-trait.workspace = true
 backon.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
-derive_more = { workspace = true, features = ["debug", "deref", "display"] }
+derive_more = { workspace = true, features = ["debug", "deref"] }
 fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 hex.workspace = true
 http.workspace = true
-itertools = { workspace = true, features = ["use_alloc"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+itertools.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 jiff-sqlx = { workspace = true, optional = true }
-notify = { workspace = true, features = ["macos_fsevent"] }
+notify.workspace = true
 object_store.workspace = true
+percent-encoding = { workspace = true, features = ["alloc"] }
 rpds.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["base64", "hex"] }
 sha2.workspace = true
 sqlx = { workspace = true, features = ["postgres"], optional = true }
-sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
-sqlx-postgres = { workspace = true, optional = true, features = ["uuid"] }
+sqlx-core = { workspace = true, features = ["_tls-rustls-aws-lc-rs"], optional = true }
+sqlx-postgres = { workspace = true, features = ["uuid"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 walkdir.workspace = true
 zirbana-filesystem.workspace = true

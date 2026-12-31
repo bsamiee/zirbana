@@ -1,6 +1,6 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::{error::Error, num::NonZero, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use http::StatusCode;
@@ -9,10 +9,9 @@ use tokio::net::TcpListener;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::transport::{Server, server::TcpIncoming};
 use tonic_health::{ServingStatus, server::health_reporter};
-use zirbana_docker::Namespace;
 use zirbana_docker_tests::image;
 use zirbana_reverse_proxy::traefik::docker::Container;
-use zirbana_reverse_proxy::traefik::{Connection, HealthRequest, Host, HttpBackend, HttpRoute, Probe, Protocol, Question, Revision, Route, Routes, TcpBackend, TcpRoute};
+use zirbana_reverse_proxy::traefik::{Backend, Check, Expected, HealthRequest, Host, Http, Probe, Protocol, Revision, Route, Routes};
 
 use super::fixtures::{CALLS, HTTP, WITHIN, connect, create_network, exchange, get_backend, route_to, start_backends, start_container, start_proxy_with_backends, start_published_proxy};
 
@@ -60,8 +59,9 @@ async fn a_backend_is_reached_by_the_name_docker_gives_its_container() -> Result
     let (proxy, address) = start_published_proxy(&engine, &network).await?;
     let running = engine.container(&container).await?.ok_or("the backend is gone")?;
     let endpoint = Container::endpoint(&running, &network, NonZero::new(backend.port()).ok_or("no port")?).ok_or("no name in its network")?;
-    let route = HttpRoute { entry_point: HTTP, revisions: BTreeMap::from([("v1", Revision { backends: vec![HttpBackend { endpoint, .. }], .. })]), .. };
-    proxy.install([("shop", &Routes::new([route.into()])?)], WITHIN).await?;
+    let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint, .. }].into(), .. })]);
+    let route = Route { entry_point: HTTP.into(), http: Some(Http { .. }), revisions };
+    proxy.install([("shop", &Routes::new([route])?)], WITHIN).await?;
     assert_eq!(get_backend(&address, "any.example.com", "/")?, Some(backend));
     Ok(())
 }
@@ -73,14 +73,18 @@ async fn requests_and_connections_follow_the_weights_and_a_route_without_a_backe
     let (proxies, _, [stable, candidate, ..]) = start_proxy_with_backends(&engine).await?;
     let proxy = proxies.members.get("web").ok_or("web")?;
     let sent = |port: u16, count: usize| proxy.host.exec(&format!("for request in $(seq {count}); do {}; echo; done", exchange("127.0.0.1", port, REQUEST)));
-    let route = |weights: &[(&'static str, u32, SocketAddr)]| -> [Route<'static>; 2] {
-        let weight = |weight: u32| NonZero::new(weight).unwrap_or(NonZero::<u32>::MIN);
-        let probe = || Some(Probe { check: Connection, interval: Duration::from_secs(5), timeout: Duration::from_secs(2) });
-        let http = weights.iter().map(|&(revision, share, backend)| (revision, Revision { weight: weight(share), backends: vec![HttpBackend { endpoint: backend.into(), .. }] }));
-        let tcp = weights.iter().map(|&(revision, share, backend)| (revision, Revision { weight: weight(share), backends: vec![TcpBackend { endpoint: backend.into(), probe: probe() }] }));
-        [HttpRoute { entry_point: HTTP, revisions: http.collect(), .. }.into(), TcpRoute { entry_point: CALLS, revisions: tcp.collect() }.into()]
+    let switched = async |weights: &[(&str, u32, SocketAddr)]| -> Result<(), Box<dyn Error>> {
+        let revisions = |probe: Option<Probe>| {
+            let backends = |backend: SocketAddr| BTreeSet::from([Backend { endpoint: backend.into(), probe: probe.clone(), .. }]);
+            let weight = |share: u32| NonZero::new(share).unwrap_or(NonZero::<u32>::MIN);
+            weights.iter().map(|&(revision, share, backend)| (revision.to_owned(), Revision { weight: weight(share), backends: backends(backend) })).collect::<BTreeMap<_, _>>()
+        };
+        let probe = Probe { check: Check::Connection, interval: Duration::from_secs(5), timeout: Duration::from_secs(2) };
+        let http = Route { entry_point: HTTP.into(), http: Some(Http { .. }), revisions: revisions(None) };
+        let routes = Routes::new([http, Route { entry_point: CALLS.into(), http: None, revisions: revisions(Some(probe)) }])?;
+        proxies.switch(|_| BTreeMap::from([("shop".to_owned(), routes.clone())]), &BTreeMap::new(), async |_| Ok(())).await?;
+        Ok(())
     };
-    let switched = async |weights: &[(&'static str, u32, SocketAddr)]| proxies.switch(|_| BTreeMap::from([("shop".to_owned(), route(weights).into())]), &BTreeMap::new(), async |_| Ok(())).await;
 
     switched(&[("v1", 3, stable), ("v2", 1, candidate)]).await?;
     for entry_point in [HTTP, CALLS] {
@@ -107,21 +111,25 @@ async fn a_host_asks_each_backend_in_its_own_protocol() -> Result<(), Box<dyn Er
     let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
 
     let (id, _) = start_container("host", &["--entrypoint", "sleep", &image("traefik")?, "infinity"])?;
-    let host = Container { docker: &engine, namespace: Namespace::new(env!("CARGO_PKG_NAME")), id, concurrency: NonZero::<usize>::MIN };
-    let http = |protocol| Question::Http { protocol, hostname: None, path: "/".to_owned() };
-    let grpc = |service: &str| Question::Grpc { service: service.to_owned() };
+    let host = Container { docker: engine, id };
+    let http = || Check::Http { path: "/".to_owned(), expected: Expected::Success };
+    let grpc = |service: Option<&str>| Check::Grpc { service: service.map(str::to_owned) };
     let questions = [
-        (backend, http(Protocol::Http2), true),
-        (backend, http(Protocol::Http1), false),
-        (backend, grpc(""), true),
-        (backend, grpc(SERVICE), true),
-        (backend, grpc("orders.v1.Archive"), false),
-        (backend, grpc("orders.v2.Orders"), false),
-        (backend, Question::Connection, true),
-        (closed, Question::Connection, false),
-        (closed, grpc(""), false),
+        (backend, Protocol::Http2, http(), true),
+        (backend, Protocol::Http1, http(), false),
+        (backend, Protocol::Http2, grpc(None), true),
+        (backend, Protocol::Http2, grpc(Some(SERVICE)), true),
+        (backend, Protocol::Http2, grpc(Some("orders.v1.Archive")), false),
+        (backend, Protocol::Http2, grpc(Some("orders.v2.Orders")), false),
+        (backend, Protocol::Http2, Check::Connection, true),
+        (closed, Protocol::Http2, Check::Connection, false),
+        (closed, Protocol::Http2, grpc(None), false),
     ];
-    let requests = questions.iter().map(|(endpoint, question, _)| HealthRequest { endpoint: (*endpoint).into(), question: question.clone(), timeout: Duration::from_secs(2) }).collect::<Vec<_>>();
+    let request = |(endpoint, protocol, check, _): &(SocketAddr, Protocol, Check, bool)| {
+        let probe = Probe { check: check.clone(), interval: Duration::from_secs(5), timeout: Duration::from_secs(2) };
+        HealthRequest { hostname: None, endpoint: (*endpoint).into(), protocol: *protocol, probe }
+    };
+    let requests = questions.iter().map(request).collect::<Vec<_>>();
     let answers = host.check(&requests).await?;
     let is_up = answers.iter().map(|answer| *answer == Ok(StatusCode::OK)).collect::<Vec<_>>();
     assert_eq!(is_up, questions.map(|(.., is_up)| is_up), "{answers:?}");

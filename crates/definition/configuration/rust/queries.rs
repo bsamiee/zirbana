@@ -3,12 +3,13 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use zirbana_bindings::rust::identifier;
+use zirbana_bindings::{pascal, unique_names};
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::statements::{BuiltIn, Digits, Type};
 
-use super::{file, identifier};
+use super::file;
 use crate::access::Access;
-use crate::names::{pascal, unique_names};
 use crate::queries::{Column, Database, Driver, Enumeration, Function, Items, Parameter, Query, QueryError, Scalar, Value, resolve};
 
 // --- [VALUES] --------------------------------------------------------------------------

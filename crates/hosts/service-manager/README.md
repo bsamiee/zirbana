@@ -36,7 +36,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
         program: "relay".to_owned(),
         upload: Some(PathBuf::from("dist/relay")),
         arguments: vec!["--listen".to_owned(), "127.0.0.1:8080".to_owned()],
-        trigger: Trigger::Continuous { restart: Restart::OnFailure, readiness: Some(Readiness::Check { check, within: Duration::from_secs(30), runner: Vec::new() }), .. },
+        trigger: Trigger::Continuous { restart: Restart::OnFailure, readiness: Some(Readiness::Check { check, within: Duration::from_secs(30), .. }), .. },
         ..
     };
 
@@ -50,6 +50,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
 
 - `plan` reads the host and reports what differs. It changes nothing, and no operation takes a plan
 - `reconcile` takes the lock of the prefix, finishes what an interrupted run left, plans again and applies that plan
+- `install` does the same for one service under its own name, and `uninstall` removes it by that name
 - `recover` finishes what an interrupted run left and changes nothing else
 - `observe` reads the host, and `Plan::new` compares services with that reading, as often as you need
 - `statuses` reads a group of services through one supervisor connection and accepts a login for Linux user services
@@ -83,19 +84,53 @@ State `readiness` for each continuous service that matters. Without it, a progra
 
 State `watchdog` for a program that can hang. It is the longest time from one `WATCHDOG=1` to the next that the program sends to systemd. After a longer silence, systemd ends the program, and `restart` decides what follows. Send it at the end of each finished turn of the program's main loop: a timer beside the loop would hide a loop that hangs. launchd has no such thing, and `plan` refuses it there.
 
-`reconcile` checks once. A program that hangs later is restarted only with a `watchdog`, and its start after a crash or a boot is not checked. To check each start under systemd, name a command of yours as `runner` that calls `readiness::wait`.
+`reconcile` checks once. A program that hangs later is restarted only with a `watchdog` or by a [supervisor](#021-liveness) of yours, and its start after a crash or a boot is not checked. To check each start under systemd, name a command of yours as `runner` that calls `readiness::wait`.
+
+### [02.1]-[LIVENESS]
+
+`liveness::Watchdog` asks programs that know nothing of systemd whether they still answer, and restarts those that hang. Run it as a service of its own, on their machine and as `root`:
+
+```rust
+use std::collections::BTreeMap;
+use std::num::NonZero;
+use std::time::Duration;
+
+use zirbana_service_manager::ServiceManager;
+use zirbana_service_manager::liveness::{Liveness, Probes, Question, Records, Services, Supervised, Watchdog};
+use zirbana_service_manager::supervision::{Check, Scope};
+
+async fn supervise(manager: ServiceManager, name: String, port: NonZero<u16>, failures: NonZero<u32>) {
+    let question = Question::Check(Check::Http { port, path: "/health".to_owned() });
+    let liveness = Liveness { question, every: Duration::from_secs(10), within: Duration::from_secs(2), failures };
+    let programs = BTreeMap::from([(name, Supervised { user: None, probes: Probes { liveness, .. } })]);
+    let services = Services { manager, scope: Scope::System, programs };
+    Watchdog::from(Records::default()).supervise(&services).await;
+}
+```
+
+- Programs are restarted after `failures` in a row, and only once they passed their probe before. A wrong probe therefore restarts nothing
+- `readiness` and `starts_within` hold while a program starts. Each restart that does not help doubles that time, up to five minutes
+- One watchdog restarts one program at a time, over all calls of `supervise` on it
+- [`zirbana-docker`](../../containers/docker/README.md#031-liveness) has the containers of a machine for it
+- Programs that somebody stopped stay down
+- Services are asked at `::1` and `127.0.0.1`, and one good answer is enough
+- Another program that answers on the same port of the other address hides a service that hangs. Give each a port of its own
+- `Question::Response` takes any answer on a port and passes over a port that refuses connections
+- `Watchdog::records` tells each change of what it knows. Store that, and begin with it after a restart of the watchdog
+
+Implement `Programs` for other kinds of programs. `Check::ask` asks a single check over a connection of yours.
 
 ## [03]-[CHANGES_AND_FAILURES]
 
 `Service::serialize` writes the whole service, with its variables and the bytes of its files, and `Service::deserialize` reads it back. Name both for a store that keeps secrets, with `#[serde(with = "Service")]` on the field. `Service` has neither trait of serde, so a report that holds one does not compile.
 
-`Change::action` says what a run does with a service. `Update` holds the files it writes and what happens to the `Process`: it is kept, stopped, started, restarted, or told to reload. `Overridden` and `Unchanged` touch nothing. Under systemd, a command that a schedule started runs to its end with the files it read, unless its service leaves or turns `Continuous`.
+`Change::action` says what a run does with a service. `Update` and `Remove` hold an `Exchange`: the units, the uploaded `Program` and the files that change, and the `Transition` of the process. `ending` says whether the process ends before the files change, `process` what follows once they are in place, and `readiness` what the run then waits for. `Transition::is_interruption` tells whether a running service is away meanwhile. `Overridden` and `Unchanged` touch nothing. Under systemd, a command that a schedule started runs to its end with the files it read, unless its service leaves or turns `Continuous`.
 
-`Change::comparison` holds what the action follows from. `Registration` tells a service its manager does not know (`Absent`) from one whose manager cannot be asked (`Unknown`). Each setting and variable is `Left` when it is declared alone, `Right` when the host has it alone, and `Both` otherwise. `ServiceManager::settings` returns the declared side, for a caller that keeps what it applied. Variables appear as digests. Keep those private. You can report changed variables by name with `Difference::Variable` and changed program files by path with `Difference::File`.
+`Change::comparison` holds what the action follows from. Its `status` is `None` when no manager can be asked, and a `ProcessState::NotLoaded` for a service its manager does not know. `declared` and `installed` hold the settings and variables of either side. `ServiceManager::settings` returns the declared side alone, for a caller that keeps what it applied. Variables appear as digests. Keep those private. You can report changed variables by name with `Difference::Variable` and changed program files by path with `Difference::File`.
 
 On systemd, each field value includes its section. Moving `MemoryMax` from `[Service]` to `[Unit]` changes the comparison even when the number stays the same. `Comparison` groups inline `Environment=` directives under a single digest named `Environment=`. It reads variables from the file the manager writes and excludes the contents of an external `environment_file`. On launchd, it reads `EnvironmentVariables` from the property list. `Difference::Unreadable` names an installed file it cannot decode, whose settings it leaves out. `reconcile` replaces that file.
 
-`Comparison::enabled` accounts for the link that starts the installed service or timer at boot or login. Declaring a new schedule leaves this reading unchanged until you apply it. A unit enabled elsewhere can still lack the link in its target. `Registration::status` retains the supervisor’s own reading.
+`Comparison::enabled` accounts for the link that starts the installed service or timer at boot or login. Declaring a new schedule leaves this reading unchanged until you apply it. A unit enabled elsewhere can still lack the link in its target. `status` has the supervisor’s own reading.
 
 When its program, arguments, variables or settings change, a service is stopped and started again. [Program files](#04-program_files) can change without that. No second copy runs beside it, so it is away until the new process is ready. One that was stopped by hand or failed starts again, unless its `start` is `OnRequest` or `Stopped`. launchd leaves a failed one with `Restart::Never` stopped.
 
@@ -112,7 +147,7 @@ After you update a program without `upload`, call `control` with `Control::Resta
 
 Other services are changed all the same, and `reconcile` returns every error. It does not wait until a restored service is ready. After you took an override away, run `systemctl daemon-reload`, as systemd goes on with it until then.
 
-Before it touches a service, a run puts copies of its former files into the folder `<name>.backup` in `state`, with a journal of what ran. Beside it, `<name>.journal` names the stage the change is in, so whoever reads it after an interruption can tell the former version from the new one:
+Before it touches a service, a run puts copies of its former files into the folder `<name>.backup` in `state`. Beside it, `<name>.journal` holds what ran, the `Transition` it goes through and the stage of the change, so whoever reads it after an interruption can tell the former version from the new one:
 - New versions that started, and processes that reloaded, stay if they pass their readiness check once
 - Other changes are undone, with the former files back in place
 - Processes the change had not reached go on without a restart
@@ -165,13 +200,13 @@ Services of a scope record their files in the folder `state`. Each file leaves w
 
 Paths belong to one scope and lie outside the folders for units, state, programs and logs. System scope is refused a path that a service of user scope has. User scope does not read the records of system scope, which are private to `root`. A file of system scope is foreign to it, and only while that file is missing can it take the path. The next plan of system scope then refuses it.
 
-`Change::files` lists each path with what happens to it (`FileAction`) and the other services that read it. These errors stop a plan:
+`Exchange::files` lists each path with its new content, what the program needs for it (`None` when nothing changes), and the other services that read it. Without a content, the service gives the file up. These errors stop a plan:
 - `ForeignFile` names a file that no service of the scope recorded, even with the same content. Remove it or choose another path
 - `ContestedFile` names a path that another service changed after yours agreed with it, or that a service of the other scope has
 
 State the content of a contested file, or remove the other service. Services left out of a selection count as others.
 
-`replace_file` gives one recorded file another content and leaves everything else to you, for a login that changes between runs of `reconcile`. Your closure gets the present bytes and returns the next ones, or `None` to leave them. It is refused with `ServiceError::Unfinished` while a change of the service is under way or waits for `recover`, as undoing that change would put the former content back. The answer is the same when nothing changed, so you can ask again after an interruption:
+`replace_file` gives one recorded file another content and leaves everything else to you, for a login that changes between runs of `reconcile`. Your closure gets the present bytes and returns the next ones, or `None` to leave them. It is refused with `ServiceError::Unfinished` while a change of the service is under way or waits for `recover`, as undoing that change would put the former content back. A `reconcile` beside it that has planned and not begun its change writes the declared content over yours. Run them in turn for one service. The answer is the same when nothing changed, so you can ask again after an interruption:
 
 | [INDEX] | [STATE]    | [MEANING]                                                                  |
 | :-----: | :--------- | :------------------------------------------------------------------------- |
@@ -234,7 +269,9 @@ Under launchd, a run that exceeds `within` is killed, and its status names the s
 
 For a systemd timer, `Control::Start` and `Control::Restart` run its command immediately. `Control::Stop` stops the timer before its command. `Control::Resume` arms the timer again, or starts a service that is not running. A missed time can trigger one catch-up run. Activation state and trigger times describe the timer. Process, exit time and result describe its command.
 
-`ServiceStatus::needs_stop` includes both active units and running commands. A command can still be running after its timer stops. `ServiceManager::loaded` identifies the installed unit from the reported path. It returns `None` for a missing or foreign path, a mask or a drop-in for the unit or its name prefix. System-wide defaults in `service.d` or `timer.d` still apply.
+`ServiceStatus::needs_stop` includes both active units and running commands. A command can still be running after its timer stops. `Control::Stop`, `Enable` and `Disable` fail for a name that neither the manager nor an installed file knows, so a misspelled one does not pass unnoticed. `stop` answers it with an empty status.
+
+`ServiceManager::restart` restarts a service only as it was installed. It fails with `ServiceError::Overridden` when other files override the unit, and with `ServiceError::Outdated` when its files changed since the manager read them. System-wide defaults in `service.d` or `timer.d` count as neither.
 
 `logs` streams what a set of services wrote and what systemd says about them, or the journal entries with fields of your choice. This function continues after a saved position and reads a further field.
 
@@ -316,7 +353,9 @@ async fn install(machine: &Machine) -> Result<(), ServiceError> {
 - `disable` removes the links alone
 - `remove` stops the units, removes their links and files and lets systemd forget that they failed, also when only some are left
 
-`run` starts a transient service, which has no file and is gone after a boot. Its commands run in order until one fails, or takes longer than `timeout_start`. The call returns once the service is queued, and a second call with the same name starts nothing. `execution` tells how each command ended, until `unload` makes systemd forget the service.
+`run` starts a transient service, which has no file and is gone after a boot. Its commands run in order until one fails, or takes longer than `timeout_start`. The call returns once the service is queued, and a second call with the same name starts nothing. `execution` tells how each command ended, until `unload` makes systemd forget the service. Systemd replaces `${name}` in a command by the value of that variable, and RHEL 9 garbles `$` and `;` in the commands left when units are reloaded meanwhile. Place such a script as a file and name it in the command.
+
+`shut_down` powers the host off or restarts it, and returns once systemd has queued that. A repeated call while the same shutdown is under way changes nothing, and `system_state` answers `Stopping` meanwhile.
 
 ## [08]-[REQUIREMENTS_AND_LIMITS]
 

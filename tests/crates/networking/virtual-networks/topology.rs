@@ -1,10 +1,25 @@
 use core::error::Error;
+use core::net::{IpAddr, Ipv4Addr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
+use rstest::rstest;
 use uuid::Uuid;
 use zirbana_virtual_networks::resources::{ExplicitRoutes, NetworkCapabilities};
-use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Part, PartSpec, ResourceKey, RouteTarget, Source, SubnetSpec, Topology};
+use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Part, PartSpec, RouteTarget, SubnetSpec, Topology};
+
+use super::fixtures::key;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const EVERYWHERE: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+const COMPLETE: NetworkCapabilities = NetworkCapabilities { explicit_routes: ExplicitRoutes::All, .. };
+
+fn led_by(machine: &str) -> SubnetSpec {
+    let routes = BTreeMap::from([(EVERYWHERE, Some(machine.to_owned())), (IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16), None)]);
+    SubnetSpec { routes, ..SubnetSpec::default() }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -13,10 +28,8 @@ fn a_gateway_in_another_subnet_waits_for_the_way_out_of_that_subnet() -> Result<
     let (public, private) = ("10.20.1.0/24".parse::<IpNet>()?, "10.20.2.0/24".parse::<IpNet>()?);
     let waits_for = |uplink: Option<IpNet>| {
         let subnets = BTreeMap::from([(public, SubnetSpec::default()), (private, SubnetSpec { nat: Some(NatSpec { uplink, ..NatSpec::default() }), ..SubnetSpec::default() })]);
-        let (owner, ingress) = (Uuid::from_u128(1), Some(BTreeSet::new()));
-        let spec = NetworkSpec { owner, source: Source::Create, prefixes: BTreeSet::new(), ipv6: false, subnets, peers: BTreeSet::new(), ingress };
-        let topology = Topology::outline([("shop".to_owned(), NetworkCapabilities { explicit_routes: ExplicitRoutes::All, .. }, spec)]);
-        let needed = topology.dependencies(&ResourceKey { part: Part::NatGateway(private), network: "shop".to_owned() });
+        let spec = NetworkSpec { owner: Uuid::from_u128(1), subnets, ingress: Some(BTreeSet::new()), .. };
+        let needed = Topology::outline([("shop".to_owned(), COMPLETE, spec)]).dependencies(&key(Part::NatGateway(private)));
         needed.into_iter().map(|key| key.part).collect::<BTreeSet<_>>()
     };
     let alone = BTreeSet::from([Part::Network, Part::Firewall, Part::Subnet(private)]);
@@ -25,37 +38,21 @@ fn a_gateway_in_another_subnet_waits_for_the_way_out_of_that_subnet() -> Result<
     Ok(())
 }
 
-#[test]
-fn a_subnet_routes_by_its_gateway_its_peers_and_what_the_supplier_leaves_to_it() -> Result<(), Box<dyn Error>> {
-    let (public, translated) = ("10.20.1.0/24".parse::<IpNet>()?, "10.20.2.0/24".parse::<IpNet>()?);
-    let (routed, far) = ("10.20.3.0/24".parse::<IpNet>()?, "10.30.1.0/24".parse::<IpNet>()?);
-    let everywhere = "0.0.0.0/0".parse::<IpNet>()?;
-    let populated = |machine: &str| SubnetSpec { machines: BTreeSet::from([machine.to_owned()]), ..SubnetSpec::default() };
-    let network = |owner, subnets, ingress| NetworkSpec {
-        owner: Uuid::from_u128(owner),
-        source: Source::Create,
-        prefixes: BTreeSet::new(),
-        ipv6: false,
-        subnets,
-        peers: BTreeSet::from(["depot".to_owned()]),
-        ingress,
-    };
-    let office = "192.168.0.0/16".parse::<IpNet>()?;
-    let shop = BTreeMap::from([
-        (public, SubnetSpec::default()),
-        (translated, SubnetSpec { nat: Some(NatSpec::default()), ..populated("web") }),
-        (routed, SubnetSpec { routes: BTreeMap::from([(everywhere, Some("router".to_owned())), (office, None)]), ..populated("worker") }),
-    ]);
-    let specs = [("shop", network(1, shop, Some(BTreeSet::new()))), ("depot", NetworkSpec { peers: BTreeSet::new(), ..network(2, BTreeMap::from([(far, populated("stock"))]), None) })];
-    let targets = |capabilities: NetworkCapabilities| {
-        let topology = Topology::outline(specs.clone().map(|(name, spec)| (name.to_owned(), capabilities, spec)));
-        [public, translated, routed].map(|prefix| topology.part(&ResourceKey { part: Part::RouteTable(prefix), network: "shop".to_owned() }))
-    };
-    let table = |routes: &[(IpNet, RouteTarget)]| Some(PartSpec::RouteTable { routes: routes.iter().cloned().collect() });
-    let (peer, router) = ((far, RouteTarget::Peering("depot".to_owned())), (everywhere, RouteTarget::Machine("router".to_owned())));
-    let complete = NetworkCapabilities { explicit_routes: ExplicitRoutes::All, .. };
-    let expected = [table(&[(everywhere, RouteTarget::InternetGateway)]), table(&[(everywhere, RouteTarget::NatGateway), peer.clone()]), table(&[router.clone(), peer])];
-    assert_eq!(targets(complete), expected, "a supplier whose tables hold every route");
-    assert_eq!(targets(NetworkCapabilities::default()), [table(&[]), table(&[]), table(&[router])], "a supplier that routes to gateways and peers itself");
+#[rstest]
+#[case::by_the_internet_gateway(SubnetSpec::default(), RouteTarget::InternetGateway, false)]
+#[case::by_its_nat_gateway(SubnetSpec { nat: Some(NatSpec::default()), ..SubnetSpec::default() }, RouteTarget::NatGateway, false)]
+#[case::by_a_machine_and_past_no_gateway(led_by("router"), RouteTarget::Machine("router".to_owned()), true)]
+fn a_subnet_leads_out(#[case] subnet: SubnetSpec, #[case] target: RouteTarget, #[case] is_stated: bool) -> Result<(), Box<dyn Error>> {
+    let (near, far) = ("10.20.1.0/24".parse::<IpNet>()?, "10.30.1.0/24".parse::<IpNet>()?);
+    let network = |owner, prefix, subnet| NetworkSpec { owner: Uuid::from_u128(owner), subnets: BTreeMap::from([(prefix, subnet)]), .. };
+    let populated = |machine: &str, subnet: SubnetSpec| SubnetSpec { machines: BTreeSet::from([machine.to_owned()]), ..subnet };
+    let shop = NetworkSpec { peers: BTreeSet::from(["depot".to_owned()]), ingress: Some(BTreeSet::new()), ..network(1, near, populated("web", subnet)) };
+    let depot = network(2, far, populated("stock", SubnetSpec::default()));
+    let table = |capabilities| Topology::outline([("shop".to_owned(), capabilities, shop.clone()), ("depot".to_owned(), capabilities, depot.clone())]).part(&key(Part::RouteTable(near)));
+    let outward = (EVERYWHERE, target);
+    let stated = PartSpec::RouteTable { routes: is_stated.then(|| outward.clone()).into_iter().collect() };
+    let complete = PartSpec::RouteTable { routes: BTreeMap::from([outward, (far, RouteTarget::Peering("depot".to_owned()))]) };
+    assert_eq!(table(COMPLETE), Some(complete), "a supplier whose tables hold every route");
+    assert_eq!(table(NetworkCapabilities::default()), Some(stated), "a supplier that routes to gateways and peers itself");
     Ok(())
 }

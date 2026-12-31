@@ -167,14 +167,10 @@ create or replace function jobs.unread_since(held jobs.consumer_group) returns t
     from jobs.stream s where s.name = held.stream and held.position < jobs.feed_limit(held)
 $$;
 
-create or replace function jobs.ordering_lock(stream text, group_name text, ordering_key text default null) returns bigint language sql stable as $$
-    select hashtextextended(jsonb_build_array('jobs.ordering', ordering_lock.stream, ordering_lock.group_name, ordering_lock.ordering_key)::text, 0)
-$$;
-
 create or replace function jobs.hold_order(stream text, group_name text, ordering_key text, waits boolean default false) returns boolean language plpgsql as $$
 declare
-    group_lock constant bigint := jobs.ordering_lock(hold_order.stream, hold_order.group_name);
-    key_lock constant bigint := jobs.ordering_lock(hold_order.stream, hold_order.group_name, hold_order.ordering_key);
+    group_lock constant bigint := jobs.lock_id('ordering', hold_order.stream, hold_order.group_name);
+    key_lock constant bigint := jobs.lock_id('ordering', hold_order.stream, hold_order.group_name, hold_order.ordering_key);
 begin
     case
         when hold_order.ordering_key is null then
@@ -217,7 +213,7 @@ begin
     if not found then
         return;
     end if;
-    perform pg_advisory_xact_lock(jobs.ordering_lock(held.stream, held.name));
+    perform pg_advisory_xact_lock(jobs.lock_id('ordering', held.stream, held.name));
     perform jobs.append_records(h.name) from jobs.stream h where h.name = held.stream and held.position + feed_group.wanted > h.next_position;
     unfinished := nullif(jobs.finished_through(held), held.position);
     size := (select s.partition_size from jobs.stream s where s.name = held.stream);
@@ -249,7 +245,7 @@ begin
     if not found then
         return 'absent';
     end if;
-    perform pg_advisory_xact_lock(jobs.ordering_lock(named.name, move_group.group_name));
+    perform pg_advisory_xact_lock(jobs.lock_id('ordering', named.name, move_group.group_name));
     perform from jobs.job j where j.queue = named.name and j.stream_group = move_group.group_name and j.finished_at is null and not jobs.is_leased(j, jobs.now()) for update skip locked;
     get diagnostics idle = row_count;
     if (select count(*) <> idle or bool_or(exists (select from jobs.pending_effects(j.id))) from jobs.job j

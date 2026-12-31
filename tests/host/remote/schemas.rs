@@ -84,7 +84,7 @@ const THIRD: Release = Release { seller: "third", ..SECOND };
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn deploy(shop: &Deployment, declarations: &str, structure: &Value, sell: &Value) -> Outcome {
-    let folder = shop.author.path().join("sql");
+    let folder = shop.root.path().join("sql");
     fs_err::create_dir_all(&folder)?;
     fs_err::write(folder.join("till.sql"), declarations)?;
     let source = json!({ "image": { "reference": ServiceEngine::Postgres.image().to_string() } });

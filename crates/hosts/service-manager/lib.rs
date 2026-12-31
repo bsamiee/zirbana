@@ -1,23 +1,26 @@
 #![feature(default_field_values)]
+#![cfg_attr(feature = "checks", feature(error_reporter))]
 #![cfg_attr(feature = "manager", feature(iter_next_chunk))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "grpc")]
-mod health;
 pub mod supervision;
 
-#[cfg(feature = "grpc")]
-pub use health::{HealthError, grpc_health};
+cfg_select! {
+    feature = "checks" => {
+        mod checks;
+        pub mod liveness;
+
+        pub use checks::{CheckError, HealthError, grpc_health};
+    }
+    _ => {}
+}
 
 cfg_select! {
     feature = "manager" => {
-        mod bus;
         mod collections;
-        mod control;
         mod errors;
         mod files;
-        mod installation;
         mod journal;
         mod launchd;
         mod logs;
@@ -33,17 +36,16 @@ cfg_select! {
         mod systemd;
         pub mod units;
 
-        pub use errors::{CheckError, ServiceError};
-        pub use files::{FileAction, FileChange, FileState};
-        pub use installation::InstalledService;
+        pub use errors::ServiceError;
+        pub use files::{FileChange, FileState};
         pub use logs::{LogEntry, LogItem, LogQuery, LogSource, LogStart, Severity};
         pub use manager::{Folders, ServiceManager};
-        pub use observation::Observation;
+        pub use observation::{InstalledService, Observation};
         pub use schedule::{Schedule, Timing};
         pub use service::{Activation, File, FileKind, Readiness, Service, ServiceId, Trigger};
         pub use status::{ActiveState, ExecutedCommand, Execution, LoadState, ProcessState, ServiceStatus, SystemState, UnitResult};
         pub use supervision::{Field, Manager};
-        pub use supervisor::Control;
+        pub use supervisor::{Control, Ending};
     }
     _ => {}
 }

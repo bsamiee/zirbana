@@ -17,7 +17,7 @@ use super::attachment::Attached;
 use super::connections::{dial, seconds};
 use super::specification::ContainerSpec;
 use super::{Container, Exit, State, exec::Limits, exit_code, temporary};
-use crate::client::{Docker, Host, pauses};
+use crate::client::{Docker, ProjectClient, pauses};
 use crate::errors::{DockerError, NotReady, decode};
 use crate::output::capture_trimmed;
 use crate::ownership::{Label, Project};
@@ -105,8 +105,7 @@ enum Recorded {
 }
 
 pub(crate) struct Prober<'probe> {
-    docker: &'probe Docker,
-    project: &'probe Project,
+    client: &'probe ProjectClient,
     probe: &'probe Probe,
     check: Option<Check>,
     recorded: Recorded,
@@ -115,11 +114,11 @@ pub(crate) struct Prober<'probe> {
 }
 
 impl<'probe> Prober<'probe> {
-    pub(crate) async fn new(docker: &'probe Docker, project: &'probe Project, probe: &'probe Probe, container: &Container) -> Result<Self, DockerError> {
+    pub(crate) async fn new(client: &'probe ProjectClient, probe: &'probe Probe, container: &Container) -> Result<Self, DockerError> {
         let config = container.inspection.config.as_ref();
         let check = probe.selected_check(config.and_then(|config| config.healthcheck.as_ref()), config.and_then(|config| config.shell.as_deref()));
-        docker.acquire_probe(check.as_ref()).await?;
-        Ok(Self { docker, project, probe, check, recorded: Recorded::Ignored, helper: None, seen: None })
+        client.acquire_probe(check.as_ref()).await?;
+        Ok(Self { client, probe, check, recorded: Recorded::Ignored, helper: None, seen: None })
     }
 
     pub(crate) async fn wait(&mut self, name: &str, container: Container) -> Result<(), DockerError> {
@@ -128,7 +127,7 @@ impl<'probe> Prober<'probe> {
         let waited = timeout(self.probe.within, self.until_ready(name, container, &mut last, Duration::MAX).boxed()).await;
         match waited.map_or(Ok(false), |waited| waited.map(|(_, is_ready)| is_ready)) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(DockerError::NotReady { name: name.to_owned(), reason: self.docker.with_output(&id, self.probe, last).await }),
+            Ok(false) => Err(DockerError::NotReady { name: name.to_owned(), reason: self.client.with_output(&id, last).await }),
             Err(refused) => Err(self.explained(&id, refused).await),
         }
     }
@@ -138,14 +137,14 @@ impl<'probe> Prober<'probe> {
         self.recorded = Recorded::Current;
         match self.until_ready(&name, container, &mut last, patience).boxed().await {
             Ok((container, true)) => Ok(Returned { container, refusal: None }),
-            Ok((container, false)) => Ok(Returned { container, refusal: Some(self.docker.with_output(&id, self.probe, last).await) }),
+            Ok((container, false)) => Ok(Returned { container, refusal: Some(self.client.with_output(&id, last).await) }),
             Err(refused) => Err(self.explained(&id, refused).await),
         }
     }
 
     async fn explained(&self, id: &str, error: DockerError) -> DockerError {
         match error {
-            DockerError::NotReady { name, reason } => DockerError::NotReady { name, reason: self.docker.with_output(id, self.probe, reason).await },
+            DockerError::NotReady { name, reason } => DockerError::NotReady { name, reason: self.client.with_output(id, reason).await },
             error => error,
         }
     }
@@ -173,7 +172,7 @@ impl<'probe> Prober<'probe> {
                 Some(pause) => sleep(pause).await,
                 None => pauses.next().await.unwrap_or_default(),
             }
-            let current = self.docker.container(&container.id).await?.ok_or_else(|| refused(NotReady::Exited { exit: None, output: None }))?;
+            let current = self.client.container(&container.id).await?.ok_or_else(|| refused(NotReady::Exited { exit: None, output: None }))?;
             if current.started != container.started {
                 self.close().await;
             }
@@ -190,7 +189,7 @@ impl<'probe> Prober<'probe> {
         }
         match self.ask(container).await {
             Ok(Evidence::Ready) if (self.check.is_some() || !self.probe.min_ready.is_zero()) && self.has_ended(container).await? => Ok(Evidence::Pending(None)),
-            Ok(Evidence::Ready) if matches!(self.docker.host(), Host::VirtualMachine(_)) => published(container, self.probe.longest_answer()).await,
+            Ok(Evidence::Ready) if self.client.host().is_virtual => published(container, self.probe.longest_answer()).await,
             Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(container).await? => {
                 tracing::debug!(container = container.name, error = %Report::new(&error), "a probe got no answer");
                 self.close().await;
@@ -201,7 +200,7 @@ impl<'probe> Prober<'probe> {
     }
 
     async fn has_ended(&self, container: &Container) -> Result<bool, DockerError> {
-        Ok(self.docker.container(&container.id).await?.filter(Container::is_running).is_none_or(|current| current.started != container.started))
+        Ok(self.client.container(&container.id).await?.filter(Container::is_running).is_none_or(|current| current.started != container.started))
     }
 
     fn has_lasted(&mut self, container: &Container) -> bool {
@@ -209,24 +208,24 @@ impl<'probe> Prober<'probe> {
             Some((started, since)) if started == container.started => since,
             Some(_) | None => self.seen.insert((container.started, Instant::now())).1,
         };
-        let min_ready = self.probe.min_ready;
-        since.elapsed() >= min_ready || container.has_run_for(min_ready, Timestamp::now())
+        let (min_ready, is_new) = (self.probe.min_ready, matches!(self.recorded, Recorded::After(_)));
+        since.elapsed() >= min_ready || !is_new && container.has_run_for(min_ready, Timestamp::now())
     }
 
     async fn ask(&mut self, container: &Container) -> Result<Evidence, DockerError> {
-        let (docker, project, limit) = (self.docker, self.project, self.probe.longest_answer());
-        let server = async |port: &NonZero<u16>| docker.probe_address(project, container).await.map(|address| SocketAddr::new(address, port.get()));
+        let (client, limit) = (self.client, self.probe.longest_answer());
+        let server = async |port: &NonZero<u16>| client.probe_address(container).await.map(|address| SocketAddr::new(address, port.get()));
         let command = match &self.check {
             None => return Ok(if self.has_lasted(container) { Evidence::Ready } else { Evidence::Pending(None) }),
             Some(Check::Command(words)) => return self.ask_docker(container, words).await,
             Some(Check::Grpc { port, service }) => {
                 let (server, service) = (server(port).await?, service.clone());
-                return docker.probe_grpc(self.helper(container).await?.id(), server, service.as_deref(), limit).await;
+                return client.probe_grpc(self.helper(container).await?.id(), server, service.as_deref(), limit).await;
             }
             Some(Check::Http { port, path }) => fetch(server(port).await?, path, limit),
             Some(Check::Tcp(port)) => dial(server(port).await?, limit),
         };
-        docker.run_probe_command(self.helper(container).await?.id(), command).await
+        client.run_probe_command(self.helper(container).await?.id(), command).await
     }
 
     async fn ask_docker(&self, container: &Container, words: &NEVec<String>) -> Result<Evidence, DockerError> {
@@ -235,13 +234,13 @@ impl<'probe> Prober<'probe> {
             let output = check.output.as_deref().map(|output| output.trim_end().to_owned());
             Some(NotReady::Failed { command: line(words), status: exit_code(check.exit_code?), output })
         };
-        let asking = async || self.docker.run_probe_command(&container.id, words.iter().cloned().collect()).await;
+        let asking = async || self.client.run_probe_command(&container.id, words.iter().cloned().collect()).await;
         match (&self.recorded, health, last_check(container)) {
+            (Recorded::Current, _, None) => timeout(self.probe.longest_answer(), asking()).await.unwrap_or(Ok(Evidence::Pending(None))),
             (Recorded::After(_) | Recorded::Current, Some(HealthStatusEnum::STARTING), last) => Ok(Evidence::Pending(last.and_then(failure))),
             (Recorded::After(earlier), _, Some(last)) if last.exit_code == Some(0) && last.start != *earlier => Ok(Evidence::Ready),
             (Recorded::Current, _, Some(last)) if last.exit_code == Some(0) => Ok(Evidence::Ready),
             (Recorded::Current, _, Some(last)) => Ok(failure(last).map_or(Evidence::Pending(None), Evidence::Failed)),
-            (Recorded::Current, _, None) => timeout(self.probe.longest_answer(), asking()).await.unwrap_or(Ok(Evidence::Pending(None))),
             (Recorded::Ignored | Recorded::After(_), ..) => asking().await,
         }
     }
@@ -249,7 +248,7 @@ impl<'probe> Prober<'probe> {
     async fn helper(&mut self, container: &Container) -> Result<&temporary::Container, DockerError> {
         match &mut self.helper {
             Some(helper) => Ok(helper),
-            slot => Ok(slot.insert(temporary::Container::in_network(self.docker, &self.project.namespace, format!("container:{}", container.id)).await?)),
+            slot => Ok(slot.insert(temporary::Container::in_network(self.client, format!("container:{}", container.id)).await?)),
         }
     }
 
@@ -270,32 +269,55 @@ impl Container {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Docker {
+impl ProjectClient {
     pub async fn wait_ready(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> {
         let current = self.container(container).await?.ok_or_else(|| DockerError::NotReady { name: spec.name.clone(), reason: NotReady::Exited { exit: None, output: None } })?;
-        self.wait_probe(&spec.project, &spec.name, current, &spec.probe).boxed().await
+        self.wait_probe(&spec.name, current, &spec.probe).boxed().await
     }
 
-    pub async fn wait_ready_as_recorded(&self, project: &Project, container: &Container) -> Result<(), DockerError> {
-        self.wait_probe(project, &container.name, container.clone(), &Probe::recorded(project, container)?).boxed().await
+    pub async fn wait_ready_as_recorded(&self, container: &Container) -> Result<(), DockerError> {
+        self.wait_probe(&container.name, container.clone(), &Probe::recorded(&self.project, container)?).boxed().await
     }
 
-    pub(crate) async fn ready_within(&self, project: &Project, probe: &Probe, container: Container, patience: Duration) -> Result<Returned, DockerError> {
-        let mut prober = Prober::new(self, project, probe, &container).await?;
+    pub(crate) async fn ready_within(&self, probe: &Probe, container: Container, patience: Duration) -> Result<Returned, DockerError> {
+        let mut prober = Prober::new(self, probe, &container).await?;
         let waited = prober.wait_within(container, patience.min(probe.within)).await;
         prober.close().await;
         waited
     }
 
-    pub async fn readiness(&self, project: &Project, container: &Container) -> Result<Readiness, DockerError> {
-        let probe = Probe::recorded(project, container)?;
-        let mut prober = Prober::new(self, project, &probe, container).await?;
+    pub async fn readiness(&self, container: &Container) -> Result<Readiness, DockerError> {
+        let probe = Probe::recorded(&self.project, container)?;
+        let mut prober = Prober::new(self, &probe, container).await?;
         let looked = timeout(probe.within, prober.look(container).boxed()).await;
         prober.close().await;
         let refusal = looked.map_or(Ok(Some(NotReady::Unprobed)), |evidence| evidence.map(Evidence::refusal))?;
-        Ok(Readiness { started: container.started, refusal: OptionFuture::from(refusal.map(|refusal| self.with_output(&container.id, &probe, refusal))).await })
+        Ok(Readiness { started: container.started, refusal: OptionFuture::from(refusal.map(|refusal| self.with_output(&container.id, refusal))).await })
     }
 
+    async fn wait_probe(&self, name: &str, container: Container, probe: &Probe) -> Result<(), DockerError> {
+        let mut prober = Prober::new(self, probe, &container).await?;
+        let waited = prober.wait(name, container).await;
+        prober.close().await;
+        waited
+    }
+
+    async fn probe_address(&self, container: &Container) -> Result<IpAddr, DockerError> {
+        let owner = container.inspection.host_config.as_ref().and_then(|host| host.network_mode.as_deref()?.strip_prefix("container:"));
+        if let Some(owner) = owner
+            && let Some(owner) = self.container(owner).await?
+        {
+            return Box::pin(self.probe_address(&owner)).await;
+        }
+        let networks = container.inspection.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+        let endpoint = networks.and_then(|networks| networks.get(&self.project.network().name).or_else(|| networks.iter().min_by_key(|(name, _)| *name).map(|(_, endpoint)| endpoint)));
+        let stated = endpoint.and_then(|endpoint| [&endpoint.ip_address, &endpoint.global_ipv6_address].into_iter().flatten().find(|text| !text.is_empty()));
+        let malformed = |source| DockerError::malformed(format!("address of container {}", container.name), source);
+        stated.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |text| text.parse::<IpAddr>().map_err(malformed))
+    }
+}
+
+impl Docker {
     pub(super) async fn acquire_probe(&self, check: Option<&Check>) -> Result<(), DockerError> {
         match check {
             Some(Check::Http { .. } | Check::Grpc { .. } | Check::Tcp(_)) => self.acquire(&temporary::IMAGES.curl, None).await.map(drop),
@@ -303,15 +325,8 @@ impl Docker {
         }
     }
 
-    async fn wait_probe(&self, project: &Project, name: &str, container: Container, probe: &Probe) -> Result<(), DockerError> {
-        let mut prober = Prober::new(self, project, probe, &container).await?;
-        let waited = prober.wait(name, container).await;
-        prober.close().await;
-        waited
-    }
-
-    pub(crate) async fn with_output(&self, container: &str, probe: &Probe, refusal: NotReady) -> NotReady {
-        let reading = async || self.tail_logs(container, 8, Limits { within: probe.longest_answer(), bytes: 8192, .. }).await.ok();
+    pub(crate) async fn with_output(&self, container: &str, refusal: NotReady) -> NotReady {
+        let reading = async || self.tail_logs(container, 8, Limits { within: Duration::from_secs(5), bytes: 8192, .. }).await.ok();
         match refusal {
             NotReady::Exited { exit, output: None } => NotReady::Exited { exit, output: reading().await },
             NotReady::Failed { command, status, output: None } => NotReady::Failed { command, status, output: reading().await },
@@ -338,20 +353,6 @@ impl Docker {
             Err(_) => format!("it gave no answer within {}s", seconds(limit)),
         };
         Ok(Evidence::Failed(NotReady::Unhealthy { server, reason }))
-    }
-
-    async fn probe_address(&self, project: &Project, container: &Container) -> Result<IpAddr, DockerError> {
-        let owner = container.inspection.host_config.as_ref().and_then(|host| host.network_mode.as_deref()?.strip_prefix("container:"));
-        if let Some(owner) = owner
-            && let Some(owner) = self.container(owner).await?
-        {
-            return Box::pin(self.probe_address(project, &owner)).await;
-        }
-        let networks = container.inspection.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
-        let endpoint = networks.and_then(|networks| networks.get(&project.network().name).or_else(|| networks.iter().min_by_key(|(name, _)| *name).map(|(_, endpoint)| endpoint)));
-        let stated = endpoint.and_then(|endpoint| [&endpoint.ip_address, &endpoint.global_ipv6_address].into_iter().flatten().find(|text| !text.is_empty()));
-        let malformed = |source| DockerError::malformed(format!("address of container {}", container.name), source);
-        stated.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |text| text.parse::<IpAddr>().map_err(malformed))
     }
 }
 
@@ -386,7 +387,6 @@ async fn accepts(published: SocketAddr, limit: Duration) -> Result<bool, DockerE
     }
 }
 
-#[must_use]
 pub fn check(image: &ImageConfig) -> Option<Check> { repeated_check(image.healthcheck.as_ref()?.test.as_deref()?, image.shell.as_deref()).map(Check::Command) }
 
 fn repeated_check(test: &[String], shell: Option<&[String]>) -> Option<NEVec<String>> {

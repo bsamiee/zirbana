@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::time::Duration;
 use std::path::Path;
 use std::process::Stdio;
@@ -8,14 +7,15 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana::app::App;
 use zirbana::decoding::read;
-use zirbana::literal;
-use zirbana::project::Document;
+use zirbana_accounts_tests::Outcome;
 use zirbana_configuration::{Inputs, Language, Library, Reader};
+use zirbana_declarations::{Backend, app, backend, image, postgres, queue, receive};
 
+use crate::support::checkout::module;
 use crate::support::endpoint::docker_host;
 use crate::support::fixtures::home_of_run;
+use crate::support::programs::{idle, site};
 use crate::support::{BUSYBOX, ENGINE, link_sdk, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -30,22 +30,13 @@ const PROJECT: &str = concat!(
     r#"/../tests/host/fixtures/Visit.cs" /></ItemGroup></Project>"#
 );
 
-const PAGE: &str = "mkdir -p /tmp/page && echo amber >/tmp/page/index.html && exec httpd -f -p 8080 -h /tmp/page";
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn declared(name: &str, signed: &Value, processes: &Value) -> Value {
-    let resources = json!({ "db": { "postgres": {} }, "signed": signed });
-    json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
-}
-
-fn apps() -> [(&'static str, Value); 2] {
-    let worker = json!({ "entry": ["sleep", "infinity"] });
-    let served = json!({ "web": { "entry": ["sh", "-c", PAGE], "port": 8080 }, "order-worker": worker });
-    [
-        ("shop", declared("shop", &json!({ "queue": { "name": "signed" } }), &served)),
-        ("archive", declared("archive", &json!({ "receive": { "queue": { "name": "signed" } } }), &json!({ "worker": worker }))),
-    ]
+fn exchanging() -> Backend {
+    let signed = queue("signed");
+    let shop = site("shop", "amber").resources("db", postgres()).resources("signed", &signed).processes("order-worker", idle());
+    let archive = app("archive", image(BUSYBOX)).resources("db", postgres()).resources("signed", receive(&signed)).processes("worker", idle());
+    backend(unique("sdks")).apps([shop, archive])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -55,17 +46,17 @@ fn apps() -> [(&'static str, Value); 2] {
 #[case::python(Language::Python, "py", &[concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"), concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/host/fixtures/visit.py")])]
 #[case::csharp(Language::CSharp, "g.cs", &["dotnet", "bin/Debug/net11.0/Visit.dll"])]
 #[tokio::test]
-async fn a_test_visits_an_app_whose_processes_end_and_works_both_sides_of_a_queue(#[case] language: Language, #[case] extension: &str, #[case] command: &[&str]) -> Result<(), Box<dyn Error>> {
+async fn a_test_visits_an_app_whose_processes_end_and_works_both_sides_of_a_queue(#[case] language: Language, #[case] extension: &str, #[case] command: &[&str]) -> Outcome {
     let folder = TempDir::new()?;
     link_sdk(folder.path())?;
     let root = &folder.path().join("project");
     fs_err::create_dir(root)?;
-    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": unique("sdks"), "apps": apps().map(|(_, app)| app) });
-    fs_err::write(root.join("backend.ts"), format!("export default {document};\n"))?;
-    for (name, app) in apps() {
-        let app = serde_path_to_error::deserialize::<_, App>(app)?;
-        let reader = Reader { path: format!("{name}.{extension}").into(), language, library: Library::Referenced, .. };
-        let files = reader.render(&Document::new(literal!(Name, "sdks")), &app, Inputs { .. }).map_err(|refusals| format!("{refusals:?}"))?;
+    let exchanging = exchanging();
+    fs_err::write(root.join("backend.ts"), module(&exchanging.document()?))?;
+    let document = zirbana_project_tests::document(&exchanging)?;
+    for app in &document.apps {
+        let reader = Reader { path: format!("{}.{extension}", app.id.name()).into(), language, library: Library::Referenced, .. };
+        let files = reader.render(&document, app, Inputs { .. }).map_err(|refusals| format!("{refusals:?}"))?;
         files.into_iter().try_for_each(|(path, text)| fs_err::write(root.join(path), text))?;
     }
     if language == Language::CSharp {

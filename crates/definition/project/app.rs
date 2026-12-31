@@ -6,13 +6,14 @@ use serde_with::FromInto;
 
 use crate::app::process::{IMPLIED, Process, Trigger};
 use crate::app::source::{Base, Dockerfile, Source};
+use crate::declaration::Declaration;
 use crate::decoding::variables;
 use crate::errors::{Refusal, Site, repeated};
 use crate::file::{ContentOrFile, FilePath, ProgramFile};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Folder, Key, Name, VariableName};
 use crate::program::{Assignment, Destination};
-use crate::reference::{Address, Declaration, Id, Kind, ResourceOptions, Segment};
+use crate::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use crate::resource::Request;
 use crate::resource::connection::Connection;
 use crate::resource::postgres::{self, Postgres, Structure};
@@ -75,9 +76,12 @@ impl App {
         })
     }
 
+    pub(crate) fn setting<'app>(&'app self, key: &'app Key, value: &'app Expression) -> Assignment<'app> {
+        Assignment { at: self.setting_site(key), destination: Destination::Setting(self, key), value }
+    }
+
     pub(crate) fn setting_site(&self, key: &Key) -> Site { Site::from(&self.id).keys(&["settings", key.as_ref()]) }
 
-    #[must_use]
     pub fn secret_name(&self, key: &Key) -> VariableName { VariableName::scoped(self.id.name(), key) }
 
     pub(crate) fn requested(&self, part: &Segment) -> Option<(&Key, Connection<'_>)> {
@@ -95,7 +99,6 @@ impl App {
         iter::chain(implied, &self.processes)
     }
 
-    #[must_use]
     pub fn process(&self, name: &Name) -> Option<&Process> {
         match &self.processes {
             processes if processes.is_empty() && &IMPLIED.0 == name => Some(&IMPLIED.1),
@@ -103,7 +106,6 @@ impl App {
         }
     }
 
-    #[must_use]
     pub const fn serving_port(&self, process: &Process) -> Option<NonZero<u16>> {
         match (process.run.is_task(), process.port) {
             (true, _) => None,
@@ -140,7 +142,6 @@ impl App {
         }
     }
 
-    #[must_use]
     pub fn publishing_database(&self, key: &Key) -> Option<&Key> { self.message_database(self.resources.get(key)?).ok().flatten() }
 
     pub(crate) fn queues(&self) -> impl Iterator<Item = (&Key, Role, Address)> + Clone {
@@ -149,7 +150,6 @@ impl App {
 
     pub(crate) fn request_site(&self, key: &Key) -> Site { Site::from(&self.id).key("resources").key(key) }
 
-    #[must_use]
     pub fn address(&self, key: &Key) -> Option<Address> { self.resources.get(key).map(|request| request.address(&self.id, key)) }
 
     pub(crate) fn declarations(&self) -> impl Iterator<Item = Declaration<'_>> {
@@ -160,12 +160,12 @@ impl App {
         let requests = requests.map(|(key, request)| {
             let at = self.request_site(key).key(<&str>::from(request));
             let at = if matches!(request, Request::Receive(_)) { at.key("queue") } else { at };
-            Declaration { options: request.options(), ..Declaration::new(request.address(&self.id, key), at) }
+            let declaration = Declaration::new(request.address(&self.id, key), at);
+            Declaration { options: request.options().unwrap_or(declaration.options), ..declaration }
         });
         processes.chain(requests).chain(settings)
     }
 
-    #[must_use]
     pub fn stated(&self) -> Self {
         let app = self.clone();
         let resources = app.resources.into_iter().map(|(key, request)| (key, request.managed(ResourceOptions { .. })));
@@ -179,10 +179,8 @@ impl App {
 
     pub fn connections(&self) -> impl ExactSizeIterator<Item = (&Key, Connection<'_>)> { self.resources.iter().map(move |(key, request)| (key, Connection::new(key, request, self.source.client()))) }
 
-    #[must_use]
     pub fn connection(&self, key: &Key) -> Option<Connection<'_>> { Some(Connection::new(key, self.resources.get(key)?, self.source.client())) }
 
-    #[must_use]
     pub fn fixture(&self, request: &Request) -> Request {
         let stored = || self.message_database(request).ok().flatten().cloned();
         match request.clone().managed(ResourceOptions { .. }) {
@@ -194,29 +192,27 @@ impl App {
         }
     }
 
-    #[must_use]
     pub fn structure(&self, postgres: &Postgres) -> Option<Structure> {
         let structure = postgres.structure.clone()?;
         Some(Structure { folder: self.folder(&structure.folder), ..structure })
     }
 
-    #[must_use]
     pub fn sanitizer(&self, postgres: &Postgres) -> Option<Folder> { Some(self.folder(postgres.copies.as_ref()?.sanitize.as_ref()?)) }
 
     fn folder(&self, inner: &Folder) -> Folder { self.source.folder().map_or_else(|| inner.clone(), |root| root.join(inner)) }
 
     // --- [RULES]
 
-    pub(crate) fn check(&self) -> Vec<Refusal> {
-        let source = self.source.check(&Site::from(&self.id).key("source"));
+    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
+        let source = self.source.check(&at.key("source"));
         let processes = self.processes.iter().flat_map(|(name, process)| self.check_process(name, process));
-        source.into_iter().chain(self.check_logins()).chain(self.check_keys()).chain(self.check_requests()).chain(processes).chain(self.check_files()).collect()
+        source.into_iter().chain(self.check_logins(at)).chain(self.check_keys()).chain(self.check_requests()).chain(processes).chain(self.check_files()).collect()
     }
 
-    fn check_logins(&self) -> Option<Refusal> {
+    fn check_logins(&self, at: &Site) -> Option<Refusal> {
         let login = format!("{}_", self.id.name());
         let is_held = postgres::reserves_login(&login) && self.resources.values().any(|request| ServiceKind::from(request).server() == ServiceKind::Resource(ResourceKind::Postgres));
-        is_held.then(|| Site::from(&self.id).key("id").refuse(format!("PostgreSQL reserves logins that begin with `{login}`, as each login of this app does. Choose another name")))
+        is_held.then(|| at.key("id").refuse(format!("PostgreSQL reserves logins that begin with `{login}`, as each login of this app does. Choose another name")))
     }
 
     fn check_keys(&self) -> Vec<Refusal> {

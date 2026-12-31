@@ -33,36 +33,51 @@ pub struct Former<'record> {
     pub last: LastPosition,
     pub quorum: Option<&'record Quorum>,
     pub ancestors: &'record BTreeMap<u32, Lsn>,
-    pub limits: &'record BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LastPosition {
-    Final(ShutdownCheckpoint),
-    Observed { position: Position, at: Timestamp },
+pub struct LastPosition {
+    position: Position,
+    observed: Option<Timestamp>,
 }
 
 impl LastPosition {
-    #[must_use]
+    pub const fn observed(position: Position, at: Timestamp) -> Self { Self { position, observed: Some(at) } }
+
+    pub fn of_shutdown(control_data: &str) -> Result<Self, PostgresError> {
+        let facts = control_data.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name, value.trim())).collect::<BTreeMap<_, _>>();
+        let fact = |name: &str| facts.get(name).copied().unwrap_or_default();
+        let refused = |reason: fmt::Arguments<'_>| PostgresError::refused("control file", reason);
+        let state = fact("Database cluster state");
+        (state == "shut down").ok_or_else(|| refused(format_args!("is that of a server whose state is `{state}`. Only one that was `shut down` has sent all its WAL")))?;
+        let position = ["Database system identifier", "Latest checkpoint's TimeLineID", "Latest checkpoint location"].map(fact).join("-");
+        position.parse().map(|position| Self { position, observed: None }).map_err(|invalid| refused(format_args!("has no checkpoint: {invalid}")))
+    }
+
     pub fn heard_by(member: &Member) -> Option<Self> {
         match &member.role {
-            Role::Writer { .. } => Some(Self::Observed { position: member.position, at: member.time }),
-            Role::Standby(Standby { writer, .. }) => writer.map(|writer| Self::Observed { position: Position { lsn: writer.lsn, ..member.position }, at: writer.time }),
+            Role::Writer { .. } => Some(Self::observed(member.position, member.time)),
+            Role::Standby(Standby { writer, saved, .. }) => {
+                let received = writer.map(|writer| Self::observed(Position { lsn: writer.lsn, ..member.position }, writer.time));
+                Self::latest(chain!(received, *saved))
+            }
         }
     }
 
     pub fn latest(positions: impl IntoIterator<Item = Self>) -> Option<Self> {
-        positions.into_iter().max_by_key(|last| {
-            let (Position { timeline, lsn, .. }, at) = (last.position(), if let Self::Observed { at, .. } = last { Some(*at) } else { None });
-            (timeline, at.is_none(), lsn, at)
-        })
+        positions.into_iter().max_by_key(|&Self { position: Position { timeline, lsn, .. }, observed }| (timeline, observed.is_none(), lsn, observed))
     }
 
-    #[must_use]
-    pub const fn position(&self) -> Position {
-        match self {
-            Self::Final(ShutdownCheckpoint(position)) | Self::Observed { position, .. } => *position,
+    pub const fn position(&self) -> Position { self.position }
+
+    pub const fn observed_at(&self) -> Option<Timestamp> { self.observed }
+
+    const fn loss(self, end: Lsn) -> Loss {
+        let Self { position: until, observed } = self;
+        match (observed, until.lsn.bytes_since(end)) {
+            (Some(at), bytes) => Loss::AtLeast { bytes, until, at },
+            (None, 0) => Loss::Nothing,
+            (None, bytes) => Loss::Exactly { bytes, until },
         }
     }
 }
@@ -75,7 +90,6 @@ pub struct Contact {
 }
 
 impl Contact {
-    #[must_use]
     pub fn silence(&self) -> Option<Duration> {
         let since = |heard| Duration::try_from(self.time.duration_since(heard)).unwrap_or_default();
         if self.is_streaming { Some(Duration::ZERO) } else { self.heard_at.map(since) }
@@ -83,24 +97,9 @@ impl Contact {
 }
 
 impl Sample for Contact {
-    const QUERY: &'static str = "SELECT jsonb_build_object('time', statement_timestamp(), 'is_streaming', EXISTS (SELECT FROM pg_stat_wal_receiver WHERE status = 'streaming'),
+    const QUERY: &'static str = "SELECT jsonb_build_object('time', statement_timestamp(), 'is_streaming', EXISTS (SELECT FROM pg_stat_wal_receiver
+            WHERE status = 'streaming' AND last_msg_receipt_time > statement_timestamp() - 2 * current_setting('wal_receiver_timeout')::interval),
         'heard_at', (pg_stat_file('last_position.json', true)).modification)";
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ShutdownCheckpoint(Position);
-
-impl ShutdownCheckpoint {
-    pub fn read(control_data: &str) -> Result<Self, PostgresError> {
-        let facts = control_data.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name, value.trim())).collect::<BTreeMap<_, _>>();
-        let fact = |name: &str| facts.get(name).copied().unwrap_or_default();
-        let refused = |reason: fmt::Arguments<'_>| PostgresError::refused("control file", reason);
-        let state = fact("Database cluster state");
-        (state == "shut down").ok_or_else(|| refused(format_args!("is that of a server whose state is `{state}`. Only one that was `shut down` has sent all its WAL")))?;
-        let position = ["Database system identifier", "Latest checkpoint's TimeLineID", "Latest checkpoint location"].map(fact).join("-");
-        position.parse().map(Self).map_err(|invalid| refused(format_args!("has no checkpoint: {invalid}")))
-    }
 }
 
 // --- [LOSS]
@@ -128,29 +127,11 @@ pub enum Loss {
 }
 
 impl Loss {
-    #[must_use]
     pub const fn is_within(&self, limit: u64) -> bool {
         match self {
             Self::Nothing => true,
             Self::Exactly { bytes, .. } => *bytes <= limit,
             Self::AtLeast { bytes, .. } => limit > 0 && *bytes <= limit,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Extent {
-    until: Position,
-    observed: Option<Timestamp>,
-}
-
-impl Extent {
-    const fn loss(self, end: Lsn) -> Loss {
-        let Self { until, observed } = self;
-        match (observed, until.lsn.bytes_since(end)) {
-            (Some(at), bytes) => Loss::AtLeast { bytes, until, at },
-            (None, 0) => Loss::Nothing,
-            (None, bytes) => Loss::Exactly { bytes, until },
         }
     }
 }
@@ -162,7 +143,7 @@ pub struct Election {
     member: MemberName,
     position: Position,
     former: MemberName,
-    extent: Extent,
+    last: LastPosition,
     ineligible: BTreeMap<MemberName, Ineligible>,
 }
 
@@ -186,13 +167,10 @@ impl Election {
         Ok(former.elect(fence.member(), &answers, limit)?)
     }
 
-    #[must_use]
     pub const fn member(&self) -> &MemberName { &self.member }
 
-    #[must_use]
-    pub const fn loss(&self) -> Loss { self.extent.loss(self.position.lsn) }
+    pub const fn loss(&self) -> Loss { self.last.loss(self.position.lsn) }
 
-    #[must_use]
     pub const fn ineligible(&self) -> &BTreeMap<MemberName, Ineligible> { &self.ineligible }
 }
 
@@ -242,10 +220,9 @@ impl Former<'_> {
         };
         let furthest = relatives.values().filter_map(|member| end(member)).max();
         let known = furthest.map_or(last.lsn, |lsn| lsn.max(last.lsn));
-        let extent = match (furthest, self.last) {
-            (Some(lsn), _) if self.has_every_commit(&relatives) => Extent { until: Position { lsn, ..last }, observed: None },
-            (_, LastPosition::Final(_)) => Extent { until: Position { lsn: known, ..last }, observed: None },
-            (_, LastPosition::Observed { at, .. }) => Extent { until: Position { lsn: known, ..last }, observed: Some(at) },
+        let written = match furthest.filter(|_| self.has_every_commit(&relatives)) {
+            Some(lsn) => LastPosition { position: Position { lsn, ..last }, observed: None },
+            None => LastPosition { position: Position { lsn: known, ..last }, ..self.last },
         };
         let judge = |member: &Member| -> Result<Position, Ineligible> {
             (member.position.system == system).ok_or(Ineligible::System(member.position.system))?;
@@ -253,9 +230,7 @@ impl Former<'_> {
             (!is_paused).ok_or(Ineligible::Paused)?;
             member.is_settled(timeline).ok_or(Ineligible::Unsettled)?;
             let held = end(member).ok_or(Ineligible::Timeline(member.position.timeline))?;
-            let lower = self.limits.iter().filter(|(name, required)| member.limits.get(*name).is_none_or(|limit| limit < *required)).map(|(name, _)| name.clone()).collect_vec();
-            lower.is_empty().ok_or(Ineligible::Limits(lower))?;
-            let loss = extent.loss(held);
+            let loss = written.loss(held);
             loss.is_within(limit).ok_or(Ineligible::Loss(loss)).map(|()| member.position)
         };
         let (eligible, refused) = answers.iter().filter(|(name, _)| *name != former).partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(name, answer)| {
@@ -269,14 +244,14 @@ impl Former<'_> {
         let ineligible = chain!(refused, unasked).collect();
         let elected = match promoted {
             Some((name, position)) => {
-                let loss = extent.loss(position.lsn);
+                let loss = written.loss(position.lsn);
                 loss.is_within(limit).ok_or_else(|| ElectionError::Promoted { member: name.clone(), loss })?;
                 Some((name, position))
             }
             None => eligible.into_iter().max_by_key(|&(name, Position { timeline, lsn, .. })| (lsn, timeline, Reverse(name))),
         };
         match elected {
-            Some((name, position)) => Ok(Election { member: name.clone(), position, former: former.clone(), extent, ineligible }),
+            Some((name, position)) => Ok(Election { member: name.clone(), position, former: former.clone(), last: written, ineligible }),
             None => Err(ElectionError::NoCandidate(ineligible)),
         }
     }
@@ -299,18 +274,15 @@ pub enum Ineligible {
     Paused,
     #[display("still reads the WAL it holds")]
     Unsettled,
-    #[display("has a lower {} than the former writer, with which PostgreSQL refuses to promote it", _0.iter().format(", "))]
-    Limits(Vec<String>),
     #[display("would lose {_0}")]
     Loss(Loss),
 }
 
 impl Ineligible {
-    #[must_use]
     pub const fn is_transient(&self) -> bool {
         match self {
             Self::Unasked | Self::Silent(_) | Self::Paused | Self::Unsettled => true,
-            Self::System(_) | Self::Timeline(_) | Self::Writing | Self::Limits(_) | Self::Loss(_) => false,
+            Self::System(_) | Self::Timeline(_) | Self::Writing | Self::Loss(_) => false,
         }
     }
 }
@@ -332,7 +304,6 @@ pub enum ElectionError {
 }
 
 impl ElectionError {
-    #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Held(_) | Self::Outdated { .. } | Self::Superseded { .. } => true,
@@ -375,8 +346,8 @@ impl Election {
 
     async fn take_over(self, fence: &impl Fence, connection: &mut PgConnection, within: Duration) -> Result<Promotion, PostgresError> {
         const HOLD: &str = "SELECT pg_try_advisory_lock(hashtextextended('promotion', 0)) AND pg_try_advisory_lock(hashtextextended('writer', 0))";
-        let Self { member, position: elected, former, extent, .. } = self;
-        let timeline = extent.until.timeline;
+        let Self { member, position: elected, former, last, .. } = self;
+        let timeline = last.position.timeline;
         let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(format_args!("member `{member}`"), reason);
         (*fence.member() == former).ok_or_else(|| refused(format_args!("cannot take over from `{former}`, as the fence holds `{}`", fence.member())))?;
         let database = sqlx::query_scalar::<_, String>("SELECT current_database()::text").fetch_one(&mut *connection).await?;
@@ -408,7 +379,7 @@ impl Election {
         let position = promoted.position;
         let end = promoted.fork_of(elected.timeline).map(|lsn| Position { lsn, ..elected });
         let end = end.ok_or_else(|| refused(format_args!("writes on timeline {}, which does not begin where that of {elected} ends. Start it as a standby and elect again", position.timeline)))?;
-        Ok(Promotion { member, former, end, position, loss: extent.loss(held.unwrap_or(end.lsn)) })
+        Ok(Promotion { member, former, end, position, loss: last.loss(held.unwrap_or(end.lsn)) })
     }
 }
 

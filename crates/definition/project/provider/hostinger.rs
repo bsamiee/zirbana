@@ -21,7 +21,7 @@ pub struct Vps {
 impl Vps {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Hostinger { data_center: self.data_center } },
+            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Hostinger { data_center: self.data_center }, .. },
             launches: self.order.is_some(),
             lacks: self.data_center.is_none().then_some("a Hostinger data center"),
             login: match self.order {

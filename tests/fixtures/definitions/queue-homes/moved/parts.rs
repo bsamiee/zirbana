@@ -1,14 +1,18 @@
 use zirbana_declarations::{
-    App, Container, Extension, Instance, Machine, Process, ProcessRun, Queue, ResourceKind, Unnamed, app, aws, container, instance, join, machine, node, postgres, queue, receive, secret, setting,
+    App, Container, Extension, Grant, Instance, Machine, Override, Process, ProcessRun, Queue, ResourceKind, Unnamed, app, aws, bucket, container, grant, granted, instance, join, json, machine, node,
+    override_, postgres, queue, receive, secret, setting, tree,
 };
 
 pub struct Parts {
     pub accounts: App,
     pub store: App,
     pub post: App,
+    pub desk: App,
     pub letters: Queue,
     pub host: Machine,
     pub index: Container,
+    pub bound: Override,
+    pub grants: [Grant; 2],
 }
 
 impl Parts {
@@ -42,11 +46,25 @@ impl Parts {
             .resources("invoices", bills)
             .resources("db", &main);
 
-        let letters = queue("letters");
+        let letters = queue("letters").message(json!({ "type": "object", "required": ["to"], "properties": { "to": { "type": "string" } } }));
         let post = app("mail", node("./apps/mail")).settings("region", store.select(&area)).resources("letters", receive(&letters));
+        let (ledger, media, release) = (postgres(), bucket("media"), 3);
+        let audited = granted::database("audit/production/app:books/database:db");
+        let desk = app("desk", node("./apps/desk"))
+            .resources("mail", &post)
+            .resources("ledger", &ledger)
+            .resources("files", &media)
+            .settings("token", secret("DESK_TOKEN"))
+            .env("RELEASE", format!("/v{release:03}"))
+            .env("PORT", join!(ledger.port()))
+            .env("AUDIT_URL", audited.read_url())
+            .env("CONFIG", json(tree!({ "none": null, "half": 0.5, "hosts": [ledger.host(), "b", 2, join!(ledger.host(), "/", ledger.database())], "empty": {}, "list": [] })));
+        let bound = override_(&desk).resources("ledger", audited);
+        let grants = [grant(&main, "audit/production"), grant(desk.select(&media), "reports/production")];
         let index = container("search", "busybox:1.37.0").env("REGION", area).env("TOKEN", secret("SEARCH_TOKEN")).env("SOURCE", store.select(&main).url());
+        let index = index.env("MEDIA_TLS", desk.select(&media).tls());
         let host = machine("primary", aws::ec2("c8g.large", "us-east-1").zone("us-east-1a"));
-        Self { accounts, store, post, letters, host, index }
+        Self { accounts, store, post, desk, letters, host, index, bound, grants }
     }
 }
 

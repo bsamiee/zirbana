@@ -104,10 +104,13 @@ fn revisions_that_share_a_route_count_their_own_requests(#[case] revision: &str,
 #[case::success(labels("200", "GET", "http"), &[("http.request.method", "GET"), ("http.response.status_code", "200"), ("network.protocol.name", "http")])]
 #[case::error_of_the_client(labels("404", "GET", "websocket"), &[("error.type", "404"), ("http.request.method", "GET"), ("http.response.status_code", "404"), ("network.protocol.name", "websocket")])]
 #[case::unknown_method(labels("200", "EXTENSION_METHOD", "http"), &[("http.request.method", "_OTHER"), ("http.response.status_code", "200"), ("network.protocol.name", "http")])]
-#[case::grpc_refusal(labels("5", "POST", "grpc-web"), &[("http.request.method", "POST"), ("network.protocol.name", "grpc-web"), ("rpc.status_code", "NOT_FOUND"), ("rpc.system.name", "grpc")])]
+#[case::grpc_refusal(
+    labels("5", "POST", "grpc-web"),
+    &[("http.request.method", "POST"), ("network.protocol.name", "grpc-web"), ("rpc.response.status_code", "NOT_FOUND"), ("rpc.system.name", "grpc")]
+)]
 #[case::grpc_failure(
     labels("4", "POST", "grpc"),
-    &[("error.type", "DEADLINE_EXCEEDED"), ("http.request.method", "POST"), ("network.protocol.name", "grpc"), ("rpc.status_code", "DEADLINE_EXCEEDED"), ("rpc.system.name", "grpc")]
+    &[("error.type", "DEADLINE_EXCEEDED"), ("http.request.method", "POST"), ("network.protocol.name", "grpc"), ("rpc.response.status_code", "DEADLINE_EXCEEDED"), ("rpc.system.name", "grpc")]
 )]
 #[case::grpc_without_a_status(labels("2", "POST", "grpc"), &[("http.request.method", "POST"), ("network.protocol.name", "grpc"), ("rpc.system.name", "grpc")])]
 fn requests_carry_the_attributes_of_the_opentelemetry_conventions(#[case] labels: Labels<'_>, #[case] want: &[(&str, &str)]) -> Result<(), jiff::Error> {

@@ -22,7 +22,6 @@ pub enum NetworkIdentity {
 }
 
 impl NetworkIdentity {
-    #[must_use]
     pub fn cloud(provider: String, immutable: &str) -> Self { Self::Cloud { provider, immutable: immutable.to_ascii_lowercase() } }
 }
 
@@ -42,7 +41,8 @@ pub struct Peer {
 }
 
 impl Network {
-    #[must_use]
+    pub const fn new(name: String, declared_by: String) -> Self { Self { name, declared_by, identity: None, prefixes: BTreeSet::new(), peers: BTreeMap::new() } }
+
     pub const fn is_encrypted(&self) -> bool { matches!(self.identity, Some(NetworkIdentity::Mesh(_))) }
 
     fn is_named_as(&self, other: &Self) -> bool { self.name == other.name && self.declared_by == other.declared_by }
@@ -70,7 +70,6 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    #[must_use]
     pub fn extent(&self) -> IpNet { self.address.map_or(self.range, IpNet::from) }
 }
 
@@ -83,13 +82,6 @@ impl fmt::Display for Attachment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NextHop<H> {
-    Host(H),
-    Blackhole,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[display("{attachment} in {}", network.name)]
 pub struct Interface<H> {
@@ -97,11 +89,13 @@ pub struct Interface<H> {
     pub network: Network,
     pub attachment: Attachment,
     pub masquerade: Option<Attachment>,
-    pub routes: BTreeMap<IpNet, NextHop<H>>,
+    pub routes: BTreeMap<IpNet, H>,
     pub forwards: bool,
 }
 
 impl<H> Interface<H> {
+    pub const fn new(network: Network, attachment: Attachment) -> Self { Self { device: None, network, attachment, masquerade: None, routes: BTreeMap::new(), forwards: false } }
+
     fn is_attached_to(&self, other: &Self) -> bool {
         let is_in_range = || self.network.contains(other.attachment.extent()) && other.network.contains(self.attachment.extent());
         match (&self.network.identity, &other.network.identity) {
@@ -112,13 +106,23 @@ impl<H> Interface<H> {
         }
     }
 
-    fn next_hop(&self, destination: IpNet, network: &Network) -> Option<&NextHop<H>> {
+    fn next_hop(&self, destination: IpNet, network: &Network) -> Option<&H> {
         let local = network.prefixes.iter().filter(|prefix| prefix.contains(&destination)).map(IpNet::prefix_len).max();
         let overriding = self.routes.iter().filter(|(to, _)| to.contains(&destination) && local.is_none_or(|local| to.prefix_len() >= local));
         overriding.max_by_key(|(to, _)| to.prefix_len()).map(|(_, hop)| hop)
     }
 
     pub(crate) const fn is_ipv4(&self) -> bool { matches!(self.attachment.range, IpNet::V4(_)) }
+
+    pub fn visitors(&self) -> impl Iterator<Item = Opening> {
+        let Network { identity, prefixes, peers, .. } = &self.network;
+        let (device, sources) = match identity {
+            Some(NetworkIdentity::Mesh(_)) => (self.device.clone(), self.device.iter().flat_map(|_| [Ipv4Net::default().into(), Ipv6Net::default().into()]).collect::<Vec<IpNet>>()),
+            Some(NetworkIdentity::Cloud { .. }) | None => (None, iter::chain(prefixes, peers.values().flat_map(|peer| &peer.prefixes)).copied().collect()),
+        };
+        let addressed = sources.into_iter().cartesian_product(self.attachment.address).filter(|(source, address)| source.addr().is_ipv4() == address.is_ipv4());
+        addressed.map(move |(source, address)| Opening { source, device: device.clone(), address })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,35 +134,12 @@ pub struct Host<H> {
 }
 
 impl<H> Host<H> {
-    #[must_use]
-    pub fn identified<I>(self, mut by: impl FnMut(H) -> I) -> Host<I> {
-        let interfaces = self.interfaces.into_iter().map(|Interface { device, network, attachment, masquerade, routes, forwards }| {
-            let routes = routes.into_iter().map(|(to, hop)| match hop {
-                NextHop::Host(host) => (to, NextHop::Host(by(host))),
-                NextHop::Blackhole => (to, NextHop::Blackhole),
-            });
-            Interface { device, network, attachment, masquerade, routes: routes.collect(), forwards }
-        });
-        let interfaces = interfaces.collect();
-        Host { id: by(self.id), addresses: self.addresses, egress: self.egress, interfaces }
-    }
+    pub const fn new(id: H) -> Self { Self { id, addresses: BTreeSet::new(), egress: None, interfaces: Vec::new() } }
 
-    pub(crate) fn visitors(&self) -> impl Iterator<Item = Opening> {
-        self.interfaces.iter().filter_map(|interface| Some((interface, interface.attachment.address?))).flat_map(|(interface, address)| {
-            let Network { identity, prefixes, peers, .. } = &interface.network;
-            let device = interface.device.clone();
-            let sources = match (identity, address) {
-                (Some(NetworkIdentity::Mesh(_)), _) if device.is_none() => BTreeSet::new(),
-                (Some(NetworkIdentity::Mesh(_)), IpAddr::V4(_)) => [IpNet::from(Ipv4Net::default())].into(),
-                (Some(NetworkIdentity::Mesh(_)), IpAddr::V6(_)) => [IpNet::from(Ipv6Net::default())].into(),
-                (Some(NetworkIdentity::Cloud { .. }) | None, _) => {
-                    let ranges = iter::chain(prefixes, peers.values().flat_map(|peer| &peer.prefixes));
-                    ranges.copied().filter(|range| matches!(range, IpNet::V4(_)) == address.is_ipv4()).collect()
-                }
-            };
-            let device = device.filter(|_| matches!(identity, Some(NetworkIdentity::Mesh(_))));
-            sources.into_iter().map(move |source| Opening { source, device: device.clone(), address })
-        })
+    pub fn identified<I>(self, mut by: impl FnMut(H) -> I) -> Host<I> {
+        let id = by(self.id);
+        let interfaces = self.interfaces.into_iter().map(|interface| Interface { routes: interface.routes.into_iter().map(|(to, host)| (to, by(host))).collect(), ..interface });
+        Host { id, interfaces: interfaces.collect(), ..self }
     }
 
     fn passes(&self, source: &Interface<H>) -> bool { self.interfaces.iter().any(|own| own.forwards && own.network.is_named_as(&source.network) && own.is_ipv4() == source.is_ipv4()) }
@@ -171,31 +152,29 @@ impl<H: Clone + Ord> Host<H> {
         Self { id: self.id, addresses: &self.addresses | &other.addresses, egress, interfaces }
     }
 
-    fn links(&self, to: &Self, topology: &Topology<H>) -> impl Iterator<Item = Link<H>> {
+    fn routes(&self, to: &Self, topology: &Topology<H>) -> impl Iterator<Item = Route<H>> {
         let ends = self.interfaces.iter().cartesian_product(&to.interfaces);
-        let joined = ends.filter_map(|(near, far)| to.link(far, (&self.id, near), topology).and(self.link(near, (&to.id, far), topology)));
-        joined.sorted_unstable().dedup()
+        ends.filter_map(|(near, far)| to.route(far, (&self.id, near), topology).and(self.route(near, (&to.id, far), topology)))
     }
 
-    fn link(&self, from: &Interface<H>, (host, to): (&H, &Interface<H>), topology: &Topology<H>) -> Option<Link<H>> {
+    fn route(&self, from: &Interface<H>, (host, to): (&H, &Interface<H>), topology: &Topology<H>) -> Option<Route<H>> {
         let destination = to.attachment.extent();
         let is_connected = |interface: &Interface<H>| interface.is_attached_to(to) && interface.attachment.range.contains(&destination);
         let is_own = to.attachment.address.is_some_and(|address| self.addresses.contains(&address));
         let network = from.network.name.clone();
-        let within = |network: String| match from.network.identity {
+        let within = |network| match from.network.identity {
             Some(NetworkIdentity::Mesh(_)) => Carrier::Mesh { network, device: to.device.clone() },
             Some(NetworkIdentity::Cloud { .. }) | None => Carrier::Network { network },
         };
-        let carrier = match from.next_hop(destination, &to.network) {
+        let (through, carrier) = match from.next_hop(destination, &to.network) {
             _ if is_own || from.is_ipv4() != to.is_ipv4() => None,
-            _ if self.interfaces.iter().any(is_connected) => is_connected(from).then(|| within(network)),
+            _ if self.interfaces.iter().any(is_connected) => is_connected(from).then(|| (None, within(network))),
             _ if !from.is_attached_to(to) && !from.network.is_peered_with(&to.network) => None,
-            Some(NextHop::Blackhole) => None,
-            Some(NextHop::Host(gateway)) if ![&self.id, host].contains(&gateway) => topology.host(gateway)?.passes(from).then(|| Carrier::Gateway { network, host: gateway.clone() }),
-            Some(NextHop::Host(_)) | None if from.is_attached_to(to) => Some(within(network)),
-            Some(NextHop::Host(_)) | None => Some(Carrier::Peering { network, peer: to.network.name.clone() }),
+            Some(gateway) if ![&self.id, host].contains(&gateway) => topology.host(gateway)?.passes(from).then(|| (Some(gateway.clone()), Carrier::Network { network })),
+            _ if from.is_attached_to(to) => Some((None, within(network))),
+            _ => Some((None, Carrier::Peering { network, peer: to.network.name.clone() })),
         }?;
-        Some(Link { carrier, to: to.attachment, from: from.masquerade.unwrap_or(from.attachment) })
+        Some(Route { through, carrier, to: Some(to.attachment), from: Some([from.masquerade.unwrap_or(from.attachment).extent()].into()) })
     }
 }
 
@@ -208,47 +187,51 @@ impl<H> fmt::Display for Host<H> {
     }
 }
 
-// --- [LINKS]
+// --- [ROUTES]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display(rename_all = "lowercase")]
+pub enum Reach {
+    Machine,
+    Mesh,
+    Private,
+    Internet,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Carrier<H> {
+pub enum Carrier {
+    #[display("on the same machine")]
+    Bridge,
+    #[display("on the same machine")]
+    Loopback,
+    #[display("on the same machine")]
+    Own,
     #[display("over {network}")]
     Mesh {
         network: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         device: Option<String>,
     },
     #[display("in {network}")]
     Network { network: String },
     #[display("from {network} to its peer {peer}")]
     Peering { network: String, peer: String },
-    #[display("in {network} through {host}")]
-    Gateway { network: String, host: H },
-}
-
-impl<H> Carrier<H> {
-    #[must_use]
-    pub fn identified<I>(self, by: impl FnOnce(H) -> I) -> Carrier<I> {
-        match self {
-            Self::Mesh { network, device } => Carrier::Mesh { network, device },
-            Self::Network { network } => Carrier::Network { network },
-            Self::Peering { network, peer } => Carrier::Peering { network, peer },
-            Self::Gateway { network, host } => Carrier::Gateway { network, host: by(host) },
-        }
-    }
-
-    #[must_use]
-    pub const fn is_encrypted(&self) -> bool { matches!(self, Self::Mesh { .. }) }
+    #[display("over the internet")]
+    Internet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-#[display("{from} to {to} {carrier}")]
-pub struct Link<H> {
-    pub carrier: Carrier<H>,
-    pub to: Attachment,
-    pub from: Attachment,
+#[display("{carrier}{}", through.iter().format_with("", |host, write| write(&format_args!(" through {host}"))))]
+#[display(bound(H: fmt::Display))]
+pub struct Route<H> {
+    pub through: Option<H>,
+    pub carrier: Carrier,
+    pub to: Option<Attachment>,
+    #[schemars(with = "Option<BTreeSet<String>>")]
+    pub from: Option<BTreeSet<IpNet>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -258,14 +241,24 @@ pub struct Opening {
     pub address: IpAddr,
 }
 
-impl<H> Link<H> {
-    #[must_use]
+impl<H> Route<H> {
+    pub const fn new(carrier: Carrier) -> Self { Self { through: None, carrier, to: None, from: None } }
+
+    pub fn identified<I>(self, by: impl FnOnce(H) -> I) -> Route<I> { Route { through: self.through.map(by), ..self } }
+
+    pub const fn reach(&self) -> Reach {
+        match self.carrier {
+            Carrier::Bridge | Carrier::Loopback | Carrier::Own => Reach::Machine,
+            Carrier::Mesh { .. } => Reach::Mesh,
+            Carrier::Network { .. } | Carrier::Peering { .. } => Reach::Private,
+            Carrier::Internet => Reach::Internet,
+        }
+    }
+
     pub fn opening(&self) -> Option<Opening> {
-        let device = match &self.carrier {
-            Carrier::Mesh { device, .. } => Some(device.clone()?),
-            Carrier::Network { .. } | Carrier::Peering { .. } | Carrier::Gateway { .. } => None,
-        };
-        Some(Opening { source: self.from.extent(), device, address: self.to.address? })
+        let to = self.to?;
+        let device = if let Carrier::Mesh { device, .. } = &self.carrier { Some(device.clone()?) } else { None };
+        Some(Opening { source: self.from.iter().flatten().copied().find(|source| *source != to.extent())?, device, address: to.address? })
     }
 }
 
@@ -280,49 +273,20 @@ impl<H: Clone + Ord> Topology<H> {
         Self(hosts.into_iter().filter_map(|(id, facts)| Some((id, facts.reduce(Host::joined)?))).collect())
     }
 
-    #[must_use]
     pub fn host(&self, id: &H) -> Option<&Host<H>> { self.0.get(id) }
 
     pub fn hosts(&self) -> impl Iterator<Item = &Host<H>> { self.0.values() }
 
-    #[must_use]
-    pub fn links(&self) -> Links<H> {
-        let links = self.0.iter().map(|(id, from)| {
-            let others = self.0.iter().filter(|(other, _)| *other != id).map(|(other, to)| (other.clone(), from.links(to, self).collect::<Vec<_>>()));
-            (id.clone(), others.filter(|(_, links)| !links.is_empty()).collect::<BTreeMap<_, _>>())
-        });
-        Links(links.filter(|(_, links)| !links.is_empty()).collect())
+    pub fn joined(&self) -> BTreeSet<(H, H)> {
+        let pairs = self.0.values().array_combinations::<2>().filter(|[one, two]| one.routes(two, self).next().is_some());
+        pairs.flat_map(|[one, two]| [(one.id.clone(), two.id.clone()), (two.id.clone(), one.id.clone())]).collect()
     }
 
-    pub fn between(&self, from: &H, to: &H) -> impl Iterator<Item = Link<H>> { self.0.get(from).zip(self.0.get(to)).into_iter().flat_map(|(from, to)| from.links(to, self)) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct Links<H: Ord>(BTreeMap<H, BTreeMap<H, Vec<Link<H>>>>);
-
-impl<H: Ord> Links<H> {
-    #[must_use]
-    pub fn between(&self, from: &H, to: &H) -> &[Link<H>] { self.0.get(from).and_then(|links| links.get(to)).map_or_default(Vec::as_slice) }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&H, &H, &Link<H>)> { self.0.iter().flat_map(|(from, links)| links.iter().flat_map(move |(to, links)| links.iter().map(move |link| (from, to, link)))) }
-
-    #[must_use]
-    pub fn only(self, pairs: &BTreeSet<(&H, &H)>) -> Self {
-        let selected = self.0.into_iter().map(|(from, links)| {
-            let links = links.into_iter().filter(|(to, _)| pairs.contains(&(&from, to))).collect::<BTreeMap<_, _>>();
-            (from, links)
-        });
-        Self(selected.filter(|(_, links)| !links.is_empty()).collect())
-    }
-}
-
-impl<H: Ord> Default for Links<H> {
-    fn default() -> Self { Self(BTreeMap::new()) }
+    pub fn between(&self, from: &H, to: &H) -> impl Iterator<Item = Route<H>> { self.host(from).zip(self.host(to)).into_iter().flat_map(|(from, to)| from.routes(to, self)).sorted_unstable().dedup() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub const fn is_private(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => address.is_private() || address.is_shared(),

@@ -14,7 +14,6 @@ pub enum SubjectName {
 }
 
 impl SubjectName {
-    #[must_use]
     pub fn covers(&self, name: &Self) -> bool {
         match (self, name) {
             (Self::Dns(own), Self::Dns(domain)) => own.covers(domain),
@@ -34,10 +33,8 @@ impl FromStr for SubjectName {
 pub struct Domain(String);
 
 impl Domain {
-    #[must_use]
     pub fn covers(&self, name: &Self) -> bool { self == name || matches!((self.0.split_once('.'), name.0.split_once('.')), (Some(("*", zone)), Some((_, parent))) if zone == parent) }
 
-    #[must_use]
     pub fn validation_name(&self) -> String { format!("_acme-challenge.{}", self.base()) }
 
     pub(crate) fn base(&self) -> &str { self.0.strip_prefix("*.").unwrap_or(&self.0) }

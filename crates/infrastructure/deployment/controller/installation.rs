@@ -1,4 +1,3 @@
-use core::slice;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
@@ -9,8 +8,6 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana_docker::Project;
 use zirbana_filesystem::existing;
 use zirbana_machine::Machine;
 use zirbana_machine::files::{Content, Node};
@@ -21,9 +18,9 @@ use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::host::engine::{CHECKSUMS, Release};
-use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Run, ownership};
+use crate::host::paths::{EngineHome, Location};
 use crate::machines::daemons::service_name;
+use crate::operator::Operator;
 use crate::state::controllers::{Bundle, Settings, Trial};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -49,11 +46,10 @@ pub(super) struct Installation {
 }
 
 impl Installation {
-    pub(super) fn new(document: &Document, environment: &Name) -> Self {
-        let project = ownership::project(&document.backend, environment);
-        let root = EngineHome::System.path(Location::Directory(Directory::Controllers)).join(&project.name);
+    pub(super) fn new(operator: &Operator<'_>) -> Self {
+        let root = EngineHome::System.path(Location::Controllers).join(&operator.project.name);
         let lock = root.with_added_extension("lock");
-        Self { root, lock, name: service_id(&project).name }
+        Self { root, lock, name: service_name(&format!("controller-{}", operator.project)) }
     }
 
     fn current(&self) -> PathBuf { self.root.join("current") }
@@ -76,9 +72,10 @@ impl Installation {
 
     pub(super) async fn start(
         &self,
-        run: &Run,
         services: &ServiceManager,
-        (configuration, asset, lease): (&Configuration, &str, Duration),
+        asset: &str,
+        lease: Duration,
+        configuration: &Configuration,
         engines: &BTreeMap<String, Release>,
         enroll: impl AsyncFnOnce() -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
@@ -95,7 +92,7 @@ impl Installation {
             let service = self.service(asset, &configuration.settings, lease);
             let restart = async || Ok::<_, DeploymentError>(services.control(&service.id, Control::Restart).await?);
             let changing = async {
-                services.reconcile(&self.name, slice::from_ref(&service), |_| true, run.parallel).await?;
+                services.install(&service).await?;
                 OptionFuture::from(former.as_ref().map(|_| restart())).await.transpose().map(drop)
             };
             let started = changing.await;
@@ -167,7 +164,3 @@ impl Installation {
         Ok(Machine::LOCAL.root().place([(self.root.join(TRIAL), recorded)]).await.map(drop)?)
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn service_id(project: &Project) -> ServiceId { ServiceId::new(service_name(&format!("controller-{project}")), Scope::System) }

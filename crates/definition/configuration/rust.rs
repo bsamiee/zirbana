@@ -2,19 +2,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use genco::{lang::rust, quote, tokens::quoted};
-use heck::{AsShoutySnakeCase, AsSnakeCase};
+use heck::AsShoutySnakeCase;
 use strum::VariantArray;
 use zirbana::resource::connection::{Encoding, Interface};
+use zirbana_bindings::format_source;
+use zirbana_bindings::rust::{declarations, identifier};
 use zirbana_resources::Module;
 
 use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
 use crate::errors::unwritten;
-use crate::writer::{Content, Files, Layout, Writer, format_source};
+use crate::writer::{Content, Files, Layout, Writer};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod clients;
-mod messages;
 mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -53,7 +54,7 @@ impl Writer for Rust {
         let text = match content {
             Content::Reader => reader(access),
             Content::Connections => connections(access),
-            Content::Messages => messages::render(access),
+            Content::Messages => file(access, "Messages", &declarations(&access.messages.types, access.messages.names.values().map(String::as_str))),
             Content::Queries => queries::render(access).map_err(unwritten)?,
             Content::Clients => return clients::render(&path, access),
         };
@@ -66,17 +67,6 @@ impl Writer for Rust {
 // --- [TEXT]
 
 fn file(access: &Access<'_>, content: &str, body: &str) -> String { format!("// {}\n{ATTRIBUTES}\n\n{body}", access.heading(content)) }
-
-fn identifier(key: &str) -> String {
-    let name = AsSnakeCase(key).to_string();
-    match syn::parse_str::<syn::Ident>(&name) {
-        _ if name.is_empty() => "field".to_owned(),
-        _ if name.starts_with(|first: char| first.is_ascii_digit()) => format!("_{name}"),
-        Err(_) if matches!(name.as_str(), "crate" | "self" | "super") => format!("{name}_"),
-        Ok(_) if name != "gen" => name,
-        Ok(_) | Err(_) => format!("r#{name}"),
-    }
-}
 
 const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {

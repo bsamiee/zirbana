@@ -15,10 +15,9 @@ use zirbana_terminal::{capture::Capture, process::ExitStatus};
 
 use super::super::journal::Runs;
 use super::super::timeline::Observed;
-use super::{Execution, Hosts, OUTPUT_BYTES, explained, install, uninstall};
+use super::{Execution, Hosts, OUTPUT_BYTES, explained, uninstall};
 use crate::DeploymentError;
 use crate::errors::refused;
-use crate::host::Run;
 use crate::state::invocations::{Invocation, Status};
 use crate::state::work::registration::{Daemon, Executable, Program, Registration};
 
@@ -110,14 +109,14 @@ impl Execution for DaemonExecution<'_> {
         })
     }
 
-    async fn start(&self, _: &Run, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> {
+    async fn start(&self, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> {
         let manager = self.services().await?;
         let service = self.daemon.invocation(self.invocation.name(), self.invocation.registration.timeout);
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, format!("program path for {} is not UTF-8 text", service.id));
         let program = self.program(&manager).map(|(path, _)| path.into_os_string().into_string().map_err(|_| invalid())).transpose()?;
         let service = Service { program: program.unwrap_or_else(|| service.program.clone()), ..service };
         runs.admit().await?;
-        install(&manager, &service).await?;
+        manager.install(&service).await?;
         let starting = manager.control_with(&service.id, Control::Start, async || {
             let is_intact = self.is_intact(&manager).await? == Some(true);
             is_intact.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("queued program for {} is missing or changed", service.id)))?;

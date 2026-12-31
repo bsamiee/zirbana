@@ -37,7 +37,6 @@ pub enum Operation {
 }
 
 impl Operation {
-    #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Step { name } | Self::Effect { name } | Self::Wait { name, .. } => name,
@@ -46,7 +45,6 @@ impl Operation {
         }
     }
 
-    #[must_use]
     pub const fn suspends(&self) -> bool { matches!(self, Self::Sleep { .. } | Self::Wait { .. }) }
 
     pub(crate) fn delay(&self) -> Option<Duration> {

@@ -1,31 +1,24 @@
-use core::{future::ready, num::NonZero};
-use std::{collections::HashMap, io};
+use core::{future::ready, net::Ipv4Addr, num::NonZero};
+use std::{collections::HashMap, error::Report, io};
 
 use backon::{ExponentialBuilder, Retryable};
 use bollard::models::{CreateImageInfo, ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use bollard::{auth::DockerCredentials, errors::Error};
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{StreamExt, TryStreamExt, future, future::OptionFuture, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::ExposeSecret;
+use tokio::net::TcpListener;
 use tokio_util::io::StreamReader;
 use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, platforms};
-#[cfg(feature = "ssh")]
-use {
-    core::net::{Ipv4Addr, SocketAddr},
-    std::error::Report,
-    tokio::net::TcpListener,
-};
 
 use crate::client::Docker;
-use crate::errors::{DockerError, allow_missing, combine_failures};
+use crate::errors::{DockerError, allow_missing};
 use crate::output::Stream;
 use crate::progress::{Event, Reporter, Step};
-#[cfg(feature = "ssh")]
-use crate::{client::Host, errors::ConnectionError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,13 +51,10 @@ impl Image {
         Ok(Self { id, manifest, config: held.config, names: held.repo_tags.unwrap_or_default(), digests })
     }
 
-    #[must_use]
     pub fn has_digest(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) }
 
-    #[must_use]
     pub fn label(&self, key: &str) -> Option<&str> { self.config.as_ref()?.labels.as_ref()?.get(key).map(String::as_str) }
 
-    #[must_use]
     pub fn portable(&self) -> String { self.digests.first().cloned().unwrap_or_else(|| self.id.to_string()) }
 }
 
@@ -160,6 +150,14 @@ impl Docker {
 // --- [REGISTRIES]
 
 impl Docker {
+    pub async fn resolve(&self, reference: &Reference, platform: &Platform, registry: &Client) -> Result<PinnedImage, DockerError> {
+        let inspecting = reference.digest().map(|digest| self.image(digest, Some(platform)));
+        match OptionFuture::from(inspecting).await.transpose()?.flatten() {
+            Some(_) => Ok(reference.whole().parse()?),
+            None => Ok(registry.resolve(reference).await?.image),
+        }
+    }
+
     pub async fn acquire(&self, image: &PinnedImage, platform: Option<&Platform>) -> Result<Image, DockerError> {
         match self.published(image, platform).await {
             Err(refused) => self.copied(image, platform).await.ok_or(refused),
@@ -264,13 +262,8 @@ impl Docker {
         layout.variant(platform)?;
         let digest = layout.digest().as_ref();
         let needs_import = self.image(digest, Some(platform)).await?.is_none();
-        #[cfg(feature = "ssh")]
-        let served = match (needs_import, self.host()) {
-            (true, Host::Ssh(client)) => self.pull_layout(client, layout, platform).await.inspect_err(|error| tracing::debug!(error = %Report::new(error), "sending the whole image")).ok(),
-            _ => None,
-        };
-        #[cfg(not(feature = "ssh"))]
-        let served = None;
+        let pulling = (needs_import && !self.host().machine.is_local()).then(|| self.pull_layout(layout, platform));
+        let served = OptionFuture::from(pulling).await.transpose().inspect_err(|error| tracing::debug!(error = %Report::new(error), "sending the whole image")).ok().flatten();
         if needs_import && served.is_none() {
             let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, layout.archive()?, None);
             importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
@@ -290,13 +283,10 @@ impl Docker {
         }
     }
 
-    #[cfg(feature = "ssh")]
-    async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
-        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let listener = TcpListener::bind(loopback).await?;
-        let client = client.current().await.map_err(ConnectionError::Ssh)?;
-        let forward = client.listen(loopback.into()).await.map_err(ConnectionError::from)?.forward(listener.local_addr()?.into());
-        let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
+    async fn pull_layout(&self, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let forward = self.host().machine.current().await?.expose(listener.local_addr()?).await?;
+        let served = format!("{}/{}@{}", forward.address, layout.digest().digest(), layout.digest());
         let name = layout.names().first().cloned().unwrap_or_else(|| layout.digest().to_string());
         tokio::select! {
             Err(stopped) = layout.serve(listener) => Err(stopped.into()),
@@ -316,7 +306,7 @@ impl Docker {
 
     pub async fn remove_image(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_image(name, None::<RemoveImageOptions>, None).await).map(drop) }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
+    pub async fn prune_images(&self, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, DockerError> {
         let listed = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
         let unneeded = listed.into_iter().map(|summary| {
             let (is_used, image) = (summary.containers > 0, Image::listed(summary)?);
@@ -333,6 +323,6 @@ impl Docker {
             gone.try_collect::<Vec<_>>().await
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        combine_failures(failed).map(|()| removed.into_iter().flatten().collect())
+        DockerError::all(failed).map(|()| removed.into_iter().flatten().collect())
     }
 }

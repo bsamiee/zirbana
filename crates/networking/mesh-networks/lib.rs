@@ -1,5 +1,4 @@
 #![cfg_attr(any(feature = "netbird", feature = "tailscale", feature = "wireguard"), feature(default_field_values))]
-#![cfg_attr(feature = "wireguard", feature(array_try_map))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -18,4 +17,4 @@ pub mod wireguard;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use mesh::{Departure, Detachment, Enrollment, Membership, Mesh, MeshError, Prerequisite, Presence};
+pub use mesh::{Departure, Detachment, Enrollment, Membership, Mesh, MeshError, Prerequisite};

@@ -1,3 +1,4 @@
+use super::toolchain::Action;
 use super::workflow::{Expression, Step};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -23,6 +24,8 @@ pub enum Login {
 
 impl From<Login> for Step {
     fn from(login: Login) -> Self {
+        const AWS: Action = Action { name: "aws-actions/configure-aws-credentials", version: "v6.3.3", commit: "789683517d297d8e6dae7a179e3ab5483a61a739" };
+        const GOOGLE: Action = Action { name: "google-github-actions/auth", version: "v3.1.0", commit: "9f7340860df7cdfaba9f643d21e26ff0024a5e77" };
         match login {
             Login::Aws { role, region, audience } => {
                 let issuer = Expression::literal("sts.amazonaws.com");
@@ -32,13 +35,11 @@ impl From<Login> for Step {
                 };
                 let inputs =
                     [("role-to-assume", role.embedded()), ("aws-region", region.embedded()), ("audience", audience.embedded()), ("role-session-name", "github-run-${{ github.run_id }}".to_owned())];
-                let action = Self::uses("aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739", inputs);
-                Self { name: Some("Sign in to AWS".to_owned()), condition: Some(role.is_set()), ..action }
+                Self { condition: Some(role.is_set()), ..AWS.step("Sign in to AWS", inputs) }
             }
             Login::GoogleCloud { provider, service_account, audience } => {
                 let inputs = [("workload_identity_provider", provider.embedded()), ("service_account", embedded(service_account.as_ref())), ("audience", embedded(audience.as_ref()))];
-                let action = Self::uses("google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77", inputs);
-                Self { name: Some("Sign in to Google Cloud".to_owned()), condition: Some(provider.is_set()), ..action }
+                Self { condition: Some(provider.is_set()), ..GOOGLE.step("Sign in to Google Cloud", inputs) }
             }
             Login::Doppler { identity, audience, variable } => Exchange {
                 store: "Doppler",

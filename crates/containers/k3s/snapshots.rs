@@ -170,9 +170,9 @@ async fn on_disk(node: &NodeName, server: &Machine) -> Result<Vec<Snapshot>, K3s
             test -f "$file" || continue
             printf '%s\0%s\0%s\0%s\0' "$file" "$(stat -c %s "$file")" "$(stat -c %Y "$file")" "$(content "$file" 2>/dev/null | records | base64 -w 0)"
         done"#;
-    let reply = server.root().exec(shell(&format!("{CONTENT}\n{RECORDS}\n{LIST}")).args([SNAPSHOTS])).await?;
-    let snapshots = server.records::<4>(SUBJECT, &reply)?.into_iter().map(|record| {
-        let [name, bytes, modified, records] = record.map(String::from_utf8_lossy);
+    let files = server.root().records::<4>(SUBJECT, shell(&format!("{CONTENT}\n{RECORDS}\n{LIST}")).args([SNAPSHOTS])).await?;
+    let snapshots = files.into_iter().map(|file| {
+        let [name, bytes, modified, records] = file.map(String::from_utf8_lossy_owned);
         let taken = suffix(&name).map_or_else(|| modified.parse(), Ok).ok().and_then(|seconds| Timestamp::from_second(seconds).ok())?;
         let key = BootstrapKey::newest(&STANDARD.decode(records.as_bytes()).ok()?);
         let content = match &key {
@@ -180,7 +180,7 @@ async fn on_disk(node: &NodeName, server: &Machine) -> Result<Vec<Snapshot>, K3s
             None => Content::Failed { reason: None },
         };
         let token = key.map(|key| key.token);
-        Some(Snapshot { name: name.into_owned(), taken, token, files: vec![File { storage: Storage::Server(node.clone()), content }] })
+        Some(Snapshot { name, taken, token, files: vec![File { storage: Storage::Server(node.clone()), content }] })
     });
     snapshots.collect::<Option<Vec<_>>>().ok_or_else(|| server.malformed(SUBJECT, None).into())
 }
@@ -261,7 +261,7 @@ impl ObjectStorage {
             mkdir -p "$1" && umask 077 && mkdir -p "$2" && printf '%s' "$5" >"$authority" || exit
             curl --config - --fail --silent --show-error --retry 3 --max-time "$4" ${5:+--cacert "$authority"} --output "$partial" && mv "$partial" "$2/$3""#;
         let login = AccessKey { id: &self.access_key, secret: self.secret_key.expose_secret(), session_token: None };
-        let storage = zirbana_object_storage::ObjectStorage::from_url(&self.endpoint.to_string(), &self.region, login);
+        let storage = zirbana_object_storage::Endpoint::new(&self.endpoint.to_string(), &self.region).open(login);
         let signed = storage.signed_address(&self.bucket, &self.key(name), within).await;
         let (address, headers) = signed.map_err(|source| K3sError::Unsigned { name: name.to_owned(), source: source.into() })?;
         let settings = format!("url = \"{address}\"\n{}", headers.iter().format_with("", |(header, value), line| line(&format_args!("header = \"{header}: {value}\"\n"))));
@@ -279,7 +279,7 @@ impl Members<'_> {
         let cluster = self.connect().await?;
         let snapshots = list(&cluster).await?;
         let newest = snapshots.iter().rfind(|snapshot| snapshot.complete().next().is_some()).map(|snapshot| &snapshot.name);
-        let server = self.topology.servers.keys().find(|node| self.machines.contains_key(*node));
+        let server = self.topology.servers().find(|node| self.machines.contains_key(*node));
         let unneeded = snapshots.iter().filter(|snapshot| Some(&snapshot.name) != newest && !is_needed(snapshot)).filter_map(|snapshot| {
             let holder = snapshot.files.iter().find_map(|file| match &file.storage {
                 Storage::Server(node) => Some(node).filter(|node| self.machines.contains_key(*node)),

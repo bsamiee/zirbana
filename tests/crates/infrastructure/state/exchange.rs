@@ -5,10 +5,8 @@ use core::num::Saturating;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, nonpoison::Mutex};
 
-use async_trait::async_trait;
-use bytes::Bytes;
 use futures::FutureExt;
-use object_store::{Error, Result as Answered, UpdateVersion, path::Path};
+use object_store::{Error, path::Path};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof};
 use proptest::property_test;
@@ -17,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_faults::{Failpoint, Fault, Schedule, SweepError, block_on_paused, cancel_after, sweep};
 use zirbana_state::exchange::{
-    Absence, Announcement, Borrowing, Connection, ContractId, Effect, Exchange, Grant, Holding, Home, Import, Lease, Ledger, Lending, Offer, Participant, Reading, Receipt, Refusal, Task, Use,
+    Absence, Announcement, Borrowing, Connection, ContractId, Effect, Exchange, Grant, Holding, Home, Lease, Ledger, Lending, Offer, Participant, Reading, Receipt, Task, Use,
 };
-use zirbana_state::{Partition, Scope, StateFailure, StateKey, Store, records::Fingerprint, store::Stored};
+use zirbana_state::{Partition, Scope, StateFailure, StateKey, Store, records::Fingerprint};
 use zirbana_state_tests::Memory;
 
 use crate::key;
@@ -62,33 +60,6 @@ impl Exchange for Databases {
     fn fingerprint(supply: &Database) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&supply.url) }
 }
 
-// --- [STORES]
-
-#[derive(Debug, Clone, derive_more::Display)]
-#[display("a store with outages")]
-struct Unreliable {
-    memory: Memory,
-    silent: Arc<Mutex<Option<Path>>>,
-}
-
-impl Unreliable {
-    fn answer(&self, key: &Path) -> Answered<&Memory> {
-        let is_silent = self.silent.lock().as_ref().is_some_and(|prefix| key.prefix_matches(prefix));
-        (!is_silent).ok_or_else(|| Error::Generic { store: "memory", source: "nobody answers".into() }).map(|()| &self.memory)
-    }
-}
-
-#[async_trait]
-impl Store for Unreliable {
-    async fn read(&self, key: &Path) -> Answered<Option<Stored>> { self.answer(key)?.read(key).await }
-
-    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Answered<Option<UpdateVersion>> { self.answer(key)?.write(key, at, bytes).await }
-
-    async fn list(&self, prefix: &Path) -> Answered<Vec<Path>> { self.answer(prefix)?.list(prefix).await }
-
-    async fn remove(&self, key: &Path) -> Answered<()> { self.answer(key)?.remove(key).await }
-}
-
 // --- [ENVIRONMENTS]
 
 #[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
@@ -116,7 +87,8 @@ enum Step {
 }
 
 struct World {
-    store: Unreliable,
+    store: Memory,
+    silent: Arc<Mutex<Option<Path>>>,
     studio: Participant<Databases>,
     shop: Participant<Databases>,
     lent: RefCell<Lending<Databases>>,
@@ -130,12 +102,18 @@ struct World {
 
 impl World {
     async fn new() -> Result<Self, Failure> {
-        let store = Unreliable { memory: Memory::default(), silent: Arc::default() };
+        let silent = Arc::<Mutex<Option<Path>>>::default();
+        let unreachable = Arc::clone(&silent);
+        let store = Memory::default().admitting(move |key, _| {
+            let is_silent = unreachable.lock().as_ref().is_some_and(|prefix| key.prefix_matches(prefix));
+            (!is_silent).ok_or_else(|| Error::Generic { store: "memory", source: "nobody answers".into() })
+        });
         let hosts = [("web", HOST), ("gateway", "10.0.0.1")].map(|(target, host)| (target.to_owned(), Some(host.to_owned())));
         let studio = participant(&store, "studio", Some(key()?));
         let shop = Participant { hosts: hosts.into(), ..participant(&store, "shop", Some(key()?)) };
         let world = Self {
             store,
+            silent,
             studio,
             shop,
             lent: RefCell::new(Lending { scope: Scope::everything(), offers: Vec::new(), homes: BTreeMap::new() }),
@@ -245,18 +223,17 @@ impl World {
         self.running.borrow_mut().retain(|program, _| wanted.contains_key(program));
         let mut refused = BTreeMap::new();
         for (program, contract) in &wanted {
-            refused.extend(self.start(&announcement, program, contract).await.err().map(|Refusal { absence, .. }| (program.clone(), absence)));
+            refused.extend(self.start(&announcement, program, contract).await.err().map(|absence| (program.clone(), absence)));
         }
         shop.publish(&self.current()).await?;
         Ok(refused)
     }
 
-    async fn start(&self, announcement: &Announcement<Databases>, program: &str, contract: &ContractId<String>) -> Result<(), Refusal<String>> {
-        for (contract, connection) in announcement.supply(&program.to_owned(), [contract]).await? {
-            let is_served = self.logins.borrow().get(&connection.receipt.generation).is_some_and(|(server, _)| connection.supply.url == Database::on(server, &[]).url);
-            self.lost.borrow_mut().extend((!is_served).then(|| program.to_owned()));
-            drop(self.running.borrow_mut().insert(program.to_owned(), (contract, connection)));
-        }
+    async fn start(&self, announcement: &Announcement<Databases>, program: &str, contract: &ContractId<String>) -> Result<(), Absence> {
+        let connection = announcement.supply(&program.to_owned(), contract).await?;
+        let is_served = self.logins.borrow().get(&connection.receipt.generation).is_some_and(|(server, _)| connection.supply.url == Database::on(server, &[]).url);
+        self.lost.borrow_mut().extend((!is_served).then(|| program.to_owned()));
+        drop(self.running.borrow_mut().insert(program.to_owned(), (contract.clone(), connection)));
         Ok(())
     }
 
@@ -271,7 +248,7 @@ impl World {
     }
 
     async fn import(&self, program: &str, contract: &ContractId<String>) -> Result<Receipt, Absence> {
-        self.read(&self.shop).await.import(&program.to_owned(), contract).map(|Import { receipt, .. }| receipt)
+        self.read(&self.shop).await.import(&program.to_owned(), contract).map(|connection| connection.receipt)
     }
 
     fn contract(&self) -> Result<ContractId<String>, Failure> { Ok(self.wanted.borrow().get("api").cloned().ok_or(Absence::Ungranted)?) }
@@ -376,10 +353,10 @@ async fn an_environment_killed_at_any_request_loses_no_login_and_leaves_none(
         world.want("worker", Some(world.contract()?));
         world.rotate(Uuid::new_v4());
         match side {
-            Side::Producer => drop(point.run(world.apply(&behind(&world.studio, &world.store.memory, point))).await),
+            Side::Producer => drop(point.run(world.apply(&behind(&world.studio, &world.store, point))).await),
             Side::Consumer => {
                 world.apply(&world.studio).await?;
-                drop(point.run(world.deploy(&behind(&world.shop, &world.store.memory, point))).await);
+                drop(point.run(world.deploy(&behind(&world.shop, &world.store, point))).await);
             }
         }
         for _ in 0..2 {
@@ -402,7 +379,7 @@ async fn a_producer_killed_at_any_request_sees_what_is_left_to_do() -> Result<()
         world.want("api", None);
         world.deploy(&world.shop).await?;
         assert!(!world.is_reconciled().await?, "the last use ended");
-        drop(point.run(world.apply(&behind(&world.studio, &world.store.memory, point))).await);
+        drop(point.run(world.apply(&behind(&world.studio, &world.store, point))).await);
         if !world.is_reconciled().await? {
             world.apply(&world.studio).await?;
         }
@@ -564,7 +541,7 @@ async fn revoked_access_stops_the_next_start_until_it_is_granted_anew() -> Resul
     world.revoke()?;
     world.apply(&world.studio).await?;
     assert_eq!((world.issued().len(), world.sources()), (0, vec![]), "login and path");
-    assert_matches!(announcement.supply(&"api".to_owned(), [&contract]).await, Err(Refusal { absence: Absence::Revoked, .. }), "a deployment under way");
+    assert_matches!(announcement.supply(&"api".to_owned(), &contract).await, Err(Absence::Revoked), "a deployment under way");
     for _ in 0..2 {
         assert_matches!(world.deploy(&world.shop).await?.get("api"), Some(Absence::Revoked), "while the definition still offers it");
         world.apply(&world.studio).await?;
@@ -638,8 +615,8 @@ async fn a_renamed_object_and_a_renamed_program_keep_their_login() -> Result<(),
 
     let holding = |holding| Borrowing { scope: Scope::write(["web-api"]), uses: BTreeMap::from([(("web-api".to_owned(), contract.clone()), used(Some("web"), holding))]) };
     let announcement = shop.begin(&holding(Holding::Awaited)).await?;
-    assert_matches!(announcement.supply(&"web-api".to_owned(), [&contract]).await, Ok(_), "it used the withdrawn contract before, under its former name");
-    assert_eq!(announcement.import(&"web-api".to_owned(), &contract)?.contract.object, "orders");
+    assert_matches!(announcement.supply(&"web-api".to_owned(), &contract).await, Ok(_), "it used the withdrawn contract before, under its former name");
+    assert_eq!(announcement.contracts().map(|(_, contract, _)| contract.object.as_str()).collect::<Vec<_>>(), ["orders"]);
     shop.publish(&holding(Holding::Taken(issued.clone()))).await?;
     world.apply(&studio).await?;
     let programs = world.leases(|_, lease| lease.uses.keys().cloned().collect());
@@ -732,9 +709,8 @@ async fn another_member_reaches_the_consumer_without_a_release() -> Result<(), F
     let (contract, receipt) = (world.contract()?, world.import("api", &world.contract()?).await?);
     let announcement = world.begin(&world.shop).await?;
     world.studio.resupply(|_, _| Some(Database::on("one", &["a", "b"]))).await?;
-    let connections = announcement.supply(&"api".to_owned(), [&contract]).await.map_err(|refusal| refusal.absence)?;
-    let supplied = connections.into_values().map(|connection| (connection.supply.members.len(), connection.receipt)).collect::<Vec<_>>();
-    assert_eq!(supplied, [(2, receipt.clone())], "also in a deployment under way");
+    let supplied = announcement.supply(&"api".to_owned(), &contract).await?;
+    assert_eq!((supplied.supply.members.len(), &supplied.receipt), (2, &receipt), "also in a deployment under way");
     world.studio.resupply(|_, _| Some(Database::on("elsewhere", &["a"]))).await?;
     let moved = world.import("api", &contract).await?;
     assert_eq!(moved.generation, receipt.generation);
@@ -837,13 +813,13 @@ async fn an_environment_without_a_key_gets_no_login_in_plain_text() -> Result<()
 // --- [OUTAGES]
 
 #[rstest]
-#[case::the_consumer("exchange/shop", true)]
+#[case::the_consumer("exchange/documents/shop", true)]
 #[case::everybody("", false)]
 #[tokio::test]
 async fn no_answer_changes_nothing_at_the_producer(#[case] silent: &str, #[case] is_applied: bool) -> Result<(), Failure> {
     let world = World::serving().await?;
     let (issued, sources) = (world.issued(), world.sources());
-    *world.store.silent.lock() = Some(Path::from(silent));
+    *world.silent.lock() = Some(Path::from(silent));
     world.place("two");
     assert_eq!(world.apply(&world.studio).await.is_ok(), is_applied);
     assert_eq!((world.issued(), world.sources()), (issued.clone(), sources), "logins and paths");
@@ -857,15 +833,15 @@ async fn no_answer_changes_nothing_at_the_producer(#[case] silent: &str, #[case]
 async fn a_producer_that_does_not_answer_keeps_its_consumer_running() -> Result<(), Failure> {
     let world = World::serving().await?;
     let (contract, announcement) = (world.contract()?, world.begin(&world.shop).await?);
-    let studio = Path::from("exchange/studio");
-    *world.store.silent.lock() = Some(studio.clone());
-    assert_matches!(announcement.supply(&"api".to_owned(), [&contract]).await, Ok(_), "a login the producer confirmed before");
-    assert_matches!(announcement.supply(&"worker".to_owned(), [&contract]).await, Err(Refusal { absence: Absence::Unannounced, .. }), "a program nobody announced");
+    let studio = Path::from("exchange/documents/studio/head");
+    *world.silent.lock() = Some(studio.clone());
+    assert_matches!(announcement.supply(&"api".to_owned(), &contract).await, Ok(_), "a login the producer confirmed before");
+    assert_matches!(announcement.supply(&"worker".to_owned(), &contract).await, Err(Absence::Unannounced), "a program nobody announced");
     assert_matches!(world.deploy(&world.shop).await?.get("api"), Some(Absence::Unread(_)), "a new deployment");
-    *world.store.silent.lock() = None;
+    *world.silent.lock() = None;
     world.apply(&world.studio).await?;
     assert_eq!((world.lost.take(), world.issued()), (vec![], world.taken()));
-    world.store.memory.remove(&studio).await.map_err(StateFailure::from)?;
-    assert_matches!(announcement.supply(&"api".to_owned(), [&contract]).await, Err(Refusal { absence: Absence::Ungranted, .. }), "a producer that publishes nothing any more");
+    world.store.remove(&studio).await.map_err(StateFailure::from)?;
+    assert_matches!(announcement.supply(&"api".to_owned(), &contract).await, Err(Absence::Ungranted), "a producer that publishes nothing any more");
     Ok(())
 }

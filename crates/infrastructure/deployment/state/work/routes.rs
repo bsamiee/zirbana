@@ -8,12 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice};
-use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana::errors::{InvalidValue, grouped};
-use zirbana::names::{Hostname, Name};
+use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Origin, ResourceOptions, Rewrite, Rewriter, Segment};
@@ -21,33 +19,32 @@ use zirbana::route::{self, Acme, Addressed, Edge, Ingress, Route, Visibility};
 use zirbana_dns::Stage;
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_monitoring::contact::Contact;
-use zirbana_reverse_proxy::traefik::{Change, RouteState};
+use zirbana_reverse_proxy::traefik::RouteState;
 use zirbana_state::records::Revision;
 use zirbana_state::{Holder, StateFailure};
 
 use super::workloads::Container;
-use super::{Infrastructure, Resource, Rewrite, Staged};
+use super::{Infrastructure, Rewrite, stored};
 use crate::network::connectivity::names::Names;
+use crate::state::replicas::after;
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [TUNNELS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Tunnel {
     pub origin: Origin,
 }
 
 // --- [ENTRANCES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Proxy {
-    pub addresses: Vec<IpAddr>,
-    pub certificates: Option<Acme>,
-    pub trusted_proxies: Vec<IpNet>,
+    pub addresses: Vec<IpAddr> = Vec::new(),
+    pub certificates: Option<Acme> = None,
+    pub trusted_proxies: Vec<IpNet> = Vec::new(),
 }
 
 impl Proxy {
@@ -57,8 +54,7 @@ impl Proxy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Exposure {
     pub public: BTreeSet<IpAddr>,
     pub private: BTreeSet<IpAddr>,
@@ -73,23 +69,19 @@ impl Exposure {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Entrance {
     pub exposure: Exposure,
     pub hostnames: BTreeSet<String>,
     pub connections: Option<OpenConnections>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub unconnected: BTreeSet<Address>,
+    pub unconnected: BTreeSet<Address> = BTreeSet::new(),
     pub withdrawal: Option<Withdrawal>,
 }
 
 impl Entrance {
-    #[must_use]
     pub fn occupancy(&self, now: Timestamp) -> Option<Occupancy> {
-        let Withdrawal { cached_until, drain, .. } = self.withdrawal.as_ref()?;
-        let Some(forgotten) = *cached_until else { return Some(Occupancy::Published) };
-        let ends = after(forgotten, *drain);
+        let withdrawal = self.withdrawal.as_ref()?;
+        let Some((forgotten, ends)) = withdrawal.cached_until.zip(withdrawal.ends()) else { return Some(Occupancy::Published) };
         let counted = self.connections.filter(|open| open.at >= forgotten);
         match counted {
             _ if now < forgotten => Some(Occupancy::Cached { until: forgotten }),
@@ -99,8 +91,7 @@ impl Entrance {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Copy, schemars::JsonSchema, derive_more::Display)]
 #[display("{count} connections were open at {at}")]
 pub struct OpenConnections {
     pub count: u64,
@@ -108,15 +99,17 @@ pub struct OpenConnections {
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Occupancy {
+    #[display("visitors are still led to its entrance")]
     Published,
+    #[display("resolvers can still lead visitors to its entrance until {until}")]
     Cached { until: Timestamp },
+    #[display("visitors at its entrance have until {until} to finish")]
     Connected { until: Timestamp },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Withdrawal {
     pub cause: WithdrawalCause,
     #[schemars(with = "String")]
@@ -128,15 +121,14 @@ pub struct Withdrawal {
     pub connectors: BTreeMap<Address, ConnectorStage>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase")]
+#[stored(Copy, schemars::JsonSchema)]
 pub enum ConnectorStage {
     Renewing,
     Ended,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[stored(schemars::JsonSchema, derive_more::Display)]
+#[serde(tag = "kind")]
 pub enum WithdrawalCause {
     #[display("its machine is lost")]
     Lost,
@@ -157,19 +149,16 @@ impl WithdrawalCause {
 }
 
 impl Withdrawal {
-    #[must_use]
     pub fn new(state: &Snapshot, machine: &Id<{ Kind::Machine }>, cause: WithdrawalCause, at: Timestamp) -> Self {
         let (workloads, backends): (Vec<_>, Vec<_>) = state.carried(machine).map(|(workload, publication)| (workload, publication.routed().cloned())).unzip();
         let drain = workloads.iter().filter_map(|workload| state.drain(workload)).max();
         Self { cause, at, cached_until: None, backends: backends.into_iter().flatten().collect(), drain, connectors: BTreeMap::new() }
     }
 
-    #[must_use]
     pub(crate) fn joined(self, later: &Self) -> Self { Self { backends: &self.backends | &later.backends, drain: self.drain.max(later.drain), ..self } }
 
     pub(crate) fn covers(&self, later: &Self) -> bool { self.backends.is_superset(&later.backends) }
 
-    #[must_use]
     pub fn is_over<Location: Ord, Subject>(&self, seen: Option<&Contact<Location, Subject>>) -> bool {
         match seen {
             Some(Contact::Reachable { at, .. }) => at.0 > self.at,
@@ -185,11 +174,10 @@ impl Withdrawal {
 
 // --- [ROUTES]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default)]
 pub struct Routes {
-    pub hostnames: BTreeMap<Hostname, Vec<Route>>,
-    pub edges: BTreeMap<Hostname, Edge>,
+    pub hostnames: BTreeMap<Hostname, Vec<Route>> = BTreeMap::new(),
+    pub edges: BTreeMap<Hostname, Edge> = BTreeMap::new(),
 }
 
 impl<Routed: Borrow<Addressed>> From<&[Routed]> for Routes {
@@ -240,41 +228,38 @@ impl From<&Carrier> for Address {
 }
 
 impl Carrier {
-    #[must_use]
     pub const fn machine(&self) -> &Id<{ Kind::Machine }> {
         match self {
             Self::Entrance(machine) | Self::ServiceProxy(machine) => machine,
         }
     }
 
-    #[must_use]
     pub fn place(&self) -> ComputeTarget { self.machine().clone().into() }
 
     pub(crate) const fn is_entrance(&self) -> bool { matches!(self, Self::Entrance(_)) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Version {
     pub weight: NonZero<u32>,
-    pub backends: BTreeMap<String, ComputeTarget>,
+    pub backends: BTreeMap<String, ComputeTarget> = BTreeMap::new(),
     pub routes: Routes,
 }
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Publication {
     pub file: String,
     #[serde_as(as = "Vec<(_, _)>")]
-    pub split: BTreeMap<Revision, Version>,
+    pub split: BTreeMap<Revision, Version> = BTreeMap::new(),
     #[serde_as(as = "Option<Vec<(_, _)>>")]
-    pub former: Option<BTreeMap<Revision, Version>>,
+    pub former: Option<BTreeMap<Revision, Version>> = None,
     pub routes: RouteState<Carrier>,
     pub clusters: RouteState<Id<{ Kind::Cluster }>, Traffic>,
 }
 
 impl Publication {
+    pub(crate) fn new(file: String) -> Self { Self { file, split: BTreeMap::new(), former: None, routes: RouteState::default(), clusters: RouteState::default() } }
+
     // --- [REVISIONS]
 
     pub(crate) fn label(Revision { at, id }: Revision) -> String { format!("{id}_{}", at.as_microsecond()) }
@@ -298,49 +283,41 @@ impl Publication {
 
     // --- [CARRIERS]
 
-    pub(crate) const fn is_switching(&self) -> bool { matches!(self.routes, RouteState::Switching(_)) || matches!(self.clusters, RouteState::Switching(_)) }
+    pub(crate) const fn is_switching(&self) -> bool { self.routes.is_switching() || self.clusters.is_switching() }
 
-    pub(crate) fn is_empty(&self) -> bool { !self.is_switching() && self.routes.served().all(|(_, routes)| routes.is_empty()) && self.clusters.served().all(|(_, traffic)| traffic.is_empty()) }
+    fn carriers(&self) -> impl Iterator<Item = &Carrier> { self.routes.serving.iter().filter(|(_, routes)| !routes.is_empty()).map(|(carrier, _)| carrier) }
+
+    pub(crate) fn is_empty(&self) -> bool { !self.is_switching() && self.carriers().next().is_none() && self.clusters.serving.values().all(Traffic::is_empty) }
 
     pub(crate) fn names(&self) -> BTreeMap<Id<{ Kind::Cluster }>, Names> {
-        self.clusters.served().filter(|(_, traffic)| !traffic.is_empty()).map(|(cluster, traffic)| (cluster.clone(), traffic.into())).collect()
+        self.clusters.serving.iter().filter(|(_, traffic)| !traffic.is_empty()).map(|(cluster, traffic)| (cluster.clone(), traffic.into())).collect()
     }
 
-    pub(crate) fn knows(&self, carrier: &Carrier) -> bool { self.routes.served().any(|(known, _)| known == carrier) }
+    pub(crate) fn knows(&self, carrier: &Carrier) -> bool { self.routes.serving.contains_key(carrier) }
 
-    pub(crate) fn is_entered(&self) -> bool { self.routes.served().any(|(carrier, routes)| carrier.is_entrance() && !routes.is_empty()) }
+    pub(crate) fn is_entered(&self) -> bool { self.carriers().any(Carrier::is_entrance) }
 
     pub(crate) fn is_routed(&self) -> bool { iter::chain(&self.split, self.former.iter().flatten()).any(|(_, version)| !version.routes.is_empty()) }
 
-    fn fronted(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
-        self.routes.served().filter(|(carrier, routes)| !carrier.is_entrance() && !routes.is_empty()).map(|(carrier, _)| carrier.machine())
-    }
+    fn fronted(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.carriers().filter(|carrier| !carrier.is_entrance()).map(Carrier::machine) }
 
-    pub(crate) fn is_answered_by(&self, carrier: &Carrier) -> bool { self.routes.routes(carrier).is_some_and(|routes| !routes.is_empty()) }
+    pub(crate) fn is_answered_by(&self, carrier: &Carrier) -> bool { self.carriers().any(|serving| serving == carrier) }
 
-    fn is_carried_by(&self, carrier: &Carrier) -> bool {
-        let next = self.routes.changes().filter(|_| self.is_switching()).and_then(|changes| changes.get(carrier)).map(|change| &change.next);
-        self.is_answered_by(carrier) || next.is_some_and(|routes| !routes.is_empty())
-    }
+    fn is_carried_by(&self, carrier: &Carrier) -> bool { self.is_answered_by(carrier) || self.routes.next.get(carrier).is_some_and(|routes| !routes.is_empty()) }
 
     pub(crate) fn lacks(&self, carrier: &Carrier, exposure: &Exposure) -> bool {
-        let is_entered = || self.clusters.served().any(|(_, traffic)| !traffic.routes.is_empty()) && self.split.values().any(|version| exposure.admits(&version.routes));
-        !self.is_answered_by(carrier) && (self.routes.served().any(|(_, routes)| !routes.is_empty()) || is_entered())
+        let is_entered = || self.clusters.serving.values().any(|traffic| !traffic.routes.is_empty()) && self.split.values().any(|version| exposure.admits(&version.routes));
+        !self.is_answered_by(carrier) && (self.carriers().next().is_some() || is_entered())
     }
 
-    pub(crate) fn is_returnable(&self) -> bool { self.routes.changes().into_iter().flatten().any(|(_, change)| !change.previous.is_empty()) }
+    pub(crate) fn is_returnable(&self) -> bool { self.routes.former.values().any(|routes| !routes.is_empty()) }
 
-    #[must_use]
-    pub(crate) fn without(self, carrier: &Carrier) -> Self { Self { routes: self.routes.without(carrier), ..self } }
+    pub(crate) fn without(self, carrier: &Carrier) -> Self { Self { routes: self.routes.filter(|known| known != carrier), ..self } }
 
-    #[must_use]
-    pub fn joined(self, joining: impl IntoIterator<Item = (Carrier, Change)>) -> Self {
-        let routes = match self.routes {
-            RouteState::Serving(routes) => RouteState::Serving(routes.into_iter().chain(joining.into_iter().map(|(carrier, change)| (carrier, change.next))).collect()),
-            RouteState::Switched(changes) => RouteState::Switched(changes.into_iter().chain(joining).collect()),
-            RouteState::Switching(changes) => RouteState::Switching(changes),
-        };
-        Self { routes, ..self }
+    pub(crate) fn joined(self, joining: RouteState<Carrier>) -> Self {
+        let serving = self.routes.serving.into_iter().chain(joining.serving).collect();
+        let former = self.routes.former.into_iter().chain(joining.former).collect();
+        Self { routes: RouteState { serving, former, ..self.routes }, ..self }
     }
 
     // --- [BACKENDS]
@@ -362,77 +339,67 @@ impl Publication {
 
     pub(crate) fn runs_on(&self, place: &ComputeTarget) -> bool { self.backends().any(|(_, on)| on == place) }
 
-    #[must_use]
     pub(crate) fn settled(self) -> Self { if self.is_switching() { self } else { Self { former: None, routes: self.routes.settled(), clusters: self.clusters.settled(), ..self } } }
+
+    pub(crate) fn returned(self) -> Self { Self { split: self.former.unwrap_or(self.split), former: None, routes: self.routes.abandoned(), clusters: self.clusters.abandoned(), ..self } }
 }
 
 // --- [NAMES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Announcement {
     pub zone: Address,
-    pub destination: Option<Destination>,
+    pub visibility: Visibility = Visibility::Public,
+    pub destination: Option<Destination> = None,
 }
 
 impl Announcement {
     pub(crate) fn new(Addressed { zone, route, .. }: &Addressed, ingress: Option<&Ingress>) -> Self {
         let entered = |Ingress { entrances, ttl, .. }: &Ingress| Destination::Entrances { entrances: entrances.clone(), ttl: *ttl };
-        Self { zone: zone.id().into(), destination: route.edge.clone().map(Destination::Edge).or_else(|| ingress.map(entered)) }
+        Self { zone: zone.id().into(), visibility: route.visibility, destination: route.edge.clone().map(Destination::Edge).or_else(|| ingress.map(entered)) }
     }
+
+    pub(crate) fn withdrawal(known: &HostnameRecords) -> Self { Self { zone: known.declared.id().into(), visibility: known.visibility, .. } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub enum Destination {
     Edge(Edge),
     Entrances { entrances: NEVec<route::Entrance>, ttl: Option<NonZero<u32>> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct HostnameRecords {
     pub declared: Box<DnsZone>,
-    pub account: Option<String>,
     pub visibility: Visibility,
-    pub is_moving: bool,
+    pub is_moving: bool = false,
     pub publication: zirbana_dns::Publication,
-    pub mirror: Option<zirbana_dns::Publication>,
 }
 
-impl Staged for HostnameRecords {
-    fn stage(&self) -> &'static str {
-        let unfinished = iter::chain([&self.publication], &self.mirror).find(|copy| copy.stage != Stage::Served);
+impl HostnameRecords {
+    pub(super) fn stage(&self) -> &'static str {
+        let unfinished = self.publication.copies().find(|copy| copy.stage != Stage::Served);
         match unfinished.unwrap_or(&self.publication).stage {
-            Stage::Unsent { .. } => "unsent",
-            Stage::Sent { .. } => "sent",
+            Stage::Unsent => "unsent",
+            Stage::Sent => "sent",
             Stage::Accepted { .. } => "accepted",
             Stage::Served => "served",
         }
     }
-
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 zirbana::Rewrite! {
     Infrastructure:
-    Change<Traffic>,
     Traffic,
+    zirbana_reverse_proxy::traefik::Routes,
 }
 
-fn after(from: Timestamp, drain: Option<Duration>) -> Timestamp { from.checked_add(drain.map_or_default(core::time::Duration::from)).unwrap_or(Timestamp::MAX) }
-
-impl<K: Ord + fmt::Display + Rewrite<Infrastructure>, R: Rewrite<Infrastructure>> Rewrite<Infrastructure> for RouteState<K, R>
-where Change<R>: Rewrite<Infrastructure>
-{
+impl<K: Ord + fmt::Display + Rewrite<Infrastructure>, R: Rewrite<Infrastructure>> Rewrite<Infrastructure> for RouteState<K, R> {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
-        match self {
-            Self::Serving(routes) => Self::Serving(Rewrite::<Infrastructure>::rewritten(routes, rewriter)),
-            Self::Switching(changes) => Self::Switching(Rewrite::<Infrastructure>::rewritten(changes, rewriter)),
-            Self::Switched(changes) => Self::Switched(Rewrite::<Infrastructure>::rewritten(changes, rewriter)),
-        }
+        let [serving, next, former] = [self.serving, self.next, self.former].map(|side| Rewrite::<Infrastructure>::rewritten(side, rewriter));
+        Self { serving, next, former }
     }
 }
 
@@ -443,8 +410,8 @@ impl Snapshot {
 
     pub(crate) fn published(&self) -> impl Iterator<Item = (Address, &Publication)> { self.publications.iter().filter_map(|(address, publication)| Some((address.parent()?, publication))) }
 
-    pub fn led_into(&self, cluster: &Id<{ Kind::Cluster }>) -> impl Iterator<Item = (Address, &Publication)> {
-        self.published().filter(move |(_, publication)| publication.clusters.routes(cluster).is_some())
+    pub(crate) fn led_into(&self, cluster: &Id<{ Kind::Cluster }>) -> impl Iterator<Item = (Address, &Publication)> {
+        self.published().filter(move |(_, publication)| publication.clusters.serving.contains_key(cluster))
     }
 
     pub(crate) fn led(&self) -> impl Iterator<Item = &Hostname> { self.publications.values().flat_map(Publication::hostnames) }
@@ -453,7 +420,7 @@ impl Snapshot {
 
     pub(crate) fn answered_directly(&self) -> impl Iterator<Item = &Hostname> {
         let led = self.publications.values().flat_map(Publication::serving).flat_map(|version| version.routes.led());
-        led.filter(|led| led.route.visibility == Visibility::Public && led.edge.is_none()).map(|led| led.hostname)
+        led.filter(|led| led.is_direct()).map(|led| led.hostname)
     }
 
     pub(crate) fn backends(&self) -> BTreeMap<ComputeTarget, BTreeSet<String>> {
@@ -511,7 +478,6 @@ impl Snapshot {
         self.published().filter(move |(_, publication)| publication.is_carried_by(&carrier))
     }
 
-    #[must_use]
     pub fn lacking(&self, machine: &Id<{ Kind::Machine }>) -> BTreeSet<Address> {
         let (carrier, exposure) = (Carrier::Entrance(machine.clone()), self.exposure());
         let is_serving = self.serving_machines().any(|serving| serving == *machine);
@@ -520,15 +486,14 @@ impl Snapshot {
 
     pub(crate) fn incomplete(&self) -> BTreeSet<Address> { self.serving_machines().flat_map(|machine| self.lacking(&machine)).collect() }
 
-    #[must_use]
     pub fn is_only_entrance(&self, machine: &Id<{ Kind::Machine }>) -> bool {
         let others = self.serving_machines().filter(|other| other != machine).map(Carrier::Entrance).collect::<Vec<_>>();
         let shows = |(cluster, traffic): (&Id<{ Kind::Cluster }>, &Traffic)| {
             let gateway = self.entrances.get(&Address::from(cluster).child(Segment::Ingress)).filter(|_| !traffic.routes.is_empty());
             gateway.is_some_and(|gateway| !(gateway.exposure.public.is_empty() && gateway.hostnames.is_empty()))
         };
-        let is_direct = |publication: &Publication| publication.split.values().flat_map(|version| version.routes.led()).all(|led| led.route.visibility == Visibility::Public && led.edge.is_none());
-        let is_elsewhere = |publication: &Publication| others.iter().any(|other| publication.is_answered_by(other)) || (publication.clusters.served().any(shows) && is_direct(publication));
+        let is_direct = |publication: &Publication| !publication.split.values().flat_map(|version| version.routes.led()).any(|led| !led.is_direct());
+        let is_elsewhere = |publication: &Publication| others.iter().any(|other| publication.is_answered_by(other)) || (publication.clusters.serving.iter().any(shows) && is_direct(publication));
         self.entrance(machine).is_some() && self.carried(machine).any(|(_, publication)| !is_elsewhere(publication))
     }
 
@@ -539,7 +504,6 @@ impl Snapshot {
         own.filter(|address| !shared.contains(address)).copied().collect()
     }
 
-    #[must_use]
     pub fn drain_left(&self, machine: &Id<{ Kind::Machine }>, now: Timestamp) -> core::time::Duration {
         let carried = self.carried(machine).map(|(workload, _)| after(now, self.drain(&workload)));
         let withdrawn = self.entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref()?.ends());
@@ -554,7 +518,7 @@ impl Snapshot {
 
     fn drain(&self, workload: &Address) -> Option<Duration> {
         let copies = self.replicas.get(workload).into_iter().flat_map(|replicas| replicas.members.values()).map(|member| member.drain);
-        copies.chain(self.work(workload).and_then(Container::work).map(|container| container.keep.drains_within())).max()
+        copies.chain(self.work_of::<Container>(workload).map(|container| container.declared.keep.drains_within())).max()
     }
 
     pub(crate) fn is_occupied(&self, machine: &Id<{ Kind::Machine }>) -> bool {

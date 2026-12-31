@@ -5,6 +5,7 @@ use std::path::Path;
 
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
+use strum::VariantArray;
 use zirbana_filesystem::Download;
 use zirbana_terminal::process::ExitStatus;
 
@@ -18,7 +19,7 @@ use crate::machine::{Machine, poll};
 
 // --- [MANAGERS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
 pub enum PackageManager {
     Apt,
     Dnf,
@@ -27,91 +28,81 @@ pub enum PackageManager {
     Zypper,
 }
 
+struct Scripts {
+    families: &'static [&'static str],
+    list: &'static str,
+    offered: &'static str,
+    install: &'static str,
+    remove: &'static str,
+}
+
 impl PackageManager {
-    const fn list(self) -> &'static str {
+    const fn scripts(self) -> Scripts {
+        const RPM: &str = r"exec rpm --query --all --queryformat='install installed\t%{NAME}\t%{ARCH}\t%{EVR}\n'";
         match self {
-            Self::Apt => r"exec dpkg-query --show --showformat='${db:Status-Want} ${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\n'",
-            Self::Dnf | Self::Zypper => r"exec rpm --query --all --queryformat='install installed\t%{NAME}\t%{ARCH}\t%{EVR}\n'",
-            Self::Apk =>
-                r#"
-                printed=$(apk list --installed) || exit
-                printf '%s\n' "$printed" |
-                    awk 'match($1, /-[^-]*-r[0-9]+$/) { printf "install installed\t%s\t%s\t%s\n", substr($1, 1, RSTART - 1), $2, substr($1, RSTART + 1) }'"#,
-            Self::Pacman =>
-                r#"
-                printed=$(pacman --query --info) || exit
-                printf '%s\n' "$printed" |
-                    awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { version = $2 } $1 == "Architecture" { printf "install installed\t%s\t%s\t%s\n", name, $2, version }'"#,
-        }
-    }
-
-    const fn offered(self) -> &'static str {
-        match self {
-            Self::Apt =>
-                r#"
-                candidates() { apt-cache policy -- "$@" | awk '/^[^ ].*:$/ { name = substr($0, 1, length($0) - 1) } $1 == "Candidate:" && $2 != "(none)" { printf "%s\t%s\n", name, $2 }'; }
-                is_whole() { test "$(printf '%s\n' "$offered" | grep -c .)" -ge "$1"; }
-                offered=$(candidates "$@")
-                is_whole "$#" || {
-                    apt-get update -qq >&2
-                    updated=$?
+            Self::Apt => Scripts {
+                families: &["debian", "ubuntu"],
+                list: r"exec dpkg-query --show --showformat='${db:Status-Want} ${db:Status-Status}\t${Package}\t${Architecture}\t${Version}\n'",
+                offered: r#"
+                    candidates() { apt-cache policy -- "$@" | awk '/^[^ ].*:$/ { name = substr($0, 1, length($0) - 1) } $1 == "Candidate:" && $2 != "(none)" { printf "%s\t%s\n", name, $2 }'; }
+                    is_whole() { test "$(printf '%s\n' "$offered" | grep -c .)" -ge "$1"; }
                     offered=$(candidates "$@")
-                    is_whole "$#" || test "$updated" -eq 0 || exit "$updated"
-                }
-                printf '%s\n' "$offered""#,
-            Self::Dnf => r#"exec dnf --quiet repoquery --latest-limit=1 --queryformat='%{name}\t%{evr}\n' "$@""#,
-            Self::Apk =>
-                r#"
-                printed=$(apk list --update-cache --available -- "$@") || exit
-                printf '%s\n' "$printed" | awk 'match($1, /-[^-]*-r[0-9]+$/) { printf "%s\t%s\n", substr($1, 1, RSTART - 1), substr($1, RSTART + 1) }'"#,
-            Self::Pacman =>
-                r#"
-                pacman --sync --refresh >&2 || exit
-                pacman --sync --info -- "$@" 2>/dev/null | awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { printf "%s\t%s\n", name, $2 }'"#,
-            Self::Zypper =>
-                r#"
-                printed=$(zypper --non-interactive --quiet info -- "$@") || test "$?" -eq 104 || exit
-                printf '%s\n' "$printed" | awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { printf "%s\t%s\n", name, $2 }'"#,
-        }
-    }
-
-    const fn install(self, conflicts: Conflicts) -> &'static str {
-        match (self, conflicts) {
-            (Self::Apt, Conflicts::Refuse) => r#"apt-get update -qq || :; exec apt-get install -y -qq --no-remove -o Dpkg::Options::=--force-confold -- "$@""#,
-            (Self::Apt, Conflicts::Remove) => r#"apt-get update -qq || :; exec apt-get install -y -qq -o Dpkg::Options::=--force-confold -- "$@""#,
-            (Self::Dnf, Conflicts::Refuse) => r#"exec dnf --setopt=exit_on_lock=True install -y -q "$@""#,
-            (Self::Dnf, Conflicts::Remove) => r#"exec dnf --setopt=exit_on_lock=True install -y -q --allowerasing "$@""#,
-            (Self::Apk, Conflicts::Refuse | Conflicts::Remove) => r#"exec apk add --no-cache -- "$@""#,
-            (Self::Pacman, Conflicts::Refuse | Conflicts::Remove) => r#"exec pacman --noconfirm --needed --sync -- "$@""#,
-            (Self::Zypper, Conflicts::Refuse | Conflicts::Remove) => r#"exec zypper --non-interactive install -- "$@""#,
-        }
-    }
-
-    const fn remove(self) -> &'static str {
-        match self {
-            Self::Apt => r#"exec apt-get remove -y -qq -- "$@""#,
-            Self::Dnf => r#"exec dnf --setopt=exit_on_lock=True remove -y -q "$@""#,
-            Self::Apk => r#"exec apk del -- "$@""#,
-            Self::Pacman => r#"exec pacman --noconfirm --remove -- "$@""#,
-            Self::Zypper => r#"exec zypper --non-interactive remove -- "$@""#,
+                    is_whole "$#" || {
+                        flock --verbose --timeout 300 /var/lib apt-get update -qq >&2
+                        updated=$?
+                        offered=$(candidates "$@")
+                        is_whole "$#" || test "$updated" -eq 0 || exit "$updated"
+                    }
+                    printf '%s\n' "$offered""#,
+                install: r#"apt-get update -qq || :; exec apt-get install -y -qq ${refuse:+--no-remove} -o Dpkg::Options::=--force-confold -- "$@""#,
+                remove: r#"exec apt-get remove -y -qq -- "$@""#,
+            },
+            Self::Dnf => Scripts {
+                families: &["fedora", "rhel"],
+                list: RPM,
+                offered: r#"exec dnf --quiet repoquery --latest-limit=1 --queryformat='%{name}\t%{evr}\n' "$@""#,
+                install: r#"exec dnf --setopt=exit_on_lock=True install -y -q ${remove:+--allowerasing} "$@""#,
+                remove: r#"exec dnf --setopt=exit_on_lock=True remove -y -q "$@""#,
+            },
+            Self::Apk => Scripts {
+                families: &["alpine"],
+                list: r#"
+                    printed=$(apk list --installed) || exit
+                    printf '%s\n' "$printed" |
+                        awk 'match($1, /-[^-]*-r[0-9]+$/) { printf "install installed\t%s\t%s\t%s\n", substr($1, 1, RSTART - 1), $2, substr($1, RSTART + 1) }'"#,
+                offered: r#"
+                    printed=$(apk list --update-cache --available -- "$@") || exit
+                    printf '%s\n' "$printed" | awk 'match($1, /-[^-]*-r[0-9]+$/) { printf "%s\t%s\n", substr($1, 1, RSTART - 1), substr($1, RSTART + 1) }'"#,
+                install: r#"exec apk add --no-cache -- "$@""#,
+                remove: r#"exec apk del -- "$@""#,
+            },
+            Self::Pacman => Scripts {
+                families: &["arch"],
+                list: r#"
+                    printed=$(pacman --query --info) || exit
+                    printf '%s\n' "$printed" |
+                        awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { version = $2 } $1 == "Architecture" { printf "install installed\t%s\t%s\t%s\n", name, $2, version }'"#,
+                offered: r#"
+                    pacman --sync --refresh >&2 || exit
+                    pacman --sync --info -- "$@" 2>/dev/null | awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { printf "%s\t%s\n", name, $2 }'"#,
+                install: r#"exec pacman --noconfirm --needed --sync -- "$@""#,
+                remove: r#"exec pacman --noconfirm --remove -- "$@""#,
+            },
+            Self::Zypper => Scripts {
+                families: &["suse"],
+                list: RPM,
+                offered: r#"
+                    printed=$(zypper --non-interactive --quiet info -- "$@") || test "$?" -eq 104 || exit
+                    printf '%s\n' "$printed" | awk -F ' *: ' '$1 == "Name" { name = $2 } $1 == "Version" { printf "%s\t%s\n", name, $2 }'"#,
+                install: r#"exec zypper --non-interactive install -- "$@""#,
+                remove: r#"exec zypper --non-interactive remove -- "$@""#,
+            },
         }
     }
 }
 
 impl Distribution {
-    #[must_use]
-    pub fn package_manager(&self) -> Option<PackageManager> {
-        const FAMILIES: [(&str, PackageManager); 7] = [
-            ("debian", PackageManager::Apt),
-            ("ubuntu", PackageManager::Apt),
-            ("fedora", PackageManager::Dnf),
-            ("rhel", PackageManager::Dnf),
-            ("alpine", PackageManager::Apk),
-            ("arch", PackageManager::Pacman),
-            ("suse", PackageManager::Zypper),
-        ];
-        FAMILIES.into_iter().find_map(|(family, manager)| self.is_like(family).then_some(manager))
-    }
+    pub fn package_manager(&self) -> Option<PackageManager> { PackageManager::VARIANTS.iter().copied().find(|manager| manager.scripts().families.iter().any(|family| self.is_like(family))) }
 }
 
 // --- [PACKAGES]
@@ -136,6 +127,8 @@ impl Package {
         let architecture = specification.strip_prefix(self.name.as_str());
         architecture.is_some_and(|rest| rest.is_empty() || rest.strip_prefix([':', '.']) == Some(self.architecture.as_str()))
     }
+
+    pub fn is_installed_as(&self, specification: &str) -> bool { self.state == PackageState::Installed && self.is_named(specification) }
 }
 
 struct Installed {
@@ -148,7 +141,7 @@ impl Installed {
     async fn observe(machine: &Machine) -> Result<Self, MachineError> {
         let distribution = Distribution::observe(machine).await?;
         let manager = distribution.package_manager().ok_or_else(|| machine.failed(format!("manage packages on {distribution}, whose package manager is unknown"), None))?;
-        let reply = machine.exec(shell(manager.list())).await?;
+        let reply = machine.exec(shell(manager.scripts().list)).await?;
         let reply = str::from_utf8(&reply).map_err(|source| machine.malformed("list of packages", Some(source.into())))?;
         let packages = reply.lines().filter_map(|line| {
             let listed = line.split('\t').collect_array::<4>().and_then(|[state, name, architecture, version]| Some((state.split_once(' ')?, name, architecture, version)));
@@ -165,11 +158,7 @@ impl Installed {
         Ok(Self { distribution, manager, packages })
     }
 
-    fn missing<'name>(&self, packages: &[&'name str]) -> Vec<&'name str> {
-        packages.iter().copied().filter(|name| !self.packages.iter().any(|package| package.state == PackageState::Installed && package.is_named(name))).collect()
-    }
-
-    fn present<'name>(&self, packages: &[&'name str]) -> Vec<&'name str> { packages.iter().copied().filter(|name| self.packages.iter().any(|package| package.is_named(name))).collect() }
+    fn missing<'name>(&self, packages: &[&'name str]) -> Vec<&'name str> { packages.iter().copied().filter(|name| !self.packages.iter().any(|package| package.is_installed_as(name))).collect() }
 }
 
 // --- [REPOSITORIES]
@@ -211,16 +200,15 @@ impl Repository {
     async fn is_listed(&self, machine: &Machine) -> Result<bool, MachineError> {
         const TARGETS: [&str; 5] = ["apt-get", "indextargets", "--no-release-info", "--format", "$(REPO_URI) $(RELEASE)"];
         match self {
-            Self::Apt { uri, suite, .. } => {
-                let targets = String::from_utf8_lossy_owned(machine.exec(TARGETS).await?);
-                Ok(targets.lines().filter_map(|line| line.split_once(' ')).any(|(listed, release)| listed.trim_end_matches('/') == uri.trim_end_matches('/') && release == suite))
-            }
+            Self::Apt { uri, suite, .. } =>
+                Ok(machine.text(TARGETS).await?.lines().filter_map(|line| line.split_once(' ')).any(|(listed, release)| listed.trim_end_matches('/') == uri.trim_end_matches('/') && release == suite)),
             Self::Dnf { .. } => Ok(false),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "lowercase")]
 pub enum Conflicts {
     Refuse,
     Remove,
@@ -235,37 +223,24 @@ pub struct Software<'name> {
 
 impl Software<'_> {
     pub async fn install(&self, machine: &Machine, repository: impl Fn(&Distribution) -> Option<Repository>, within: Duration) -> Result<(), MachineError> {
-        machine.wait_for_package_manager(|| self.converge(machine, &repository), within).await
-    }
-
-    async fn converge(&self, machine: &Machine, repository: &impl Fn(&Distribution) -> Option<Repository>) -> Result<(), MachineError> {
-        let Self { name, packages, conflicts } = *self;
-        let installed = Installed::observe(machine).await?;
-        let (Installed { distribution, manager, .. }, missing) = (&installed, installed.missing(packages));
-        let Some(repository) = repository(distribution) else {
-            return missing.is_empty().ok_or_else(|| machine.failed(format!("install {name} on {distribution}, for which it has no packages"), None));
+        let (Self { name, packages, conflicts }, repository) = (*self, &repository);
+        let installing = async |installed: Installed| {
+            let (Installed { distribution, manager, .. }, missing) = (&installed, installed.missing(packages));
+            let Some(repository) = repository(distribution) else {
+                return missing.is_empty().ok_or_else(|| machine.failed(format!("install {name} on {distribution}, for which it has no packages"), None));
+            };
+            let authorities = missing.first().map(|_| "ca-certificates");
+            machine.install_packages(*manager, Conflicts::Refuse, &installed.missing(authorities.as_slice())).await?;
+            let files = repository.outdated(machine, name, !missing.is_empty()).await?;
+            machine.root().configure(files, machine.install_packages(*manager, conflicts, &missing)).await.map(drop)
         };
-        let authorities: &[&str] = match missing.first() {
-            Some(_) if *manager == PackageManager::Apt => &["ca-certificates"],
-            Some(_) | None => &[],
-        };
-        machine.change_packages(manager.install(Conflicts::Refuse), &installed.missing(authorities)).await?;
-        let files = repository.outdated(machine, name, !missing.is_empty()).await?;
-        machine.root().configure(files, machine.change_packages(manager.install(conflicts), &missing)).await.map(drop)
+        machine.converge_packages(packages, installing, within).await
     }
 
     pub async fn remove(&self, machine: &Machine, within: Duration) -> Result<(), MachineError> {
         machine.remove_packages(self.packages, within).await?;
         machine.root().place(iter::chain(apt_files(self.name), dnf_files(self.name)).map(|path| (path, Content::Absent))).await.map(drop)
     }
-}
-
-// --- [CHANGES]
-
-#[derive(Clone, Copy)]
-enum Change {
-    Install,
-    Remove,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -275,22 +250,12 @@ fn apt_files(name: &str) -> [String; 3] { [format!("/etc/apt/sources.list.d/{nam
 fn dnf_files(name: &str) -> [String; 3] { [format!("/etc/yum.repos.d/{name}.repo"), format!("/etc/pki/rpm-gpg/{name}.asc"), format!("/etc/pki/rpm-gpg/{name}.gpg")] }
 
 impl Machine {
-    pub async fn installed_packages(&self, packages: &[&str]) -> Result<BTreeSet<String>, MachineError> {
-        match packages {
-            [] => Ok(BTreeSet::new()),
-            _ => Installed::observe(self).await.map(|installed| {
-                let missing = installed.missing(packages);
-                packages.iter().filter(|package| !missing.contains(package)).map(|package| (*package).to_owned()).collect()
-            }),
-        }
-    }
-
     pub async fn package_versions(&self, packages: &[&str]) -> Result<BTreeMap<String, String>, MachineError> {
         let installed = Installed::observe(self).await?;
         let missing = installed.missing(packages);
         let offered = match missing.as_slice() {
             [] => Vec::new(),
-            missing => self.root().exec(shell(installed.manager.offered()).args(missing)).await.map_err(|failure| match failure {
+            missing => self.root().exec(shell(installed.manager.scripts().offered).args(missing)).await.map_err(|failure| match failure {
                 locked if is_locked(&locked) => self.failed("refresh its package lists", Some(io::Error::new(ErrorKind::ResourceBusy, locked).into())),
                 failure => failure,
             })?,
@@ -298,7 +263,7 @@ impl Machine {
         let offered = str::from_utf8(&offered).map_err(|source| self.malformed("versions of packages", Some(source.into())))?;
         let offered = offered.lines().filter_map(|line| line.split_once('\t')).map(|(name, version)| (name.to_owned(), version.to_owned()));
         let present = packages.iter().filter_map(|name| {
-            let package = installed.packages.iter().find(|package| package.state == PackageState::Installed && package.is_named(name))?;
+            let package = installed.packages.iter().find(|package| package.is_installed_as(name))?;
             Some(((*name).to_owned(), package.version.clone()))
         });
         Ok(offered.chain(present).collect())
@@ -309,32 +274,34 @@ impl Machine {
     pub async fn ensure_program(&self, program: &str, package: &str, within: Duration) -> Result<(), MachineError> {
         const FIND: &str = r#"program=$(command -v -- "$1") && test "$(basename -- "$(readlink -f -- "$program")")" != busybox"#;
         let find = async || self.run(shell(FIND).args([program])).await;
-        match find().await?.status {
-            ExitStatus::Exited(0) => Ok(()),
-            ExitStatus::Exited(_) | ExitStatus::Signalled(_) => {
-                self.ensure_packages(&[package], within).await?;
-                self.require_success(find().await?, || format!("find `{program}` of the package `{package}`")).map(drop)
-            }
+        if find().await?.status != ExitStatus::Exited(0) {
+            self.ensure_packages(&[package], within).await?;
+            self.require_success(find().await?, format_args!("find `{program}` of the package `{package}`"))?;
         }
+        Ok(())
     }
 
-    pub async fn ensure_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> { self.wait_for_package_manager(|| self.converge(Change::Install, packages), within).await }
+    pub async fn ensure_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> {
+        let installing = async |installed: Installed| self.install_packages(installed.manager, Conflicts::Refuse, &installed.missing(packages)).await;
+        self.converge_packages(packages, installing, within).await
+    }
 
-    pub async fn remove_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> { self.wait_for_package_manager(|| self.converge(Change::Remove, packages), within).await }
-
-    async fn converge(&self, change: Change, packages: &[&str]) -> Result<(), MachineError> {
-        if packages.is_empty() {
-            return Ok(());
-        }
-        let installed = Installed::observe(self).await?;
-        let (script, affected) = match change {
-            Change::Install => (installed.manager.install(Conflicts::Refuse), installed.missing(packages)),
-            Change::Remove => (installed.manager.remove(), installed.present(packages)),
+    pub async fn remove_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> {
+        let removing = async |installed: Installed| {
+            let present = packages.iter().copied().filter(|name| installed.packages.iter().any(|package| package.is_named(name))).collect::<Vec<_>>();
+            self.change_packages(installed.manager.scripts().remove, &present).await
         };
-        self.change_packages(script, &affected).await
+        self.converge_packages(packages, removing, within).await
+    }
+
+    async fn install_packages(&self, manager: PackageManager, conflicts: Conflicts, packages: &[&str]) -> Result<(), MachineError> {
+        self.change_packages(&format!("{conflicts}=1\n{}", manager.scripts().install), packages).await
     }
 
     async fn change_packages(&self, script: &str, packages: &[&str]) -> Result<(), MachineError> {
+        const ALONE: &str = r#"
+            exec 9</var/lib || exit
+            flock -n 9 || { echo "its packages are already locked by another change" >&2; exit 75; }"#;
         const CONFIGURED: &str = r#"
             export DEBIAN_FRONTEND=noninteractive
             test -z "$(ls /var/lib/dpkg/updates 2>/dev/null)" ||
@@ -344,17 +311,27 @@ impl Machine {
         if packages.is_empty() {
             return Ok(());
         }
-        let output = self.root().run(detached(&[CONFIGURED, script].join("\n")).args(packages)).await?;
-        self.require_success(output, || format!("change of the packages {}", packages.join(", "))).map(drop)
+        let output = self.root().run(detached(&[ALONE, "(", CONFIGURED, script, ") 9<&-"].join("\n")).args(packages)).await?;
+        self.require_success(output, format_args!("change of the packages {}", packages.join(", "))).map(drop)
     }
 
-    async fn wait_for_package_manager<Attempt: Future<Output = Result<(), MachineError>>>(&self, change: impl FnMut() -> Attempt, within: Duration) -> Result<(), MachineError> {
-        poll(self.host().into_owned(), "a package change", within, change, is_locked).await
+    async fn converge_packages<Changing: Future<Output = Result<(), MachineError>>>(&self, packages: &[&str], change: impl Fn(Installed) -> Changing, within: Duration) -> Result<(), MachineError> {
+        match packages {
+            [] => Ok(()),
+            _ => poll(self.host().into_owned(), "a package change", within, async || change(Installed::observe(self).await?).await, is_locked).await,
+        }
     }
 }
 
 fn is_locked(failure: &MachineError) -> bool {
-    const LOCKED: [&str; 6] =
-        ["E: Could not get lock ", "locked by another process", " already locked by ", "Failed to obtain rpm transaction lock", "nable to lock database", "System management is locked by "];
+    const LOCKED: [&str; 7] = [
+        "E: Could not get lock ",
+        "locked by another process",
+        " already locked by ",
+        "timeout while waiting to get lock",
+        "Failed to obtain rpm transaction lock",
+        "nable to lock database",
+        "System management is locked by ",
+    ];
     matches!(failure, MachineError::Command { source, .. } if LOCKED.iter().any(|message| source.diagnostic.contains(message)))
 }

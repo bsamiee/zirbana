@@ -2,7 +2,7 @@ use core::cell::RefCell;
 use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::thread::available_parallelism;
 
 use futures::stream::{self, FuturesUnordered};
@@ -14,11 +14,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::time::{Instant, interval};
-use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::{Objects, Outcome};
-use zirbana_monitoring::alerts::History;
-use zirbana_placement::{PlacementConflict, scheduling::Unmet};
+use zirbana_deployment::controller::{Status, UnmetDemand};
+use zirbana_deployment::requests::alerts::AlertListReport;
+use zirbana_placement::PlacementConflict;
 
 use super::lost_machines::copies;
 use super::monitoring::telemetry;
@@ -62,23 +62,8 @@ const MEMBERS: u16 = 3;
 // --- [REPORTS]
 
 #[derive(Debug, Deserialize)]
-struct Controllers {
-    unmet: BTreeMap<Address, Shortage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Shortage {
-    copies: Unmet,
-}
-
-#[derive(Debug, Deserialize)]
 struct Costs {
     total: Vec<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Alerts {
-    machines: Vec<(Name, History)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,8 +141,8 @@ fn per_hour(amount: f64) -> Value { json!({ "amount": amount, "currency": "USD",
 fn processors() -> u16 { available_parallelism().ok().and_then(|count| count.get().try_into().ok()).unwrap_or(1) }
 
 async fn raised(shop: &Deployment) -> Outcome<BTreeSet<String>> {
-    let alerts: Alerts = shop.answer(&["alert", "list", "production"]).await?;
-    Ok(alerts.machines.into_iter().flat_map(|(_, history)| history.alerts).map(|occurrence| occurrence.alert.rule).collect())
+    let AlertListReport { machines } = shop.answer(&["alert", "list", "production"]).await?;
+    Ok(machines.into_values().flat_map(|history| history.alerts).map(|occurrence| occurrence.alert.rule).collect())
 }
 
 fn judged(shop: &Deployment) -> Outcome<Judged> {
@@ -260,7 +245,7 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
     let systems = Runtime::new()?;
     let mut shop = systems.block_on(async { Deployment::on("peak", ["web"]).await?.with_shared_state().await })?;
     let key = shop.credentials.get("ZIRBANA_MACHINE_WEB_KEY").cloned().ok_or("the machine has no login")?;
-    shop.credentials.extend((1..=MEMBERS).map(|member| (format!("ZIRBANA_MACHINE_BURST_{member}_KEY"), key.clone())));
+    shop.author.credentials.extend((1..=MEMBERS).map(|member| (format!("ZIRBANA_MACHINE_BURST_{member}_KEY"), key.clone())));
     let (shop, supplier) = (&shop, &DigitalOcean::new(&shop, MEMBERS.into(), price_list));
     shop.supplied(supplier.clone(), "DIGITALOCEAN_TOKEN", async || {
         let [web] = &shop.machines;
@@ -276,7 +261,7 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
         let lasting = async {
             visitors.served_by(FITTING).await?;
             eventually(async || Ok(raised(shop).await?.contains("demand-unmet").ok_or("no alert says that copies are missing at the peak")?)).await?;
-            Ok::<_, Box<dyn Error>>((copies(&[web], SELL).await?, shop.answer::<Controllers>(&["controller", "status", "production"]).await?, costs().await?))
+            Ok::<_, Box<dyn Error>>((copies(&[web], SELL).await?, shop.answer::<Status>(&["controller", "status", "production"]).await?, costs().await?))
         };
         let ((beside, controllers, paid), peak) = visitors.during(PEAK, lasting).await?;
         assert_within_limits("at the peak", &peak);
@@ -284,7 +269,7 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
         assert!(judged.measured.available >= PEAK.into(), "the monitor judges the visitors of the peak: {judged:?}");
         assert_eq!((beside, supplier.droplets().len()), (vec![2], 1), "two of the {FITTING} copies that answer run on the rented machine");
         assert_eq!(paid.total, [with(per_hour(PRICE), &json!({ "monthly": MONTHLY }))], "one machine is what the shop pays for at the peak");
-        let Shortage { copies: unmet } = controllers.unmet.get(&SELL.parse::<Address>()?).ok_or_else(|| format!("the controller misses no copy: {controllers:?}"))?;
+        let UnmetDemand { copies: unmet, .. } = controllers.unmet.get(&SELL.parse::<Address>()?).ok_or_else(|| format!("the controller misses no copy: {controllers:?}"))?;
         let spent = PlacementConflict::Spend { pool: "machine-pool:burst".parse()?, members: 1 };
         assert_eq!((unmet.placed, unmet.limits.contains(&spent)), (FITTING, true), "the limit on cost is in the way of the rest: {unmet:?}");
         let wanted = usize::try_from(PEAK.div_ceil(PER_COPY))?;

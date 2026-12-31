@@ -1,10 +1,17 @@
 use core::{fmt, num::NonZero};
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytesize::ByteSize;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use futures::future::join_all;
 use itertools::Itertools;
 use oci_spec::image::Arch;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Provider, is_same};
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use zirbana_accounts::Provider;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "hostinger"))]
+use zirbana_accounts::ProviderError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -17,7 +24,7 @@ pub(crate) mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,7 +33,7 @@ pub struct Hardware {
     pub memory_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<String>")]
     pub architectures: Vec<Arch>,
     #[serde(rename = "hardwareWarning", skip_serializing_if = "Option::is_none")]
@@ -41,8 +48,8 @@ impl Hardware {
         Self { vcpus, memory_bytes, ..Self::default() }
     }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(std::error::Report::new(error).to_string()), ..Self::default() } }
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "hostinger"))]
+    pub(crate) fn unknown(error: &ProviderError) -> Self { Self { warning: Some(std::error::Report::new(error).to_string()), ..Self::default() } }
 }
 
 impl fmt::Display for Hardware {
@@ -71,10 +78,9 @@ impl DiskKind {
     #[cfg(any(feature = "azure", feature = "digitalocean", feature = "incus"))]
     pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
 
-    #[must_use]
-    pub fn meets(&self, provider: Provider, requested: &Self) -> bool {
+    pub fn meets(&self, requested: &Self) -> bool {
         let rates = [(requested.iops, self.iops), (requested.throughput, self.throughput)];
-        is_same(provider, &requested.name, &self.name) && rates.into_iter().all(|(requested, current)| requested.is_none() || requested == current)
+        requested.name.eq_ignore_ascii_case(&self.name) && rates.into_iter().all(|(requested, current)| requested.is_none() || requested == current)
     }
 }
 
@@ -86,6 +92,23 @@ impl fmt::Display for DiskKind {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+pub(crate) async fn machine_types<Type, Reading>(
+    provider: Provider,
+    names: impl IntoIterator<Item = [String; 2]>,
+    read: impl Fn([String; 2]) -> Reading,
+) -> BTreeMap<[String; 2], Result<Type, ProviderError>>
+where
+    Reading: Future<Output = Result<Option<Type>, ProviderError>>,
+{
+    let names = names.into_iter().collect::<BTreeSet<_>>();
+    let reads = names.into_iter().map(async |name| {
+        let listed = read(name.clone()).await.and_then(|listed| listed.ok_or_else(|| provider.refuse(&name[1], "its location lists no such type of machine")));
+        (name, listed)
+    });
+    join_all(reads).await.into_iter().collect()
+}
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 pub(crate) fn architecture(name: &str) -> Arch {

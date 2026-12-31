@@ -24,7 +24,8 @@ use zirbana::reference::Segment;
 use zirbana_backup::Subject;
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_deployment::retirement::Retirement;
-use zirbana_deployment::retirement::report::{Outcome, Reason, Settlement, Target};
+use zirbana_deployment::retirement::report::{Outcome, Reason, Removals, Settlement, Target};
+use zirbana_deployment::state::work::Disclosed;
 use zirbana_docker_tests::Outage;
 use zirbana_faults::Fault;
 use zirbana_placement::catalog::ServiceEngine;
@@ -35,10 +36,10 @@ use zirbana_state_tests::holder;
 
 use super::backups::in_an_hour;
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, app, internet};
+use crate::support::deployment::{Deployment, app, internet};
 use crate::support::machines::{Machine, private_url};
-use crate::support::stores::{Answer, Tenant, archive_store_on};
-use crate::support::{BUSYBOX, interrupt_worker, succeeded, unique, variant};
+use crate::support::stores::{Answer, Archives, Tenant, archive_store_on};
+use crate::support::{BUSYBOX, WITHIN, interrupt_worker, succeeded, unique, variant};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -73,9 +74,9 @@ fn removal<const MACHINES: usize>(shop: &Deployment<MACHINES>, data: &[&str]) ->
     shop.engine(&["destroy", "production", "--apply", "--json"].into_iter().chain(named).collect::<Vec<_>>())
 }
 
-async fn review<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Result<Retirement, Box<dyn Error>> {
+async fn review<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Result<Retirement<Disclosed>, Box<dyn Error>> {
     let output = timeout(WITHIN, shop.engine(&["destroy", "production", "--json"]).output()).await??;
-    variant(succeeded(output)?.as_bytes())
+    Ok(read(succeeded(output)?.as_bytes())?)
 }
 
 async fn mounted(machine: &Machine) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
@@ -108,7 +109,7 @@ async fn what_was_named_goes_and_a_server_stays_with_what_others_have_on_it(#[ca
         let instances = groups.iter().flat_map(|(id, names)| KINDS.map(|service| sharing(service, &format!("instance:{id}-{service}"), names)));
         shop.define(&json!(apps.collect::<Vec<_>>()), &json!({ "instances": instances.collect::<Vec<_>>(), "selfHosted": selected }))
     };
-    let administrator = async |neighbor: &str, name: &str| -> Result<Tenant, Box<dyn Error>> { Tenant::administrator(&shop.state().await?, neighbor, name)?.through(web).await };
+    let administrator = async |neighbor: &str, name: &str| -> Result<Tenant, Box<dyn Error>> { Tenant::administrator(&web.docker, &shop.state().await?, neighbor, name).await?.through(web).await };
 
     declare(&[&[ALONE][..], &BESIDE_OTHERS].concat())?;
     shop.converge().await?;
@@ -187,7 +188,7 @@ async fn a_database_protected_later_and_its_archives_outlast_the_app_until_an_ap
     const DATABASES: &str = "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
     let shop = Deployment::start("protected").await?;
     let [web] = &shop.machines;
-    let (endpoint, [writer, deletion], _joined) = archive_store_on(&shop.network, "archives").await?;
+    let Archives { endpoint, writer, deletion, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
     let deploy = async |protect: Option<bool>| -> Result<(), Box<dyn Error>> {
         let database = |name: &str, options: Value| holding(name, &json!({ "db": { "postgres": options } }));
         let (names, apps): (Vec<_>, Vec<_>) = iter::once(("blog", database("blog", json!({})))).chain(protect.map(|protect| ("web", database("web", json!({ "protect": protect }))))).unzip();
@@ -205,11 +206,11 @@ async fn a_database_protected_later_and_its_archives_outlast_the_app_until_an_ap
         let answer = succeeded(shop.engine(&[&["backup"][..], arguments, &["--json"]].concat()).envs(writer).output().await?)?;
         Ok(read::<Saved>(answer.as_bytes())?.archives)
     };
-    let saved = archives(&["create", "production", "--instance", "rows", "--database", "web_db"]).await?;
+    let saved = archives(&["create", "production", "rows/web_db"]).await?;
     let [Archive { id, subject: Subject { service, name } }] = saved.as_slice() else { return Err(format!("one database has one archive: {saved:?}").into()) };
     deploy(None).await?;
     let volumes = web.volumes().await?;
-    let removals = [removal(&shop, &DATA), shop.engine(&["backup", "remove", "production", service, name, id, "--apply"])];
+    let removals = [removal(&shop, &DATA), shop.engine(&["backup", "remove", "production", &format!("{service}/{name}"), id, "--apply"])];
     for mut refused in removals {
         let output = refused.envs(deletion).output().await?;
         assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::DataErr), "{output:?}");
@@ -329,7 +330,7 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     const QUERY: &str = r#"exec psql "$ZIRBANA_DB_URL" -X --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1 --set=VERBOSITY=sqlstate --command "$1""#;
     let shop = Deployment::start("adopted").await?;
     let [machine] = &shop.machines;
-    let (endpoint, [writer, _], _joined) = archive_store_on(&shop.network, "archives").await?;
+    let Archives { endpoint, writer, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
     let declare = |names: &[&str], origin: Option<&str>| {
         let source = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
         let apps = names.iter().map(|name| with(holding(name, &json!({ "db": { "postgres": {} } })), &source)).collect::<Vec<_>>();
@@ -466,8 +467,8 @@ async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data
         assert_eq!((units()?, web.components().await?), (BTreeSet::from([theirs.clone()]), BTreeMap::new()), "only what somebody else installed runs on, once {named:?} was named");
         assert_eq!(web.volumes().await?, *left, "data goes once it is named: {named:?}");
     }
-    let Retirement { actions, outcomes, .. } = review(&shop).await?;
-    assert!(actions.is_empty() && outcomes.is_empty(), "the server is forgotten with its last data: {actions:?} {outcomes:?}");
+    let Retirement { removals, outcomes, .. } = review(&shop).await?;
+    assert_eq!((removals, outcomes), (Removals::default(), Vec::new()), "the server is forgotten with its last data");
     Ok(())
 }
 
@@ -476,7 +477,7 @@ async fn an_app_moves_to_the_next_server_with_its_archived_rows_once_a_dead_one_
     const FORMER: &str = "machine:web";
     let shop = Deployment::on("dead", ["web", "edge"]).await?;
     let [web, edge] = &shop.machines;
-    let (endpoint, [writer, _], _joined) = archive_store_on(&shop.network, "archives").await?;
+    let Archives { endpoint, writer, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
     let declare = |machine: &Machine| {
         let app = holding("web", &json!({ "db": { "postgres": {} } }));
         shop.define(&json!([app]), &json!({ "machines": [machine.declaration()], "instances": [sharing("postgres", "instance:rows", &["web"])], "backup": archiving(&endpoint) }))
@@ -497,13 +498,12 @@ async fn an_app_moves_to_the_next_server_with_its_archived_rows_once_a_dead_one_
     assert!([&refused.stdout, &refused.stderr].iter().any(|text| String::from_utf8_lossy(text).contains("instance:rows")), "nothing names the server whose data is on the dead machine: {refused:?}");
     succeeded(removal(&shop, &["app:web/database:db", FORMER]).output().await?)?;
     shop.converge().await?;
-    archived(&["restore", "production", "rows", "--database", "web_db", "--keep-until", &in_an_hour(), "--apply"]).await?;
+    archived(&["restore", "production", "rows/web_db", "--keep-until", &in_an_hour(), "--apply"]).await?;
     container(edge, "app:web").await?;
     let words: Vec<String> = sqlx::query_scalar("SELECT word FROM kept").fetch_all(&mut shop.postgres(edge, "web_db").await?).await?;
     assert_eq!(words, ["archived"], "the rows on the next server");
-    let Retirement { actions, outcomes, .. } = review(&shop).await?;
-    let targets = actions.iter().map(|(target, _)| target).chain(outcomes.iter().map(|outcome| &outcome.target));
-    let left = targets.map(ToString::to_string).filter(|target| target.contains(FORMER)).collect::<Vec<_>>();
+    let Retirement { removals, outcomes, .. } = review(&shop).await?;
+    let left = removals.resources.keys().map(ToString::to_string).chain(outcomes.iter().map(|outcome| outcome.target.to_string())).filter(|target| target.contains(FORMER)).collect::<Vec<_>>();
     assert_eq!(left, Vec::<String>::new(), "nothing of the dead server is remembered");
     Ok(())
 }
@@ -534,7 +534,7 @@ async fn a_saved_removal_takes_no_volume_that_somebody_uses_or_made_again_since(
     let owned = volumes.iter().map(|(user, volume)| (user.replace("container:writer", "volume:files"), volume.clone())).collect::<BTreeMap<_, _>>();
     assert_eq!(told.collect::<BTreeMap<_, _>>(), owned, "a review says whose each volume is: {outcomes:?}");
 
-    let claim = shop.store().open(&literal!(Name, "production"), Scope::everything(), &holder("former engine")).await?;
+    let claim = shop.store.open(&literal!(Name, "production"), Scope::everything(), &holder("former engine")).await?;
     let undated = claim.update(|state| {
         state.volumes.anonymous.values_mut().filter(|held| held.volume == *first).for_each(|held| held.created = None);
         Ok::<_, StateFailure>(())

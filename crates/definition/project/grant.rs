@@ -1,10 +1,11 @@
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::errors::{Refusal, Site};
 use crate::reference::{Address, EnvironmentAddress, Kind};
 use crate::resource::connection::{Encoding, Interface, Property};
 use crate::schema::{Annotation, Outputs, builder, record, words};
@@ -34,11 +35,15 @@ pub enum Access {
     Write,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Terms {
     pub access: Access,
     pub fields: BTreeMap<Property, Encoding>,
+}
+
+impl fmt::Display for Terms {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} [{}]", self.access, self.fields.keys().format_with(", ", |field, out| out(&field.member()))) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,39 +53,26 @@ pub enum KnownSince {
     Login,
 }
 
-struct Offer {
-    fields: &'static [Property],
-    known: KnownSince,
+pub(crate) struct Offer {
+    pub(crate) fields: &'static [Property],
+    pub(crate) known: KnownSince,
 }
 
 impl KnownSince {
-    #[must_use]
     pub fn of(kind: Kind) -> Option<Self> { offered(kind).map(|offer| offer.known) }
 }
 
 impl Grant {
-    #[must_use]
     pub fn terms(&self) -> Terms {
         let kind = self.from.kind();
         let granted = offered(kind).into_iter().flat_map(|offer| offer.fields).filter(|field| self.fields.is_empty() || self.fields.contains(field));
         Terms { access: self.access, fields: granted.filter_map(|&field| Some((field, Encoding::of(kind, field)?))).collect() }
     }
-
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let Self { from, access, fields, .. } = self;
-        let kind = from.kind();
-        let Some(offer) = offered(kind) else { return Vec::new() };
-        let ungranted = fields.iter().filter(|field| !offer.fields.contains(field)).map(|field| format!("a grant of the kind {kind} gives no `{}`", field.member()));
-        let ungranted = ungranted.map(|reason| at.key("fields").refuse(reason));
-        let is_unwritable = *access == Access::Write && offer.known != KnownSince::Login;
-        let unwritable = is_unwritable.then(|| at.key("access").refuse(format!("a grant of the kind {kind} gives an address and no data to change")));
-        ungranted.chain(unwritable).collect()
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn offered(kind: Kind) -> Option<Offer> {
+pub(crate) const fn offered(kind: Kind) -> Option<Offer> {
     Some(match kind {
         Kind::Database => Offer { fields: Interface::RelationalDatabase.properties(), known: KnownSince::Login },
         Kind::Bucket => Offer { fields: Interface::ObjectStorage.properties(), known: KnownSince::Login },

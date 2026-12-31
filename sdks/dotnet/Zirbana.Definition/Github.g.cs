@@ -10,10 +10,8 @@ public sealed record GithubEngineRelease : IFields
 {
     /// <summary>GitHub repository that publishes the engine release.</summary>
     public required string Repository { get; init; }
-
     /// <summary>Exact engine version, without the release tag's <c>v</c> prefix.</summary>
     public required string Version { get; init; }
-
     /// <summary>GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets.</summary>
     public long? Run { get; init; }
 
@@ -24,16 +22,12 @@ public sealed record GithubPreviewPolicy : IFields
 {
     /// <summary>Named environment to use as the preview template.</summary>
     public required Environment Environment { get; init; }
-
     /// <summary>Maximum lifetime from pull request creation.</summary>
     public required string Lifetime { get; init; }
-
     /// <summary>Application secret source for previews. Keys are scoped to each preview's environment name.</summary>
     public SecretSource? ApplicationSecrets { get; init; }
-
     /// <summary>Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds.</summary>
     public Environment? Data { get; init; }
-
     /// <summary>Run the schedules of processes and queues in previews that start from <c>data</c>. Defaults to <c>false</c>, so no preview repeats what the original does by the clock.</summary>
     public bool? Schedules { get; init; }
 

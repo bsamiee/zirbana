@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana::reference::Address;
@@ -29,9 +29,9 @@ use zirbana_dns_tests::{Hierarchy, Impairment, Symptom};
 use zirbana_docker_tests::{Network, Service};
 use zirbana_faults::Pause;
 
-use crate::support::deployment::{WITHIN, eventually};
+use crate::support::deployment::{eventually, visited_every};
 use crate::support::machines::Machine;
-use crate::support::{BUSYBOX, home};
+use crate::support::{BUSYBOX, WITHIN, home};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -197,7 +197,7 @@ impl Names {
         })
     }
 
-    pub(crate) async fn start(&self, network: &Network) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn start(&self, network: &Network) -> Outcome {
         let dns = Hierarchy::start(network, [NAME_SERVER])?;
         dns.delegate(&format!("{}. NS {NAME_SERVER}.", self.zone))?;
         fs_err::write(self.folder.path().join("resolv.conf"), format!("nameserver {}\n", dns.resolver_address()))?;
@@ -228,7 +228,7 @@ impl Names {
         Ok(())
     }
 
-    pub(crate) fn entered(&self, engine: &Command) -> Result<Command, Box<dyn Error>> {
+    pub(crate) fn entered(&self, engine: &Command) -> Outcome<Command> {
         let (stated, mut entered) = (engine.as_std(), Command::new("unshare"));
         entered.args(["--user", "--map-root-user", "--mount", "sh", "-c", ENTER]).arg(self.folder.path().join("resolv.conf")).arg(stated.get_program()).args(stated.get_args());
         entered.env_clear().envs(stated.get_envs().filter_map(|(name, value)| Some((name, value?))));
@@ -243,7 +243,7 @@ impl Names {
 
     pub(crate) async fn publishes(&self, is_expected: impl Fn(&Value) -> bool) { drop(self.published.subscribe().wait_for(|records| records.iter().any(&is_expected)).await); }
 
-    pub(crate) fn lag(&self) -> Result<Impairment<'_>, Box<dyn Error>> {
+    pub(crate) fn lag(&self) -> Outcome<Impairment<'_>> {
         let [server] = &self.dns()?.servers;
         Ok(server.impair(Symptom::Lag)?)
     }
@@ -334,15 +334,7 @@ impl<'case> Visitors<'case> {
         Ok(Self { names, entrances: entrances.into_iter().collect(), hosts, page, browser, cached: nonpoison::Mutex::default() })
     }
 
-    pub(crate) async fn during<T>(&self, work: impl Future<Output = Outcome<T>>) -> Outcome<T> {
-        let [first, second] = self.hosts.map(async |host| self.interruption(host).await);
-        tokio::select! {
-            biased;
-            interruption = first => Err(interruption),
-            interruption = second => Err(interruption),
-            done = work => done,
-        }
-    }
+    pub(crate) async fn during<T>(&self, work: impl Future<Output = Outcome<T>>) -> Outcome<T> { visited_every(Duration::from_millis(20), async || self.arrive().await, work).await }
 
     pub(crate) async fn arrive(&self) -> Outcome { join_all(self.hosts.map(async |host| self.arrive_at(host).await)).await.into_iter().collect() }
 
@@ -358,16 +350,6 @@ impl<'case> Visitors<'case> {
     pub(crate) async fn visit_through_tunnel(&self, host: &str) -> Outcome<String> { self.visit(host, Destination::Cloudflare).await }
 
     pub(crate) fn forget(&self) { self.cached.lock().clear(); }
-
-    async fn interruption(&self, host: &'case str) -> Box<dyn Error> {
-        const BETWEEN: Duration = Duration::from_millis(20);
-        loop {
-            if let Err(interruption) = self.arrive_at(host).await {
-                break interruption;
-            }
-            sleep(BETWEEN).await;
-        }
-    }
 
     async fn arrive_at(&self, host: &'case str) -> Outcome {
         let visits = self.resolve(host).await?.into_iter().map(async |destination| match self.visit(host, destination).await {

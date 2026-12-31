@@ -20,13 +20,10 @@ public sealed record IncusLaunch : IFields
 {
     /// <summary>The image fingerprint or alias.</summary>
     public required string Image { get; init; }
-
     /// <summary>An existing Incus network. Omit to use the network of the profiles.</summary>
     public string? Network { get; init; }
-
     /// <summary>Incus profiles. Omit to use those of the image, or <c>default</c>.</summary>
     public IEnumerable<string>? Profiles { get; init; }
-
     /// <summary>Simple streams server that holds the image. Omit to use an image of the Incus server.</summary>
     public string? Remote { get; init; }
 

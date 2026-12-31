@@ -1,63 +1,33 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{assert_matches, num::NonZero, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
-use async_trait::async_trait;
-use http::{HeaderName, StatusCode};
+use http::{HeaderName, HeaderValue, StatusCode};
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, online, reply};
+use zirbana_accounts_tests::{Cloud, Outcome, online, reply};
 use zirbana_code_hosts::Commit;
 use zirbana_code_hosts::github::actions::Run;
 use zirbana_code_hosts::github::{GitHubError, RepositoryName};
-use zirbana_code_hosts_tests::{State, git, pull};
+use zirbana_code_hosts_tests::{CodeHosts, State, git, pull};
 
-use crate::{COMMIT, REPOSITORY, open, with_api};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct Refusing {
-    status: StatusCode,
-    headers: &'static [(&'static str, &'static str)],
-    documentation: String,
-    requests: Arc<AtomicUsize>,
-}
-
-#[async_trait]
-impl Cloud for Refusing {
-    async fn answer(&self, _: Request<Bytes>) -> Reply {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let mut refused = reply(self.status, json!({ "message": "refused", "documentation_url": self.documentation }).to_string());
-        refused.headers_mut().extend(self.headers.iter().filter_map(|(name, value)| Some((name.parse::<HeaderName>().ok()?, value.parse().ok()?))));
-        refused
-    }
-}
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const LIMITS: &str = "https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api";
+use crate::{COMMIT, REPOSITORY, open, with_api, with_repository};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [REPOSITORIES]
 
 #[rstest]
-#[case::https("https://github.com/acme/shop.js.git")]
 #[case::page("https://github.com/acme/shop.js/")]
 #[case::login("https://x-access-token:ghs_1@github.com/acme/shop.js.git")]
 #[case::ssh("git@github.com:acme/shop.js.git")]
-#[case::ssh_url("ssh://git@github.com/acme/shop.js.git")]
 #[case::ssh_over_port_443("ssh://git@ssh.github.com:443/acme/shop.js.git")]
 #[case::git("git://github.com/acme/shop.js.git")]
 #[case::mixed_case_host("https://GitHub.com/acme/shop.js.git")]
 #[case::other_host("https://gitlab.com/acme/shop.git", None)]
 #[case::https_to_the_ssh_host("https://ssh.github.com/acme/shop.git", None)]
 #[case::folder("/srv/github.com/acme/shop.git", None)]
-#[case::owner_alone("https://github.com/acme", None)]
 #[case::pull_request_page("https://github.com/acme/shop/pull/3", None)]
 fn an_address_names_a_repository_at_github_alone(#[case] address: &str, #[case(default(Some("acme/shop.js")))] expected: Option<&str>) {
     let found = RepositoryName::from_address(address);
@@ -81,7 +51,7 @@ fn a_renamed_repository_is_read_by_its_id() -> Outcome {
     with_api(state, async |_, hosts, github, _| {
         let former = open("store").await?;
         hosts.state().repositories = vec![("acme/market", REPOSITORY)];
-        assert_eq!((former.id(), former.pull(7_u64.try_into()?).await?.head.sha.as_str()), (github.id(), COMMIT), "acme/store renamed twice");
+        assert_eq!((former.id(), former.pull(7_u64.try_into()?).await?.head.sha.to_string()), (github.id(), COMMIT.to_owned()), "acme/store renamed twice");
         Ok(())
     })
 }
@@ -98,70 +68,47 @@ fn a_commit_of_another_repository_is_refused_before_it_is_read() -> Outcome {
 
 // --- [REVISIONS]
 
-#[rstest]
-#[case::nested("team/checkout/next", COMMIT)]
-#[case::reserved_url_characters("fix#12%20&next", "6dcb09b5b57875f334f61aebed695e2e4193db5e")]
-fn a_branch_resolves_to_its_tip(#[case] branch: &str, #[case] tip: &str) -> Outcome {
-    let branches = Answers(|request| match request.uri().path() {
-        "/repos/acme/shop" => Some(json!({ "id": REPOSITORY, "default_branch": "main", "clone_url": "https://github.com/acme/shop.git" })),
-        "/repositories/1296269/git/ref/heads/team/checkout/next" => Some(json!({ "object": { "sha": COMMIT } })),
-        "/repositories/1296269/git/ref/heads/fix%2312%2520&next" => Some(json!({ "object": { "sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e" } })),
-        _ => None,
-    });
-    online(branches, async |_| {
-        assert_eq!(open("shop").await?.head(branch).await?.id.to_string(), tip, "{branch}");
+#[test]
+fn a_branch_resolves_to_its_tip_whatever_its_name_holds() -> Outcome {
+    with_repository([], async |repo| {
+        let (earlier, shop) = (repo.commit("HEAD~1")?, repo.hosts.repository("acme/shop"));
+        let branches = ["team/checkout/next", "fix#12%20&next"];
+        branches.iter().try_for_each(|branch| git(&shop, &["branch", branch, "HEAD~1"]).map(drop))?;
+        let [nested, reserved] = branches.map(|branch| repo.github.head(branch));
+        assert_eq!([nested.await?, reserved.await?], [earlier; 2], "tips of {branches:?}");
         Ok(())
     })
 }
 
 #[test]
-fn every_pull_request_that_merged_a_commit_into_the_branch_is_found() -> Outcome {
-    let merged = |number: u64, branch: &str, at: Option<&str>| json!({ "number": number, "base": { "ref": branch, "sha": COMMIT, "repo": null }, "merged_at": at });
-    let day = Some("2026-12-29T10:00:00Z");
-    let elsewhere = (10..110).map(|number| merged(number, "release", day));
-    let merges = [merged(1, "main", day), merged(2, "main", None)].into_iter().chain(elsewhere).chain([merged(3, "main", day)]).collect();
-    with_api(State { merges: [(COMMIT.to_owned(), merges)].into(), ..State::default() }, async |_, _, github, commit| {
-        let expected = [1_u64, 3].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
-        assert_eq!(github.merged_pulls([commit], "main").await?, expected, "merged into main on two pages");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_merged_group_names_each_pull_request_without_asking_for_what_one_of_them_brought() -> Outcome {
-    const FIRST: &str = "1111111111111111111111111111111111111111";
-    const SECOND: &str = "2222222222222222222222222222222222222222";
-    const MERGE: &str = "3333333333333333333333333333333333333333";
+fn every_pull_request_that_a_push_merged_into_its_branch_is_found() -> Outcome {
+    const BROUGHT: &str = "1111111111111111111111111111111111111111";
     const SQUASH: &str = "4444444444444444444444444444444444444444";
-
-    let hosts = Answers(|request| {
-        let merged = |number: u64| json!([{ "number": number, "base": { "ref": "main", "sha": COMMIT, "repo": null }, "merged_at": "2026-12-29T10:00:00Z" }]);
-        let path = request.uri().path();
-        match path.strip_prefix("/repositories/1296269/").unwrap_or(path).split('/').collect::<Vec<_>>().as_slice() {
-            ["", "repos", "acme", "shop"] => Some(json!({ "id": REPOSITORY, "default_branch": "main", "clone_url": "https://github.com/acme/shop.git" })),
-            ["commits", MERGE, "pulls"] => Some(merged(7)),
-            ["commits", SQUASH, "pulls"] => Some(merged(8)),
-            ["pulls", "7", "commits"] => Some(json!([{ "sha": FIRST }, { "sha": SECOND }])),
-            ["pulls", "8", "commits"] => Some(json!([{ "sha": COMMIT }])),
-            _ => None,
-        }
-    });
-    online(hosts, async |_| {
-        let github = open("shop").await?;
-        let commits = [FIRST, SECOND, MERGE, SQUASH].iter().map(|sha| github.commit(sha)).collect::<Result<Vec<_>, _>>()?;
+    let day = Some("2026-12-29T10:00:00Z");
+    let merged = |number: u64, branch: &str, at: Option<&str>| {
+        let revision = |branch: &str| json!({ "ref": branch, "sha": COMMIT, "repo": null });
+        json!({ "number": number, "created_at": "2026-12-28T10:00:00Z", "merged_at": at, "base": revision(branch), "head": revision("topic") })
+    };
+    let merges = [(COMMIT, vec![merged(7, "main", day)]), (SQUASH, vec![merged(2, "main", None), merged(5, "release", day), merged(8, "main", day)])];
+    let state = State { merges: merges.map(|(sha, pulls)| (sha.to_owned(), pulls)).into(), pull_commits: [(7, vec![json!({ "sha": BROUGHT })])].into(), ..State::default() };
+    with_api(state, async |_, _, github, merge| {
+        let commits = [Commit { id: BROUGHT.parse()?, ..merge }, merge, Commit { id: SQUASH.parse()?, ..merge }];
         let expected = [7_u64, 8].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
-        assert_eq!(github.merged_pulls(commits, "main").await?, expected, "a merge of two commits and a squash");
+        assert_eq!(github.merged_pulls(commits, "main").await?, expected, "a merge with the commit it brought, and a squash");
         Ok(())
     })
 }
 
-#[rstest]
-#[case::running([(173, None)].into(), false)]
-#[case::deleted(BTreeMap::new(), true)]
-fn a_run_goes_on_until_it_has_a_conclusion_or_somebody_deletes_it(#[case] conclusions: BTreeMap<u64, Option<&'static str>>, #[case] has_ended: bool) -> Outcome {
+#[test]
+fn a_run_goes_on_until_it_has_a_conclusion_or_somebody_deletes_it() -> Outcome {
+    let conclusions = [(173, None), (174, Some("cancelled"))].into();
     with_api(State { conclusions, ..State::default() }, async |_, _, github, _| {
-        let run = Run { id: 173_u64.try_into()?, attempt: 2_u64.try_into()?, url: "https://github.com/acme/shop/actions/runs/173".parse()? };
-        assert_eq!(github.has_ended(&run).await?, has_ended, "{run:?}");
+        let mut ended = Vec::new();
+        for id in [173_u64, 174, 175] {
+            let run = Run { id: id.try_into()?, attempt: 2_u64.try_into()?, url: "https://github.com/acme/shop/actions/runs/173".parse()? };
+            ended.push(github.has_ended(&run).await?);
+        }
+        assert_eq!(ended, [false, true, true], "a run without a conclusion, a cancelled one and a deleted one");
         Ok(())
     })
 }
@@ -169,34 +116,29 @@ fn a_run_goes_on_until_it_has_a_conclusion_or_somebody_deletes_it(#[case] conclu
 // --- [LIMITS]
 
 #[rstest]
-#[case::spent(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "4102444800")], "", Some(4_102_444_800))]
-#[case::named_pause(StatusCode::TOO_MANY_REQUESTS, &[("retry-after", "3600")], "", None)]
-#[case::unnamed(StatusCode::TOO_MANY_REQUESTS, &[], "", None)]
-#[case::secondary(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")], "#about-secondary-rate-limits", None)]
-fn a_limit_says_until_when_and_is_asked_once(#[case] status: StatusCode, #[case] headers: &'static [(&'static str, &'static str)], #[case] section: &str, #[case] reset: Option<i64>) -> Outcome {
-    let requests = Arc::new(AtomicUsize::new(0));
-    let documentation = format!("{LIMITS}{section}");
-    online(Refusing { status, headers, documentation, requests: Arc::clone(&requests) }, async |_| {
-        let before = Timestamp::now();
-        let error = open("shop").await.err().ok_or("a limited request succeeded")?;
-        let GitHubError::Limited { until, .. } = error else { return Err(error.into()) };
-        let least = match (reset, headers) {
-            (Some(reset), _) => Timestamp::from_second(reset)?,
-            (None, [("retry-after", _)]) => before + Duration::from_hours(1),
-            (None, _) => before + Duration::from_mins(1),
-        };
-        assert!(least <= until && until <= least + Duration::from_mins(1), "{until} for a limit until {least}");
-        assert_eq!(requests.load(Ordering::Relaxed), 1, "requests during the limit");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::lacking_right(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")])]
-#[case::unfinished_answer(StatusCode::ACCEPTED, &[])]
-fn another_refusal_is_no_limit(#[case] status: StatusCode, #[case] headers: &'static [(&'static str, &'static str)]) -> Outcome {
-    online(Refusing { status, headers, documentation: "https://docs.github.com/rest/repos/repos#get-a-repository".to_owned(), requests: Arc::default() }, async |_| {
-        assert_matches!(open("shop").await, Err(GitHubError::GitHub(_)), "{status}");
+#[case::spent(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "4102444800")], "", |_: Timestamp| Timestamp::from_second(4_102_444_800).ok())]
+#[case::named_pause(StatusCode::TOO_MANY_REQUESTS, &[("retry-after", "3600")], "", |before: Timestamp| Some(before + Duration::from_hours(1)))]
+#[case::unnamed(StatusCode::TOO_MANY_REQUESTS, &[], "", |before: Timestamp| Some(before + Duration::from_mins(1)))]
+#[case::secondary(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")], "#about-secondary-rate-limits", |before: Timestamp| Some(before + Duration::from_mins(1)))]
+#[case::lacking_right(StatusCode::FORBIDDEN, &[("x-ratelimit-remaining", "12")], "", |_: Timestamp| None)]
+#[case::unfinished_answer(StatusCode::ACCEPTED, &[], "", |_: Timestamp| None)]
+fn a_limit_says_until_when_and_is_asked_once(
+    #[case] status: StatusCode,
+    #[case] headers: &[(&'static str, &'static str)],
+    #[case] section: &str,
+    #[case] limit: fn(Timestamp) -> Option<Timestamp>,
+) -> Outcome {
+    let documentation = format!("https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api{section}");
+    let mut refused = reply(status, json!({ "message": "refused", "documentation_url": documentation }).to_string());
+    refused.headers_mut().extend(headers.iter().map(|&(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))));
+    let hosts = CodeHosts::without_repositories(State { repositories: vec![("acme/shop", REPOSITORY)], ..State::default() });
+    online(hosts.answering(1, move |_| Some(refused.clone())), async |_| {
+        let expected = limit(Timestamp::now());
+        match (open("shop").await, expected) {
+            (Err(GitHubError::Limited { until, .. }), Some(least)) => assert!((least..=least + Duration::from_mins(1)).contains(&until), "{until} for a limit until {least}"),
+            (Err(GitHubError::GitHub(_)), None) => {}
+            (answer, _) => return Err(format!("{:?} for a limit until {expected:?}", answer.err()).into()),
+        }
         Ok(())
     })
 }

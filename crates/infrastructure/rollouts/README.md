@@ -37,14 +37,8 @@ pub fn release(
             perform(workload.actions(rollout.split()));
         }
         let (fleet, now) = (read(), Timestamp::now());
-        let next = match rollout {
-            Rollout::Shift(shift) => shift.next(strategy, &fleet, Duration::from_mins(1), now),
-            Rollout::Analysis(analysis) => {
-                let verdict = compare(analysis.since());
-                analysis.next(verdict, Rollback::Possible, strategy, &fleet, Duration::from_mins(1), now)
-            }
-        };
-        rollout = match next {
+        let verdict = rollout.analysis().map(|analysis| compare(analysis.since()));
+        rollout = match rollout.next(verdict, strategy, &fleet, Duration::from_mins(1), now) {
             Next::Stage(stage) => stage,
             Next::Wait { stage, after: Some(after) } => {
                 sleep(after);
@@ -94,10 +88,14 @@ What to pass:
 - Drained places have `desired: 0` and `room: Some(0)`. Leave out a place that is lost
 - Treat a place that does not answer as drained, and its copies as `Draining`. They count as none and get no visitors until it answers
 - Copies that run and are not ready yet are `Draining`, so that they are resumed before another one starts
+- Copies that are ready at a place visitors cannot reach yet are `Ready`. They count as serving and get no part of the visitors
+- While some are `Ready`, copies that visitors reach leave only as far as the others they reach suffice. A return goes on
 - `Members::Count` is for a place that chooses its copies itself, such as a cluster. Lower its number after the weights for it are published
 - `only` names the version that has the program, when the other one lacks it. In a first release, that is the candidate for every program
 - Programs that both versions run unchanged have `only: Some(Version::Stable)`, and no step touches them
 - Take the use of all other programs and of older versions off `room`
+
+Copies can need a successor although their version stays, such as after a moved volume or address. `Workload::renewed` marks those you name, so that the next rounds replace them within the `surge`. Where no place has room for one more, or the copies exclude each other, they serve on. To replace a copy all the same, pass it with `is_superseded`.
 
 With an open release, its copies are the `candidate`, and everything else that serves is `stable`. A newer release can begin at any moment, whatever the stage of the open one. Drop that stage, pass its copies among the stable ones with `is_superseded`, and call `Rollout::begin`. They serve until enough others do, and are never started or resumed again. At a place that counts its copies, give a superseded version a place of its own, drained.
 
@@ -126,6 +124,8 @@ Between releases, the current version is `stable`, everything else is the `candi
 |  [03]   | Undecided     | Another look with the next reading. After `within`, the step waits for a person              |
 |  [04]   | No time helps | Step waits for a person after the least time, as the measurements are too coarse for a limit |
 
+Pass `None` as the verdict while a step still moves its copies, or when nobody could compare the versions. A compared step is then looked at again.
+
 `Next::Wait` without a time waits for a person. `Rollout::promote` passes that step at the next look, and also one below the whole that still waits for a former copy to start. While the places have too little room for the desired copies, a step waits with a time.
 
 ## [04]-[RETURNS]
@@ -136,7 +136,7 @@ Between releases, the current version is `stable`, everything else is the `candi
 - While a return is blocked, `undo` answers `None`, and the step stays as it is
 - `Rollout::rollback` says for a stage that goes forward whether the former version can return
 - Ask it before you replace an open release by a newer one
-- Whether it can return changes while a step lasts. `Rollout::with_rollback` takes the present answer into the stage, for an `undo` that follows
+- Whether it can return changes while a step lasts. `Rollout::with_rollback` gives the stage the present answer before the next `next` or `undo`
 - Stages that already return answer `undo` with themselves, and `promote` with `None`, as the shift to the whole does
 - After the last step there is no stage to undo. Release the former version again as a new one
 

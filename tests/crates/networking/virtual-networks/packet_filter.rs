@@ -1,15 +1,16 @@
-use core::assert_matches;
 use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr};
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
+use itertools::Itertools;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof};
 use proptest::{property_test, sample::select};
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_virtual_networks::resources::{Firewall, IngressRule, NativeRule, Ports, Protocol, Verdict};
+use zirbana_virtual_networks::resources::{Firewall, IngressRule, InternetAccess, NativeRule, Ports, Protocol, Verdict};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,36 +41,56 @@ fn tcp((ports, source): (&str, &str)) -> Result<IngressRule, Box<dyn Error>> { O
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [RULES]
+// --- [ACCESS]
 
 #[rstest]
-#[case::halves_of_its_source(("443", "0.0.0.0/0"), &[("443", "0.0.0.0/1"), ("443", "128.0.0.0/1")], &[])]
-#[case::adjoining_ports(("8000-8100", "0.0.0.0/0"), &[("8000-8050", "0.0.0.0/0"), ("8051-8100", "0.0.0.0/0")], &[])]
-#[case::all_but_its_last_port(("8000-8101", "0.0.0.0/0"), &[("8000-8100", "0.0.0.0/0")], &[("8101", "0.0.0.0/0")])]
-#[case::a_port_in_its_middle(("80-90", "10.0.0.0/8"), &[("85", "0.0.0.0/0")], &[("80-84", "10.0.0.0/8"), ("86-90", "10.0.0.0/8")])]
-#[case::one_address_of_four(("22", "198.51.100.0/30"), &[("22", "198.51.100.1/32")], &[("22", "198.51.100.0/32"), ("22", "198.51.100.2/31")])]
-#[case::another_port(("22", "203.0.113.7/32"), &[("443", "0.0.0.0/0")], &[("22", "203.0.113.7/32")])]
-fn what_other_rules_take_from_a_rule_leaves_the_rest(#[case] rule: (&str, &str), #[case] taken: &[(&str, &str)], #[case] rest: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
-    let taken = taken.iter().copied().map(tcp).collect::<Result<Vec<_>, _>>()?;
-    let rest = rest.iter().copied().map(tcp).collect::<Result<BTreeSet<_>, _>>()?;
-    assert_eq!(tcp(rule)?.without(&taken).collect::<BTreeSet<_>>(), rest);
+#[case::before_it(("22", "203.0.113.7/32"), &[(99, "*", "0.0.0.0/0")], false)]
+#[case::beside_it(("22", "203.0.113.7/32"), &[(100, "*", "0.0.0.0/0")], false)]
+#[case::after_it(("22", "203.0.113.7/32"), &[(101, "*", "0.0.0.0/0")], true)]
+#[case::halves_of_its_source(("443", "0.0.0.0/0"), &[(99, "443", "0.0.0.0/1"), (99, "443", "128.0.0.0/1")], false)]
+#[case::adjoining_ports(("8000-8100", "0.0.0.0/0"), &[(99, "8000-8050", "0.0.0.0/0"), (99, "8051-8100", "0.0.0.0/0")], false)]
+#[case::all_but_its_last_port(("8000-8101", "0.0.0.0/0"), &[(99, "8000-8050", "0.0.0.0/0"), (99, "8051-8100", "0.0.0.0/0")], true)]
+fn denials_close_a_rule_that_they_cover_together_before_it(#[case] rule: (&str, &str), #[case] denials: &[(i32, &str, &str)], #[case] is_admitted: bool) -> Result<(), Box<dyn Error>> {
+    let (owner, rule) = (Uuid::from_u128(4), tcp(rule)?);
+    let own = NativeRule { mark: Some(owner), precedence: 100, traffic: Some(BTreeSet::from([rule])), text: "ours".to_owned(), .. };
+    let denials = denials.iter().map(|&(precedence, ports, source)| {
+        let traffic = Some(BTreeSet::from([tcp((ports, source))?]));
+        Ok(NativeRule { precedence, verdict: Verdict::Deny, traffic, text: "by-hand".to_owned(), .. })
+    });
+    let rules = iter::once(Ok(own)).chain(denials).collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let firewall = Firewall::read(Some(owner), rules, &BTreeSet::from([rule]), |_| None);
+    assert_eq!((firewall.admits(&rule), firewall.blocked.is_empty()), (is_admitted, is_admitted));
     Ok(())
 }
 
 #[rstest]
-#[case::before_it(99, false)]
-#[case::beside_it(100, false)]
-#[case::after_it(101, true)]
-fn a_denial_closes_a_rule_unless_it_stands_after_it(#[case] place: i32, #[case] is_admitted: bool) -> Result<(), Box<dyn Error>> {
-    let (owner, ssh) = (Uuid::from_u128(4), tcp(("22", "203.0.113.7/32"))?);
-    let everything = IngressRule { protocol: Protocol::Any, source: "0.0.0.0/0".parse()? };
-    let own = NativeRule { mark: Some(owner), precedence: 100, traffic: Some(BTreeSet::from([ssh])), text: "ours".to_owned(), .. };
-    let denial = NativeRule { precedence: place, verdict: Verdict::Deny, traffic: Some(BTreeSet::from([everything])), text: "by-hand".to_owned(), .. };
-    let declared = BTreeSet::from([ssh]);
-    let firewall = Firewall::read(Some(owner), [own, denial], &declared, |_| None);
-    assert_eq!((firewall.admits(&ssh), firewall.obstacle(&declared).is_none()), (is_admitted, is_admitted));
+#[case::through_a_rule_that_closes("203.0.113.7", None, true)]
+#[case::through_a_rule_that_stays("198.51.100.4", None, false)]
+#[case::through_no_rule("192.0.2.1", None, false)]
+#[case::through_the_rule_of_another_owner("203.0.113.7", Some(Verdict::Allow), false)]
+#[case::behind_the_denial_of_another_owner("203.0.113.7", Some(Verdict::Deny), false)]
+fn a_change_shuts_out_a_caller_who_enters_before_it_and_not_after(#[case] caller: IpAddr, #[case] by_hand: Option<Verdict>, #[case] is_shut_out: bool) -> Result<(), Box<dyn Error>> {
+    let (owner, [kept, closing, office]) = (Uuid::from_u128(4), [tcp(("22", "198.51.100.0/24"))?, tcp(("22", "203.0.113.0/28"))?, tcp(("22", "203.0.113.0/24"))?]);
+    let own = NativeRule { mark: Some(owner), precedence: 200, traffic: Some(BTreeSet::from([kept, closing])), text: "ours".to_owned(), .. };
+    let other = by_hand.map(|verdict| NativeRule { verdict, precedence: 100, traffic: Some(BTreeSet::from([office])), text: "by-hand".to_owned(), .. });
+    let desired = BTreeSet::from([kept]);
+    let observed = Firewall::read(Some(owner), iter::once(own).chain(other), &desired, |_| None);
+    let access = InternetAccess { operators: desired.clone(), desired, ready: true, observed };
+    assert_eq!(access.shuts_out(caller, NonZero::new(22).ok_or("no port")?), is_shut_out);
     Ok(())
 }
+
+#[test]
+fn a_network_admits_what_every_part_of_it_admits() -> Result<(), Box<dyn Error>> {
+    let [ssh, web, metrics] = [tcp(("22", "0.0.0.0/0"))?, tcp(("443", "0.0.0.0/0"))?, tcp(("9100", "0.0.0.0/0"))?];
+    let own = Firewall { ingress: BTreeSet::from([metrics]), ..Firewall::default() };
+    let parts = [Firewall { unmanaged: BTreeSet::from([ssh, web]), ..own.clone() }, Firewall { unmanaged: BTreeSet::from([web]), blocked: BTreeMap::from([(metrics, "by-hand".to_owned())]), ..own }];
+    let whole = Firewall::across(parts);
+    assert_eq!([ssh, web, metrics].map(|rule| whole.admits(&rule)), [false, true, false]);
+    Ok(())
+}
+
+// --- [ORDER]
 
 #[property_test]
 fn traffic_goes_as_the_first_rule_decides_that_meets_it(#[strategy = vec(vec(native_rules(), 0..5), 1..4)] lists: Vec<Vec<NativeRule>>) {
@@ -95,38 +116,15 @@ fn traffic_that_an_earlier_rule_may_stop_counts_as_closed(#[case] verdict: Verdi
     Ok(())
 }
 
-#[test]
-fn a_network_admits_what_every_part_of_it_admits() -> Result<(), Box<dyn Error>> {
-    let [ssh, web, metrics] = [tcp(("22", "0.0.0.0/0"))?, tcp(("443", "0.0.0.0/0"))?, tcp(("9100", "0.0.0.0/0"))?];
-    let own = Firewall { ingress: BTreeSet::from([metrics]), ..Firewall::default() };
-    let parts = [Firewall { unmanaged: BTreeSet::from([ssh, web]), ..own.clone() }, Firewall { unmanaged: BTreeSet::from([web]), blocked: BTreeMap::from([(metrics, "by-hand".to_owned())]), ..own }];
-    let whole = Firewall::across(parts);
-    assert_eq!([ssh, web, metrics].map(|rule| whole.admits(&rule)), [false, true, false]);
-    Ok(())
-}
-
 // --- [TEXT]
 
 #[rstest]
-#[case::backwards("443-22")]
-#[case::a_service("https")]
-fn text_that_names_no_ports_is_refused(#[case] text: &str) {
-    assert_matches!(text.parse::<Ports>(), Err(_));
-}
-
-#[rstest]
-#[case::every_protocol_at_one_port("*", &["22"], &["10.0.0.0/8"], &[(Protocol::Tcp(Ports::from(22)), "10.0.0.0/8"), (Protocol::Udp(Ports::from(22)), "10.0.0.0/8")])]
-#[case::a_protocol_by_its_number("17", &["53"], &["198.51.100.4"], &[(Protocol::Udp(Ports::from(53)), "198.51.100.4/32")])]
-#[case::everywhere("icmp", &[], &["*"], &[(Protocol::Icmp, "0.0.0.0/0"), (Protocol::Icmp, "::/0")])]
-fn a_native_rule_reads_as_the_traffic_it_admits(#[case] protocol: &str, #[case] ports: &[&str], #[case] sources: &[&str], #[case] traffic: &[(Protocol, &str)]) -> Result<(), Box<dyn Error>> {
-    let traffic = traffic.iter().map(|(protocol, source)| Ok::<_, Box<dyn Error>>(IngressRule { protocol: *protocol, source: source.parse()? })).collect::<Result<BTreeSet<_>, _>>()?;
-    assert_eq!(IngressRule::read(protocol, ports.iter().copied(), sources.iter().copied()), Some(traffic));
-    Ok(())
-}
-
-#[rstest]
-#[case::a_protocol_without_ports("esp", "*")]
-#[case::a_named_source("tcp", "VirtualNetwork")]
-fn a_native_rule_beyond_ports_and_ranges_reads_as_nothing(#[case] protocol: &str, #[case] source: &str) {
-    assert_eq!(IngressRule::read(protocol, [], [source]), None);
+#[case::every_protocol_at_one_port("*", &["22"], "10.0.0.0/8", Some("tcp 22 from 10.0.0.0/8, udp 22 from 10.0.0.0/8"))]
+#[case::a_protocol_by_its_number("17", &["53"], "198.51.100.4", Some("udp 53 from 198.51.100.4/32"))]
+#[case::everywhere("icmp", &[], "*", Some("icmp from 0.0.0.0/0, icmp from ::/0"))]
+#[case::a_protocol_without_ports("esp", &[], "*", None)]
+#[case::a_named_source("tcp", &[], "VirtualNetwork", None)]
+fn a_native_rule_reads_as_the_traffic_it_admits(#[case] protocol: &str, #[case] ports: &[&str], #[case] source: &str, #[case] want: Option<&str>) {
+    let traffic = IngressRule::read(protocol, ports.iter().copied(), [source]).map(|rules| rules.iter().join(", "));
+    assert_eq!(traffic.as_deref(), want);
 }

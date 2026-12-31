@@ -26,10 +26,8 @@ pub struct Step {
 }
 
 impl Step {
-    #[must_use]
     pub fn new(name: &str) -> Self { Self { id: name.to_owned(), name: name.to_owned(), parent: None } }
 
-    #[must_use]
     pub fn part(&self, id: &str, name: &str) -> Self { Self { id: format!("{}/{id}", self.id), name: name.to_owned(), parent: Some(self.id.clone()) } }
 }
 
@@ -45,7 +43,6 @@ pub enum Event {
 }
 
 impl Event {
-    #[must_use]
     pub fn advanced(done: i64, total: i64) -> Self { Self::Advanced { done: done.max(0).cast_unsigned(), total: NonZero::new(total.max(0).cast_unsigned()) } }
 
     const fn is_ending(&self) -> bool { matches!(self, Self::Completed { .. } | Self::Failed { .. }) }
@@ -79,7 +76,6 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    #[must_use]
     pub fn new(observer: Option<Observer>) -> Self { Self { observer, latest: Mutex::default(), unfinished: Mutex::default() } }
 
     pub fn print(&self, step: &Step, stream: Stream, bytes: &[u8]) {

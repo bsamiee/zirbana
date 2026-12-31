@@ -1,16 +1,20 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod annotations;
 mod builders;
-mod csharp;
-mod declarations;
-mod lowering;
+pub mod csharp;
+mod errors;
+pub mod messages;
+mod names;
 pub mod operations;
-mod python;
-mod schema;
-mod typescript;
+pub mod python;
+pub mod rust;
+mod source;
+pub mod types;
+pub mod typescript;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use builders::{Builders, Language};
-pub use schema::DeclarationError;
+pub use errors::DeclarationError;
+pub use names::{pascal, unique_name, unique_names};
+pub use source::format_source;

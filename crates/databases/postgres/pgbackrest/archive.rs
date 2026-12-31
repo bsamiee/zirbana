@@ -82,13 +82,10 @@ impl Segment {
 
     pub(super) const PER_DIRECTORY: u64 = (1 << 32) / Self::BYTES;
 
-    #[must_use]
     pub const fn number_of(position: Lsn) -> u64 { position.0 / Self::BYTES }
 
-    #[must_use]
     pub const fn start(self) -> Lsn { Lsn(self.number * Self::BYTES) }
 
-    #[must_use]
     pub const fn end(self) -> Lsn { Self { number: self.number + 1, ..self }.start() }
 
     pub(super) fn first_in(directory: &str) -> Option<Self> { format!("{directory}{:08}", 0).parse().ok() }

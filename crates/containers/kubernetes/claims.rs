@@ -39,7 +39,6 @@ pub enum AccessMode {
 }
 
 impl AccessMode {
-    #[must_use]
     pub const fn is_shared(self) -> bool { matches!(self, Self::ReadWriteMany | Self::ReadOnlyMany) }
 }
 

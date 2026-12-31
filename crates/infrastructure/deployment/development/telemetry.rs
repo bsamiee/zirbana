@@ -2,8 +2,6 @@ use core::future::{pending, ready};
 use core::iter;
 use core::net::SocketAddr;
 use core::num::NonZero;
-use core::pin::pin;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::io;
@@ -14,14 +12,13 @@ use std::sync::nonpoison::Mutex;
 use futures::future::join_all;
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
-use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
 use opentelemetry_semantic_conventions::attribute::LOG_IOSTREAM;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -33,18 +30,18 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::containers::events::Action;
 use zirbana_docker::containers::logs::{Line, Selection};
 use zirbana_docker::output::{self, Stream};
-use zirbana_docker::{Docker, DockerError, Label, Project, ports};
+use zirbana_docker::{DockerError, Label, Project, ProjectClient, ports};
 use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{OutputStream, log_record, output_record, text};
-use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, Filter, JournalEntry, Page, Query, StoreError, StoredBatch};
+use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, JournalEntry, Page, Query, StoreError, StoredBatch};
 use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryServer, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::errors::class::FailureClass;
-use crate::host::ownership::{Component, NAMESPACE, WorkloadLabel, checkout_name, labelled};
+use crate::host::ownership::{Component, WorkloadLabel, checkout_name, labelled};
 use crate::host::paths::EngineHome;
 use crate::host::progress::{Exception, Progress};
-use crate::observation::{origin, shared_history, workload};
+use crate::observation::{origin, workload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,10 +65,9 @@ impl Receiver {
         let listener = ports::reserve(candidates)?.ok_or(io::ErrorKind::AddrInUse)?.ipv4;
         listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(listener)?;
-        Ok((Self { address: listener.local_addr()?, history: shared_history(home) }, listener))
+        Ok((Self { address: listener.local_addr()?, history: home.history() }, listener))
     }
 
-    #[must_use]
     pub fn url(&self) -> Url { endpoint(self.address) }
 
     pub(crate) fn dashboard(&self, project: &Project) -> Url { self.page("checkout", checkout_name(project)) }
@@ -88,15 +84,15 @@ impl Receiver {
         let beginning = async move {
             let after = Some(latest(&store).await);
             let exceptions = Query { origin: origin.clone(), after, ..Query::from(ErrorFilter::default()) };
-            let exceptions = follow(store.clone(), exceptions, move |group| receiver.exception(group).into_iter().collect());
+            let exceptions = told(store.follow(exceptions), move |group| receiver.exception(group).into_iter().collect());
             let output = Query { origin, after, ..Query::from(BatchFilter { signal: Some(Signal::Logs), ..BatchFilter::default() }) };
-            stream::select(exceptions, follow(store, output, printed))
+            stream::select(exceptions, told(store.follow(output), printed))
         };
         beginning.flatten_stream().boxed()
     }
 
     fn exception(&self, ErrorGroup { service, exception, last, latest_trace, .. }: ErrorGroup) -> Option<Progress> {
-        let place = [exception.function, exception.file, exception.frame].into_iter().flatten().join(" ");
+        let place = exception.place();
         let trace = latest_trace.map(|trace| self.page("trace", &trace));
         let exception = Exception { kind: exception.kind, message: exception.message, place: Some(place).filter(|place| !place.is_empty()), at: last, trace };
         Some(Progress::Exception { address: program(&service)?, exception })
@@ -133,19 +129,18 @@ impl Position {
 }
 
 struct Collector {
-    docker: Docker,
-    project: Project,
+    docker: ProjectClient,
     origin: ServiceIdentity,
     store: TelemetryStore,
-    turns: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    turns: Mutex<BTreeMap<String, Arc<sync::Mutex<()>>>>,
     stop: CancellationToken,
 }
 
 impl Recording {
-    pub(super) fn start(docker: Docker, checkout: &str, session: Uuid, store: TelemetryStore) -> Self {
-        let (project, stop) = (Project::new(NAMESPACE, checkout), CancellationToken::new());
-        let origin = ServiceIdentity { session: Some(session.to_string()), ..origin(&project, None) };
-        let collector = Collector { docker, project, origin, store, turns: Mutex::default(), stop: stop.clone() };
+    pub(super) fn start(docker: ProjectClient, session: Uuid, store: TelemetryStore) -> Self {
+        let stop = CancellationToken::new();
+        let origin = ServiceIdentity { session: Some(session.to_string()), ..origin(&docker.project, None) };
+        let collector = Collector { docker, origin, store, turns: Mutex::default(), stop: stop.clone() };
         Self { stop, running: AbortOnDropHandle::new(tokio::spawn(Arc::new(collector).run())) }
     }
 
@@ -167,7 +162,7 @@ impl Collector {
                     Ok(container) => Some(container),
                     Err(DockerError::EventsLost { .. }) => None,
                     Err(error) => {
-                        tracing::warn!(project = collector.project.name, error = %Report::new(error), "cannot see which containers start, so their output waits");
+                        tracing::warn!(project = collector.docker.project.name, error = %Report::new(error), "cannot see which containers start, so their output waits");
                         collector.pause().await;
                         None
                     }
@@ -179,15 +174,17 @@ impl Collector {
             async move { collector.read(container).await }
         });
         reading.await;
-        self.forget().await.unwrap_or_else(|error| tracing::warn!(project = self.project.name, error = %Report::new(error), "could not forget how far the output of removed containers was read"));
+        self.forget()
+            .await
+            .unwrap_or_else(|error| tracing::warn!(project = self.docker.project.name, error = %Report::new(error), "could not forget how far the output of removed containers was read"));
     }
 
     fn started(self: Arc<Self>) -> impl futures::Stream<Item = Result<Started, DockerError>> + Send {
         let observing = async move {
             let since = Timestamp::now();
-            let containers = self.docker.project_containers(&self.project).await?;
+            let containers = self.docker.summaries().await?;
             let existing = containers.into_iter().filter_map(|held| Some(Started { id: held.id?, labels: held.labels.unwrap_or_default() }));
-            let started = self.docker.events(&self.project, since).try_filter_map(|event| ready(Ok((event.action == Action::Started).then_some(Started { id: event.id, labels: event.labels }))));
+            let started = self.docker.events(since).try_filter_map(|event| ready(Ok((event.action == Action::Started).then_some(Started { id: event.id, labels: event.labels }))));
             Ok::<_, DockerError>(stream::iter(existing.map(Ok)).chain(started))
         };
         observing.try_flatten_stream()
@@ -216,7 +213,6 @@ impl Collector {
     }
 
     async fn record(&self, id: &str, identity: &ServiceIdentity) -> Result<(), DeploymentError> {
-        const PAUSE: Duration = Duration::from_millis(100);
         let journal = journal(id);
         let saved = self.store.position(&journal).await?.and_then(|saved| Position::read(&saved));
         let lines = self.docker.logs(id, Selection { since: saved.map(|saved| saved.at), follow: true, .. }).take_until(self.outlasted(id));
@@ -225,24 +221,15 @@ impl Collector {
             ready(Some(numbered))
         });
         let unread = numbered.try_filter(|(position, _)| ready(saved.is_none_or(|saved| *position > saved)));
-        let mut unread = pin!(unread.peekable());
-        while unread.as_mut().peek().await.is_some() {
-            let written_together = sleep(PAUSE);
-            let chunk = unread.as_mut().take(1024).take_until(written_together).collect::<Vec<_>>().await;
-            let (lines, errors): (Vec<_>, Vec<_>) = chunk.into_iter().partition_result();
-            let received = Timestamp::now();
-            let entries = lines.into_iter().map(|(position, Line { at, stream, bytes })| {
-                let stream = match stream {
-                    Stream::Stdout => OutputStream::Stdout,
-                    Stream::Stderr => OutputStream::Stderr,
-                };
-                JournalEntry { position: Some(position.to_string()), records: vec![(identity.clone(), output_record(at, stream, &output::text(&bytes)))] }
-            });
-            let oversized = |error: &StoreError| (identity.clone(), log_record(received, SeverityNumber::Error, "collection.failed", error.to_string(), []));
-            self.store.record_journal(&journal, &entries.collect::<Vec<_>>(), received, &[], oversized).await?;
-            errors.into_iter().next().map_or(Ok(()), Err)?;
-        }
-        Ok(())
+        let entries = unread.err_into::<DeploymentError>().map_ok(|(position, Line { at, stream, bytes })| {
+            let stream = match stream {
+                Stream::Stdout => OutputStream::Stdout,
+                Stream::Stderr => OutputStream::Stderr,
+            };
+            JournalEntry { position: Some(position.to_string()), records: vec![(identity.clone(), output_record(at, stream, &output::text(&bytes)))] }
+        });
+        let oversized = |at: Timestamp, error: &StoreError| (identity.clone(), log_record(at, SeverityNumber::Error, "collection.failed", error.to_string(), []));
+        self.store.follow_journal(&journal, entries, &[], oversized).await
     }
 
     async fn outlasted(&self, id: &str) {
@@ -280,14 +267,16 @@ async fn latest(store: &TelemetryStore) -> i64 {
     }
 }
 
-fn follow<F: Filter + Clone>(store: TelemetryStore, query: Query<F>, events: impl Fn(F::Record) -> Vec<Progress> + Send + 'static) -> impl futures::Stream<Item = Progress> + Send + 'static {
-    let query = Query { limit: Some(NonZero::<u32>::MAX), ..query };
-    let records = stream::unfold((store.follow(query.clone()).boxed(), store, query), async |(mut pages, store, query)| match pages.next().await? {
-        Ok(Page { after, records, .. }) => Some((records, (pages, store, Query { after: Some(after), ..query }))),
+fn told<Record: Send + 'static>(
+    pages: impl futures::Stream<Item = Result<Page<Record>, StoreError>> + Send + 'static,
+    events: impl Fn(Record) -> Vec<Progress> + Send + 'static,
+) -> impl futures::Stream<Item = Progress> + Send + 'static {
+    let records = pages.then(async |page| match page {
+        Ok(page) => page.records,
         Err(error) => {
             tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again");
             sleep(Forwarding::INTERVAL).await;
-            Some((Vec::new(), (store.follow(query.clone()).boxed(), store, query)))
+            Vec::new()
         }
     });
     records.flat_map(move |records| stream::iter(records.into_iter().rev().flat_map(&events).collect::<Vec<_>>()))

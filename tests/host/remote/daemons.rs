@@ -26,9 +26,9 @@ use zirbana_provisioning::graph::{Action, Interruption, Reason};
 use zirbana_service_manager::plan::Difference;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, field, internet};
+use crate::support::deployment::{Deployment, answering, app, field, internet};
 use crate::support::machines::Machine;
-use crate::support::{BUSYBOX, Report, succeeded};
+use crate::support::{BUSYBOX, Report, WITHIN, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -209,7 +209,7 @@ async fn an_apply_without_a_record_takes_over_the_daemons_that_run_and_commands_
     shop.converge().await?;
     let agent = process("agent")?;
 
-    fs_err::remove_dir_all(EngineHome::User(&shop.path("home")).path(Location::Store))?;
+    fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store))?;
     define(["agent", "importer"])?;
     let Review { changes } = serde_path_to_error::deserialize(shop.plan().await?)?;
     let planned = changes.into_iter().filter(|change| change.address.kind() == Kind::Daemon).map(|change| (change.address.to_string(), (change.action, change.reason, change.interruption)));

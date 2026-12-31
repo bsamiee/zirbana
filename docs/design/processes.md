@@ -216,6 +216,8 @@ Rounds end when the recorded number serves and nothing is left to replace. The `
 - Copies whose specification did not change stay. They keep their name and their `ZIRBANA_RELEASE`, and belong to the new release too
 - Docker changes CPU or memory limits while a copy runs. Removing a limit replaces the container
 - Machines that do not answer, or lack their runtime, the image or a volume, get no new copies. The release waits and says what is missing
+- Copies on a machine that does not answer lose their visitors to copies elsewhere
+- While no other copy serves, the routes stay as they are, as that machine may still answer visitors
 - Copies on a drained machine stay and serve when no other machine has room for them
 - When fewer copies have a place than the process asks for, the others serve, and a release waits for the missing ones
 - On a machine that returns, copies start before it is in service again, and get visitors after that
@@ -377,7 +379,7 @@ For scheduled daemons, systemd enforces the runtime limit. On macOS, launchd sta
 
 `exited` receipts report the end time, timeout status and available exit code or signal. Docker can report why it refused to start a container without giving an exit code. Capture keeps up to 32 KiB at each end of the combined output and marks omitted bytes. For daemons it reads the last 1,000 log lines.
 
-Once the worker knows the container exited, it waits up to 60 seconds for remaining output and the final inspection in parallel. Reading retained logs after an interruption or failed capture gets a separate 60 seconds, including the response body. If output remains unavailable, the receipt keeps the exit result and explains the read failure in `reason`. Time spent collecting output does not count toward `timeout`.
+Once the worker knows the container exited, it waits up to 60 seconds for remaining output. Reading retained logs after an interruption or failed capture gets a separate 60 seconds, including the response body. If output remains unavailable, the receipt keeps the exit result and explains the read failure in `reason`. Time spent collecting output does not count toward `timeout`.
 
 [Data recovery](backup-and-movement.md#05-recovery) can stop active writers, skip queued work and refuse new requests while their data is unavailable. Recovery and removal can withdraw a prepared container command before the worker records its decision to start. `skipped` receipts distinguish missed times, overlaps, recovery and removed registrations. When a machine leaves the environment, its queued runs are `skipped`, and the runs already sent to it are `unknown`. A lost exit status can also leave the outcome `unknown`.
 

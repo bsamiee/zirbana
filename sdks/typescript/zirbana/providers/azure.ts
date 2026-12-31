@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** An Azure image resource ID or a version of a platform image. */
 export type Image = { readonly id: string } | {
@@ -43,7 +44,7 @@ export type VirtualMachineOptions = {
 };
 
 /** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
-export interface VirtualMachine extends Declared<"azure.virtualMachine"> {}
+export interface VirtualMachine extends values.Declared<"azure.virtualMachine"> {}
 
 /** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
 function virtualMachine(options: VirtualMachineOptions): VirtualMachine;
@@ -79,7 +80,7 @@ export type FilesOptions = {
 };
 
 /** Azure Files share with NFS in a subscription and location. */
-export interface Files extends Declared<"azure.files"> {}
+export interface Files extends values.Declared<"azure.files"> {}
 
 /** Azure Files share with NFS in a subscription and location. */
 function files(options: FilesOptions): Files;
@@ -104,7 +105,7 @@ export type FlexibleServerOptions = {
 };
 
 /** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-export interface FlexibleServer extends Declared<"azure.flexibleServer"> {}
+export interface FlexibleServer extends values.Declared<"azure.flexibleServer"> {}
 
 /** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 function flexibleServer(options: FlexibleServerOptions): FlexibleServer;
@@ -115,7 +116,7 @@ function flexibleServer(...stated: unknown[]): unknown {
 export type VirtualNetworkOptions = { readonly credential?: string };
 
 /** Azure virtual network in one region of a resource group. */
-export interface VirtualNetwork extends Declared<"azure.virtualNetwork"> {}
+export interface VirtualNetwork extends values.Declared<"azure.virtualNetwork"> {}
 
 /** Azure virtual network in one region of a resource group. */
 function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: VirtualNetworkOptions): VirtualNetwork;
@@ -131,7 +132,7 @@ export type KeyVaultOptions = {
 };
 
 /** An Azure Key Vault secret holding a JSON object of string values. */
-export interface KeyVault extends Declared<"azure.keyVault"> {}
+export interface KeyVault extends values.Declared<"azure.keyVault"> {}
 
 /** An Azure Key Vault secret holding a JSON object of string values. */
 function keyVault(vault: string, secret: string, options?: KeyVaultOptions): KeyVault;
@@ -145,7 +146,7 @@ export type BlobOptions = {
 };
 
 /** Existing Azure Blob Storage container. */
-export interface Blob extends Declared<"azure.blob"> {}
+export interface Blob extends values.Declared<"azure.blob"> {}
 
 /**
  * Existing Azure Blob Storage container.
@@ -174,7 +175,7 @@ export type DnsOptions = {
 };
 
 /** A public Azure DNS zone in its subscription and resource group. */
-export interface Dns extends Declared<"azure.dns"> {}
+export interface Dns extends values.Declared<"azure.dns"> {}
 
 /**
  * A public Azure DNS zone in its subscription and resource group.

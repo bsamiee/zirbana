@@ -23,6 +23,16 @@
         "\"(?<depName>poetry)==(?<currentValue>[^\"]+)\""
       ],
       "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "crates/infrastructure/code-hosts/github/actions/*.rs"
+      ],
+      "matchStrings": [
+        "name: \"(?<depName>[^\"]+)\", version: \"(?<currentValue>[^\"]+)\", commit: \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      "datasourceTemplate": "github-tags"
     }
   ],
   "packageRules": [

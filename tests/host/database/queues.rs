@@ -12,11 +12,11 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
 use sysexits::ExitCode;
 use zirbana::decoding::read;
-use zirbana_deployment::requests::queues::{DatabaseReport, QueueReport, QueueState};
+use zirbana_deployment::requests::queues::{DatabaseReport, QueueActivity, QueueReport};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::record::Instance;
 use zirbana_jobs::postgres::OutboxRelay;
-use zirbana_jobs::postgres::schema::{Definition, Schema, StoredQueue};
+use zirbana_jobs::postgres::schema::{Definition, Schema};
 use zirbana_jobs::{DeadLetter, InitialPosition, JobsError, NewJob, Occurrence, Outcome, Postgres, Worker, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_placement::catalog::Generated;
@@ -26,7 +26,6 @@ use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 use zirbana_postgres_tests::{login, options, sqlstate, until};
 
 use crate::support::checkout::Checkout;
-use crate::support::endpoint::local_docker;
 use crate::support::services::{credential, database_server, postgres};
 use crate::support::{signal_worker, succeeded};
 
@@ -73,8 +72,8 @@ impl Database {
 
     async fn relay(&self, home: &Self, queue: &str) -> Result<(), Box<dyn Error>> {
         let stored = Schema::default().queues(&self.admin).await?;
-        let destination = stored.get(queue).and_then(StoredQueue::destination).ok_or("a queue of another database")?;
-        let relaying = OutboxRelay::new(self.mover.clone(), Schema::default()).with_destination(destination.to_owned(), home.mover.clone(), Schema::default()).spawn();
+        let destination = stored.get(queue).and_then(|stored| stored.definition.destination()).ok_or("a queue of another database")?;
+        let relaying = OutboxRelay::spawn(self.mover.clone().into(), [(destination.to_owned(), home.mover.clone().into())]);
         let settled = format!(
             "NOT EXISTS (SELECT FROM jobs.outbox WHERE queue = '{queue}' AND acknowledged_at IS NULL)
              AND NOT EXISTS (SELECT FROM jobs.queue WHERE name = '{queue}' AND pruned_through > receipts_pruned_through)"
@@ -172,7 +171,7 @@ const RECOVER_BY_REQUEST: &str = "SELECT jobs.recover_lease('uploads', ARRAY[uui
 
 #[tokio::test]
 async fn a_queue_goes_on_at_its_next_receiver_with_all_it_held_once_its_running_handler_is_done() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "moves")?;
+    let backend = Checkout::new("moves").await?;
     received_by(&backend, Some("media"))?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -209,7 +208,7 @@ async fn a_queue_goes_on_at_its_next_receiver_with_all_it_held_once_its_running_
 
 #[tokio::test]
 async fn a_move_killed_while_the_queue_closes_and_again_after_the_copy_is_finished_by_the_next_apply() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "killed")?;
+    let backend = Checkout::new("killed").await?;
     received_by(&backend, Some("media"))?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -221,9 +220,9 @@ async fn a_move_killed_while_the_queue_closes_and_again_after_the_copy_is_finish
     let worker = media.worker(UPLOADS);
     let running = work(&worker).await?;
     let kill_once_moving = async |home: &Database| {
-        let mut applying = backend.engine(&["apply"])?.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut applying = backend.engine(&["apply"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         until(&home.admin, "EXISTS (SELECT FROM jobs.queue WHERE name = 'uploads' AND stored AND moving IS NOT NULL)").await?;
-        signal_worker(&applying, Signal::KILL)?;
+        signal_worker(applying.id(), Signal::KILL)?;
         applying.wait().await?;
         Ok::<_, Box<dyn Error>>(())
     };
@@ -251,7 +250,7 @@ async fn a_move_killed_while_the_queue_closes_and_again_after_the_copy_is_finish
 #[tokio::test]
 async fn a_stream_goes_to_another_server_with_its_records_and_the_position_of_its_readers() -> Result<(), Box<dyn Error>> {
     const EVENTS: &str = "api_events";
-    let backend = Checkout::new(&local_docker().await?, "streams")?;
+    let backend = Checkout::new("streams").await?;
     let api = || app("api", [database(), ("events", json!({ "stream": { "keep": "5d" } }))]);
     define(&backend, &[api()], &[])?;
     backend.converge().await?;
@@ -282,7 +281,7 @@ async fn a_stream_goes_to_another_server_with_its_records_and_the_position_of_it
 
 #[tokio::test]
 async fn a_withdrawn_queue_goes_to_no_other_database_while_the_one_with_its_job_cannot_be_read() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "unread")?;
+    let backend = Checkout::new("unread").await?;
     received_by(&backend, Some("media"))?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -311,7 +310,7 @@ async fn a_withdrawn_queue_goes_to_no_other_database_while_the_one_with_its_job_
 #[tokio::test]
 async fn a_withdrawn_queue_serves_its_workers_until_its_last_job_is_done_also_beside_an_app_that_fails() -> Result<(), Box<dyn Error>> {
     const EVENTS: &str = "api_events";
-    let backend = Checkout::new(&local_docker().await?, "withdrawal")?;
+    let backend = Checkout::new("withdrawal").await?;
     let events = || ("events", json!({ "stream": { "keep": "5d" } }));
     let api = app("api", [database(), events(), ("jobs", json!({ "queue": { "keep": "3d" } })), sending(UPLOADS)]);
     define(&backend, &[api, app("media", [database(), receiving(UPLOADS)])], &[])?;
@@ -359,7 +358,7 @@ async fn a_withdrawn_queue_serves_its_workers_until_its_last_job_is_done_also_be
 #[tokio::test]
 async fn a_server_that_left_the_definition_runs_until_it_has_the_export_on_its_way_there() -> Result<(), Box<dyn Error>> {
     const VAULT: &str = "instance:vault";
-    let backend = Checkout::new(&local_docker().await?, "awaited")?;
+    let backend = Checkout::new("awaited").await?;
     let vault = json!({ "service": "postgres", "id": VAULT, "serves": ["app:archive"] });
     define(&backend, &[app("api", [database(), sending(EXPORTS)]), app("archive", [database(), receiving(EXPORTS)])], &[vault])?;
     backend.converge().await?;
@@ -379,18 +378,19 @@ async fn a_server_that_left_the_definition_runs_until_it_has_the_export_on_its_w
     define(&backend, &[app("api", [database()])], &[])?;
     backend.converge().await?;
     assert_eq!(sessions().await?, serving, "sessions the relay of each database may open, with an export still at api_db");
-    assert!(backend.components().await?.contains_key(VAULT), "the server that awaits it");
+    let is_running = async || -> Result<bool, Box<dyn Error>> { Ok(backend.docker.addresses().await?.iter().any(|address| address == VAULT)) };
+    assert!(is_running().await?, "the server that awaits it");
     api.relay(&archive, EXPORTS).await?;
     assert_eq!(handled(&archive.worker(EXPORTS), 1).await?, [1], "the export at a server without an app");
 
     backend.converge().await?;
-    assert!(!backend.components().await?.contains_key(VAULT), "nothing is on its way to that server any more");
+    assert!(!is_running().await?, "nothing is on its way to that server any more");
     Ok(())
 }
 
 #[tokio::test]
 async fn the_relay_of_an_app_that_left_keeps_its_login_until_the_last_upload_has_arrived() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "sender")?;
+    let backend = Checkout::new("sender").await?;
     let media = || app("media", [database(), receiving(UPLOADS)]);
     define(&backend, &[app("api", [database(), sending(UPLOADS)]), media()], &[])?;
     backend.converge().await?;
@@ -412,7 +412,7 @@ async fn the_relay_of_an_app_that_left_keeps_its_login_until_the_last_upload_has
 
 #[tokio::test]
 async fn a_command_names_a_database_that_somebody_dropped_while_messages_could_leave_it() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "dropped")?;
+    let backend = Checkout::new("dropped").await?;
     let media = || app("media", [database(), receiving(UPLOADS)]);
     define(&backend, &[app("api", [database(), sending(UPLOADS)]), media()], &[])?;
     backend.converge().await?;
@@ -421,7 +421,7 @@ async fn a_command_names_a_database_that_somebody_dropped_while_messages_could_l
     let mut server = administrator(&backend.state().await?).await?;
     fs_err::create_dir(backend.root.path().join("media"))?;
     let named = async || -> Result<[bool; 2], Box<dyn Error>> {
-        let Output { status, stderr, .. } = backend.engine(&["exec", "app:media", "--", "true"])?.env("ZIRBANA_LOG", "warn").output().await?;
+        let Output { status, stderr, .. } = backend.engine(&["exec", "app:media", "--", "true"]).env("ZIRBANA_LOG", "warn").output().await?;
         let told = String::from_utf8(stderr)?;
         status.exit_ok().map_err(|error| format!("{error}\n{told}"))?;
         Ok(["api_db", "media_db"].map(|name| told.contains(name)))
@@ -436,7 +436,7 @@ async fn a_command_names_a_database_that_somebody_dropped_while_messages_could_l
 
 #[tokio::test]
 async fn an_interrupted_queue_status_answers_with_the_databases_it_has_read() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "status")?;
+    let backend = Checkout::new("status").await?;
     define(&backend, &[app("api", [database(), sending(UPLOADS)]), app("media", [receiving(UPLOADS)])], &[])?;
     backend.converge().await?;
     let state = backend.state().await?;
@@ -446,39 +446,39 @@ async fn an_interrupted_queue_status_answers_with_the_databases_it_has_read() ->
     let [first, last] = [sqlx::query_scalar::<_, i32>(lock).fetch_one(&mut *answering).await?, sqlx::query_scalar::<_, i32>(lock).fetch_one(&mut *silent).await?];
     let blocked = |blocker: i32| format!("EXISTS (SELECT FROM pg_stat_activity WHERE {blocker} = ANY(pg_blocking_pids(pid)))");
 
-    let asking = backend.engine(&["queue", "status", "queue:uploads", "--json"])?.spawn()?;
+    let asking = backend.engine(&["queue", "status", "queue:uploads", "--json"]).spawn()?;
     until(&inbox.admin, format!("{} AND {}", blocked(first), blocked(last))).await?;
     answering.rollback().await?;
     until(&inbox.admin, format!("NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = 'api_db' AND backend_type = 'client backend' AND pid <> {first})")).await?;
     kill_process(asking.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("`queue status` ended while the receiver was locked")?, Signal::INT)?;
     let interrupted = asking.wait_with_output().await?;
     silent.rollback().await?;
-    let QueueReport { databases, .. } = read::<QueueReport<QueueState>>(&interrupted.stdout).map_err(|error| format!("{error}: {interrupted:?}"))?;
-    let answered = databases.iter().map(|report| (report.database.name.as_str(), matches!(report.result, QueueState::Activity(_)))).collect::<Vec<_>>();
-    assert_eq!((answered, interrupted.status.success()), (vec![("api_db", true)], false), "databases that answered before the interrupt");
+    let QueueReport { databases, .. } = read::<QueueReport<QueueActivity>>(&interrupted.stdout).map_err(|error| format!("{error}: {interrupted:?}"))?;
+    let answered = databases.iter().map(|report| report.database.name.as_str()).collect::<Vec<_>>();
+    assert_eq!((answered, interrupted.status.success()), (vec!["api_db"], false), "databases that answered before the interrupt");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_failed_job_is_found_by_the_key_of_its_sender_and_runs_again_with_its_id_and_payload() -> Result<(), Box<dyn Error>> {
     const ORDER: &str = "order-7";
-    let backend = Checkout::new(&local_docker().await?, "dead")?;
+    let backend = Checkout::new("dead").await?;
     let (inbox, mut producer) = received_from_notify(&backend).await?;
     let (schema, worker) = (Schema::default(), inbox.worker(UPLOADS));
     let failed = schema.queue(UPLOADS).typed().send(&mut producer, &NewJob::new(&1)?.with_key(ORDER.to_owned())).await?;
     work(&worker).await?.complete(Outcome::Failed { reason: None }).await?;
 
-    let found = succeeded(backend.engine(&["queue", "dead", "app:notify/queue:uploads", "--key", ORDER, "--json"])?.output().await?)?;
+    let found = succeeded(backend.engine(&["queue", "dead", "app:notify/queue:uploads", "--key", ORDER, "--json"]).output().await?)?;
     let QueueReport { databases, .. } = serde_path_to_error::deserialize::<_, QueueReport<BTreeMap<Occurrence, DeadLetter>>>(&mut serde_json::Deserializer::from_str(&found))?;
     let [DatabaseReport { database, result }] = databases.as_slice() else { return Err(found.into()) };
     let (address, letter) = result.iter().exactly_one().map_err(|_| found.as_str())?;
     assert_eq!((database.name.as_str(), letter.id, letter.key.as_deref()), (INBOX, failed, Some(ORDER)), "the job a sender asks for by its key");
-    succeeded(backend.engine(&["queue", "replay", "queue:uploads", "--letter", &address.to_string()])?.output().await?)?;
+    succeeded(backend.engine(&["queue", "replay", "queue:uploads", "--letter", &address.to_string()]).output().await?)?;
     let replayed = work(&worker).await?;
     assert_eq!((replayed.envelope().lease.id, replayed.envelope().decode::<i32>()?), (failed, 1), "the job after `queue replay`");
     replayed.complete(Outcome::Completed).await?;
 
-    let conflicts = backend.engine(&["queue", "conflicts", "queue:uploads", "--instance", "main", "--database", INBOX])?.output().await?;
+    let conflicts = backend.engine(&["queue", "conflicts", "queue:uploads", "--database", &format!("main/{INBOX}")]).output().await?;
     assert_eq!(ExitCode::try_from(conflicts.status), Ok(ExitCode::DataErr), "messages set aside by a sender, asked of the receiver, which knows of none: {conflicts:?}");
     Ok(())
 }
@@ -487,7 +487,7 @@ async fn a_failed_job_is_found_by_the_key_of_its_sender_and_runs_again_with_its_
 
 #[tokio::test]
 async fn an_upgrade_that_stops_halfway_leaves_jobs_and_repeated_sends_as_they_were_and_the_next_one_finishes_it() -> Result<(), Box<dyn Error>> {
-    let backend = Checkout::new(&local_docker().await?, "upgrade")?;
+    let backend = Checkout::new("upgrade").await?;
     let (inbox, mut producer) = received_from_notify(&backend).await?;
     let (schema, worker) = (Schema::default(), inbox.worker(UPLOADS));
     let current = schema.definition();

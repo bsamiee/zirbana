@@ -32,7 +32,6 @@ pub struct Files {
 }
 
 impl Files {
-    #[must_use]
     pub fn new(root: PathBuf) -> Self { Self { root: root.into() } }
 
     async fn with_file<T: Send + 'static>(&self, key: &Path, work: impl FnOnce(&std::path::Path, PathBuf) -> io::Result<T> + Send + 'static) -> Result<T> {

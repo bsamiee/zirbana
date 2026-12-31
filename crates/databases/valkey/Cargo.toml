@@ -40,26 +40,26 @@ opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:
 
 [dependencies]
 bollard = { workspace = true, optional = true }
-derive_more = { workspace = true, features = ["debug", "display", "from"] }
-futures = { workspace = true, features = ["alloc"], optional = true }
+derive_more = { workspace = true, features = ["debug", "from"] }
+futures = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_std"], optional = true }
-jiff = { workspace = true, features = ["serde", "std"], optional = true }
+itertools = { workspace = true, optional = true }
+jiff = { workspace = true, features = ["serde"], optional = true }
 nonempty-collections = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
-opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+opentelemetry-proto = { workspace = true, optional = true }
+opentelemetry-semantic-conventions = { workspace = true, optional = true }
 percent-encoding.workspace = true
 redis = { workspace = true, features = ["acl"], optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-schemars = { workspace = true, features = ["derive", "std"] }
+schemars.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"], optional = true }
 tokio-io-timeout = { workspace = true, optional = true }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 url.workspace = true
 uuid = { workspace = true, optional = true }
 zirbana-docker = { workspace = true, optional = true }
@@ -69,13 +69,13 @@ zirbana-terminal = { workspace = true, optional = true }
 
 [dev-dependencies]
 fs-err.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 rcgen.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

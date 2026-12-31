@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_monitoring::contact::{Attempt, Contact, Locations, Observations, Round, StoreTime, Unobserved};
+use zirbana_monitoring::contact::{Attempt, Contact, Doubt, Locations, Observations, Silence, StoreTime, Unobserved, losses};
 
 use crate::at;
 
@@ -16,42 +16,41 @@ const BOOT: Uuid = Uuid::from_u128(7);
 #[derive(Clone, Copy)]
 struct Message(&'static str, i64, &'static [(&'static str, bool)]);
 
-#[derive(Clone, Copy)]
-enum Probe {
-    Planned,
-    Underway,
-    Answered,
-    Failed,
-}
-
-type Record = (StoreTime, Observations<&'static str>);
-
-fn round(answers: impl IntoIterator<Item = (&'static str, bool)>) -> Round<&'static str> {
+fn round(answers: impl IntoIterator<Item = (&'static str, bool)>) -> BTreeMap<&'static str, Option<Attempt>> {
     let attempt = |answers: bool| if answers { Attempt::Answered { boot: Some(BOOT) } } else { Attempt::Failed };
-    Round { subjects: ["db", "edge", "gate", "mail", "shop", "vault", "web"].into(), attempts: answers.into_iter().map(|(subject, answers)| (subject, attempt(answers))).collect() }
+    let subjects = ["db", "edge", "gate", "mail", "shop", "vault", "web"].map(|subject| (subject, None));
+    subjects.into_iter().chain(answers.into_iter().map(|(subject, answers)| (subject, Some(attempt(answers))))).collect()
 }
 
-fn contact(subject: &'static str, records: &BTreeMap<&'static str, Record>) -> Contact<&'static str, &'static str> {
+fn judged(subject: &'static str, messages: &[Message]) -> Contact<&'static str, &'static str> {
     let locations = Locations {
         enrolled: BTreeMap::from([("web", Some("web")), ("db", Some("db")), ("mail", Some("mail"))]),
         gateways: BTreeMap::from([("vault", "gate"), ("gate", "edge")]),
         fresh_for: Duration::from_secs(60),
     };
-    locations.contacts(records, StoreTime(at(NOW))).remove(subject).unwrap_or(Contact::Unknown { reason: Unobserved::Unwatched })
-}
-
-fn judged(subject: &'static str, messages: &[Message]) -> Contact<&'static str, &'static str> {
     let records = messages.iter().fold(BTreeMap::new(), |mut records, Message(location, second, answers)| {
-        let observations = Observations::following(records.remove(location), Some(round(answers.iter().copied())));
+        let has_looked = !answers.is_empty();
+        let observations = Observations::following(records.remove(location), has_looked.then(|| round(answers.iter().copied())));
         records.insert(*location, (StoreTime(at(*second)), observations));
         records
     });
-    contact(subject, &records)
+    locations.contacts(&records, StoreTime(at(NOW))).remove(subject).unwrap_or(Contact::Unknown { reason: Unobserved::Unwatched })
 }
 
-fn silent(since: i64, observers: usize) -> Contact<&'static str, &'static str> {
-    let [observers, of] = [observers, 3].map(|count| NonZero::new(count).unwrap_or(NonZero::<usize>::MIN));
-    Contact::Silent { since: StoreTime(at(since)), observers, of }
+fn silence(since: i64, counts: [usize; 2]) -> Silence {
+    let [observers, of] = counts.map(|count| NonZero::new(count).unwrap_or(NonZero::<usize>::MIN));
+    Silence { since: StoreTime(at(since)), observers, of }
+}
+
+fn outvoted(counts: [usize; 2]) -> Doubt<&'static str> {
+    let Silence { observers, of, .. } = silence(0, counts);
+    Doubt::Outvoted { observers, of }
+}
+
+fn silent(since: i64, observers: usize) -> Contact<&'static str, &'static str> { Contact::Silent(silence(since, [observers, 3])) }
+
+fn lost<const COUNT: usize>(contacts: [(&'static str, Contact<&'static str, &'static str>); COUNT], serving: &str) -> BTreeMap<&'static str, Result<Silence, Doubt<&'static str>>> {
+    losses(&BTreeMap::from(contacts), |subject| *subject == serving, Duration::from_mins(2), StoreTime(at(NOW))).map(|(subject, verdict)| (*subject, verdict)).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -59,6 +58,8 @@ fn silent(since: i64, observers: usize) -> Contact<&'static str, &'static str> {
 #[rstest]
 #[case::missed_since_the_last_answer("db", &[Message("web", 700, &[("db", true)]), Message("web", 990, &[("db", false), ("mail", true)])], silent(700, 1))]
 #[case::missed_since_anybody_looked("db", &[Message("web", 800, &[("db", false), ("mail", true)]), Message("web", 990, &[("db", false), ("mail", true)])], silent(800, 1))]
+#[case::missed_over_a_restart("db", &[Message("web", 880, &[("db", true)]), Message("web", 900, &[]), Message("web", 990, &[("db", false), ("mail", true)])], silent(880, 1))]
+#[case::missed_over_an_unfinished_look("db", &[Message("web", 880, &[("db", true)]), Message("web", 900, &[("mail", true)]), Message("web", 990, &[("db", false), ("mail", true)])], silent(880, 1))]
 #[case::missed_by_all_who_are_heard("db", &[Message("web", 990, &[("db", false), ("mail", true)]), Message("mail", 980, &[("db", false), ("web", true)])], silent(980, 2))]
 #[case::nobody_hears_the_location("db", &[Message("web", 900, &[("db", false), ("mail", true)])], Contact::Unknown { reason: Unobserved::Unwatched })]
 #[case::the_location_reaches_nothing("db", &[Message("web", 990, &[("db", false), ("mail", false)])], Contact::Unknown { reason: Unobserved::Isolated })]
@@ -71,6 +72,7 @@ fn silence_counts_only_from_locations_with_contact(#[case] subject: &'static str
 }
 
 #[rstest]
+#[case::it_answers_after_a_silence("db", &[Message("web", 900, &[("db", false), ("mail", true)]), Message("web", 990, &[("db", true)])], 990, &[], Some(BOOT))]
 #[case::half_of_the_locations_miss_it("shop", &[Message("web", 990, &[("shop", false), ("db", true)]), Message("db", 985, &[("shop", true)])], 985, &["web"], Some(BOOT))]
 #[case::the_location_that_reached_it_fell_silent_since("shop", &[Message("db", 950, &[("shop", true)]), Message("web", 990, &[("mail", true)])], 950, &[], Some(BOOT))]
 #[case::its_own_report_arrives("web", &[Message("db", 990, &[("web", false), ("mail", true)]), Message("web", 960, &[("mail", true)])], 960, &["db"], None)]
@@ -79,20 +81,26 @@ fn one_answer_is_enough_to_be_reachable(#[case] subject: &'static str, #[case] m
 }
 
 #[rstest]
-#[case::silent_since_its_last_answer(&[(900, Probe::Answered), (940, Probe::Failed), (990, Probe::Failed)], silent(900, 1))]
-#[case::silent_since_the_first_look(&[(900, Probe::Failed), (990, Probe::Failed)], silent(900, 1))]
-#[case::a_location_that_restarts_and_has_not_looked_yet(&[(880, Probe::Answered), (900, Probe::Planned), (990, Probe::Failed)], silent(880, 1))]
-#[case::a_probe_that_is_still_under_way(&[(880, Probe::Answered), (900, Probe::Underway), (990, Probe::Failed)], silent(880, 1))]
-#[case::an_answer_after_the_silence(&[(900, Probe::Failed), (990, Probe::Answered)], Contact::Reachable { boot: Some(BOOT), at: StoreTime(at(990)), missed_by: BTreeSet::new() })]
-fn one_record_per_location_keeps_since_when_a_subject_is_silent(#[case] records: &'static [(i64, Probe)], #[case] expected: Contact<&'static str, &'static str>) {
-    let record = records.iter().fold(None, |previous, (second, probe)| {
-        let answers = match probe {
-            Probe::Planned => None,
-            Probe::Underway => Some(None),
-            Probe::Answered => Some(Some(("db", true))),
-            Probe::Failed => Some(Some(("db", false))),
-        };
-        Some((StoreTime(at(*second)), Observations::following(previous, answers.map(|answer| round(answer.into_iter().chain([("mail", true)]))))))
-    });
-    assert_eq!(contact("db", &record.map(|record| ("web", record)).into_iter().collect()), expected);
+#[case::two_of_three_locations(silent(880, 2), Ok(silence(880, [2, 3])))]
+#[case::a_shorter_silence(silent(881, 3), Err(Doubt::Recent(StoreTime(at(881)))))]
+#[case::half_of_the_locations(Contact::Silent(silence(400, [2, 4])), Err(outvoted([2, 4])))]
+#[case::the_only_location(Contact::Silent(silence(400, [1, 1])), Err(outvoted([1, 1])))]
+#[case::a_silent_way_to_it(Contact::Unknown { reason: Unobserved::Behind("gateway") }, Err(Doubt::Unobserved(Unobserved::Behind("gateway"))))]
+fn a_machine_is_lost_when_most_locations_miss_it_for_long_enough(#[case] contact: Contact<&'static str, &'static str>, #[case] verdict: Result<Silence, Doubt<&'static str>>) {
+    assert_eq!(lost([("web", contact)], ""), [("web", verdict)].into());
+}
+
+#[test]
+fn machines_silent_at_once_are_no_loss_and_one_among_answering_ones_is() {
+    let reachable = Contact::Reachable { boot: None, at: StoreTime(at(NOW)), missed_by: BTreeSet::new() };
+    let judged = |db: Contact<&'static str, &'static str>| lost([("db", db), ("edge", reachable.clone()), ("web", silent(700, 2))], "");
+    assert_eq!(judged(silent(760, 2)), [("db", Err(Doubt::Joint(2))), ("web", Err(Doubt::Joint(2)))].into());
+    assert_eq!(judged(reachable.clone()), [("web", Ok(silence(700, [2, 3])))].into());
+    assert_eq!(judged(silent(995, 1)).get("web"), Some(&Ok(silence(700, [2, 3]))), "one location alone misses the other machine");
+}
+
+#[test]
+fn a_machine_that_still_serves_is_no_loss_and_hides_none() {
+    let verdicts = lost([("db", silent(700, 2)), ("edge", silent(700, 2))], "edge");
+    assert_eq!(verdicts, [("db", Ok(silence(700, [2, 3]))), ("edge", Err(Doubt::Serving))].into());
 }

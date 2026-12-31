@@ -29,9 +29,10 @@ use zirbana_postgres::installation::POOLER;
 use zirbana_postgres_tests::sqlstate;
 use zirbana_resources::{Cache, KeyValue, ObjectStorage, Queue, QueueReceiver, QueueSender, RelationalDatabase, Request, Resource, Stream};
 
-use crate::support::checkout::{Checkout, printing};
+use crate::support::checkout::Checkout;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::fixtures::{Holder, Inventory, database, engine_at, home_of_run, tenants, until};
+use crate::support::programs::site;
 use crate::support::stores::call;
 use crate::support::{ENGINE, home, own_home, session_on, succeeded};
 
@@ -259,12 +260,12 @@ async fn twenty_four_fixtures_at_once_each_get_a_copy_of_a_schema_with_three_hun
 
 #[tokio::test]
 async fn a_lease_reads_the_schema_of_the_nearest_project() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "nearest")?;
+    let trial = Checkout::new("nearest").await?;
     let registered = trial.beside()?;
-    trial.define(&json!({ "apps": [printing("api", "open")] }))?;
+    trial.declare(&trial.backend().apps(site("api", "open")))?;
     registered.define(&json!({ "apps": [{ "id": "app:api", "source": { "node": { "path": "./apps/api" } } }] }))?;
     registered.write("apps/api/package.json", "{}")?;
-    succeeded(registered.engine(&["generate"])?.output().await?)?;
+    succeeded(registered.engine(&["generate"]).output().await?)?;
     fs_err::remove_file(registered.root.path().join("backend.ts"))?;
     let [home, root, former] = [trial.home.path(), trial.root.path(), registered.root.path()].map(fs_err::canonicalize);
     let (home, root, former) = (home?, root?, former?);
@@ -281,7 +282,7 @@ async fn a_lease_reads_the_schema_of_the_nearest_project() -> Result<(), Box<dyn
         let answer = holder.acquire(&absent()).await;
         holder.leave().await?;
         let folder = format!("`{}`", project.join("absent").display());
-        let is_named = matches!(&answer, Err(LeaseError::Refused(refused)) if refused.message.contains(&folder));
+        let is_named = matches!(&answer, Err(LeaseError::Refused(refused)) if refused.message().contains(&folder));
         Ok::<_, Box<dyn Error>>((!is_named).then(|| format!("{answer:?} in {} does not name {folder}", directory.display())))
     });
     let unnamed = join_all(reading).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;

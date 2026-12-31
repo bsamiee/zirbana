@@ -56,7 +56,7 @@ impl PlanPrice {
         Some((currency, Term { id: self.id.clone()?, amount: amount?, first_amount, count: self.period?, period: self.period_unit? }))
     }
 
-    pub(crate) fn price(&self, plan: &str) -> Option<Price> { self.term().map(|(currency, term)| Price { product: plan.to_owned(), currency, charge: Charge::Prepaid { terms: vec![term] } }) }
+    pub(crate) fn price(&self, plan: &str) -> Option<Price> { self.term().map(|(currency, term)| Price { product: plan.to_owned(), charge: Charge::Prepaid { currency, terms: vec![term] } }) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use age::{DecryptError, Decryptor, Encryptor, Identity, Recipient, pq};
-use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, Generate, Payload};
 use chacha20poly1305::{AeadInOut, Key, KeyInit, XChaCha20Poly1305, XNonce};
 use object_store::path::Path;
@@ -27,10 +26,8 @@ pub struct StateKey {
 }
 
 impl StateKey {
-    #[must_use]
     pub fn generate() -> SecretString { pq::Identity::generate().to_string() }
 
-    #[must_use]
     pub const fn readers(&self) -> &Readers { &self.readers }
 
     pub fn open(&self, sealed: &[u8]) -> Result<SecretSlice<u8>, StateFailure> {
@@ -95,12 +92,10 @@ impl Readers {
 
     pub fn iter(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
 
-    #[must_use]
     pub fn is_subset(&self, other: &Self) -> bool { self.0.keys().all(|reader| other.0.contains_key(reader)) }
 
     fn digest(&self) -> [u8; 32] { Sha256::digest(self.to_string().as_bytes()).0 }
 
-    #[must_use]
     pub fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
 }
 
@@ -125,7 +120,6 @@ impl<T: Value> Sealed<T> {
         Ok(Self { readers, contents, value: PhantomData })
     }
 
-    #[must_use]
     pub const fn readers(&self) -> Option<&Readers> { self.readers.as_ref() }
 
     pub fn open(&self, key: Option<&StateKey>) -> Result<T, StateFailure> {
@@ -170,13 +164,6 @@ pub(crate) struct Vault {
 }
 
 impl Vault {
-    pub(crate) fn create(readers: Option<Readers>) -> Result<(Option<Self>, Seal), StateFailure> {
-        let Some(readers) = readers else { return Ok((None, Seal(None))) };
-        let key = DataKey::generate();
-        let sealed = readers.seal(&[key.0, readers.digest()].concat())?;
-        Ok((Some(Self { readers, sealed }), Seal(Some(key))))
-    }
-
     pub(crate) fn verify_reader(self, key: Option<&StateKey>) -> Result<Readers, StateFailure> {
         key.filter(|key| self.readers.shares(key)).map(|key| self.open(Some(key))).transpose()?;
         Ok(self.readers)
@@ -190,27 +177,37 @@ impl Vault {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Seal(Option<DataKey>);
+pub(crate) struct Seal(Option<(Vault, DataKey)>);
 
 impl Seal {
-    pub(crate) fn of(vault: Option<&Vault>, key: Option<&StateKey>) -> Result<Self, StateFailure> { vault.map(|vault| vault.open(key)).transpose().map(Self) }
+    pub(crate) fn create(readers: Option<Readers>) -> Result<Self, StateFailure> {
+        let created = readers.map(|readers| {
+            let key = DataKey::generate();
+            let sealed = readers.seal(&[key.0, readers.digest()].concat())?;
+            Ok::<_, StateFailure>((Vault { readers, sealed }, key))
+        });
+        created.transpose().map(Self)
+    }
+
+    pub(crate) fn of(vault: Option<&Vault>, key: Option<&StateKey>) -> Result<Self, StateFailure> { vault.map(|vault| vault.open(key).map(|key| (vault.clone(), key))).transpose().map(Self) }
+
+    pub(crate) fn vault(&self) -> Option<&Vault> { self.0.as_ref().map(|(vault, _)| vault) }
 
     pub(crate) fn derive(&self, contents: &[u8]) -> DataKey {
-        let secret = self.0.as_ref().map_or_default(|key| key.0.as_slice());
+        let secret = self.0.as_ref().map_or_default(|(_, key)| key.0.as_slice());
         DataKey(Sha256::new_with_prefix(secret).chain_update(Sha256::digest(contents)).finalize().0)
     }
 
-    pub(crate) fn seal(&self, key: &Path, contents: Vec<u8>) -> Result<Bytes, StateFailure> {
-        let sealed = match &self.0 {
-            Some(data) => data.seal(key.as_ref().as_bytes(), contents)?,
-            None => contents,
-        };
-        Ok(sealed.into())
+    pub(crate) fn seal(&self, place: &Path, contents: Vec<u8>) -> Result<Vec<u8>, StateFailure> {
+        match &self.0 {
+            Some((_, key)) => key.seal(place.as_ref().as_bytes(), contents),
+            None => Ok(contents),
+        }
     }
 
-    pub(crate) fn open(&self, key: &Path, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
+    pub(crate) fn open(&self, place: &Path, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
         match &self.0 {
-            Some(data) => data.open(key.as_ref().as_bytes(), sealed).ok_or_else(|| StateFailure::altered(format_args!("`{key}`"))),
+            Some((_, key)) => key.open(place.as_ref().as_bytes(), sealed).ok_or_else(|| StateFailure::altered(format_args!("`{place}`"))),
             None => Ok(sealed.to_vec()),
         }
     }

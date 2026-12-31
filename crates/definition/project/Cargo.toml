@@ -18,30 +18,30 @@ bench   = false
 base64.workspace = true
 bytesize.workspace = true
 croner.workspace = true
-derive_more = { workspace = true, features = ["as_ref", "debug", "deref", "display", "from", "from_str", "into"] }
+derive_more = { workspace = true, features = ["as_ref", "debug", "deref", "from", "from_str", "into"] }
 email_address.workspace = true
 gix-validate.workspace = true
 heck.workspace = true
 hex.workspace = true
 http.workspace = true
-ipnet = { workspace = true, features = ["serde", "schemars1"] }
-itertools = { workspace = true, features = ["use_std"] }
+ipnet = { workspace = true, features = ["schemars1", "serde"] }
+itertools.workspace = true
 jiff.workspace = true
 jsonschema.workspace = true
 jsonschema-graph.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-oci-spec = { workspace = true, features = ["distribution", "image"] }
+oci-spec = { workspace = true, features = ["distribution"] }
 pastey.workspace = true
 percent-encoding = { workspace = true, features = ["alloc"] }
-petgraph = { workspace = true, features = ["graphmap", "std"] }
+petgraph = { workspace = true, features = ["graphmap"] }
 regex.workspace = true
 rust_decimal = { workspace = true, features = ["serde-with-float"] }
-schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
+schemars = { workspace = true, features = ["url2", "uuid1"] }
 semver.workspace = true
 serde.workspace = true
+serde-untagged.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde-untagged.workspace = true
 serde_with = { workspace = true, features = ["schemars_1"] }
 sha2.workspace = true
 strum.workspace = true

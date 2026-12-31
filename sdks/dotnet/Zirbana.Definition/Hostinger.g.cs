@@ -11,11 +11,8 @@ public sealed record HostingerOrder : IFields
 {
     /// <summary>The catalog price item ID including the selected currency and prepaid term.</summary>
     public required string Price { get; init; }
-
     public required long Template { get; init; }
-
     public long? PaymentMethod { get; init; }
-
     public long? PostInstallScript { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("price", Price), ("template", Template), ("paymentMethod", PaymentMethod), ("postInstallScript", PostInstallScript)];

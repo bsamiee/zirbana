@@ -28,10 +28,10 @@ use zirbana_rollouts::{autoscaling::Policy, rollout::Strategy};
 use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Start, Stop};
 use zirbana_telemetry::Protocol;
 
-use crate::errors::{InvalidValue, Site, prefixed};
+use crate::errors::{InvalidValue, prefixed};
 use crate::names::{ContainerVariable, Domain, Email, Folder, HeaderName, Host, Hostname, Key, Label, NAME, Name, Platform, PrivateText, RoutePath, TailscaleTag, UserName, VariableName, domain};
 use crate::quantities::{ComputeUnits, Cpus, Days, Duration, Interval, Size};
-use crate::schema::{Annotation, record};
+use crate::schema::{Annotation, group, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,13 +42,12 @@ pub const LOCAL: &str = "local";
 // --- [ADDRESSES]
 
 macro_rules! segments {
-    (named { $($named:ident($value:ty)),+ $(,)? } single { $($single:ident),+ $(,)? }) => {
+    (named { $($named:ident($value:ty) $(as $id:ident)?),+ $(,)? } single { $($single:ident),+ $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumDiscriminants, strum::EnumTryAs)]
         #[strum_discriminants(name(Kind), derive(PartialOrd, Ord, Hash, ConstParamTy, strum::Display, strum::EnumString, strum::VariantArray), strum(serialize_all = "kebab-case"))]
         pub enum Segment { $($named($value),)+ $($single),+ }
 
         impl Segment {
-            #[must_use]
             pub fn name(&self) -> Option<&dyn fmt::Display> {
                 match self {
                     $(Self::$named(value) => Some(value),)+
@@ -70,6 +69,23 @@ macro_rules! segments {
                 }
             }
         }
+
+        $($(
+            impl From<&$id<{ Kind::$named }>> for Address {
+                fn from(value: &$id<{ Kind::$named }>) -> Self { Segment::$named(value.name().clone()).into() }
+            }
+
+            impl TryFrom<&Address> for $id<{ Kind::$named }> {
+                type Error = InvalidValue;
+
+                fn try_from(value: &Address) -> Result<Self, Self::Error> {
+                    match value.segments() {
+                        [Segment::$named(name)] => name.clone().try_into(),
+                        _ => Err(Kind::$named.refused(value.to_string())),
+                    }
+                }
+            }
+        )?)+
     };
 }
 
@@ -77,11 +93,11 @@ const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as 
 
 segments! {
     named {
-        App(Name), Process(Name), Replica(NonZero<usize>),
+        App(Name) as Id, Process(Name), Replica(NonZero<usize>),
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
-        Backend(Name), Environment(Name), Machine(Name), MachinePool(Name), Cluster(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
-        Network(Name), Subnet(IpNet), Peering(Name), Mesh(Uuid),
-        Instance(Name), Container(Name), Daemon(Name), Volume(Name), SharedFilesystem(Name), Zone(Domain), Route(Hostname), Order(Uuid), Plan(Uuid),
+        Backend(Name), Environment(Name) as Id, Machine(Name) as Id, MachinePool(Name) as Id, Cluster(Name) as Id, Disk(Name) as Id, Snapshot(Name) as Id, Address(Name) as Id, Image(Name) as Id,
+        Network(Name) as Id, Subnet(IpNet), Peering(Name), Mesh(Uuid),
+        Instance(Name) as Id, Container(Name) as Id, Daemon(Name) as Id, Volume(Name) as Id, SharedFilesystem(Name) as Id, Zone(Domain), Route(Hostname), Order(Uuid), Plan(Uuid),
     }
     single { Ingress, Forwarding, Gateway, RouteTable, Certificate, Attachment, Filesystem, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release, Operation }
 }
@@ -96,16 +112,12 @@ impl fmt::Display for Segment {
 pub struct Address(NEVec<Segment>);
 
 impl Address {
-    #[must_use]
     pub fn segments(&self) -> &[Segment] { self.0.as_ref() }
 
-    #[must_use]
     pub fn kind(&self) -> Kind { self.0.last().into() }
 
-    #[must_use]
     pub fn operation(&self) -> Self { Self::from(Segment::Operation).join(self.segments().iter().cloned()) }
 
-    #[must_use]
     pub fn subject(&self) -> Self {
         match self.segments() {
             [Segment::Operation, root, below @ ..] => Self::from(root.clone()).join(below.iter().cloned()),
@@ -113,7 +125,6 @@ impl Address {
         }
     }
 
-    #[must_use]
     pub fn root(&self) -> &Segment {
         match self.segments() {
             [Segment::Operation, root, ..] => root,
@@ -121,21 +132,16 @@ impl Address {
         }
     }
 
-    #[must_use]
     pub fn join(&self, below: impl IntoIterator<Item = Segment>) -> Self { Self(self.0.nonempty_iter().cloned().chain(below).collect()) }
 
-    #[must_use]
     pub fn child(&self, segment: Segment) -> Self { self.join([segment]) }
 
-    #[must_use]
     pub fn peering(local: &Name, peer: &Name) -> Self { Self::from(Segment::Network(local.min(peer).clone())).child(Segment::Peering(local.max(peer).clone())) }
 
-    #[must_use]
     pub fn parent(&self) -> Option<Self> { self.segments().split_last().and_then(|(_, above)| NEVec::try_from_slice(above)).map(Self) }
 
     pub fn ancestors(&self) -> impl Iterator<Item = Self> + use<> { iter::successors(Some(self.clone()), Self::parent) }
 
-    #[must_use]
     pub fn order(&self) -> Option<(Self, Uuid)> {
         match self.segments() {
             [.., Segment::Order(order)] => Some((self.parent()?, *order)),
@@ -143,7 +149,6 @@ impl Address {
         }
     }
 
-    #[must_use]
     pub fn on_machine(&self) -> (Option<&Name>, &[Segment]) {
         match self.segments() {
             [Segment::Machine(machine), subject @ ..] => (Some(machine), subject),
@@ -151,7 +156,6 @@ impl Address {
         }
     }
 
-    #[must_use]
     pub fn contains(&self, other: &Self) -> bool {
         other.segments().starts_with(self.segments()) || matches!(other.segments(), [Segment::Operation, subject @ ..] if subject.starts_with(self.segments()))
     }
@@ -218,19 +222,14 @@ impl Renames {
         renames
     }
 
-    #[must_use]
     pub const fn is_empty(&self) -> bool { self.aliases.is_empty() }
 
-    #[must_use]
     pub fn affects(&self, kinds: &[Kind]) -> bool { self.aliases.keys().any(|address| kinds.contains(&address.kind())) }
 
-    #[must_use]
     pub fn conflict(&self) -> Option<&Address> { self.aliases.iter().find_map(|(former, target)| target.as_ref().is_none_or(|current| self.current(current) != *current).then_some(former)) }
 
-    #[must_use]
     pub fn current(&self, recorded: &Address) -> Address { Renaming { renames: self, .. }.current(recorded) }
 
-    #[must_use]
     pub fn changes_owner(&self, former: &Address) -> bool {
         let app = |address: &Address| matches!(address.root(), Segment::App(_)).then(|| Address::from(address.root().clone()));
         app(&self.current(former)) != app(former).map(|app| self.current(&app))
@@ -297,7 +296,6 @@ pub struct Definition;
     note = "a name that follows its declaration is an `Id`, and one that stays as it was recorded a `RecordedName`"
 )]
 pub trait Rewrite<Owner = Definition>: Sized {
-    #[must_use]
     fn rewritten(self, _: &mut impl Rewriter) -> Self { self }
 }
 
@@ -351,7 +349,6 @@ macro_rules! Rewrite {
 // --- [IDENTITIES]
 
 impl Kind {
-    #[must_use]
     pub const fn reserved(self) -> Option<&'static str> {
         match self {
             Self::Environment => Some(LOCAL),
@@ -390,7 +387,6 @@ pub struct Id<const KIND: Kind> {
 }
 
 impl<const KIND: Kind> Id<KIND> {
-    #[must_use]
     pub const fn name(&self) -> &Name { &self.name }
 
     pub fn parse_name(name: &str) -> Result<Self, InvalidValue> { Name::try_new(name).and_then(Self::try_from) }
@@ -430,28 +426,7 @@ where
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self::try_from(&rewriter.address(Address::from(&self))).expect("an address of the same kind") }
 }
 
-macro_rules! identified {
-    ($($kind:ident),+ $(,)?) => {$(
-        impl From<&Id<{ Kind::$kind }>> for Address {
-            fn from(value: &Id<{ Kind::$kind }>) -> Self { Segment::$kind(value.name().clone()).into() }
-        }
-
-        impl TryFrom<&Address> for Id<{ Kind::$kind }> {
-            type Error = InvalidValue;
-
-            fn try_from(value: &Address) -> Result<Self, Self::Error> {
-                match value.segments() {
-                    [Segment::$kind(name)] => name.clone().try_into(),
-                    _ => Err(Kind::$kind.refused(value.to_string())),
-                }
-            }
-        }
-    )+};
-}
-
-identified!(App, Environment, Machine, MachinePool, Cluster, Disk, Snapshot, Address, Image, Network, Instance, Container, Daemon, Volume, SharedFilesystem);
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From)]
 #[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
 #[schemars(with = "String", transform = Annotation::Kind { word: &Kind::Zone.to_string(), part: field!(Self, domain) })]
 #[schemars(extend("pattern" = format!(r"^{}:(?!(?:.*\.)?[0-9]+$){}$", Kind::Zone, domain()), "maxLength" = Kind::Zone.to_string().len() + 254))]
@@ -461,26 +436,13 @@ pub struct ZoneId {
 }
 
 impl ZoneId {
-    #[must_use]
     pub const fn domain(&self) -> &Domain { &self.domain }
-}
-
-impl TryFrom<Domain> for ZoneId {
-    type Error = InvalidValue;
-
-    fn try_from(value: Domain) -> Result<Self, Self::Error> {
-        match value.as_ref().rsplit('.').next() {
-            Some(last) if last.bytes().all(|byte| byte.is_ascii_digit()) =>
-                Err(InvalidValue::new("the domain of a zone, such as `example.com`, whose last label is never a number", value.to_string())),
-            Some(_) | None => Ok(Self { domain: value }),
-        }
-    }
 }
 
 impl FromStr for ZoneId {
     type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Kind::Zone.named(s).and_then(Domain::try_new).and_then(Self::try_from) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Kind::Zone.named(s).and_then(Domain::try_new).map(Self::from) }
 }
 
 impl From<&ZoneId> for Address {
@@ -497,7 +459,6 @@ pub struct ProcessReference {
 }
 
 impl ProcessReference {
-    #[must_use]
     pub fn hostname(&self) -> impl fmt::Display + '_ { fmt::from_fn(|out| write!(out, "{}.{}", self.app.name(), self.process)) }
 }
 
@@ -529,31 +490,39 @@ pub enum ComputeTarget {
     Cluster(Id<{ Kind::Cluster }>),
 }
 
-impl FromStr for ComputeTarget {
-    type Err = InvalidValue;
+macro_rules! references {
+    ($($name:ident { $($case:ident($kind:ident)),+ } $expected:literal;)+) => {$(
+        impl core::str::FromStr for $name {
+            type Err = $crate::errors::InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::try_from(&s.parse::<Address>()?) }
+            fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_from(&text.parse::<$crate::reference::Address>()?) }
+        }
+
+        impl TryFrom<&$crate::reference::Address> for $name {
+            type Error = $crate::errors::InvalidValue;
+
+            fn try_from(value: &$crate::reference::Address) -> Result<Self, Self::Error> {
+                match value.segments() {
+                    $([$crate::reference::Segment::$kind(_)] => $crate::reference::Id::try_from(value).map(Self::$case),)+
+                    _ => Err($crate::errors::InvalidValue::new($expected, value.to_string())),
+                }
+            }
+        }
+
+        impl From<&$name> for $crate::reference::Address {
+            fn from(value: &$name) -> Self {
+                match value {
+                    $($name::$case(id) => id.into(),)+
+                }
+            }
+        }
+    )+};
 }
 
-impl TryFrom<&Address> for ComputeTarget {
-    type Error = InvalidValue;
+pub(crate) use references;
 
-    fn try_from(value: &Address) -> Result<Self, Self::Error> {
-        match value.segments() {
-            [Segment::Machine(_)] => Id::try_from(value).map(Self::Machine),
-            [Segment::Cluster(_)] => Id::try_from(value).map(Self::Cluster),
-            _ => Err(InvalidValue::new("a machine or a cluster, such as `machine:web`", value.to_string())),
-        }
-    }
-}
-
-impl From<&ComputeTarget> for Address {
-    fn from(value: &ComputeTarget) -> Self {
-        match value {
-            ComputeTarget::Machine(machine) => machine.into(),
-            ComputeTarget::Cluster(cluster) => cluster.into(),
-        }
-    }
+references! {
+    ComputeTarget { Machine(Machine), Cluster(Cluster) } "a machine or a cluster, such as `machine:web`";
 }
 
 // --- [RECORDED_OBJECTS]
@@ -606,7 +575,9 @@ impl FromStr for RecordedAddress {
         let (place, revision) = s.rsplit_once('@').map_or((s, None), |(place, revision)| (place, Some(revision)));
         let [backend, environment, address] = place.splitn(3, '/').collect_array().ok_or_else(unread)?;
         let producer = EnvironmentAddress { backend: backend.parse()?, environment: Id::parse_name(environment)? };
-        Ok(Self { producer, address: address.parse()?, revision: revision.map(str::parse).transpose().map_err(|_| unread())? })
+        let (address, revision) = (address.parse::<Address>()?, revision.map(str::parse).transpose().map_err(|_| unread())?);
+        address.root().name().is_some().ok_or_else(unread)?;
+        Ok(Self { producer, address, revision })
     }
 }
 
@@ -621,17 +592,13 @@ impl FromStr for Producer {
     type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let has_backend = || s.split_once('/').is_some_and(|(first, _)| !first.contains(':'));
-        match (s.parse::<RecordedAddress>(), s.parse::<Address>()) {
-            (Ok(recorded), declared) if declared.is_err() || recorded.address.root().name().is_some() => Ok(Self::Recorded(recorded)),
-            (_, Ok(address)) => Ok(Self::Declared(address)),
-            (Err(invalid), Err(_)) if has_backend() => Err(invalid),
-            (_, Err(invalid)) => Err(invalid),
-        }
+        let has_backend = s.split_once('/').is_some_and(|(first, _)| !first.contains(':'));
+        s.parse().map(Self::Recorded).or_else(|invalid| s.parse().map(Self::Declared).map_err(|unknown| if has_backend { invalid } else { unknown }))
     }
 }
 
 #[record(Default, PartialOrd, Ord)]
+#[schemars(transform = group("resource_options"))]
 pub struct ResourceOptions {
     #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.", with = "Vec<Address>")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -647,32 +614,27 @@ pub enum Origin {
     #[default]
     Create,
     Existing(String),
-    Adopt(Adoption),
+    Adopt {
+        id: String,
+        mark: Option<Uuid>,
+    },
 }
 
 impl Origin {
-    #[must_use]
     pub fn observing(&self) -> Self { self.id().map_or(Self::Create, |id| Self::Existing(id.to_owned())) }
 
-    #[must_use]
     pub const fn id(&self) -> Option<&str> {
         match self {
             Self::Create => None,
-            Self::Existing(id) | Self::Adopt(Adoption { id, .. }) => Some(id.as_str()),
+            Self::Existing(id) | Self::Adopt { id, .. } => Some(id.as_str()),
         }
     }
 
-    #[must_use]
-    pub const fn mark(&self) -> Option<Uuid> { if let Self::Adopt(Adoption { mark, .. }) = self { *mark } else { None } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, crate::Rewrite)]
-pub struct Adoption {
-    pub id: String,
-    pub mark: Option<Uuid> = None,
+    pub const fn mark(&self) -> Option<Uuid> { if let Self::Adopt { mark, .. } = self { *mark } else { None } }
 }
 
 #[record]
+#[schemars(transform = group("origin"))]
 struct NativeIdentity {
     #[schemars(description = "Native ID of an object to read. The engine uses it and never changes or removes it.", length(min = 1))]
     existing: Option<String> = None,
@@ -689,7 +651,7 @@ impl TryFrom<NativeIdentity> for Origin {
         match (existing, adopt, mark) {
             (None, None, None) => Ok(Self::Create),
             (Some(id), None, None) if !id.is_empty() => Ok(Self::Existing(id)),
-            (None, Some(id), mark) if !id.is_empty() => Ok(Self::Adopt(Adoption { id, mark })),
+            (None, Some(id), mark) if !id.is_empty() => Ok(Self::Adopt { id, mark }),
             (Some(_), Some(_), _) => Err(InvalidValue::withheld("one native ID, as `existing` to read the object or as `adopt` to take it over")),
             (_, None, Some(_)) => Err(InvalidValue::withheld("the native ID of the object as `adopt` beside its `mark`")),
             (Some(_), None, None) | (None, Some(_), _) => Err(InvalidValue::withheld("the native ID of an existing object")),
@@ -702,58 +664,9 @@ impl From<Origin> for NativeIdentity {
         match value {
             Origin::Create => Self { .. },
             Origin::Existing(id) => Self { existing: Some(id), .. },
-            Origin::Adopt(Adoption { id, mark }) => Self { adopt: Some(id), mark, .. },
+            Origin::Adopt { id, mark } => Self { adopt: Some(id), mark, .. },
         }
     }
-}
-
-// --- [DECLARATIONS]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Declaration<'document> {
-    pub address: Address,
-    pub at: Site,
-    pub options: Option<&'document ResourceOptions>,
-    pub origin: &'document Origin,
-}
-
-impl<'document> Declaration<'document> {
-    pub(crate) const fn new(address: Address, at: Site) -> Self { Self { address, at, options: None, origin: &Origin::Create } }
-
-    pub(crate) fn managed(self, origin: &'document Origin, options: &'document ResourceOptions) -> Self { Self { options: Some(options), origin, ..self } }
-
-    pub(crate) fn aliases(&self) -> &'document [FormerAddress] { self.options.map_or(&[], |options| &options.aliases) }
-
-    pub(crate) fn renaming(&self) -> (&Address, &[FormerAddress]) { (&self.address, self.aliases()) }
-
-    #[must_use]
-    pub fn is_protected(&self) -> bool { self.options.is_some_and(|options| options.protect) }
-}
-
-macro_rules! declared {
-    ($scope:expr, $root:expr, $($list:ident),+ $(,)?) => {
-        core::iter::empty()$(.chain({
-            let rows = $root.rows(&heck::AsLowerCamelCase(stringify!($list)).to_string(), &$scope.$list);
-            rows.map(|(at, item)| $crate::reference::Declaration::new($crate::reference::Address::from(&item.id), at).managed(&item.origin, &item.options))
-        }))+
-    };
-}
-
-pub(crate) use declared;
-
-#[derive(Debug)]
-pub(crate) struct DeclarationIndex<'document, K, T>(BTreeMap<&'document K, Option<&'document T>>);
-
-impl<'document, K: Ord + fmt::Display, T> DeclarationIndex<'document, K, T> {
-    pub(crate) fn new(rows: &'document [T], identity: impl Fn(&'document T) -> &'document K) -> Self {
-        let mut declarations = BTreeMap::new();
-        for row in rows {
-            declarations.entry(identity(row)).and_modify(|entry| *entry = None).or_insert(Some(row));
-        }
-        Self(declarations)
-    }
-
-    pub(crate) fn find(&self, key: &K) -> Result<Option<&'document T>, String> { self.0.get(key).copied().ok_or_else(|| format!("`{key}` is not declared")) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -768,25 +681,23 @@ impl<Owner, T: Rewrite<Owner>> Rewrite<Owner> for Box<T> {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self::new((*self).rewritten(rewriter)) }
 }
 
+impl<Owner, T: Rewrite<Owner> + Clone> Rewrite<Owner> for Arc<T> {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self::new(Self::unwrap_or_clone(self).rewritten(rewriter)) }
+}
+
 impl<Owner, T: Rewrite<Owner> + Clone> Rewrite<Owner> for Arc<[T]> {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.iter().cloned().map(|value| value.rewritten(rewriter)).collect() }
 }
 
-impl<Owner, T: Rewrite<Owner>> Rewrite<Owner> for Vec<T> {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.into_iter().map(|value| value.rewritten(rewriter)).collect() }
+macro_rules! rewrite_items {
+    ($($list:ident by $items:ident $(where $bound:ident)?),+) => {$(
+        impl<Owner, T: Rewrite<Owner> $(+ $bound)?> Rewrite<Owner> for $list<T> {
+            fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.$items().map(|value| value.rewritten(rewriter)).collect() }
+        }
+    )+};
 }
 
-impl<Owner, T: Rewrite<Owner>> Rewrite<Owner> for NEVec<T> {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.into_nonempty_iter().map(|value| value.rewritten(rewriter)).collect() }
-}
-
-impl<Owner, T: Rewrite<Owner> + Ord> Rewrite<Owner> for BTreeSet<T> {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.into_iter().map(|value| value.rewritten(rewriter)).collect() }
-}
-
-impl<Owner, T: Rewrite<Owner> + Ord> Rewrite<Owner> for NEBTreeSet<T> {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { self.into_nonempty_iter().map(|value| value.rewritten(rewriter)).collect() }
-}
+rewrite_items!(Vec by into_iter, NEVec by into_nonempty_iter, BTreeSet by into_iter where Ord, NEBTreeSet by into_nonempty_iter where Ord);
 
 impl<Owner, K: Rewrite<Owner> + Ord + fmt::Display, V: Rewrite<Owner>> Rewrite<Owner> for BTreeMap<K, V> {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {

@@ -1,13 +1,15 @@
+use core::{fmt, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
 use http::{Method, StatusCode};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use serde_json::{Value, json};
 use zirbana::resource::message::{Reference, Subschema};
-
-use crate::messages::{Direction, Type, Types};
-use crate::names::pascal;
+use zirbana_bindings::messages::{Contract, Direction};
+use zirbana_bindings::pascal;
+use zirbana_bindings::types::{Shape, Type, Types};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,7 +35,7 @@ pub struct Operation {
     pub description: Option<String>,
     pub is_deprecated: bool,
     pub method: Method,
-    pub path: Vec<PathPart>,
+    pub path: String,
     pub parameters: Vec<Parameter>,
     pub body: Option<Body>,
     pub results: Results,
@@ -41,7 +43,6 @@ pub struct Operation {
 }
 
 impl Operation {
-    #[must_use]
     pub fn accepted(&self) -> Option<String> {
         let media_type = |answer: &Answer| answer.payload.as_ref().map(|payload| payload.media_type.clone());
         let results = match &self.results {
@@ -50,12 +51,31 @@ impl Operation {
         };
         Some(results.into_iter().chain(self.failures.iter().filter_map(media_type)).unique().join(", ")).filter(|accepted| !accepted.is_empty())
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PathPart {
-    Text(String),
-    Argument(String),
+    pub(crate) fn table<'name>(&self, arguments: impl IntoIterator<Item = &'name str>) -> Value {
+        let parameters = iter::zip(arguments, &self.parameters).map(|(argument, Parameter { name, location, encoding, .. })| json!([argument, location.into_str(), name, encoding.into_str()]));
+        let body = self.body.as_ref().map(|Body { payload: Payload { media_type, content }, .. }| {
+            let fields = content.fields().iter().map(|Field { name, content, is_repeated, media_type, .. }| json!([name, content.into_str(), is_repeated, media_type]));
+            json!({ "kind": content.into_str(), "mediaType": media_type, "fields": fields.collect_vec() })
+        });
+        let kind = |answer: &Answer| answer.payload.as_ref().map_or("none", |payload| payload.content.into_str());
+        let kinds = |answers: slice::Iter<'_, Answer>| answers.map(|answer| (answer.status.to_string(), kind(answer))).collect::<Value>();
+        let (results, stream) = match &self.results {
+            Results::Whole(answers) => (kinds(answers.iter()), None),
+            Results::Stream { status, payload: Payload { media_type, content } } =>
+                (kinds([].iter()), Some(json!({ "status": status.to_string(), "mediaType": media_type, "events": content.events().map(Events::rows) }))),
+        };
+        json!({
+            "method": self.method.as_str(),
+            "path": self.path,
+            "parameters": parameters.collect_vec(),
+            "body": body,
+            "accept": self.accepted(),
+            "results": results,
+            "failures": kinds(self.failures.iter()),
+            "stream": stream,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +97,8 @@ pub struct Parameter {
     pub schema: Reference,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumString)]
-#[strum(serialize_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum Location {
     Path,
     Query,
@@ -86,7 +106,8 @@ pub enum Location {
     Cookie,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum Encoding {
     Delimited,
     Exploded,
@@ -101,13 +122,23 @@ pub struct Body {
     pub payload: Payload<RequestContent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum RequestContent {
     Json(Reference),
     Form(Vec<Field>),
     Multipart(Vec<Field>),
     Text,
     Bytes,
+}
+
+impl RequestContent {
+    pub fn fields(&self) -> &[Field] {
+        match self {
+            Self::Form(fields) | Self::Multipart(fields) => fields,
+            Self::Json(_) | Self::Text | Self::Bytes => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +151,8 @@ pub struct Field {
     pub content: FieldContent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum FieldContent {
     Text(Reference),
     Json(Reference),
@@ -139,7 +171,7 @@ pub enum Results {
 pub struct Answer {
     pub status: Status,
     pub description: Option<String>,
-    pub payload: Option<Payload<AnswerContent>>,
+    pub payload: Option<Payload<Content>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -168,7 +200,6 @@ impl Status {
         }
     }
 
-    #[must_use]
     pub fn name(self) -> String {
         match self {
             Self::Code(code) => code.canonical_reason().map_or_else(|| format!("Status{}", code.as_str()), |reason| AsUpperCamelCase(reason).to_string()),
@@ -180,8 +211,19 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnswerContent {
+impl fmt::Display for Status {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(code) => out.write_str(code.as_str()),
+            Self::Class(class) => write!(out, "{class}XX"),
+            Self::Default => out.write_str("default"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
+pub enum Content {
     Json(Reference),
     Text,
     Bytes,
@@ -190,19 +232,24 @@ pub enum AnswerContent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamContent {
     Lines(Reference),
-    Events(NEVec<Event>),
+    Events(Events),
+}
+
+impl StreamContent {
+    pub const fn events(&self) -> Option<&Events> { if let Self::Events(events) = self { Some(events) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub name: Option<String>,
-    pub data: EventData,
+pub struct Events {
+    pub named: BTreeMap<String, Content>,
+    pub others: Option<Content>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EventData {
-    Json(Reference),
-    Text,
+impl Events {
+    fn rows(&self) -> Value {
+        let named = self.named.iter().map(|(name, content)| (Some(name), content));
+        named.chain(self.others.iter().map(|content| (None, content))).map(|(name, content)| json!([name, content.into_str()])).collect()
+    }
 }
 
 // --- [OMISSIONS]
@@ -286,13 +333,13 @@ impl<'description> Client<'description> {
             let is_input = direction == Direction::Sent && reference.is_definition() && answers.contains_key(reference);
             format!("{prefix}{}", pascal(&format!("{}{}", reference.names().join("_"), if is_input { "_input" } else { "" })))
         };
-        let ([requests, answers], types) = Types::lower([(Direction::Sent, requests), (Direction::Received, answers)], taken, name);
+        let ([requests, answers], types) = Types::lower([Contract::new(Direction::Sent, requests), Contract::new(Direction::Received, answers)], taken, name);
         Self { operations, requests, answers, types }
     }
 
-    pub(crate) fn sent(&self, schema: &Reference) -> &Type { self.requests.get(schema).unwrap_or(&Type::Any) }
+    pub(crate) fn sent(&self, schema: &Reference) -> &Type { self.requests.get(schema).unwrap_or(&Type(Shape::Any)) }
 
-    pub(crate) fn received(&self, schema: &Reference) -> &Type { self.answers.get(schema).unwrap_or(&Type::Any) }
+    pub(crate) fn received(&self, schema: &Reference) -> &Type { self.answers.get(schema).unwrap_or(&Type(Shape::Any)) }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

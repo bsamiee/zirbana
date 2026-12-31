@@ -23,8 +23,6 @@ macro_rules! release {
     };
 }
 
-const WITHOUT_TEMPLATES: (&str, &str) = ("LIMA_TEMPLATES_PATH", "/nonexistent");
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [FAILURES]
@@ -61,7 +59,6 @@ pub enum LimaError {
 }
 
 impl LimaError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Io(source) => source.kind(),
@@ -90,6 +87,8 @@ pub struct Capabilities {
     pub version: String,
     #[serde(rename = "limaHome")]
     pub home: PathBuf,
+    #[serde(rename = "identityFile")]
+    pub identity: PathBuf,
     #[serde(rename = "vmTypes")]
     pub drivers: BTreeSet<Driver>,
     #[serde(rename = "defaultTemplate")]
@@ -126,7 +125,6 @@ impl Lima {
 
     pub fn with_home(self, home: &Path) -> io::Result<Self> { Ok(Self { home: Some(path::absolute(home)?), ..self }) }
 
-    #[must_use]
     pub fn with_search_path(self, path: OsString) -> Self { Self { search_path: Some(path), ..self } }
 
     // --- [INSTALLATION]
@@ -158,7 +156,6 @@ impl Lima {
 
     // --- [COMMANDS]
 
-    #[must_use]
     pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         command.args(arguments).current_dir("/");
@@ -166,14 +163,12 @@ impl Lima {
         command
     }
 
-    #[must_use]
     pub fn start_command(&self, name: &str) -> Command {
         let mut command = self.command(&["start", "--tty=false", name]);
-        command.envs([WITHOUT_TEMPLATES]);
+        command.env("LIMA_TEMPLATES_PATH", "/nonexistent");
         command
     }
 
-    #[must_use]
     pub fn shell(&self, name: &str, arguments: &[&str]) -> Command {
         let mut command = self.command(&["shell", "--tty=false", "--workdir", "/", name, "--"]);
         command.args(arguments);
@@ -184,8 +179,9 @@ impl Lima {
 
     pub(crate) async fn complete(&self, mut command: Command, input: &[u8]) -> Result<Vec<u8>, LimaError> {
         let operation = line(iter::chain([command.as_std().get_program()], command.as_std().get_args().next()));
-        let process = existing(Process::spawn(command.args(["--log-level", "error", "--log-format", "json"])))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
-        let ended = process.output(input).await?.success(|| operation);
+        command.args(["--log-level", "error", "--log-format", "json"]);
+        let process = existing(Process::<LimaError>::spawn(command))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
+        let ended = process.output(input).await?.success(operation);
         ended.map_err(|refused| LimaError::Command(CommandError { diagnostic: messages(&refused.diagnostic), ..refused }))
     }
 

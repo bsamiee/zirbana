@@ -80,7 +80,7 @@ Git ignores the folder of the record too, except for a `Cargo.lock`, which belon
 |  [03]   | Rust                   | `resources::DB.read()` | `resources::RESOURCES.read()` |
 |  [04]   | C#                     | `Resources.Db.Read()`  | `Resources.Load()`            |
 
-Importing the file reads nothing. Each call reads the variables of that moment, and its error names all that are missing or malformed. Read all of them at the start of a process that must not run with a part. Rust apps declare `mod resources;` in the root file of their target. JavaScript apps have the types of their reader in `resources.d.ts` beside it. In .NET, only C# projects receive generated source. F# and Visual Basic apps can use the [.NET SDK](../../../sdks/dotnet/Zirbana/README.md) directly.
+Importing the file reads nothing. Each call reads the variables of that moment, and its error names all that are missing or malformed. Read all of them at the start of a process that must not run with a part. Rust apps declare `mod resources;` in the root file of their target. In .NET, only C# projects receive generated source. F# and Visual Basic apps can use the [.NET SDK](../../../sdks/dotnet/Zirbana/README.md) directly.
 
 Declare each credential as a secret. Records and errors show the value of any other setting, and can end in a log.
 
@@ -105,7 +105,7 @@ export const address = (database: RelationalDatabase): string => `${database.hos
 |  [03]   | Rust                   | `zirbana-resources`   | In `[dependencies]` by its own name, and not optional  | `resources/connections.rs`     |
 |  [04]   | C#                     | `Zirbana`             | In each target framework, also by a referenced project | `zirbana/Connections.g.cs`     |
 
-Dependencies for development, for one platform or in an extra do not count, as the app can run without them. For TypeScript and JavaScript, the next `package.json` counts. In Python, a library of the app can bring the SDK too, as `uv.lock`, `poetry.lock`, `pylock.toml` or a pinned `requirements.txt` records it. [`zirbana-resources`](../resources/README.md) builds on stable Rust. Static apps always have a copy, with public fields alone. Named SQL queries need the driver they are written for.
+Dependencies for development, for one platform or in an extra do not count, as the app can run without them. For TypeScript and JavaScript, the next `package.json` counts. In Python, a library of the app can bring the SDK too, as `uv.lock`, `poetry.lock`, `pylock.toml` or a pinned `requirements.txt` records it. The nearest of these files counts, and `requirements.txt` only in a folder without a lockfile, as in a [build](../../../docs/design/builds.md#01-sources). [`zirbana-resources`](../resources/README.md) builds on stable Rust. Static apps always have a copy, with public fields alone. Named SQL queries need the driver they are written for.
 
 ### [03.2]-[FIXTURES]
 
@@ -117,6 +117,23 @@ Readers of a server app also state what a test can lease from the definition: ea
 |  [02]   | Rust                           | `resources::DB` | `resources::APP` | `resources::processes::WEB` |
 |  [03]   | C#                             | `Resources.Db`  | `Resources.App`  | `Processes.Web`             |
 
+### [03.3]-[JAVASCRIPT_APPS]
+
+JavaScript apps import the TypeScript files by their name, as in `import { getDb } from './zirbana/resources.ts'`. Node removes the types when it loads a file. Some versions and tools need a setting for that:
+
+| [INDEX] | [TOOL]                                | [SETTING]                                                                           |
+| :-----: | :------------------------------------ | :---------------------------------------------------------------------------------- |
+|  [01]   | Node 22 before 22.18                  | `NODE_OPTIONS=--experimental-strip-types`, or a newer Node                          |
+|  [02]   | `checkJs` in `jsconfig.json`          | `"allowImportingTsExtensions": true` in its `compilerOptions`                       |
+|  [03]   | Jest with Babel                       | `'@babel/preset-typescript'` in the `presets` of Babel                              |
+|  [04]   | Jest with `--experimental-vm-modules` | `transform: {}, extensionsToTreatAsEsm: ['.ts']`                                    |
+|  [05]   | Rollup                                | `plugins: [sucrase({ transforms: ['typescript'] })]`, from `@rollup/plugin-sucrase` |
+|  [06]   | Rspack                                | `module: { rules: [{ test: /\.ts$/, loader: 'builtin:swc-loader' }] }`              |
+
+`Reader::incomplete_config` names the `jsconfig.json` of an app that lacks row 02, and `zirbana generate` warns about it.
+
+Sites have a reader in plain JavaScript, `zirbana/resources.js`, with its types in `resources.ts` beside it. `files('public')` serves it without a build, and bundlers of a site with a `jsconfig.json` alone need no setting for it.
+
 ## [04]-[MESSAGES]
 
 When a queue or stream declares a `message`, a second file beside the reader has its types. It holds no connection and no credential, so a browser module or a library can import it alone.
@@ -124,10 +141,9 @@ When a queue or stream declares a `message`, a second file beside the reader has
 | [INDEX] | [LANGUAGE] | [FILE]                      | [OBJECT]    | [ONE_OF_OBJECTS]  | [CONNECTION_OF_A_RECEIVER]                 |
 | :-----: | :--------- | :-------------------------- | :---------- | :---------------- | :----------------------------------------- |
 |  [01]   | TypeScript | `zirbana/messages.ts`       | `interface` | Union             | `QueueReceiver<ReceiptsMessage>`           |
-|  [02]   | JavaScript | `zirbana/messages.d.ts`     | `interface` | Union             | `QueueReceiver<ReceiptsMessage>`           |
-|  [03]   | Python     | `app_resources/messages.py` | `TypedDict` | Union             | `QueueReceiver[ReceiptsMessage]`           |
-|  [04]   | C#         | `zirbana/Messages.g.cs`     | `record`    | Abstract `record` | `QueueReceiverConnection<ReceiptsMessage>` |
-|  [05]   | Rust       | `resources/messages.rs`     | `struct`    | Tagged `enum`     | `Channel<QueueReceiver, ReceiptsMessage>`  |
+|  [02]   | Python     | `app_resources/messages.py` | `TypedDict` | Union             | `QueueReceiver[ReceiptsMessage]`           |
+|  [03]   | C#         | `zirbana/Messages.g.cs`     | `record`    | Abstract `record` | `QueueReceiverConnection<ReceiptsMessage>` |
+|  [04]   | Rust       | `resources/messages.rs`     | `struct`    | Tagged `enum`     | `Channel<QueueReceiver, ReceiptsMessage>`  |
 
 Such a connection also holds the JSON Schema of its messages, and the SDK checks what the app sends and receives against it. In C# and Rust that takes the [SDK's types](#031-connection_types).
 
@@ -139,11 +155,12 @@ Types come from the keywords that say what a value is:
 - `type`, also as a list, with `enum`, `const`, `anyOf` and `oneOf`. `null` among them makes the type nullable
 - `properties`, `required`, `additionalProperties`, `unevaluatedProperties`, `patternProperties` and `propertyNames`
 - `items` and `prefixItems`. A list of fixed length has a type per place
-- `minimum` and `maximum` of an integer, which select its width
+- `minimum` and `maximum` of an integer, or its `format` such as `uint32`, which select its width
+- `minItems`, which gives TypeScript a type for lists that have at least one item
 - `allOf`, and keywords beside `anyOf` or `$ref`. Their objects become one type
 - `$ref` to any place in the schema, such as `#/$defs/Line` or `#/properties/parent`. The schema can refer to itself inside an object or array
 
-Where these keywords leave the type open, it is any JSON value. Constraints such as `pattern` never change it, and neither does `format`, which refuses nothing. `description`, `default` and `deprecated` go into the documentation of a field. A field with a `default` stays optional, as a payload can lack it.
+Where these keywords leave the type open, it is any JSON value. Constraints such as `pattern` never change it, and neither does the `format` of text, which refuses nothing. `description`, `default` and `deprecated` go into the documentation of a field. A field with a `default` stays optional, as a payload can lack it.
 
 `JsonSchemaExporter` lets the message itself be `null` unless you pass `TreatNullObliviousAsNonNullable = true`.
 
@@ -151,7 +168,7 @@ Definitions refuse a schema of another draft, one that is no valid Draft 2020-12
 
 ### [04.2]-[TYPES]
 
-Types are named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. Types inside it add their place, as in `ReceiptsMessageLinesItem`, or their name under `$defs`, as in `ReceiptsMessageLine`. A schema that is only a `$ref` is the type it refers to. A second type of one name gets a number.
+Types are named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. Types inside it add their place, as in `ReceiptsMessageLinesItem`, or their name under `$defs`, as in `ReceiptsMessageLine`. A schema that is only a `$ref` is the type it refers to. An object under the key that its holder is named after gets `Fields`, as in `EventsMessageMailFields`. A second type of one name gets a number.
 
 | [INDEX] | [KEYWORD]                          | [TYPESCRIPT]       | [PYTHON]       | [CSHARP]            | [RUST]              |
 | :-----: | :--------------------------------- | :----------------- | :------------- | :------------------ | :------------------ |
@@ -178,6 +195,7 @@ Reading a payload takes the first of these that tells every alternative of an `a
 1. Field with constants of its own in each, as `{ "type": { "const": "paid" } }`, that is required or named by a `discriminator`
 2. Field that no other alternative has, such as the name of a variant that `schemars` writes around its content
 3. JSON type, as with text or a number
+4. Required field whose JSON type differs in each, such as an `id` that is a number or text
 
 Constants that are numbers or booleans tell cases apart as well.
 
@@ -259,9 +277,9 @@ async fn write(tree: &SourceTree<'_>, document: &Document, app: &App, reader: &R
 }
 ```
 
-`Reader::features` holds what a client may use: the packages of the app and, for TypeScript, `allowImportingTsExtensions` when its compiler takes imports that end in `.ts`. `locate` fills it. `RenderError::MissingDependency` names a package that is not there.
+`Reader::features` holds what a client may use: the packages of the app, and `allowImportingTsExtensions` when files may import each other with `.ts`, as in every JavaScript app. `locate` fills it. `RenderError::MissingDependency` names a package that is not there.
 
-What all clients of an app share stands once, in `zirbana/clients.ts`, `zirbana/clients.js`, `app_resources/clients/_http.py`, `zirbana/Clients.g.cs` or `resources/clients/http.rs`, also with the SDK, so that it fits the clients beside it. The options of a call, an event and a failure are types of the SDK where the app has it. A library can take them as parameters then.
+What all clients of an app share stands once, in `zirbana/clients.ts`, `app_resources/clients/_http.py`, `zirbana/Clients.g.cs` or `resources/clients/http.rs`, also with the SDK, so that it fits the clients beside it. The options of a call, an event and a failure are types of the SDK where the app has it. A library can take them as parameters then.
 
 ### [07.2]-[RUST_CLIENTS]
 
@@ -430,7 +448,7 @@ Apps need `connectrpc`, and `protoc-gen-py` with `protoc-gen-connectrpc` in thei
 
 ### [07.4]-[TYPESCRIPT_CLIENTS]
 
-`zirbana/clients/orders.ts` holds the client of the request `orders`, with its types. Each operation is a function of one input and the options of the call. JavaScript apps get the same functions in `orders.js`, with their types in `orders.d.ts`.
+`zirbana/clients/orders.ts` holds the client of the request `orders`, with its types. Each operation is a function of one input and the options of the call.
 
 ```ts
 import { isOrdersFailure, ordersClient } from './zirbana/clients/orders.ts';

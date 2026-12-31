@@ -10,7 +10,6 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use self::publication::Publication;
-use self::reading::Answer;
 use crate::Scope;
 use crate::document::Document;
 use crate::encryption::Readers;
@@ -109,9 +108,11 @@ impl<E: Exchange> Participant<E> {
         stream::select_all(others.into_iter().map(|other| self.document(&other).changes(interval).boxed()).collect::<Vec<_>>())
     }
 
-    async fn reading(&self, own: Answer<E>, others: BTreeSet<E::Environment>) -> Reading<E> { Reading { participant: self.clone(), own, others: self.answers(others).await, at: Timestamp::now() } }
+    async fn reading(&self, own: Result<Arc<Publication<E>>, Absence>, others: BTreeSet<E::Environment>) -> Reading<E> {
+        Reading { participant: self.clone(), own, others: self.answers(others).await, at: Timestamp::now() }
+    }
 
-    async fn answers(&self, of: BTreeSet<E::Environment>) -> BTreeMap<E::Environment, Answer<E>> {
+    async fn answers(&self, of: BTreeSet<E::Environment>) -> BTreeMap<E::Environment, Result<Arc<Publication<E>>, Absence>> {
         let asking = stream::iter(of.into_iter().filter(|of| *of != self.environment)).map(async |of| {
             let answer = self.answer(&of).await;
             (of, answer)
@@ -119,13 +120,9 @@ impl<E: Exchange> Participant<E> {
         asking.buffer_unordered(MAX_CONCURRENT_REQUESTS).collect().await
     }
 
-    async fn answer(&self, of: &E::Environment) -> Answer<E> {
-        match self.document(of).read().await {
-            Ok(Some(publication)) if *of == self.environment => Answer::Published(Arc::new(self.renamed(publication))),
-            Ok(Some(publication)) => Answer::Published(Arc::new(publication)),
-            Ok(None) => Answer::Absent,
-            Err(failure) => Answer::Unread(Arc::new(failure)),
-        }
+    async fn answer(&self, of: &E::Environment) -> Result<Arc<Publication<E>>, Absence> {
+        let publication = self.document(of).read().await?.ok_or(Absence::Ungranted)?;
+        Ok(Arc::new(if *of == self.environment { self.renamed(publication) } else { publication }))
     }
 
     // --- [PUBLISHING]
@@ -179,9 +176,9 @@ impl<E: Exchange> Participant<E> {
         let observed = ledger.clone().observe(&reading, lending)?;
         let next = |former: Option<Publication<E>>| self.presented(former, &lending.scope, |former| observed.publication(former, lending));
         let is_published = match &reading.own {
-            Answer::Published(own) => Fingerprint::of(&**own)? == Fingerprint::of(&next(Some(Publication::clone(own)))?)?,
-            Answer::Absent => next(None)?.is_empty(),
-            Answer::Unread(_) => true,
+            Ok(own) => Fingerprint::of(&**own)? == Fingerprint::of(&next(Some(Publication::clone(own)))?)?,
+            Err(Absence::Unread(_)) => true,
+            Err(_) => next(None)?.is_empty(),
         };
         Ok(is_published && observed == *ledger && observed.tasks(&lending.scope).is_empty())
     }
@@ -195,7 +192,7 @@ impl<E: Exchange> Participant<E> {
     ) -> Result<(Ledger<E>, Vec<F>), F> {
         let offered = self.observe(ledger, lending).await?;
         save(&offered).await?;
-        let own = self.lend(&offered, lending).await.map_or_else(|failure| Answer::Unread(Arc::new(failure)), |published| Answer::Published(Arc::new(published)));
+        let own = self.lend(&offered, lending).await.map(Arc::new).map_err(Absence::from);
         let reading = self.reading(own, offered.consumers(lending)).await;
         let observed = offered.observe(&reading, lending)?;
         save(&observed).await?;
@@ -215,7 +212,7 @@ impl<E: Exchange> Participant<E> {
         let mut reading = self.read(borrowing.producers()).await;
         loop {
             let announced = self.revise(&borrowing.scope, |former| Ok(former.announcing(reading.taking(borrowing)))).await?;
-            reading = self.reading(Answer::Published(Arc::new(announced)), borrowing.producers()).await;
+            reading = self.reading(Ok(Arc::new(announced)), borrowing.producers()).await;
             if reading.announces(borrowing) {
                 break Ok(Announcement(reading));
             }
@@ -227,4 +224,4 @@ impl<E: Exchange> Participant<E> {
 
 pub use ledger::{Effect, Grant, Lease, Ledger, Login, Permit, Stage, Task};
 pub use publication::{Admission, Contract, ContractId, Holding, Issued, Use};
-pub use reading::{Absence, Announcement, Connection, Import, Reading, Receipt, Refusal};
+pub use reading::{Absence, Announcement, Connection, Reading, Receipt};

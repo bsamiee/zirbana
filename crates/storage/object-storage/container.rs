@@ -1,36 +1,36 @@
-use core::{error::Error, fmt, mem::DropGuard, net::Ipv4Addr, num::NonZero, ops::ControlFlow, time::Duration};
+use core::{error::Error, fmt, iter, mem::DropGuard, net::Ipv4Addr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
 use bytesize::ByteSize;
-use http::StatusCode;
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Serialize, Serializer};
-use serde_with::{SerializeAs, serde_as};
+use serde::Serialize;
+use serde_json::json;
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
-use zirbana_accounts::{Deadline, Pending, ProviderError, aws_sdk::AccessKey};
-use zirbana_docker::containers::files::Upload;
+use uuid::Uuid;
+use zirbana_accounts::{ProviderError, aws_sdk::AccessKey};
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::{FileOwner, Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::published_ports;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Namespace, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Project, ProjectClient};
 use zirbana_registry::PinnedImage;
 
 use crate::endpoint::{Endpoint, PORT, REGION};
 use crate::s3::ObjectStorage;
 use crate::servers::{Engine, Server};
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod rustfs;
-mod seaweedfs;
-
 // --- [VALUES] --------------------------------------------------------------------------
+
+const ADMINISTRATOR: &str = "Administrator";
 
 const DATA: &str = "/data";
 
-const ADMINISTRATOR: &str = "Administrator";
+const IDENTITIES: &str = "/etc/seaweedfs/identities.json";
+
+const ROOT_PASSWORD: &str = "/etc/root-password";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,18 +43,14 @@ pub enum ContainerError {
     Store(#[from] ProviderError),
     #[error("`{0}` is a setting the configuration of the server writes itself")]
     Configured(String),
-    #[error("container {0} did not take over its administrators in time")]
-    Administrators(String),
 }
 
 impl ContainerError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Docker(source) => source.kind(),
             Self::Store(source) => source.kind(),
             Self::Configured(_) => ErrorKind::InvalidInput,
-            Self::Administrators(_) => ErrorKind::TimedOut,
         }
     }
 }
@@ -63,32 +59,16 @@ impl From<DockerError> for ContainerError {
     fn from(source: DockerError) -> Self { Self::Docker(Box::new(source)) }
 }
 
-// --- [DISKS]
-
-struct Bytes;
-
-impl SerializeAs<ByteSize> for Bytes {
-    fn serialize_as<S>(source: &ByteSize, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        serializer.serialize_u64(source.as_u64())
-    }
-}
-
-#[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct DiskSpace {
     #[serde(rename = "capacityBytes")]
-    #[serde_as(as = "Bytes")]
-    #[schemars(with = "u64")]
-    pub capacity: ByteSize,
+    pub capacity: u64,
     #[serde(rename = "availableBytes")]
-    #[serde_as(as = "Bytes")]
-    #[schemars(with = "u64")]
-    pub available: ByteSize,
+    pub available: u64,
 }
 
 impl fmt::Display for DiskSpace {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} of {} free on the disk of {DATA}", self.available, self.capacity) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} of {} free on the disk of {DATA}", ByteSize(self.available), ByteSize(self.capacity)) }
 }
 
 // --- [CONFIGURATION]
@@ -99,62 +79,77 @@ pub enum Storage {
     Disposable,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum Software<'login> {
-    Seaweedfs { administrator: AccessKey<'login>, former: Option<AccessKey<'login>>, memory_target: Option<NonZero<u64>> },
-    Rustfs,
-}
-
-impl From<Software<'_>> for Engine {
-    fn from(software: Software<'_>) -> Self {
-        match software {
-            Software::Seaweedfs { .. } => Self::Seaweedfs,
-            Software::Rustfs => Self::Rustfs,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
-pub struct ServerConfig<'login> {
-    pub software: Software<'login>,
-    pub encryption_key: &'login SecretString,
+pub struct ServerConfig<'key> {
+    pub engine: Engine,
+    pub encryption_key: &'key SecretString,
     pub storage: Storage,
+    pub memory_target: Option<NonZero<u64>> = None,
     pub port: NonZero<u16> = PORT,
     pub stop_timeout: Duration = Duration::from_secs(10),
     pub settings: BTreeMap<String, String> = BTreeMap::new(),
 }
 
-struct Startup {
-    command: NEVec<String>,
-    environment: Vec<(String, SecretString)>,
-    uploads: Vec<Upload>,
-}
-
 impl ServerConfig<'_> {
-    fn startup(&self) -> Result<Startup, ContainerError> {
-        match self.software {
-            Software::Seaweedfs { administrator, former, memory_target } => seaweedfs::startup(self, administrator, former, memory_target),
-            Software::Rustfs => rustfs::startup(self),
-        }
-    }
-
     pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: Option<NonZero<u16>>) -> Result<ContainerSpec, ContainerError> {
-        let Startup { command, environment, uploads } = self.startup()?;
+        let key = self.encryption_key.expose_secret().to_owned();
+        let (command, environment) = match self.engine {
+            Engine::Seaweedfs => {
+                let flags = self.settings([
+                    ("dir", DATA.to_owned()),
+                    ("ip", Ipv4Addr::LOCALHOST.to_string()),
+                    ("ip.bind", Ipv4Addr::UNSPECIFIED.to_string()),
+                    ("s3", true.to_string()),
+                    ("s3.port", self.port.to_string()),
+                    ("s3.config", IDENTITIES.to_owned()),
+                    ("master.telemetry", false.to_string()),
+                    ("webdav", false.to_string()),
+                    ("admin.ui", false.to_string()),
+                    ("admin.port.legacy", "0".to_owned()),
+                    ("s3.port.iceberg", "0".to_owned()),
+                    ("s3.port.lance", "0".to_owned()),
+                    ("mq.broker", false.to_string()),
+                    ("vector", false.to_string()),
+                    ("s3.autoCreateBucket", false.to_string()),
+                    ("s3.allowedOrigins", String::new()),
+                    ("s3.iam.readOnly", false.to_string()),
+                    ("s3.iam.selfServiceRequiresGrant", true.to_string()),
+                ])?;
+                let volumes = matches!(self.storage, Storage::Disposable).then(|| ("master.volumeSizeLimitMB", "64".to_owned()));
+                let flags = volumes.into_iter().chain(flags).map(|(name, value)| format!("-{name}={value}"));
+                let memory = self.memory_target.map(|bytes| ("GOMEMLIMIT", bytes.to_string()));
+                (iter::chain(["mini".to_owned()], flags).collect::<Vec<_>>(), iter::chain([(self.engine.key_variable(), key)], memory).collect::<Vec<_>>())
+            }
+            Engine::Rustfs => {
+                let variables = self.settings([
+                    (self.engine.key_variable(), key),
+                    ("RUSTFS_ACCESS_KEY", ADMINISTRATOR.to_owned()),
+                    ("RUSTFS_SECRET_KEY_FILE", ROOT_PASSWORD.to_owned()),
+                    ("RUSTFS_VOLUMES", DATA.to_owned()),
+                    ("RUSTFS_ADDRESS", format!(":{}", self.port)),
+                    ("RUSTFS_CONSOLE_ENABLE", false.to_string()),
+                    ("RUSTFS_CHECK_UPDATE", false.to_string()),
+                    ("RUSTFS_OBS_LOG_DIRECTORY", String::new()),
+                    ("RUSTFS_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT", (self.stop_timeout.as_secs() / 2).to_string()),
+                ])?;
+                (vec!["rustfs".to_owned()], variables.collect())
+            }
+        };
         let source = match &self.storage {
             Storage::Durable { volume } => volume.clone(),
             Storage::Disposable => None,
         };
         let volume = Mount { target: Some(DATA.to_owned()), source, typ: Some(MountType::VOLUME), ..Mount::default() };
         let body = ContainerCreateBody {
-            cmd: Some(command.into()),
-            env: Some(environment.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
+            cmd: Some(command),
+            env: Some(environment.into_iter().map(|(variable, value)| format!("{variable}={value}")).collect()),
             stop_timeout: i64::try_from(self.stop_timeout.as_secs()).ok(),
             host_config: Some(HostConfig { init: Some(true), mounts: Some(vec![volume]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let probe = Probe { check: Some(Check::Command(Engine::from(self.software).healthcheck(self.port))), .. };
+        let probe = Probe { check: Some(Check::Command(self.engine.healthcheck(self.port))), .. };
         let ports = published.map(|port| (self.port, Some(port)));
-        Ok(ContainerSpec { probe, uploads, ..ContainerSpec::service(project, name, image, ports.as_slice(), body) })
+        Ok(ContainerSpec { probe, uploads: self.engine.root_login(), ..ContainerSpec::service(project, name, image, ports.as_slice(), body) })
     }
 
     fn settings<const COUNT: usize>(&self, written: [(&'static str, String); COUNT]) -> Result<impl Iterator<Item = (&str, String)>, ContainerError> {
@@ -169,33 +164,17 @@ impl ServerConfig<'_> {
 
 // --- [SERVERS]
 
-#[derive(Debug, Clone)]
-pub struct Credentials {
-    pub encryption_key: SecretString,
-    pub administrator: Option<(String, SecretString)>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Former<'key> {
-    Overlapping(AccessKey<'key>),
-    Retired(AccessKey<'key>),
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Container<'server> {
-    pub docker: &'server Docker,
-    pub namespace: &'server Namespace,
+    pub docker: &'server ProjectClient,
     pub name: &'server str,
     pub engine: Engine,
     pub proxy: Option<NonZero<u16>> = None,
 }
 
 impl Container<'_> {
-    pub async fn connected<T, E: From<ContainerError>>(&self, administrator: AccessKey<'_>, timeout: Duration, work: impl AsyncFnOnce(Server) -> Result<T, E>) -> Result<T, E> {
-        let port = match self.proxy {
-            Some(port) => port,
-            None => self.published().await.map_err(ContainerError::from)?,
-        };
+    pub async fn with_server<T, E: From<ContainerError>>(&self, timeout: Duration, work: impl AsyncFnOnce(Server) -> Result<T, E>) -> Result<T, E> {
+        let (port, password) = self.entrance().await.map_err(ContainerError::from)?;
         let ((port_sender, port_receiver), (storage_sender, storage_receiver)) = (oneshot::channel(), oneshot::channel::<ObjectStorage>());
         let docker = self.docker.clone();
         let serving = async move |local: NonZero<u16>| {
@@ -213,8 +192,8 @@ impl Container<'_> {
             return Err(ended(connection).await.err().unwrap_or_else(|| self.missing("connection to the loopback port").into()).into());
         };
 
-        let endpoint = Endpoint::compatible(&format!("http://{}:{local}", Ipv4Addr::LOCALHOST), REGION);
-        let server = Server::connect(self.engine, &endpoint, administrator, timeout);
+        let endpoint = Endpoint::new(&format!("http://{}:{local}", Ipv4Addr::LOCALHOST), REGION);
+        let server = Server::connect(self.engine, &endpoint, AccessKey { id: ADMINISTRATOR, secret: &password, session_token: None }, timeout);
         let runtime = Handle::current();
         let connected = DropGuard::new((storage_sender, server.storage().clone(), connection), |(storage_sender, storage, connection)| {
             drop(storage_sender.send(storage));
@@ -235,63 +214,50 @@ impl Container<'_> {
         let sizes = String::from_utf8_lossy(&answer).split_whitespace().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>();
         let malformed = |source: Box<dyn Error + Send + Sync>| DockerError::Malformed { subject: format!("free space of {DATA} in container {}", self.name), source };
         match sizes.map_err(|source| malformed(source.into()))?.as_slice() {
-            &[unit, blocks, available] => Ok(DiskSpace { capacity: ByteSize(blocks.saturating_mul(unit)), available: ByteSize(available.saturating_mul(unit)) }),
+            &[unit, blocks, available] => Ok(DiskSpace { capacity: blocks.saturating_mul(unit), available: available.saturating_mul(unit) }),
             _ => Err(malformed(String::from_utf8_lossy(&answer).into()).into()),
         }
     }
 
-    async fn published(&self) -> Result<NonZero<u16>, DockerError> {
-        let container = self.docker.container(self.name).await?;
-        published_ports(container.as_slice()).into_iter().next().ok_or_else(|| self.missing("published port"))
+    pub async fn encryption_key(&self) -> Result<SecretString, ContainerError> {
+        let environment = self.docker.container(self.name).await?.and_then(|container| container.inspection.config?.env).unwrap_or_default();
+        let key = environment.iter().find_map(|setting| setting.strip_prefix(self.engine.key_variable())?.strip_prefix('=')).filter(|key| !key.is_empty());
+        Ok(key.map(SecretString::from).ok_or_else(|| self.missing("encryption key"))?)
     }
 
-    async fn variable(&self, name: &str) -> Result<Option<SecretString>, DockerError> {
-        let environment = self.docker.container(self.name).await?.and_then(|container| container.inspection.config?.env).unwrap_or_default();
-        Ok(environment.iter().find_map(|setting| setting.strip_prefix(name)?.strip_prefix('=')).filter(|value| !value.is_empty()).map(SecretString::from))
+    async fn entrance(&self) -> Result<(NonZero<u16>, String), DockerError> {
+        let password = self.docker.read_file(self.name, ROOT_PASSWORD, Limits { .. }).await?.filter(|password| !password.is_empty()).ok_or_else(|| self.missing("root password"))?;
+        let password = String::from_utf8(password).map_err(|source| DockerError::Malformed { subject: format!("root password of container {}", self.name), source: source.into() })?;
+        let container = if self.proxy.is_none() { self.docker.container(self.name).await? } else { None };
+        let port = self.proxy.or_else(|| published_ports(container.as_slice()).into_iter().next()).ok_or_else(|| self.missing("published port"))?;
+        Ok((port, password))
     }
 
     fn missing(&self, subject: &str) -> DockerError { DockerError::Missing { subject: format!("{subject} of container {}", self.name) } }
-
-    pub async fn credentials(&self) -> Result<Credentials, ContainerError> {
-        match self.engine {
-            Engine::Seaweedfs => seaweedfs::credentials(self).await,
-            Engine::Rustfs => rustfs::credentials(self).await,
-        }
-    }
-
-    pub async fn change_administrator(&self, active: AccessKey<'_>, former: Option<Former<'_>>, timeout: Duration) -> Result<(), ContainerError> {
-        let deadline = Deadline::after(timeout);
-        match self.engine {
-            Engine::Seaweedfs => seaweedfs::change_administrator(self, active, former, deadline).await,
-            Engine::Rustfs => rustfs::change_administrator(self, active, former, deadline).await,
-        }?;
-        match former {
-            Some(Former::Retired(former)) => self.settled(deadline, async || Ok(!self.accepts(former, deadline).await?)).await,
-            Some(Former::Overlapping(_)) | None => Ok(()),
-        }
-    }
-
-    async fn settled(&self, deadline: Deadline, is_settled: impl AsyncFn() -> Result<bool, ContainerError>) -> Result<(), ContainerError> {
-        const PAUSE: Duration = Duration::from_millis(100);
-        let late = || ContainerError::Administrators(self.name.to_owned());
-        let asking = async || Ok(if is_settled().await? { ControlFlow::Break(()) } else { ControlFlow::Continue(Pending { reason: late(), after: Some(PAUSE) }) });
-        deadline.poll(asking, |last| last.unwrap_or_else(late)).await
-    }
-
-    async fn accepts(&self, administrator: AccessKey<'_>, deadline: Deadline) -> Result<bool, ContainerError> {
-        let listing = async |server: Server| match server.storage().bucket_names().await {
-            Ok(_) => Ok(true),
-            Err(source) if matches!(source.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => Ok(false),
-            Err(source) => Err(source.into()),
-        };
-        self.connected(administrator, deadline.left(), listing).await
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Engine {
-    #[must_use]
+    const fn key_variable(self) -> &'static str {
+        match self {
+            Self::Seaweedfs => "WEED_S3_SSE_KEY",
+            Self::Rustfs => "RUSTFS_SSE_S3_MASTER_KEY",
+        }
+    }
+
+    fn root_login(self) -> Vec<Upload> {
+        let password = Uuid::new_v4().simple().to_string();
+        let file = |path: &str, user, contents: String| Upload { path: path.to_owned(), owner: FileOwner::Ids(user, 0), bytes: contents.into_bytes().into(), on_change: UploadChange::Keep, .. };
+        match self {
+            Self::Seaweedfs => {
+                let root = json!({ "name": "root", "actions": ["Admin"], "credentials": [{ "accessKey": ADMINISTRATOR, "secretKey": password }] });
+                vec![file(IDENTITIES, 1_000, json!({ "identities": [root] }).to_string()), file(ROOT_PASSWORD, 1_000, password)]
+            }
+            Self::Rustfs => vec![file(ROOT_PASSWORD, 10_001, password)],
+        }
+    }
+
     pub fn healthcheck(self, port: NonZero<u16>) -> NEVec<String> {
         let path = match self {
             Self::Seaweedfs => "healthz",

@@ -6,7 +6,7 @@ use tokio::process::Command;
 use zirbana_jobs::postgres::schema::StreamStorage;
 use zirbana_jobs_tests::postgres::{installed, local, remote, stream};
 use zirbana_postgres::replication;
-use zirbana_postgres_tests::SharedServer;
+use zirbana_postgres_tests::{Database, SharedServer};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -33,14 +33,14 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn
     ]
     .concat();
     let server = SharedServer::of_this_run()?;
-    let pool = installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0), stream(STREAM.0, StreamStorage::default())]).await?;
+    let Database { pool, .. } = &installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0), stream(STREAM.0, StreamStorage::default())]).await?;
     replication::install(&mut *pool.acquire().await?).await?;
     let mut url = pool.connect_options().to_url_lossy();
     url.set_query(None);
     let mut node = Command::new("node");
     node.args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../sdks/typescript/zirbana"));
     node.kill_on_drop(true).status().await?.exit_ok()?;
-    Ok(server.drop_database(&pool).await?)
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

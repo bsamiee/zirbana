@@ -88,34 +88,27 @@ impl<'document> Content<'document> {
 
     // --- [SOURCES]
 
-    pub fn sources(&self) -> Box<dyn Iterator<Item = (&Site, &Source<'document>)> + '_> {
-        match &self.form {
-            Form::Source(source) => Box::new(iter::once((&self.at, source))),
-            Form::Join(parts) => Box::new(parts.iter().flat_map(Self::sources)),
-            Form::Json(tree) | Form::Toml(tree) => Box::new(tree.leaves().flat_map(Self::sources)),
-            Form::Base64(encoded) => encoded.sources(),
-            Form::Endpoint(field) =>
-                Box::new(iter::chain(field.content().sources(), field.authority().filter(|_| field.property != Property::Authority).into_iter().flat_map(|held| held.certificate.sources()))),
-        }
+    fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
+        let within: Box<dyn Iterator<Item = &Self> + '_> = match &self.form {
+            Form::Source(_) => Box::new(iter::empty()),
+            Form::Join(parts) => Box::new(parts.iter()),
+            Form::Json(tree) | Form::Toml(tree) => tree.leaves(),
+            Form::Base64(encoded) => Box::new(iter::once(&**encoded)),
+            Form::Endpoint(field) => Box::new(iter::chain([field.content()], field.authority().filter(|_| field.property != Property::Authority).map(|authority| &authority.certificate))),
+        };
+        Box::new(iter::once(self).chain(within.flat_map(Self::parts)))
     }
+
+    pub fn sources(&self) -> impl Iterator<Item = (&Site, &Source<'document>)> { self.parts().filter_map(|part| if let Form::Source(source) = &part.form { Some((&part.at, source)) } else { None }) }
+
+    pub fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'document>> { self.parts().filter_map(|part| if let Form::Endpoint(field) = &part.form { field.authority() } else { None }) }
 
     pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.sources().filter_map(|(_, source)| if let Source::Field(field) = source { Some(*field) } else { None }) }
-
-    pub fn authorities(&self) -> Box<dyn Iterator<Item = &EndpointAuthority<'document>> + '_> {
-        match &self.form {
-            Form::Source(_) => Box::new(iter::empty()),
-            Form::Join(parts) => Box::new(parts.iter().flat_map(Self::authorities)),
-            Form::Json(tree) | Form::Toml(tree) => Box::new(tree.leaves().flat_map(Self::authorities)),
-            Form::Base64(encoded) => encoded.authorities(),
-            Form::Endpoint(field) => Box::new(field.authority().into_iter()),
-        }
-    }
 
     pub fn secrets(&self) -> impl Iterator<Item = &VariableName> { self.sources().filter_map(|(_, source)| if let Source::Secret(name) = source { Some(&**name) } else { None }) }
 
     // --- [ENCODING]
 
-    #[must_use]
     pub fn is_public(&self) -> bool { self.encoding.is_public() && if let Form::Endpoint(field) = &self.form { field.is_public() } else { true } }
 
     pub(crate) const fn integer(&self) -> Option<i64> { if let Form::Source(Source::Literal(SettingValue::Integer(number))) = self.form { Some(*number) } else { None } }

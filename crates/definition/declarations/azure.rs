@@ -82,16 +82,11 @@ crate::declaration::handle! {
     ) -> Files {
         kind { tag: "azure.files" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
+            ..origin;
             /// Credential variable prefix for Azure.
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Provisioned IOPS. Omit to use what Azure recommends for the size.
             iops: i64;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// Where Azure keeps copies of the files. Defaults to `zone`.
             redundancy: Redundancy;
             /// Capacity. Required for a new share. A larger size grows it.
@@ -172,20 +167,12 @@ crate::declaration::handle! {
         domain = "id": String => address("zone"),
         subscription: String,
         resource_group = "resourceGroup": String,
-    ) -> Dns {
+    ) -> Dns at stated {
         kind { tag: "azure.dns" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }

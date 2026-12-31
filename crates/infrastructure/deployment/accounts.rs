@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use reqwest::StatusCode;
-use zirbana::{names::VariableName, provider::incus::Endpoint};
-use zirbana_accounts::{Cache, Location, ProviderError, aws, incus};
+use tokio::sync::OnceCell;
+use zirbana::{names::VariableName, provider::incus::Endpoint, secrets::Source};
+use zirbana_accounts::{Cache, ProviderError, aws, incus};
 use zirbana_dns::DnsError;
 use zirbana_state::StateFailure;
 
 use self::credentials::{Aws, Incus, Login, Secret, Variables};
+use crate::host::Host;
 use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -44,7 +46,6 @@ pub enum AccountError {
 }
 
 impl AccountError {
-    #[must_use]
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Source(error) => error.status(),
@@ -83,20 +84,43 @@ impl From<AccountError> for DeploymentError {
     }
 }
 
+#[derive(Debug, Default)]
+struct Supply {
+    origin: Option<(Source, Host)>,
+    secrets: OnceCell<Secrets>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Accounts {
-    pub(crate) credentials: Secrets,
+    supply: Arc<Supply>,
     prefix: Option<VariableName>,
     clients: Cache,
 }
 
+impl From<Secrets> for Accounts {
+    fn from(secrets: Secrets) -> Self { Self::over(Supply { origin: None, secrets: OnceCell::new_with(Some(secrets)) }) }
+}
+
 impl Accounts {
+    fn over(supply: Supply) -> Self { Self { supply: Arc::new(supply), prefix: None, clients: Cache::default() } }
+
+    pub(crate) fn read(source: &Source, host: &Host) -> Self { Self::over(Supply { origin: Some((source.clone(), host.clone())), secrets: OnceCell::new() }) }
+
+    pub(crate) async fn credentials(&self) -> Result<&Secrets, AccountError> {
+        let Supply { origin, secrets } = &*self.supply;
+        let reading = async || match origin {
+            Some((source, host)) => Secrets::read(source, host).await,
+            None => Ok(Secrets::default()),
+        };
+        secrets.get_or_try_init(reading).await
+    }
+
     pub(crate) fn scope(&self, prefix: Option<&VariableName>) -> Self { Self { prefix: prefix.cloned(), ..self.clone() } }
 
     // --- [LOGINS]
 
-    fn login<L: Login>(&self, _: L, target: impl fmt::Display) -> Result<L::Access<'_>, AccountError> {
-        let opened = L::open(Variables::new(&self.credentials, self.prefix.as_ref()));
+    async fn login<L: Login>(&self, _: L, target: impl fmt::Display) -> Result<L::Access<'_>, AccountError> {
+        let opened = L::open(Variables::new(self.credentials().await?, self.prefix.as_ref()));
         let missing = || AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix.as_ref(), L::SETS) };
         opened.ok_or_else(missing)?.map_err(self.unusable::<L>(&target))
     }
@@ -112,14 +136,11 @@ impl Accounts {
         L: for<'source> Login<Access<'source> = Client>,
         Client: Clone + Send + Sync + 'static,
     {
-        self.clients.get(&self.key([]), async || self.login(login, target)).await
+        self.clients.get(&self.key([]), async || self.login(login, target).await).await
     }
 
     async fn aws(&self, region: Option<&str>, target: impl fmt::Display) -> Result<aws::Account, AccountError> {
-        let connect = async || {
-            let config = Box::pin(aws::connect(self.login(Aws, target)?, region)).await;
-            Ok(aws::Account::new(&config, Location { region: region.map(str::to_owned), zone: None }))
-        };
+        let connect = async || Ok(Box::pin(aws::Account::connect(self.login(Aws, target).await?, region)).await);
         self.clients.get(&self.key(region), connect).await
     }
 
@@ -128,7 +149,7 @@ impl Accounts {
             Endpoint::Unix(socket) => Ok(self.clients.get(&format!("{}/{project}", socket.display()), async || incus::Client::unix(socket, project)).await?),
             Endpoint::Https(url) => {
                 let connect = async || {
-                    let (identity, authority) = self.login(Incus, url)?;
+                    let (identity, authority) = self.login(Incus, url).await?;
                     incus::Client::https(url.as_ref().clone(), identity.as_bytes(), authority.map(str::as_bytes), project).map_err(self.unusable::<Incus>(url))
                 };
                 self.clients.get(&self.key([url.as_ref().as_str(), project]), connect).await

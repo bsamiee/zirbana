@@ -1,4 +1,4 @@
-use core::{convert, fmt};
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::Path;
@@ -7,19 +7,20 @@ use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zirbana::app::App;
+use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
-use zirbana::errors::{Subject, grouped};
+use zirbana::errors::{Subject, grouped, prefixed};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::overrides::Binding;
 use zirbana::program::{self, Destination};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Producer, RecordedAddress, Segment};
 use zirbana::resource::connection::{Connection, Encoding, Property};
-use zirbana::values::{Content, Form, Output, SettingValue, Source, View};
+use zirbana::values::{Content, Form, Output, SettingValue, Source};
 use zirbana_placement::connection::{Bindings, Servers};
 use zirbana_placement::services::Hosting;
-use zirbana_reachability::paths::{Caller, Namespace};
+use zirbana_reachability::paths::Namespace;
 
 use crate::definition::values::{Program, Suppliers, Unstarted, Values};
 use crate::errors::waiting;
@@ -27,7 +28,7 @@ use crate::grants::Grants;
 use crate::host::paths::EngineHome;
 use crate::machines::daemons::trust;
 use crate::machines::hosts::{Provision, Reached};
-use crate::network::connectivity::Connectivity;
+use crate::network::connectivity::{Connectivity, Position};
 use crate::plan::inventory::Inventory;
 use crate::{DeploymentError, FailureClass};
 
@@ -35,7 +36,8 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [INPUTS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct Inputs {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, Input>,
@@ -45,13 +47,21 @@ pub struct Inputs {
 
 impl Extend<Either<(String, Input), (String, Input)>> for Inputs {
     fn extend<I: IntoIterator<Item = Either<(String, Input), (String, Input)>>>(&mut self, inputs: I) {
-        let (files, variables): (Vec<_>, Vec<_>) = inputs.into_iter().partition_map(convert::identity);
-        self.files.extend(files);
-        self.variables.extend(variables);
+        for input in inputs {
+            let (read, (name, input)) = match input {
+                Either::Left(file) => (&mut self.files, file),
+                Either::Right(variable) => (&mut self.variables, variable),
+            };
+            let input = match read.remove(&name) {
+                Some(earlier) => Input { state: earlier.state.joined(input.state), ..earlier },
+                None => input,
+            };
+            read.insert(name, input);
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Input {
     #[serde(flatten)]
     pub description: Description,
@@ -65,19 +75,17 @@ pub struct Input {
 impl fmt::Display for Input {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { description: Description { encoding, sources }, declared, content, state } = self;
-        write!(out, "({encoding})")?;
-        Some(declared).filter(|declared| declared.kind() == Kind::Environment).into_iter().try_for_each(|declared| write!(out, " of {declared}"))?;
-        sources.first().into_iter().try_for_each(|_| write!(out, " from {}", sources.iter().format(" and ")))?;
-        write!(out, "{state}")?;
-        content.iter().try_for_each(|content| write!(out, ", as {content}"))
+        let declared = Some(declared).filter(|declared| declared.kind() == Kind::Environment);
+        let sources = (!sources.is_empty()).then(|| sources.iter().format(" and "));
+        write!(out, "({encoding}){}{}{state}{}", prefixed(" of ", declared), prefixed(" from ", sources), prefixed(", as ", content.as_ref()))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Description {
     #[serde(rename = "type")]
     pub encoding: Encoding,
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sources: BTreeSet<InputSource>,
 }
 
@@ -92,7 +100,7 @@ impl From<&program::Input<'_>> for Description {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum InputSource {
     #[display("{} of {}", _0.field.member(), _0.from)]
@@ -103,7 +111,7 @@ pub enum InputSource {
 
 // --- [STATES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
 #[schemars(rename = "ValueState")]
 pub enum State {
@@ -123,6 +131,10 @@ pub enum State {
 }
 
 impl State {
+    fn read(runs: &NEVec<Box<dyn Suppliers + '_>>, encoding: Encoding, visibility: Visibility, content: impl Fn(&dyn Suppliers) -> Result<Option<SecretSlice<u8>>, DeploymentError>) -> Self {
+        runs.nonempty_iter().map(|suppliers| Self::new(encoding, visibility, content(&**suppliers))).reduce(Self::joined)
+    }
+
     fn new(encoding: Encoding, visibility: Visibility, content: Result<Option<SecretSlice<u8>>, DeploymentError>) -> Self {
         match (content, visibility) {
             (Err(DeploymentError::Unsupplied(needs)), _) => Self::Pending { needs },
@@ -201,7 +213,7 @@ impl Suppliers for MachineAddresses<'_> {
         host.map_or_else(|| Unstarted.machine(id), Ok)
     }
 
-    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> { self.grants.unplaced_field(contract, property) }
+    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> { self.grants.field(None, contract, property, self.authorities()) }
 }
 
 pub(crate) struct Unread;
@@ -238,7 +250,7 @@ impl Suppliers for Planned<'_> {
     }
 
     fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        self.addresses.grants.field((&self.consumer, Some(&self.machine.clone().into())), (contract, property), &self.servers.authorities)
+        self.addresses.grants.field(Some((&self.consumer, &self.machine.clone().into())), contract, property, &self.servers.authorities)
     }
 
     fn machine(&self, id: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { self.addresses.machine(id) }
@@ -250,20 +262,16 @@ impl Suppliers for Planned<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn placed<'plan>(values: Values<'plan>, connectivity: &'plan Connectivity<'plan>, addresses: MachineAddresses<'plan>) -> BTreeMap<Address, Inputs> {
-    let (placement, project) = (connectivity.placement, connectivity.project);
+pub(crate) fn placed<'plan>(connectivity: &'plan Connectivity<'plan>, addresses: MachineAddresses<'plan>) -> BTreeMap<Address, Inputs> {
+    let (values, placement) = (connectivity.values(), connectivity.placement);
     inputs(values, |program| {
         let (owner, resources) = (program.owner(), &placement.resources);
-        let daemon = resources.daemons.iter().find(|daemon| *owner == Address::from(&daemon.id));
-        let trust = daemon.map(|daemon| trust(EngineHome::new(daemon.scope, Path::new("~")), project));
-        let on = match owner.segments() {
-            [Segment::Container(name)] => resources.containers.iter().filter(|container| container.id.name() == name).map(|container| &container.on).collect(),
-            [Segment::Daemon(_)] => daemon.into_iter().map(|daemon| &daemon.on).collect(),
-            _ => placement.processes.iter().filter(|run| *owner == Address::from(&run.process)).flat_map(|run| run.on.hosts()).collect::<BTreeSet<_>>(),
-        };
-        let runs = on.into_iter().map(|machine| {
-            let (host, namespace) = (Address::from(machine), if trust.is_some() { Namespace::Host } else { Namespace::Container });
-            let servers = connectivity.planned(&Caller { host: &host, namespace, project: &connectivity.own }, trust.clone());
+        let daemon = placement.daemon(owner);
+        let trust = daemon.map(|daemon| trust(EngineHome::new(daemon.scope, Path::new("~")), &connectivity.project));
+        let alone = placement.container(owner).map(|container| &container.on).or_else(|| daemon.map(|daemon| &daemon.on));
+        let runs = placement.run(owner).into_iter().flat_map(|run| run.on.machines()).chain(alone).map(|machine| {
+            let namespace = if trust.is_some() { Namespace::Host } else { Namespace::Container };
+            let servers = connectivity.planned(Position { host: machine.into(), namespace }, trust.clone());
             Box::new(Planned { values, bindings: Bindings::new(&resources.instances), servers, consumer: owner.root().clone().into(), machine, addresses }) as Box<dyn Suppliers + 'plan>
         });
         NEVec::try_from_vec(runs.collect()).unwrap_or_else(|| nev![Box::new(Unstarted) as Box<dyn Suppliers + 'plan>])
@@ -274,7 +282,7 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
     let read = values.programs().flat_map(|program| {
         let (owner, runs) = (program.owner(), suppliers(&program));
         let own = program.inputs().iter().map(|input| {
-            let state = across(&runs, (input.content.encoding, (&input.content).into()), |suppliers| program.content(input, suppliers));
+            let state = State::read(&runs, input.content.encoding, (&input.content).into(), |suppliers| program.content(input, suppliers));
             let reader = match input.destination {
                 Destination::Setting(app, _) => Address::from(&app.id),
                 Destination::Connection(..) => input.destination.subject().unwrap_or_else(|| owner.clone()),
@@ -284,37 +292,31 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
                 (_, State::Known { value: Some(_) }) | (Form::Source(Source::Secret(_) | Source::Field(_) | Source::Authority(..)), _) => None,
                 (Form::Source(Source::Literal(_)) | Form::Join(_) | Form::Json(_) | Form::Toml(_) | Form::Base64(_) | Form::Endpoint(_), _) => Some(input.content.to_string()),
             };
-            let read = Input { description: Description::from(input), declared: place(&input.content.at.subject), content, state };
-            ((reader, matches!(input.destination, Destination::File(..)), input.name()), read)
+            let read = (input.name(), Input { description: Description::from(input), declared: place(&input.content.at.subject), content, state });
+            (reader, [if let Destination::File(..) = input.destination { Either::Left(read) } else { Either::Right(read) }])
         });
-        let own = own.collect_vec();
-        let app = owner.root().try_as_app_ref().and_then(|name| values.document.app(name));
-        own.into_iter().chain(app.map_or_default(|app| requested(values.view(), (&program, app), &runs))).collect_vec()
+        own.chain(requested(values, &program, &runs)).collect_vec()
     });
-    let read = read.into_grouping_map().reduce(|input, _, other| Input { state: input.state.joined(other.state), ..input });
-    grouped(read.into_iter().map(|((reader, is_file, name), input)| (reader, [if is_file { Either::Left((name, input)) } else { Either::Right((name, input)) }])))
+    grouped(read)
 }
 
-fn requested(view: View<'_>, (program, app): (&Program<'_>, &App), runs: &NEVec<Box<dyn Suppliers + '_>>) -> Vec<((Address, bool, String), Input)> {
+fn requested(values: Values<'_>, program: &Program<'_>, runs: &NEVec<Box<dyn Suppliers + '_>>) -> Vec<(Address, [Either<(String, Input), (String, Input)>; 1])> {
+    let Some(app) = program.owner().root().try_as_app_ref().and_then(|name| values.document.apps.find(name)) else { return Vec::new() };
     let bound = program.inputs().iter().filter_map(|input| if let Destination::Connection(_, key, _) = input.destination { Some(key) } else { None }).collect::<BTreeSet<_>>();
     let unbound = app.connections().filter(|(key, _)| !bound.contains(key));
     let fields = unbound.filter_map(|(key, Connection { fields, .. })| Some((key, app.address(key)?, fields))).flat_map(|(key, address, fields)| {
-        let contract = view.binding(app, key).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
+        let contract = values.view().binding(app, key).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
         fields.into_iter().map(move |field| {
             let output = Output { from: address.clone().into(), field: field.property };
-            let state = across(runs, (field.encoding, field.encoding.into()), |suppliers| {
+            let state = State::read(runs, field.encoding, field.encoding.into(), |suppliers| {
                 let value = contract.map_or_else(|| suppliers.connection(app, key, field.property), |contract| suppliers.granted(contract, field.property))?;
                 Ok(value.map(|value| value.expose_secret().as_bytes().to_vec().into()))
             });
             let description = Description { encoding: field.encoding, sources: BTreeSet::from([InputSource::Output(output)]) };
-            ((address.clone(), false, field.variable.to_string()), Input { description, declared: (&app.id).into(), content: None, state })
+            (address.clone(), [Either::Right((field.variable.to_string(), Input { description, declared: (&app.id).into(), content: None, state }))])
         })
     });
     fields.collect()
-}
-
-fn across(runs: &NEVec<Box<dyn Suppliers + '_>>, (encoding, visibility): (Encoding, Visibility), read: impl Fn(&dyn Suppliers) -> Result<Option<SecretSlice<u8>>, DeploymentError>) -> State {
-    runs.nonempty_iter().map(|suppliers| State::new(encoding, visibility, read(&**suppliers))).reduce(State::joined)
 }
 
 fn typed(encoding: Encoding, text: &str) -> SettingValue {

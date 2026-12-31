@@ -19,8 +19,9 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::changes::comparison::{Field, Reading};
 use zirbana_deployment::plan::drift::Report;
 
+use crate::support::WITHIN;
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, field, internet};
+use crate::support::deployment::{Deployment, answering, app, field, internet};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -56,7 +57,8 @@ async fn a_setting_somebody_changed_on_a_machine_is_drift_until_an_apply_settles
     web.exec(&["mkdir", &profile])?;
     let refused = timeout(WITHIN, shop.engine(&["drift", "--json", "production"]).envs(internet()).output()).await??;
     let unknown = read::<Report>(&refused.stdout)?;
-    let outcome = (ExitCode::try_from(refused.status), unknown.is_drifted(), unknown.unread.as_slice());
+    let unread = unknown.unread.iter().collect_vec();
+    let outcome = (ExitCode::try_from(refused.status), unknown.is_drifted(), unread.as_slice());
     assert_matches!(outcome, (Ok(ExitCode::Unavailable), false, [unread]) if unread.address.as_ref() == Some(&runtime), "a profile nobody can read is neither there nor gone");
     web.exec(&["sh", "-c", r#"rmdir "$0" && printf '%s\n' "$1" > "$0""#, &profile, entry])?;
     assert_matches!(field(&shop.drift().await?, &runtime, "upkeep.sysctlProfile"), Some(Field { declared: Reading::Absent, recorded: Reading::Absent, observed: Reading::Value(_), .. }));
@@ -72,11 +74,11 @@ async fn a_recorded_host_key_holds_until_known_hosts_revokes_it_and_states_the_n
     const SERVED: &str = "/etc/ssh/ssh_host_ed25519_key";
     const INSTALL: &str = r#"rm -f "$0.pub" && cat > "$0" && systemctl reset-failed ssh.service && systemctl restart ssh.service"#;
     let shop = Deployment::start("revoked").await?;
-    let ([web], known) = (&shop.machines, shop.path("home/.ssh/known_hosts"));
+    let ([web], known) = (&shop.machines, shop.path(".ssh/known_hosts"));
     shop.define(&json!([]), &json!({ "machines": [with(web.declaration(), &json!({ "connection": {} }))] }))?;
     let (former, next) = (PrivateKey::from_openssh(web.exec(&["cat", SERVED])?)?, PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?);
     let [first, second] = [former.public_key().to_openssh()?, next.public_key().to_openssh()?];
-    fs_err::create_dir(shop.path("home/.ssh"))?;
+    fs_err::create_dir(shop.path(".ssh"))?;
     let steps = [
         ("the first key", &former, String::new(), (true, &first)),
         ("a revoked key", &former, format!("@revoked * {first}\n"), (false, &first)),
@@ -108,7 +110,7 @@ trap 'echo >&3; read -r release <&3; touch /run/ended; exit' TERM
 echo >&3
 read -r input <&3
 ",
-        published.address().to_string().replace(':', "/")
+        published.address.to_string().replace(':', "/")
     );
     web.system.exec(&["install", "-m755", "/dev/stdin", "/usr/local/bin/ip"], &command)?;
     let mut planning = shop.engine(&["plan", "production"]).spawn()?;

@@ -8,6 +8,7 @@ pub mod builds;
 pub mod cluster;
 pub mod container;
 pub mod daemon;
+pub mod declaration;
 pub mod decoding;
 pub mod delivery;
 pub mod diagnostics;

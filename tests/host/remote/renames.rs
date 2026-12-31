@@ -16,7 +16,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use crate::support::checkout::with;
 use crate::support::deployment::{Deployment, Plan, answering, app};
 use crate::support::machines::Machine;
-use crate::support::stores::archive_store_on;
+use crate::support::stores::{Archives, archive_store_on};
 use crate::support::{BUSYBOX, succeeded};
 
 // --- [DEFINITIONS] ---------------------------------------------------------------------
@@ -41,9 +41,7 @@ async fn proxied(machine: &Machine) -> Result<BTreeSet<String>, Box<dyn Error>> 
     Ok(machine.run(proxy, &["grep", "-r", "", "/var/lib/traefik"]).await?.lines().map(str::to_owned).collect())
 }
 
-fn failures(plan: &Value) -> impl Iterator<Item = &str> { plan.pointer("/failures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) }
-
-fn lose_state(shop: &Deployment) -> io::Result<()> { fs_err::remove_dir_all(EngineHome::User(&shop.path("home")).path(Location::Store)) }
+fn lose_state(shop: &Deployment) -> io::Result<()> { fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -94,9 +92,9 @@ async fn a_rename_keeps_the_data_the_servers_the_route_and_the_history_of_an_app
     assert_eq!(found, (Ok(ExitCode::DataErr), "second".to_owned(), before), "a release that knows the database by another key would start on an empty one: {refused:?}");
 
     renamed(false, &server("shared", "app:orders"), &json!({ "ledger": { "postgres": {} } }))?;
-    let review = shop.plan().await?;
-    let is_told = failures(&review).any(|failure| ["instance:shared", "app:orders/database:ledger", "main"].iter().all(|named| failure.contains(named)));
-    assert!(is_told, "another server under the first name would be empty, as the data is on `main`: {review}");
+    let review = Plan::deserialize(shop.plan().await?)?;
+    let is_told = review.failures.iter().any(|failure| ["instance:shared", "app:orders/database:ledger", "main"].iter().all(|named| failure.contains(named)));
+    assert!(is_told, "another server under the first name would be empty, as the data is on `main`: {review:?}");
     Ok(())
 }
 
@@ -146,9 +144,9 @@ async fn what_apps_and_containers_store_follows_their_rename_and_stays_apart_fro
     assert_eq!([under(&stored, "archive"), under(&stored, "store")], [first, namesakes], "whoever returns finds what it wrote, also the copy that was gone");
 
     declare(&both, "machine:edge")?;
-    let review = shop.plan().await?;
-    let held = stored.keys().filter(|owner| failures(&review).any(|failure| failure.contains(owner.as_str()))).collect::<Vec<_>>();
-    assert_eq!(held, stored.keys().collect::<Vec<_>>(), "what is stored on one machine holds its owner there: {review}");
+    let review = Plan::deserialize(shop.plan().await?)?;
+    let held = stored.keys().filter(|owner| review.failures.iter().any(|failure| failure.contains(owner.as_str()))).collect::<Vec<_>>();
+    assert_eq!(held, stored.keys().collect::<Vec<_>>(), "what is stored on one machine holds its owner there: {review:?}");
 
     declare(&[], "machine:web")?;
     shop.converge().await?;
@@ -199,7 +197,7 @@ async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archi
     }
 
     let shop = Deployment::start("histories").await?;
-    let (endpoint, [writer, _], _joined) = archive_store_on(&shop.network, "archives").await?;
+    let Archives { endpoint, writer, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
     let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
     let deploy = async |assignments: &[(&str, &str, Option<&str>)]| -> Result<(), Box<dyn Error>> {
         let serve = json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } });
@@ -210,7 +208,7 @@ async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archi
     };
     let history = async |operation: &str, name: &str| -> Result<Vec<Archive>, Box<dyn Error>> {
         let address = format!("app:{name}/bucket:files");
-        let output = shop.engine(&["backup", operation, "production", "--resource", &address, "--json"]).envs(writer).output().await?;
+        let output = shop.engine(&["backup", operation, "production", &address, "--json"]).envs(writer).output().await?;
         Ok(read::<History>(succeeded(output)?.as_bytes())?.archives)
     };
     deploy(&[("first", "web", None)]).await?;

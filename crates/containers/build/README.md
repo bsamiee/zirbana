@@ -38,14 +38,14 @@ async fn capture(docker: &Docker, home: &Path, checkout: &Path) -> Result<Captur
 One capture serves every platform. Publish it for amd64 and arm64 with a builder for each, here the local Docker Engine and a BuildKit on an arm64 machine:
 
 ```rust
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Os};
 use zirbana_build::{Build, BuildError, Builder, Capture, Destination, Tls};
 use zirbana_docker::Docker;
 use zirbana_registry::{Client, PinnedImage, platforms};
 
-async fn publish(docker: &Docker, registry: &Client, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
+async fn publish(docker: &Docker, registry: &Client, capture: &Capture, repository: &Reference) -> Result<PinnedImage, BuildError> {
     let platforms = nev![platforms::new(Os::Linux, Arch::Amd64, None), platforms::new(Os::Linux, Arch::ARM64, None)];
     let builders = [Builder::docker(docker).await?, Builder::tcp("arm.example.com:1234", Some(&Tls { .. })).await?];
     capture.build(Destination::Registry(repository, &platforms), &Build { builders: &builders, registry, .. }).await
@@ -54,19 +54,18 @@ async fn publish(docker: &Docker, registry: &Client, capture: &Capture, reposito
 
 It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. An image that exists is returned without a build. Each platform goes to the builder that runs it best: one of that platform, then one that compiles for it, then one that emulates it. `capture.select` answers the same from `builder.offers()` alone.
 
-Engines take an image without a registry. Name each with the platform it runs:
+Engines take an image without a registry, each for the platform it runs:
 
 ```rust
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use zirbana_build::{Build, BuildError, Builder, Capture, Destination};
 use zirbana_docker::Docker;
 use zirbana_registry::{Client, PinnedImage};
 
-async fn load(docker: &Docker, registry: &Client, capture: &Capture, name: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
-    let machine = docker.daemon().await.map_err(BuildError::from)?.platform;
+async fn load(docker: &Docker, registry: &Client, capture: &Capture, name: &Reference) -> Result<PinnedImage, BuildError> {
     let builders = [Builder::docker(docker).await?];
-    capture.build(Destination::Engines(name, &nev![(docker, &machine)]), &Build { builders: &builders, registry, .. }).await
+    capture.build(Destination::Engines(name, &nev![docker]), &Build { builders: &builders, registry, .. }).await
 }
 ```
 
@@ -81,7 +80,7 @@ use oci_spec::image::Platform;
 use zirbana_build::{Build, BuildError, Capture, Destination, Sources};
 use zirbana_registry::PinnedImage;
 
-async fn publish_recorded(capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>, build: Build<'_>) -> Result<(Sources, PinnedImage), NEVec<BuildError>> {
+async fn publish_recorded(capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>, build: Build<'_>) -> Result<(Sources, PinnedImage), BuildError> {
     let sources = capture.sources(platforms, &build).await?;
     for (input, pin) in sources.iter() {
         println!("{input} is {pin}");
@@ -91,7 +90,7 @@ async fn publish_recorded(capture: &Capture, repository: &Reference, platforms: 
 }
 ```
 
-One input is `docker-image://docker.io/library/node:24`, and its `Pin` the digest of that image. Files have a checksum and Git repositories a commit. BuildKit then refuses every other input that is not pinned by a digest. That includes the scanner of a software bill of materials, so state `BUILDKIT_ATTEST_SBOM` with a `generator` by digest. The published image carries the record, which `Sources::recorded` reads. `Sources` is a Serde value, so a plan can keep it for a build weeks later. Without a builder, the registry answers when each input is an image named in full. Otherwise `BuildError::Unresolved` names the input that needs one.
+One input is `docker-image://docker.io/library/node:24`, and its `Pin` the digest of that image. Files have a checksum and Git repositories a commit. BuildKit then refuses every other input that is not pinned by a digest. That includes the scanner of a software bill of materials, so state `BUILDKIT_ATTEST_SBOM` with a `generator` by digest. The published image carries the record, which `Sources::recorded` reads. `Sources` is a Serde value, so a plan can keep it for a build weeks later. Without a builder, the registry answers when each input is an image named in full, where `$NAME` and `${NAME:-default}` can stand for an `ARG` before the first `FROM`. Otherwise `BuildError::Unresolved` names the input that needs one.
 
 `WorkingTree::read` includes uncommitted changes and untracked files allowed by ignore rules. It reads submodules and other repositories inside the folder the same way, each by its own ignore rules and Git settings, whatever commit the outer repository names. An untracked `.env` can enter the capture. Later edits do not reach the build. Keep the checkout until the capture is built or published, as committed files are read from it.
 
@@ -118,26 +117,28 @@ After an edit, pass the last capture to `WorkingTree::read(checkout, Some(&earli
 `WorkingTree::develop` splits an app into an image of its toolchain and dependencies and the files of one revision. An edit of a source file changes the files alone.
 
 ```rust
-use nonempty_collections::NEVec;
+use std::collections::BTreeSet;
+
 use oci_spec::image::Platform;
-use zirbana_build::{Archives, Build, BuildError, Destination, Development, Evaluation, Image, LockedRevision, Reaction, WorkingTree};
+use zirbana_build::{Archives, Build, BuildError, Capture, Destination, Development, Evaluation, Image, LockedRevision, Reaction, WorkingTree};
 use zirbana_registry::PinnedImage;
 
 async fn follow(
     (working, image, earlier): (&WorkingTree, &Image, Option<&Development>),
     platform: &Platform,
     evaluate: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>,
+    paths: impl AsyncFn(&Capture) -> Result<BTreeSet<String>, BuildError>,
     (destination, build): (Destination<'_>, &Build<'_>),
     archives: &Archives,
-) -> Result<(Development, PinnedImage, LockedRevision), NEVec<BuildError>> {
-    let development = working.develop(image, platform, Reaction::Restart, earlier, evaluate).await?;
+) -> Result<(Development, PinnedImage, LockedRevision), BuildError> {
+    let development = working.develop(image, platform, Reaction::Restart, earlier, evaluate, paths).await?;
     let base = development.image().build(destination, build).await?;
     let locked = development.revision(archives, build).await?;
     Ok((development, base, locked))
 }
 ```
 
-Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives::new` takes a folder for the files of all revisions.
+Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives::new` takes a folder for the files of all revisions. `paths` runs for a Dockerfile that synchronizes files, and `Evaluator::paths` answers it: BuildKit says which files the steps read, without running one. The `cache` of the evaluator keeps that answer for all checkouts until the text, the arguments, the target or the contexts change. `Evaluator::retain` takes the names of the apps whose answers you still need.
 
 Files take one of four ways into the container:
 
@@ -167,8 +168,8 @@ Files take one of four ways into the container:
 - `Dockerfile.develop` names a stage and the folders or files that go into its container instead of the image
 - `sync` places a file once for each folder around it that it names
 - What a step names itself stays in the image's context, and so does what a package manager reads to install
-- Paths of steps are read with the values of their variables, by the rules of BuildKit
-- Variables that only a base image or the platform can set stand for any text, and so do expressions such as `${NAME%.go}`
+- Paths of steps hold for each variable and expression, and with the `ENV` and `ONBUILD` of a base image
+- Change the Dockerfile when a base image under the same tag gets another `ONBUILD` that copies files, as the kept answer misses them
 
 ### [01.2]-[DIGEST]
 
@@ -238,10 +239,12 @@ uv installs `pylock.toml` and `requirements.txt`. State package indexes in `uv.t
 
 Repeat a call that failed or was interrupted. It continues from what exists.
 
+- `BuildError::Independent` holds each failure of a call that works on more than one platform, engine or image
 - `BuildError::Unoffered` names a platform without a builder
 - `BuildError::Variable` names a secret that is missing or no text. Both come before the first write
 - `BuildError::Command` has the exit code of a build step, its name and the end of its output. Other platforms finish first and are kept
 - `BuildError::Dockerfile` has the line and step BuildKit cannot carry out, such as an unknown instruction or a missing file of a `COPY`
+- `BuildError::Dockerfile` has in `image` the image whose settings BuildKit could not read
 - `BuildError::Dockerfile` also names the line and step whose input `Build.sources` does not have
 - `BuildError::Registry` is a base image that is missing, private or limited by rate, which its `kind()` tells apart
 - `BuildError::Connection` is a lost builder and `BuildError::Exhausted` one without disk space or memory

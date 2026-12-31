@@ -24,14 +24,17 @@ pub struct Jobs;
 #[derive(Debug, Clone, Copy)]
 pub struct Records;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct NewJob<M = Value, Kind = Jobs> {
+    #[serde(rename = "message")]
     pub(crate) payload: Box<RawValue>,
+    #[serde(flatten)]
     pub(crate) key: Option<JobKey> = None,
     pub(crate) delay: Option<PositiveDuration> = None,
     pub(crate) deadline: Option<PositiveDuration> = None,
     pub(crate) headers: BTreeMap<String, String>,
+    #[serde(skip)]
     pub(crate) message: PhantomData<fn(&M, Kind)> = PhantomData,
 }
 
@@ -46,16 +49,13 @@ impl<M, Kind> NewJob<M, Kind> {
         Ok(job)
     }
 
-    #[must_use]
     pub fn with_key(self, name: String) -> Self { Self { key: Some(JobKey { name, retention: None }), ..self } }
 
-    #[must_use]
     pub fn with_header(mut self, name: String, value: String) -> Self {
         self.headers.insert(name, value);
         self
     }
 
-    #[must_use]
     pub fn untyped(self) -> NewJob<Value, Kind> {
         let Self { payload, key, delay, deadline, headers, message: _ } = self;
         NewJob { payload, key, delay, deadline, headers, .. }
@@ -63,13 +63,10 @@ impl<M, Kind> NewJob<M, Kind> {
 }
 
 impl<M> NewJob<M> {
-    #[must_use]
     pub fn with_retained_key(self, name: String, retention: PositiveDuration) -> Self { Self { key: Some(JobKey { name, retention: Some(retention) }), ..self } }
 
-    #[must_use]
     pub fn with_delay(self, delay: PositiveDuration) -> Self { Self { delay: Some(delay), ..self } }
 
-    #[must_use]
     pub fn with_deadline(self, deadline: PositiveDuration) -> Self { Self { deadline: Some(deadline), ..self } }
 }
 
@@ -77,9 +74,11 @@ impl<M, Kind> Injector for NewJob<M, Kind> {
     fn set(&mut self, key: &str, value: String) { self.headers.insert(key.to_lowercase(), value); }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct JobKey {
+    #[serde(rename = "key")]
     pub(crate) name: String,
+    #[serde(rename = "key_retention")]
     pub(crate) retention: Option<PositiveDuration>,
 }
 
@@ -241,7 +240,6 @@ pub struct PendingEffect {
 }
 
 impl DeadLetter {
-    #[must_use]
     pub const fn occurrence(&self) -> Occurrence { Occurrence { finished: self.finished, id: self.id } }
 
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
@@ -296,9 +294,8 @@ impl From<NonZero<u16>> for DeadLetterFilter {
     fn from(limit: NonZero<u16>) -> Self { Self { limit, .. } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
 #[serde(rename_all = "snake_case")]
 pub enum Replay {
     Queued,
@@ -318,6 +315,22 @@ pub enum InitialPosition {
     At(u64),
 }
 
+impl FromStr for InitialPosition {
+    type Err = PositionError;
+
+    fn from_str(text: &str) -> Result<Self, PositionError> {
+        match text {
+            "start" => Ok(Self::Start),
+            "end" => Ok(Self::End),
+            position => position.parse().map(Self::At).map_err(|_| PositionError(text.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is no position in a stream. Use start, end or an unsigned number")]
+pub struct PositionError(String);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StreamOrigin {
@@ -325,9 +338,8 @@ pub struct StreamOrigin {
     pub position: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
 #[serde(rename_all = "snake_case")]
 pub enum GroupChange {
     Applied,

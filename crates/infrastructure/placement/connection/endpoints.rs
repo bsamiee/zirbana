@@ -19,7 +19,6 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    #[must_use]
     pub fn new(category: ServiceKind, reached: &BTreeMap<String, paths::Endpoint>) -> Option<Self> {
         let is_assigned = reached.values().all(|endpoint| endpoint.socket.is_some());
         let (_, server) = reached.iter().find(|(name, _)| *name != POOLER).filter(|_| is_assigned)?;
@@ -46,7 +45,7 @@ impl Endpoint {
                 Some(Self::KeyValue(zirbana_valkey::Endpoint { host, port, tls }))
             }
             ServiceKind::Resource(ResourceKind::Bucket) => {
-                let endpoint = zirbana_object_storage::Endpoint::compatible(&origin(transport, &host, port), zirbana_object_storage::REGION);
+                let endpoint = zirbana_object_storage::Endpoint::new(&origin(transport, &host, port), zirbana_object_storage::REGION);
                 Some(Self::Bucket(zirbana_object_storage::Endpoint { authority: certificate(transport).map(str::to_owned), ..endpoint }))
             }
             ServiceKind::Resource(ResourceKind::Identity) | ServiceKind::ReverseProxy | ServiceKind::Process => None,
@@ -87,7 +86,6 @@ pub struct DatabaseEndpoint {
 }
 
 impl DatabaseEndpoint {
-    #[must_use]
     pub fn alike(servers: Vec<Vec<Self>>) -> Option<Vec<Self>> {
         let is_common = |tls: &Tls| servers.iter().all(|offered| offered.iter().any(|endpoint| endpoint.tls == *tls));
         let common = servers.first().map_or(Some(Tls::Disabled), |offered| offered.iter().map(|endpoint| &endpoint.tls).find(|tls| is_common(tls)).cloned())?;

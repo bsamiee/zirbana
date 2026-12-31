@@ -2,6 +2,7 @@ use core::marker::PhantomData;
 use core::panic::Location;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::Arc;
 
 use serde_json::{Number, Value};
@@ -50,10 +51,11 @@ impl<Marker> Declaration<Marker> {
 impl Declaration {
     pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &Content)> { self.content.rows() }
 
-    pub(crate) fn address(&self) -> Option<&str> {
-        let own = self.fields().find_map(|(_, content)| if let Content::Address(address) | Content::Recorded(address) = content { Some(address.as_str()) } else { None });
-        own.filter(|_| self.kind.tag.is_none())
-    }
+    fn stated_address(&self) -> Option<&str> { self.fields().find_map(|(_, content)| if let Content::Address(address) | Content::Recorded(address) = content { Some(address.as_str()) } else { None }) }
+
+    pub(crate) fn address(&self) -> Option<&str> { self.stated_address().filter(|_| self.kind.tag.is_none()) }
+
+    pub(crate) fn own_address(&self) -> String { self.stated_address().map_or_else(|| self.name(), str::to_owned) }
 
     pub(crate) fn is_recorded(&self) -> bool { self.fields().any(|(_, content)| matches!(content, Content::Recorded(_))) }
 
@@ -73,48 +75,33 @@ impl Declaration {
         let lists = self.fields().filter_map(|(_, field)| if let Content::List(items) = field { Some(items) } else { None });
         lists.flatten().filter_map(|item| if let Content::Declared(declaration) = item { Some(declaration) } else { None })
     }
-}
 
-#[derive(Debug)]
-pub(crate) struct Children {
-    pub(crate) field: &'static str,
-    pub(crate) kind: &'static str,
-    pub(crate) implied: &'static str,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Child {
-    pub(crate) children: &'static Children,
-    pub(crate) owner: Declaration,
-    pub(crate) name: Option<String>,
-}
-
-impl Child {
-    pub(crate) fn address(&self) -> Result<String, String> {
-        let Self { children: Children { field, kind, implied }, owner, name } = self;
-        let declared = || owner.fields().filter(|(key, _)| key == field).flat_map(|(_, content)| content.rows()).map(|(key, _)| key).collect::<Vec<_>>();
-        let names = name.as_deref().map_or_else(declared, |name| vec![name]);
-        let name = match names.as_slice() {
-            [] => Ok(implied),
-            [name] => Ok(name),
-            [..] => Err(format!("{}, which has several {field}. Choose {}", owner.name(), names.join(" or "))),
-        };
-        name.map(|name| format!("{}/{kind}:{name}", owner.name()))
+    pub(crate) fn child(&self, field: &str, kind: &str, implied: &str) -> Result<String, String> {
+        let names = self.fields().filter(|(key, _)| *key == field).flat_map(|(_, content)| content.rows()).map(|(key, _)| key).collect::<Vec<_>>();
+        match names.as_slice() {
+            [] => Ok(format!("{}/{kind}:{implied}", self.name())),
+            [name] => Ok(format!("{}/{kind}:{name}", self.name())),
+            [..] => Err(format!("{}, which has several {field}. Choose {}", self.name(), names.join(" or "))),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Producer {
     Declared(Declaration),
-    Child(Child),
+    Address(Result<String, String>),
 }
 
 impl<Marker> From<&Declaration<Marker>> for Producer {
     fn from(declaration: &Declaration<Marker>) -> Self { Self::Declared(declaration.erased()) }
 }
 
-impl From<&Child> for Producer {
-    fn from(child: &Child) -> Self { Self::Child(child.clone()) }
+impl From<&String> for Producer {
+    fn from(address: &String) -> Self { Self::Address(Ok(address.clone())) }
+}
+
+impl From<&Result<String, String>> for Producer {
+    fn from(address: &Result<String, String>) -> Self { Self::Address(address.clone()) }
 }
 
 // --- [CONTENTS]
@@ -128,7 +115,7 @@ pub(crate) enum Content {
     Join(Vec<Self>),
     Address(String),
     Recorded(String),
-    Child(Child),
+    Reference(Result<String, String>),
     Declared(Declaration),
     Handle(Declaration),
     Output(Producer, &'static str),
@@ -210,6 +197,10 @@ impl From<Value> for Content {
             scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Self::Json(scalar),
         }
     }
+}
+
+impl<Marker> From<Declaration<Marker>> for Content {
+    fn from(declaration: Declaration<Marker>) -> Self { Self::Handle(declaration.erased()) }
 }
 
 impl From<f64> for Content {
@@ -452,6 +443,9 @@ impl<Level> Expression<Level> {
 
     pub(crate) fn output(producer: impl Into<Producer>, field: &'static str) -> Self { Self(Content::Output(producer.into(), field), PhantomData) }
 
+    /// The JSON of this value, or everything it refuses.
+    pub fn document(&self) -> io::Result<Value> { self.0.document() }
+
     /// Join values into one text, in order and with nothing between them.
     pub fn join(parts: impl IntoIterator<Item = Self>) -> Self { Self(Content::Join(parts.into_iter().map(Content::from).collect()), PhantomData) }
 }
@@ -511,6 +505,9 @@ impl<Level> From<Tree<Level>> for Content {
 }
 
 impl<Level> Tree<Level> {
+    /// The JSON of this data as a definition holds it, or everything it refuses.
+    pub fn document(&self) -> io::Result<Value> { self.0.document() }
+
     pub fn array(items: impl IntoIterator<Item = Self>) -> Self { Self(Content::from(items.into_iter().collect::<Vec<_>>()).tagged("array"), PhantomData) }
 
     pub fn object(fields: impl IntoIterator<Item = (String, Self)>) -> Self { Self(Content::from(fields.into_iter().collect::<BTreeMap<_, _>>()).tagged("object"), PhantomData) }
@@ -604,6 +601,31 @@ macro_rules! words {
     };
 }
 
+macro_rules! typed {
+    ($(#[$doc:meta])* $name:ident $(<$naming:ident>)? ($held:ty) |$own:ident| $document:expr) => {
+        $(#[$doc])*
+        #[must_use]
+        #[derive(Debug, Clone)]
+        pub struct $name $(<$naming = $crate::declaration::Named>)? ($held);
+
+        impl $(<$naming>)? $name $(<$naming>)? {
+            /// The JSON of this value, as a command of the engine takes it, or everything it refuses.
+            pub fn document(&self) -> ::std::io::Result<$crate::serde_json::Value> {
+                let $own = &self.0;
+                $document
+            }
+        }
+
+        impl $(<$naming: Clone>)? From<&Self> for $name $(<$naming>)? {
+            fn from(own: &Self) -> Self { own.clone() }
+        }
+
+        impl $(<$naming>)? From<$name $(<$naming>)?> for $crate::declaration::Content {
+            fn from(own: $name $(<$naming>)?) -> Self { own.0.into() }
+        }
+    };
+}
+
 macro_rules! record {
     ($(#[$doc:meta])* $name:ident { $($fields:tt)* }) => {
         $crate::declaration::record! {
@@ -616,10 +638,12 @@ macro_rules! record {
         }
     };
     ($(#[$doc:meta])* $name:ident $parameters:tt { $($fields:tt)* }) => {
-        $crate::declaration::fields! { $(#[$doc])* $name { $($fields)* } }
+        $crate::declaration::typed! { $(#[$doc])* $name($crate::declaration::Content) |content| content.document() }
 
         impl $name {
             $crate::declaration::constructor! { $(#[$doc])* new $parameters -> Self = |content| Self(content) }
+
+            $crate::declaration::setters! { from $($fields)* }
         }
 
         impl From<$crate::serde_json::Value> for $name {
@@ -639,33 +663,30 @@ macro_rules! choice {
             )*
         }
     ) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Content);
+        $crate::declaration::typed! { $(#[$doc])* $name($crate::declaration::Content) |content| content.document() }
 
         impl $name {
             $($($crate::declaration::case! { $(#[$case_doc])* $case $(= $word)? $(($($parameters)*) $(-> $own)?)? })?)*
         }
 
         $($($($(
-            $crate::declaration::fields! { $own { $($fields)* } }
+            $crate::declaration::typed! { $own($crate::declaration::Content) |content| content.document() }
+
+            impl $own {
+                $crate::declaration::setters! { from $($fields)* }
+            }
 
             $crate::declaration::source! { $name: $own }
         )?)?)?)*
         $($($($crate::declaration::source! { $name: $source $(::$member)* $(<$naming>)? $(as $role)? })+)?)*
         $($($($crate::declaration::source! { $name in $tag: $tagged $(as $tagged_role)? })+)?)*
-
-        impl From<$name> for $crate::declaration::Content {
-            fn from(choice: $name) -> Self { choice.0 }
-        }
     };
 }
 
 macro_rules! handle {
     (
         $(#[$doc:meta])*
-        pub fn $builder:ident $(<$naming:ident>)? ($($parameters:tt)*) -> $handle:ident $(<$named:ident>)? {
+        pub fn $builder:ident $(<$naming:ident>)? ($($parameters:tt)*) -> $handle:ident $(<$named:ident>)? $(at $address:ident)? {
             $(kind { $($property:ident: $value:expr),* $(,)? })?
             $(constants { $($constant:ident: $text:literal),* $(,)? })?
             $(options { $($options:tt)* })?
@@ -674,12 +695,13 @@ macro_rules! handle {
             $(selects { $($parts:tt)* })?
         }
     ) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $handle $(<$naming = $crate::declaration::Named>)? ($crate::declaration::Declaration $(<$naming>)?);
+        $crate::declaration::typed! {
+            $(#[$doc])*
+            $handle $(<$naming>)? ($crate::declaration::Declaration $(<$naming>)?) |declaration| $crate::declaration::Content::Declared(declaration.erased()).document()
+        }
 
         impl $(<$naming>)? $handle $(<$naming>)? {
+            $($crate::declaration::address! { $address })?
             $($crate::declaration::setters! { from $($options)* })?
             $($crate::declaration::setters! { declared $($declared)* })?
             $($crate::declaration::outputs! { $($outputs)* })?
@@ -687,14 +709,6 @@ macro_rules! handle {
 
         impl $(<$naming>)? $crate::declaration::Owned for $handle $(<$naming>)? {
             fn owned_by(self, owner: &$crate::declaration::Declaration) -> Self { Self(self.0.owned_by(owner)) }
-        }
-
-        impl $(<$naming: Clone>)? From<&Self> for $handle $(<$naming>)? {
-            fn from(handle: &Self) -> Self { handle.clone() }
-        }
-
-        impl $(<$naming>)? From<$handle $(<$naming>)?> for $crate::declaration::Content {
-            fn from(handle: $handle $(<$naming>)?) -> Self { Self::Handle(handle.0.erased()) }
         }
 
         $crate::declaration::constructor! {
@@ -722,20 +736,40 @@ macro_rules! expression {
 }
 
 macro_rules! child {
-    ($(#[$doc:meta])* $name:ident of $owner:ident { $($property:ident: $value:expr),* $(,)? } $(outputs { $($outputs:tt)* })?) => {
+    (
+        $(#[$doc:meta])*
+        $name:ident of $owner:ident { field: $field:literal, kind: $kind:literal, implied: $implied:literal }
+        $(outputs { $($outputs:tt)* })?
+    ) => {
         $(#[$doc])*
         #[must_use]
         #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Child);
+        pub struct $name<Address = Result<String, String>>(Address);
 
         impl $name {
-            const CHILDREN: $crate::declaration::Children = $crate::declaration::Children { $($property: $value),* };
+            /// Address in a definition, or why this handle stands for no single one.
+            pub fn address(&self) -> ::std::io::Result<String> { self.0.clone().map_err($crate::evaluation::unresolved) }
 
             $($crate::declaration::outputs! { $($outputs)* })?
         }
 
-        impl From<&Self> for $name {
+        impl $name<String> {
+            /// Address in a definition, as commands, plans and records name it.
+            pub fn address(&self) -> String { self.0.clone() }
+
+            $($crate::declaration::outputs! { $($outputs)* })?
+        }
+
+        impl<Address: Clone> From<&Self> for $name<Address> {
             fn from(child: &Self) -> Self { child.clone() }
+        }
+
+        impl From<$name<String>> for $name {
+            fn from(child: $name<String>) -> Self { Self(Ok(child.0)) }
+        }
+
+        impl From<&$name<String>> for $name {
+            fn from(child: &$name<String>) -> Self { child.clone().into() }
         }
 
         impl From<$owner> for $name {
@@ -743,24 +777,39 @@ macro_rules! child {
         }
 
         impl From<&$owner> for $name {
-            fn from(owner: &$owner) -> Self { Self($crate::declaration::Child { children: &Self::CHILDREN, owner: owner.0.clone(), name: None }) }
+            fn from(owner: &$owner) -> Self { Self(owner.0.child($field, $kind, $implied)) }
         }
 
         impl From<$name> for $crate::declaration::Content {
-            fn from(child: $name) -> Self { Self::Child(child.0) }
+            fn from(child: $name) -> Self { Self::Reference(child.0) }
+        }
+
+        impl From<$name<String>> for $crate::declaration::Content {
+            fn from(child: $name<String>) -> Self { Self::Reference(Ok(child.0)) }
         }
 
         impl $crate::declaration::Selection<$owner> for &str {
-            type Selected = $name;
+            type Selected = $name<String>;
 
-            fn select(self, owner: &$owner) -> $name { $name($crate::declaration::Child { name: Some(self.to_owned()), ..$name::from(owner).0 }) }
+            fn select(self, owner: &$owner) -> $name<String> { $name(format!("{}/{}:{self}", owner.0.name(), $kind)) }
         }
 
         impl $crate::declaration::Selection<$owner> for &String {
-            type Selected = $name;
+            type Selected = $name<String>;
 
-            fn select(self, owner: &$owner) -> $name { self.as_str().select(owner) }
+            fn select(self, owner: &$owner) -> $name<String> { self.as_str().select(owner) }
         }
+    };
+}
+
+macro_rules! address {
+    (stated) => {
+        /// Address in a definition, as commands, plans and records name it.
+        pub fn address(&self) -> String { self.0.own_address() }
+    };
+    (requested) => {
+        /// Address in a definition, which one without a name of its own has once an app declares it, as in `api.select(&db).address()`.
+        pub fn address(&self) -> ::std::io::Result<String> { self.0.erased().requested_address() }
     };
 }
 
@@ -822,27 +871,6 @@ macro_rules! value {
     };
 }
 
-macro_rules! fields {
-    ($(#[$doc:meta])* $name:ident { $($fields:tt)* }) => {
-        $(#[$doc])*
-        #[must_use]
-        #[derive(Debug, Clone)]
-        pub struct $name($crate::declaration::Content);
-
-        impl $name {
-            $crate::declaration::setters! { from $($fields)* }
-        }
-
-        impl From<&Self> for $name {
-            fn from(record: &Self) -> Self { record.clone() }
-        }
-
-        impl From<$name> for $crate::declaration::Content {
-            fn from(record: $name) -> Self { record.0 }
-        }
-    };
-}
-
 macro_rules! case {
     ($(#[$doc:meta])* $case:ident = $word:literal) => {
         $(#[$doc])*
@@ -871,36 +899,35 @@ macro_rules! source {
             fn from(source: Source) -> Self { Self($crate::declaration::Expression::<$crate::declaration::Private>::from(source).into()) }
         }
     };
-    ($name:ident: $source:path) => {
-        impl From<$source> for $name {
-            fn from(source: $source) -> Self { Self(source.into()) }
-        }
-
-        impl From<&$source> for $name {
-            fn from(source: &$source) -> Self { Self(source.into()) }
-        }
-    };
-    ($name:ident: $source:path as $role:path) => {
-        impl From<$source> for $name {
-            fn from(source: $source) -> Self { Self(<$role>::from(source).into()) }
-        }
-
-        impl From<&$source> for $name {
-            fn from(source: &$source) -> Self { Self(<$role>::from(source).into()) }
-        }
-    };
-    ($name:ident in $tag:literal: $source:path $(as $role:path)?) => {
+    ($name:ident $(in $tag:literal)?: $source:path $(as $role:path)?) => {
         impl From<$source> for $name {
             fn from(source: $source) -> Self { (&source).into() }
         }
 
         impl From<&$source> for $name {
-            fn from(source: &$source) -> Self { Self($crate::declaration::Content::from($(<$role>::from)?(source)).tagged($tag)) }
+            fn from(source: &$source) -> Self { Self($crate::declaration::Content::from($(<$role>::from)?(source)) $(.tagged($tag))?) }
         }
     };
 }
 
+macro_rules! shared {
+    ($group:ident { $($fields:tt)* }) => {
+        macro_rules! $group {
+            () => {
+                $crate::declaration::setters! { from $($fields)* }
+            };
+        }
+
+        pub(crate) use $group;
+    };
+}
+
 macro_rules! setters {
+    ($conversion:ident ..$group:ident; $($fields:tt)*) => {
+        $crate::$group! {}
+
+        $crate::declaration::setters! { $conversion $($fields)* }
+    };
     ($conversion:ident $($(#[$doc:meta])* $field:ident $(= $key:literal)?: $($one:path)? $([$item:path])? $({$row:path})? $({[$listed:path]})?;)*) => {
         $($crate::declaration::setter! { $conversion, $crate::declaration::key!($field $($key)?), $(#[$doc])* $field: $($one)? $([$item])? $({$row})? $({[$listed]})? })*
     };
@@ -941,7 +968,6 @@ macro_rules! selects {
     ($owner:ident: $($part:path),* $(,)?) => {
         impl $owner {
             /// Take a part of it for another place: a request or a setting by its handle, or a process by its name.
-            #[must_use]
             pub fn select<Part: $crate::declaration::Selection<Self>>(&self, part: Part) -> Part::Selected { part.select(self) }
         }
 
@@ -953,7 +979,7 @@ macro_rules! selects {
     };
 }
 
-pub(crate) use {case, child, choice, constructor, expression, fields, handle, key, outputs, record, selects, setter, setters, source, value, words};
+pub(crate) use {address, case, child, choice, constructor, expression, handle, key, outputs, record, selects, setter, setters, shared, source, typed, value, words};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

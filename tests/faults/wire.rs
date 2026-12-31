@@ -1,4 +1,4 @@
-use core::future::ready;
+use core::future::{pending, ready};
 use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::pin;
 use std::{io, path::Path, sync::Arc};
@@ -199,6 +199,8 @@ pub async fn postgres(upstream: String, point: &Arc<Failpoint>) -> io::Result<(u
             let ((mut client_read, client_write), (server_read, mut server_write)) = (client.split(), server.split());
             let mut responses = pin!(forward_responses(server_read, client_write, &answers));
             tokio::select! {
+                biased;
+                () = answers.silenced.notified() => pending().await,
                 received = &mut responses => received,
                 sent = copy(&mut client_read, &mut server_write) => {
                     sent?;

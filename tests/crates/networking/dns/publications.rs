@@ -1,40 +1,56 @@
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::{assert_matches, slice::from_ref, time::Duration};
-use std::collections::{BTreeSet, VecDeque};
+use core::{assert_matches, iter, time::Duration};
+use std::collections::BTreeSet;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use itertools::Itertools;
 use jiff::Timestamp;
-use proptest::prelude::{Just, Strategy, any};
+use proptest::prelude::{Just, Strategy};
 use proptest::sample::{select, subsequence};
-use proptest::{option, prop_assert, prop_assert_eq, prop_oneof, property_test};
+use proptest::test_runner::TestCaseError;
+use proptest::{array::uniform2, collection::vec, option, prop_assert, prop_oneof, property_test};
 use rstest::rstest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Supplier};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Supplier};
 use zirbana_accounts_tests::Outcome;
-use zirbana_dns::capabilities::{Capabilities, Capacity, Quota, RequestLimits, TtlLimits};
+use zirbana_dns::capabilities::{Capabilities, Capacity, RequestLimits, TtlLimits};
 use zirbana_dns::challenges::ChallengeLocation;
-use zirbana_dns::records::{RecordChange, RecordKey, RecordSet, Ttl};
-use zirbana_dns::zones::{ApexTtls, Content, Record, Visibility, Zone, ZoneClient, ZoneProvider};
-use zirbana_dns::{DnsError, Publication, Stage};
+use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
+use zirbana_dns::zones::{ApexTtls, Content, Record, Visibility, Zone};
+use zirbana_dns::{DnsError, Publication, Write, ZoneClient, ZoneProvider};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+use crate::moves::Moving;
 
-pub(crate) const DOMAIN: &str = "example.com";
+// --- [VALUES] --------------------------------------------------------------------------
+
 pub(crate) const HOST: &str = "www.example.com";
+pub(crate) const PROOFS: &str = "_acme-challenge.example.com.";
 pub(crate) const SHOP: Uuid = Uuid::from_u128(4);
-pub(crate) const STRANGER: Uuid = Uuid::from_u128(5);
-pub(crate) const WITHIN: Duration = Duration::from_secs(30);
+pub(crate) const STRANGER: Option<Uuid> = Some(Uuid::from_u128(5));
+pub(crate) const WITHIN: Duration = Duration::from_mins(1);
 
-const TYPES: &[RecordType] = &[RecordType::A, RecordType::AAAA, RecordType::CNAME, RecordType::NS, RecordType::TXT];
+// --- [SUPPLIERS]
+
+pub(crate) const SETS: Capabilities = Capabilities { transaction: Some(RequestLimits { .. }), .. };
+pub(crate) const OWNED_SETS: Capabilities = Capabilities { ownership: Ownership::Writable, ..SETS };
+pub(crate) const RECORDS: Capabilities = Capabilities { separate_records: true, ..SETS };
+pub(crate) const OWNED_RECORDS: Capabilities = Capabilities { separate_records: true, ..OWNED_SETS };
+pub(crate) const KINDS: [Capabilities; 4] = [SETS, OWNED_SETS, RECORDS, OWNED_RECORDS];
+
+// --- [DRAWN_RECORDS]
 
 pub(crate) const OURS: [&[&str]; 3] = [&["shop.example.net.", "example.com."], &["192.0.2.1", "192.0.2.2"], &["one"]];
 pub(crate) const THEIRS: [&[&str]; 3] = [&["team.example.net."], &["198.51.100.1", "192.0.2.1"], &["other"]];
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [ZONES]
 
 #[derive(Debug, Clone)]
 pub(crate) enum Fault {
@@ -46,76 +62,72 @@ pub(crate) enum Fault {
     Overtaken(RecordSet),
 }
 
-#[derive(Debug, Clone)]
-struct Row {
-    id: usize,
-    owner: Option<Uuid>,
-    set: RecordSet,
+impl Fault {
+    pub(crate) fn drawn() -> impl Strategy<Value = Option<Self>> { option::of(select(vec![Self::Rejection, Self::LostRequest, Self::LostReply, Self::HalfWritten, Self::TornSet])) }
 }
 
 #[derive(Debug)]
 pub(crate) struct InMemoryProvider {
-    zone: Zone,
+    pub(crate) zone: Observation<Zone>,
     capabilities: Capabilities,
-    rows: Mutex<Vec<Row>>,
-    aliases: Mutex<BTreeSet<RecordKey>>,
-    faults: Mutex<VecDeque<Fault>>,
+    rows: Mutex<Vec<Observation<Record>>>,
+    fault: Mutex<Option<Fault>>,
     is_deleted: AtomicBool,
 }
 
 impl InMemoryProvider {
-    pub(crate) fn new(domain: &str, visibility: Visibility, name_servers: &[&str], capabilities: Capabilities) -> Arc<Self> {
-        let name_servers = name_servers.iter().map(|&server| server.to_owned()).collect();
+    pub(crate) fn new(capabilities: Capabilities) -> Arc<Self> { Self::for_zone("example.com", Visibility::Private, &[], capabilities) }
+
+    pub(crate) fn for_zone(domain: &str, visibility: Visibility, name_servers: &[&str], capabilities: Capabilities) -> Arc<Self> {
+        let (id, name_servers) = (Uuid::new_v4().to_string(), name_servers.iter().map(|&server| server.to_owned()).collect());
         let zone = Zone { domain: domain.to_owned(), provider: Some(Provider::Google), account: None, status: None, visibility: Some(visibility), name_servers };
-        let ttl = TtlLimits { minimum: capabilities.ttl.minimum.max(5), lowest: 1, maximum: None, automatic: capabilities.proxies };
-        let capabilities = Capabilities { types: TYPES, ttl, ..capabilities };
-        Arc::new(Self { zone, capabilities, rows: Mutex::default(), aliases: Mutex::default(), faults: Mutex::default(), is_deleted: AtomicBool::default() })
+        Arc::new(Self { zone: Observation::new(&id, &id, None, Condition::Ready, zone), capabilities, rows: Mutex::default(), fault: Mutex::default(), is_deleted: AtomicBool::default() })
     }
 
-    fn private(separate_records: bool, marks_records: bool) -> Arc<Self> {
-        Self::new(DOMAIN, Visibility::Private, &[], Capabilities { marked_types: marked_types(marks_records), proxies: true, separate_records, ..Capabilities::default() })
-    }
+    pub(crate) async fn client(self: &Arc<Self>) -> Result<ZoneClient, DnsError> { ZoneClient::open(Arc::<Self>::clone(self), &self.zone.observed.domain, Some(&self.zone.identity.id)).await }
 
-    pub(crate) async fn client(self: &Arc<Self>) -> Result<ZoneClient, DnsError> { ZoneClient::open(Arc::<Self>::clone(self), &self.zone.domain, Some("zone")).await }
+    async fn publisher(self: &Arc<Self>) -> Result<Publisher, DnsError> { Ok(Publisher::new(self.client().await?, [])) }
 
-    pub(crate) fn put(&self, owner: impl Into<Option<Uuid>>, set: &RecordSet) -> Result<(), DnsError> {
-        let mut rows = self.rows.lock();
-        let owner = owner.into().filter(|_| self.capabilities.marked_types.contains(&set.key().kind));
-        let id = rows.iter().map(|row| row.id + 1).max().unwrap_or_default();
-        if !self.capabilities.separate_records {
-            rows.retain(|row| row.set.key() != set.key());
-            rows.push(Row { id, owner, set: set.clone() });
-            return Ok(());
-        }
-        let missing = set.values().iter().filter(|value| !rows.iter().any(|row| row.set.key() == set.key() && row.set.values().contains(value)));
-        let single = |value: &RData| RecordSet::new(set.key().name.clone(), Ttl::Automatic, [value.clone()]).and_then(|row| if set.is_proxied() { row.proxied() } else { row.with_ttl(set.ttl()) });
-        let added = missing.map(single).collect::<Result<Vec<_>, _>>()?;
-        rows.extend(added.into_iter().enumerate().map(|(offset, set)| Row { id: id + offset, owner, set }));
+    pub(crate) fn put(&self, owner: Option<Uuid>, set: &RecordSet) -> Result<(), DnsError> {
+        let Capabilities { ownership, separate_records, .. } = self.capabilities;
+        let (key, mut rows) = (set.key(), self.rows.lock());
+        rows.retain(|row| separate_records || row.observed.key != *key);
+        let held = rows.iter().filter(|row| row.observed.key == *key).filter_map(|row| row.observed.content.set()).flat_map(RecordSet::values).cloned().collect::<BTreeSet<_>>();
+        let missing = (set.values() - &held).into_iter().collect_vec();
+        let owner = owner.filter(|_| ownership == Ownership::Writable);
+        let parts = missing.chunks(if separate_records { 1 } else { set.values().len() }).map(|values| RecordSet::new(key.name.clone(), set.ttl(), values.to_vec()));
+        let added = parts.map_ok(|part| row(owner, key, Content::Set(part))).collect::<Result<Vec<_>, _>>()?;
+        rows.extend(added);
         Ok(())
     }
 
     pub(crate) fn replace(&self, sets: &[RecordSet]) -> Result<(), DnsError> {
         self.rows.lock().clear();
-        sets.iter().try_for_each(|set| self.put(None::<Uuid>, set))
+        sets.iter().try_for_each(|set| self.put(None, set))
     }
 
-    pub(crate) fn fail(&self, fault: Fault) { self.faults.lock().push_back(fault); }
+    pub(crate) fn fail(&self, fault: impl Into<Option<Fault>>) { *self.fault.lock() = fault.into(); }
 
-    pub(crate) fn contents(&self) -> BTreeSet<(RecordKey, Ttl, RData)> { values(self.rows.lock().iter().map(|row| &row.set)) }
+    pub(crate) fn contents(&self) -> BTreeSet<(RecordKey, Ttl, RData)> { values(self.rows.lock().iter().filter_map(|row| row.observed.content.set())) }
 }
 
 #[cfg(target_os = "linux")]
 impl InMemoryProvider {
-    pub(crate) fn set_aliases(&self, keys: impl IntoIterator<Item = RecordKey>) { *self.aliases.lock() = keys.into_iter().collect(); }
+    pub(crate) fn put_alias(&self, key: &str) -> Result<(), DnsError> {
+        let alias = row(None, &key.parse()?, Content::Alias { target: "balancer.example.net.".to_owned() });
+        self.rows.lock().push(alias);
+        Ok(())
+    }
 
     pub(crate) fn set_deleted(&self, is_deleted: bool) { self.is_deleted.store(is_deleted, Ordering::Relaxed); }
 
-    pub(crate) fn zone_file(&self) -> String {
+    pub(crate) fn zone_file(&self) -> Option<String> {
         let lines = |set: &RecordSet| {
             let (name, kind, ttl) = (set.key().name.to_ascii(), set.key().kind, set.ttl().lifetime().as_secs());
-            set.zone_values().map(|value| format!("{name} {ttl} {kind} {value}")).collect::<Vec<_>>()
+            set.zone_values().map(|value| format!("{name} {ttl} {kind} {value}")).collect_vec()
         };
-        self.rows.lock().iter().flat_map(|row| lines(&row.set)).collect::<Vec<_>>().join("\n")
+        let is_standing = !self.is_deleted.load(Ordering::Relaxed);
+        is_standing.then(|| self.rows.lock().iter().filter_map(|row| row.observed.content.set()).flat_map(lines).join("\n"))
     }
 }
 
@@ -132,82 +144,102 @@ impl Supplier<Zone> for InMemoryProvider {
 
     fn capabilities(&self) -> Capabilities { self.capabilities }
 
-    fn list(&self) -> Discovery<'_, Zone> {
-        let zone = (!self.is_deleted.load(Ordering::Relaxed)).then(|| Ok(Observation::new("zone", "zone", None, true, self.zone.clone())));
-        stream::iter(zone).boxed()
-    }
+    fn list(&self) -> Discovery<'_, Zone> { stream::iter((!self.is_deleted.load(Ordering::Relaxed)).then(|| Ok(self.zone.clone()))).boxed() }
 }
 
 #[async_trait]
 impl ZoneProvider for InMemoryProvider {
     fn serving<'zones>(&'zones self, _: &'zones Name) -> Discovery<'zones, Zone> { self.list() }
 
-    async fn capacity(&self, _: &Observation<Zone>) -> Result<Capacity, DnsError> {
-        Ok(Capacity { capabilities: self.capabilities, quota: Quota::default(), request: RequestLimits::default(), protected: BTreeSet::new(), is_signed: false })
-    }
+    async fn capacity(&self, _: &Observation<Zone>) -> Result<Capacity, DnsError> { Ok(Capacity { capabilities: self.capabilities, .. }) }
 
-    async fn records(&self, _: &Observation<Zone>, _: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let observe = |Row { id, owner, set }: &Row| {
-            let record = Record { key: set.key().clone(), content: Content::Set(set.clone()), native: Value::Null };
-            Observation::new(id.to_string(), id.to_string(), owner.map(Owner::Request), true, record)
-        };
-        let alias = |key: &RecordKey| {
-            let record = Record { key: key.clone(), content: Content::Alias { target: "balancer.example.net.".to_owned() }, native: Value::Null };
-            Observation::new(key.to_string(), key.to_string(), None, true, record)
-        };
-        Ok(self.rows.lock().iter().map(observe).chain(self.aliases.lock().iter().map(alias)).collect())
-    }
-
-    async fn change(&self, _: &Observation<Zone>, changes: &[RecordChange], previous: &[Observation<Record>], owner: Option<Uuid>) -> Result<Vec<Operation>, DnsError> {
-        let rejection = || DnsError::from(Provider::Google.refuse(DOMAIN, Refusal::State("the change does not fit the zone")));
-        let silence = || DnsError::from(ProviderError::TimedOut.unconfirmed());
-        let fault = self.faults.lock().pop_front();
-        if let Some(Fault::Overtaken(set)) = &fault {
-            self.put(STRANGER, set)?;
-        }
-        let replaced = previous.iter().map(|row| row.identity.id.clone()).collect::<BTreeSet<_>>();
-        let at_keys = self.rows.lock().iter().filter(|row| changes.iter().any(|change| change.key == *row.set.key())).map(|row| row.id.to_string()).collect::<BTreeSet<_>>();
-        let is_exact = if self.capabilities.separate_records { replaced.is_subset(&at_keys) } else { replaced == at_keys };
-        let torn = |change: &RecordChange| {
-            let part = change.desired.iter().find_map(|set| set.values().first().map(|value| RecordSet::new(set.key().name.clone(), set.ttl(), [value.clone()])));
-            Ok::<_, DnsError>(RecordChange { desired: part.transpose()?, ..change.clone() })
-        };
-        let (written, answer) = match fault {
-            Some(Fault::Rejection) => return Err(rejection()),
-            _ if !is_exact => return Err(rejection()),
-            Some(Fault::LostRequest) => return Err(silence()),
-            Some(Fault::LostReply) => (changes.to_vec(), Err(silence())),
-            Some(Fault::HalfWritten) => (changes.iter().take(1).cloned().collect(), Err(silence())),
-            Some(Fault::TornSet) => (changes.iter().take(1).map(torn).collect::<Result<_, _>>()?, Err(silence())),
-            Some(Fault::Overtaken(_)) | None => (changes.to_vec(), Ok(Vec::new())),
-        };
-        self.rows.lock().retain(|row| !(replaced.contains(&row.id.to_string()) && written.iter().any(|change| change.key == *row.set.key())));
-        written.iter().filter_map(|change| change.desired.as_ref()).try_for_each(|set| self.put(owner, set))?;
-        answer
-    }
+    async fn records(&self, _: &Observation<Zone>, _: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> { Ok(self.rows.lock().clone()) }
 
     async fn apex_ttls(&self, _: &Observation<Zone>) -> Result<ApexTtls, DnsError> { Ok(ApexTtls { name_servers: 300, start_of_authority: None }) }
 
-    async fn set_apex_ttls(&self, _: &Observation<Zone>, _: ApexTtls) -> Result<Vec<Operation>, DnsError> { Ok(Vec::new()) }
+    async fn set_apex_ttls(&self, _: &Observation<Zone>, _: ApexTtls) -> Result<Operation, DnsError> { Ok(Operation::default()) }
+
+    async fn send(&self, _: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError> {
+        let rejection = || DnsError::from(Provider::Google.refuse(&self.zone.observed.domain, Refusal::State("the change does not fit the zone")));
+        let silence = || DnsError::from(ProviderError::TimedOut.unconfirmed());
+        let fault = self.fault.lock().take();
+        if let Some(Fault::Overtaken(set)) = &fault {
+            self.put(STRANGER, set)?;
+        }
+        let replaced = |writes: &[Write<'_>]| writes.iter().filter_map(|write| write.current).map(|row| row.identity.id.clone()).collect::<BTreeSet<_>>();
+        let at_keys = self.rows.lock().iter().filter(|row| writes.iter().any(|write| *write.key == row.observed.key)).map(|row| row.identity.id.clone()).collect::<BTreeSet<_>>();
+        let is_exact = if self.capabilities.separate_records { replaced(writes).is_subset(&at_keys) } else { replaced(writes) == at_keys };
+        let (count, width, answer) = match fault {
+            Some(Fault::Rejection) => return Err(rejection()),
+            _ if !is_exact => return Err(rejection()),
+            Some(Fault::LostRequest) => return Err(silence()),
+            Some(Fault::LostReply) => (writes.len(), usize::MAX, Err(silence())),
+            Some(Fault::HalfWritten) => (1, usize::MAX, Err(silence())),
+            Some(Fault::TornSet) => (1, 1, Err(silence())),
+            Some(Fault::Overtaken(_)) | None => (writes.len(), usize::MAX, Ok(Operation::default())),
+        };
+        let written = writes.get(..count).unwrap_or_default();
+        let gone = replaced(written);
+        self.rows.lock().retain(|row| !gone.contains(&row.identity.id));
+        let held = |set: &RecordSet| RecordSet::new(set.key().name.clone(), set.ttl(), set.values().iter().take(width).cloned());
+        written.iter().filter_map(|write| write.desired.as_ref()).try_for_each(|set| self.put(owner, &held(set)?))?;
+        answer
+    }
 }
 
-pub(crate) const fn marked_types(marks_records: bool) -> &'static [RecordType] { if marks_records { TYPES } else { &[] } }
+fn row(owner: Option<Uuid>, key: &RecordKey, content: Content) -> Observation<Record> {
+    let (id, ttl) = (Uuid::new_v4().to_string(), content.set().and_then(|set| set.ttl().seconds()));
+    Observation::new(&id, &id, owner.map(Owner::Request), Condition::Ready, Record { key: key.clone(), ttl, content, native: Value::Null })
+}
+
+// --- [PUBLISHERS]
+
+#[derive(Debug)]
+pub(crate) struct Publisher {
+    pub(crate) zone: ZoneClient,
+    pub(crate) stored: Publication,
+}
+
+impl Publisher {
+    pub(crate) fn new(zone: ZoneClient, held: impl IntoIterator<Item = RecordSet>) -> Self {
+        let stored = Publication::new(zone.zone().clone(), SHOP, held);
+        Self { zone, stored }
+    }
+
+    pub(crate) async fn publish(&mut self, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> { self.publish_until(usize::MAX, desired).await }
+
+    async fn publish_until(&mut self, mut stores: usize, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> {
+        let Self { zone, stored } = self;
+        let revised = stored.clone().revised(desired);
+        let store = async |stage: &Publication| {
+            stores = stores.checked_sub(1).ok_or_else(|| ProviderError::TimedOut.unconfirmed())?;
+            *stored = restored(stage)?;
+            Ok::<_, DnsError>(())
+        };
+        let served = zone.publish(revised, WITHIN, store).await?;
+        assert_eq!(served, *stored, "a program goes on with the value it stored last");
+        Ok(())
+    }
+
+    pub(crate) async fn prove(&mut self) -> Result<(), DnsError> {
+        let [name, zone] = [format!("{PROOFS} TXT"), "example.com. NS".to_owned()].try_map(|key| key.parse::<RecordKey>().map(|key| key.name))?;
+        self.stored = self.zone.challenge(SHOP, &ChallengeLocation { name, zone, aliases: Vec::new() }, ["apex", "wildcard"])?;
+        let proofs = self.stored.records.clone();
+        self.publish(proofs).await
+    }
+}
+
+pub(crate) fn restored<T: Serialize + for<'text> Deserialize<'text>>(value: &T) -> Result<T, ProviderError> {
+    T::deserialize(json!(value)).map_err(ProviderError::sdk(Provider::Google, "read what was stored"))
+}
+
+// --- [RECORDS]
 
 pub(crate) fn values<'set>(sets: impl IntoIterator<Item = &'set RecordSet>) -> BTreeSet<(RecordKey, Ttl, RData)> {
     sets.into_iter().flat_map(|set| set.values().iter().map(|value| (set.key().clone(), set.ttl(), value.clone()))).collect()
 }
 
 pub(crate) fn record(name: &str, kind: &str, seconds: u32, texts: &[&str]) -> Result<RecordSet, DnsError> { RecordSet::parse(name, kind, Ttl::Seconds(seconds), texts.iter().copied()) }
-
-async fn publish(zone: &ZoneClient, publication: Publication) -> Outcome<(Publication, Result<Publication, DnsError>)> {
-    let mut stored = json!(publication);
-    let outcome = zone.publish(publication, WITHIN, async |stage: &Publication| {
-        stored = json!(stage);
-        Ok(())
-    });
-    let outcome = outcome.await;
-    Ok((Publication::deserialize(stored)?, outcome))
-}
 
 pub(crate) fn record_sets([aliases, addresses, texts]: [&'static [&'static str]; 3]) -> impl Strategy<Value = Vec<RecordSet>> {
     let at = |name: &'static str| {
@@ -224,219 +256,189 @@ pub(crate) fn record_sets([aliases, addresses, texts]: [&'static [&'static str];
     (at(HOST), at("*.example.com")).prop_map(|sets| <[_; 2]>::from(sets).concat())
 }
 
+#[derive(Debug, Clone)]
+struct Call {
+    desired: Vec<RecordSet>,
+    faults: [Option<Fault>; 2],
+    stores: usize,
+}
+
+impl Call {
+    fn drawn() -> impl Strategy<Value = Self> {
+        let stores = prop_oneof![3 => Just(usize::MAX), 1 => 0..6_usize];
+        (record_sets(OURS), uniform2(Fault::drawn()), stores).prop_map(|(desired, faults, stores)| Self { desired, faults, stores })
+    }
+
+    fn beside_others() -> impl Strategy<Value = (Vec<RecordSet>, Vec<Self>)> {
+        vec(Self::drawn(), 1..5).prop_flat_map(|calls| {
+            let ours = calls.iter().flat_map(|call| call.desired.clone()).collect_vec();
+            let most = ours.len().min(1);
+            (prop_oneof![record_sets(THEIRS), subsequence(ours, 0..=most)], Just(calls))
+        })
+    }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CONTINUATION]
 
-#[rstest]
-#[case::rejected(Fault::Rejection, |stage: &Stage| matches!(stage, Stage::Unsent { .. }))]
-#[case::request_lost(Fault::LostRequest, |stage: &Stage| matches!(stage, Stage::Sent { .. }))]
-#[case::half_written(Fault::HalfWritten, |stage: &Stage| matches!(stage, Stage::Sent { .. }))]
-#[case::reply_lost(Fault::LostReply, |stage: &Stage| *stage == Stage::Served)]
-#[tokio::test]
-async fn the_next_call_finishes_a_failed_publication(
-    #[case] fault: Fault,
-    #[case] is_expected: fn(&Stage) -> bool,
-    #[values(false, true)] separate_records: bool,
-    #[values(false, true)] marks_records: bool,
-) -> Outcome {
-    let provider = InMemoryProvider::private(separate_records, marks_records);
-    let zone = provider.client().await?;
-    let others = [record(HOST, "TXT", 300, &["theirs"])?, record("mail.example.com", "A", 300, &["198.51.100.1"])?];
-    others.iter().try_for_each(|set| provider.put(STRANGER, set))?;
-    let former = record(HOST, "A", 300, &["192.0.2.1"])?;
-    let desired = [record(HOST, "A", 300, &["192.0.2.2"])?, record("api.example.com", "A", 300, &["192.0.2.2"])?];
-    let (first, served) = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([former.clone()])).await?;
-    assert_eq!(served?, first, "the last stored value is the one the call returns");
-    provider.fail(fault);
-    let (stored, outcome) = publish(&zone, first.revised(desired.clone())).await?;
-    assert!(is_expected(&stored.stage), "{outcome:?} left {:?}", stored.stage);
-    assert_eq!(outcome.is_err_and(|error| error.is_rejected()), matches!(stored.stage, Stage::Unsent { .. }), "a rejection alone says that nothing was written");
-    let finished = publish(&zone, stored).await?.1?;
-    assert_eq!(provider.contents(), values(others.iter().chain(&desired)));
-    assert_eq!(finished.former_answers().map(|cached| &cached.records).collect::<Vec<_>>(), [&former], "resolvers can still hold the address that was replaced");
-    Ok(())
-}
-
-#[rstest]
-#[case::another_address(&["192.0.2.3"])]
-#[case::nothing(&[])]
-#[tokio::test]
-async fn other_records_replace_those_of_an_unfinished_publication(
-    #[case] addresses: &[&str],
-    #[values(Fault::LostRequest, Fault::HalfWritten)] fault: Fault,
-    #[values(false, true)] separate_records: bool,
-) -> Outcome {
-    let provider = InMemoryProvider::private(separate_records, false);
-    let zone = provider.client().await?;
-    let [former, unfinished] = ["192.0.2.1", "192.0.2.2"].map(|address| ["api.example.com", HOST].map(|name| record(name, "A", 300, &[address])));
-    let (former, unfinished) = (former.into_iter().collect::<Result<Vec<_>, _>>()?, unfinished.into_iter().collect::<Result<Vec<_>, _>>()?);
-    let first = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised(former)).await?.1?;
-    provider.fail(fault);
-    let (stored, _) = publish(&zone, first.revised(unfinished)).await?;
-    let desired = if addresses.is_empty() { Vec::new() } else { vec![record(HOST, "A", 300, addresses)?] };
-    publish(&zone, stored.revised(desired.clone())).await?.1?;
-    assert_eq!(provider.contents(), values(&desired), "nothing of the earlier two publications is left");
-    Ok(())
-}
-
-#[rstest]
-#[case::after_a_rejection(Fault::Rejection, false, true)]
-#[case::after_a_lost_request(Fault::LostRequest, false, false)]
-#[case::marked_by_its_owner(Fault::LostRequest, true, true)]
-#[tokio::test]
-async fn an_equal_record_is_ours_if_a_request_may_have_written_it(#[case] fault: Fault, #[case] marks_records: bool, #[case] is_foreign: bool) -> Outcome {
-    let provider = InMemoryProvider::private(false, marks_records);
-    let zone = provider.client().await?;
-    let desired = record(HOST, "A", 300, &["192.0.2.1"])?;
-    provider.fail(fault);
-    let (stored, _) = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([desired.clone()])).await?;
-    provider.put(STRANGER, &desired)?;
-    let refusal = publish(&zone, stored).await?.1.err();
-    assert_eq!(matches!(&refusal, Some(DnsError::Refused { subject, .. }) if *subject == desired.key().to_string()), is_foreign, "{refusal:?}");
-    Ok(())
+#[property_test]
+fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier_calls(
+    #[strategy = select(&KINDS[..])] kind: Capabilities,
+    #[strategy = option::of(select(&KINDS[..]))] mirror: Option<Capabilities>,
+    #[strategy = Call::beside_others()] history: (Vec<RecordSet>, Vec<Call>),
+) {
+    let (others, calls) = history;
+    let excludes = |(set, other): (&RecordSet, &RecordSet)| {
+        let (key, held) = (set.key(), other.key());
+        key.name == held.name && (key == held || [key.kind, held.kind].contains(&RecordType::CNAME))
+    };
+    Builder::new_current_thread().enable_all().build()?.block_on(async {
+        let (provider, mirror) = (InMemoryProvider::new(kind), mirror.map(InMemoryProvider::new));
+        let mut shop = match &mirror {
+            None => provider.publisher().await?,
+            Some(mirror) => Moving::between(Arc::clone(&provider), Arc::clone(mirror)).await?.publisher([])?,
+        };
+        let copies = iter::once(&provider).chain(&mirror).collect_vec();
+        copies.iter().try_for_each(|copy| others.iter().try_for_each(|set| copy.put(STRANGER, set)))?;
+        let theirs = values(&others);
+        let mut seen = BTreeSet::new();
+        let last = calls.last().map(|call| Call { faults: [None, None], stores: usize::MAX, ..call.clone() });
+        for Call { desired, faults, stores } in calls.into_iter().chain(last) {
+            let (before, expected) = (provider.contents(), &theirs | &values(&desired));
+            let is_contested = desired.iter().cartesian_product(&others).any(excludes);
+            let is_undisturbed = stores == usize::MAX && iter::zip(&copies, &faults).all(|(_, fault)| fault.is_none());
+            iter::zip(&copies, faults).for_each(|(copy, fault)| copy.fail(fault));
+            let outcome = shop.publish_until(stores, desired).await;
+            let is_refused = matches!(outcome, Err(DnsError::Refused { .. }));
+            let known = &theirs | &values(shop.stored.copies().flat_map(|copy| copy.earlier().chain(&copy.records)));
+            let held = copies.iter().map(|copy| copy.contents()).collect_vec();
+            prop_assert!(held.iter().all(|held| theirs.is_subset(held)), "a record of others is gone from {held:?}");
+            prop_assert!(held.iter().all(|held| held.is_subset(&known)), "nobody knows whose record stands in {held:?}, only {known:?} was stored");
+            prop_assert!(outcome.is_ok() == held.iter().all(|held| *held == expected) || outcome.is_err() && (is_refused || stores < usize::MAX), "{outcome:?} for {expected:?} in {held:?}");
+            prop_assert!(outcome.is_ok() || !is_undisturbed || is_refused, "nothing stood against a call that ends with {outcome:?}");
+            prop_assert!(is_refused == is_contested, "{outcome:?} for {expected:?} beside {others:?}");
+            seen.extend(held.iter().flatten().map(|(key, _, value)| (key.clone(), value.clone())));
+            let cached = shop.stored.copies().flat_map(Publication::former_answers).flat_map(|former| values([&former.records]));
+            let stated = cached.chain(expected).map(|(key, _, value)| (key, value)).collect::<BTreeSet<_>>();
+            prop_assert!(outcome.is_err() || seen.is_subset(&stated), "resolvers can still answer with {seen:?}, and the publication states {stated:?}");
+            prop_assert!(mirror.is_some() || provider.contents() == before || !outcome.is_err_and(|error| error.is_rejected()), "a rejected call wrote {held:?}");
+        }
+        Ok::<_, TestCaseError>(())
+    })?;
 }
 
 #[rstest]
 #[tokio::test]
-async fn an_unmarked_record_equal_to_one_whose_request_was_lost_stays(#[values(false, true)] separate_records: bool) -> Outcome {
-    let provider = InMemoryProvider::private(separate_records, true);
-    let zone = provider.client().await?;
-    let [lost, next] = ["192.0.2.1", "192.0.2.2"].try_map(|address| record(HOST, "A", 300, &[address]))?;
+async fn a_revision_after_a_lost_answer_is_compared_and_stored_before_its_first_write(#[values(SETS, RECORDS)] kind: Capabilities) -> Outcome {
+    let provider = InMemoryProvider::new(kind);
+    let mut shop = provider.publisher().await?;
+    let [lost, next, theirs] = [("api.example.com", "192.0.2.1"), ("api.example.com", "192.0.2.2"), (HOST, "192.0.2.1")].try_map(|(name, address)| record(name, "A", 300, &[address]))?;
+    provider.put(STRANGER, &theirs)?;
     provider.fail(Fault::LostRequest);
-    let (stored, _) = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([lost.clone()])).await?;
-    provider.put(None::<Uuid>, &lost)?;
-    let refusal = publish(&zone, stored.revised([next])).await?.1;
-    assert_matches!(refusal, Err(DnsError::Refused { subject, .. }) if subject == lost.key().to_string());
-    assert_eq!(provider.contents(), values(from_ref(&lost)), "our own request would have marked it");
+    assert_matches!(shop.publish([lost]).await, Err(DnsError::Provider(_)));
+    assert_matches!(shop.publish([theirs.clone()]).await, Err(DnsError::Refused { .. }), "nobody sent it");
+    assert_matches!(shop.publish_until(0, [next]).await, Err(DnsError::Provider(_)));
+    assert_eq!(provider.contents(), values([&theirs]), "nothing is written that was not stored");
     Ok(())
 }
 
+#[rstest]
+#[case::after_a_rejection(SETS, Fault::Rejection, STRANGER, "192.0.2.1")]
+#[case::after_a_lost_request(SETS, Fault::LostRequest, STRANGER, "192.0.2.2")]
+#[case::marked_by_its_owner(OWNED_SETS, Fault::LostRequest, STRANGER, "192.0.2.1")]
+#[case::unmarked_where_ours_would_be_marked(OWNED_SETS, Fault::LostRequest, None, "192.0.2.1")]
 #[tokio::test]
-async fn nothing_is_written_that_was_not_stored_before() -> Outcome {
-    let provider = InMemoryProvider::private(false, false);
-    let zone = provider.client().await?;
-    let publication = Publication::new(zone.zone().clone(), SHOP, []).revised([record(HOST, "A", 300, &["192.0.2.1"])?]);
-    let unstored = zone.publish(publication.clone(), WITHIN, async |_: &Publication| Err::<(), Box<dyn core::error::Error>>("the disk is full".into())).await;
-    let late = zone.publish(publication, Duration::ZERO, async |_: &Publication| Err::<(), Box<dyn core::error::Error>>("a late publication reached its store".into())).await;
-    let late = late.err().and_then(|error| error.downcast::<DnsError>().ok()).map(|error| *error);
-    assert_eq!((unstored.err().map(|error| error.to_string()), provider.contents()), (Some("the disk is full".to_owned()), BTreeSet::new()));
-    assert_matches!(late, Some(DnsError::Provider(ProviderError::TimedOut)));
+async fn an_equal_record_is_replaced_only_if_a_lost_request_can_have_written_it(
+    #[case] kind: Capabilities,
+    #[case] fault: Fault,
+    #[case] owner: Option<Uuid>,
+    #[case] address: &str,
+    #[values(false, true)] separate_records: bool,
+) -> Outcome {
+    let provider = InMemoryProvider::new(Capabilities { separate_records, ..kind });
+    let mut shop = provider.publisher().await?;
+    let [sent, next, standing] = ["192.0.2.1", "192.0.2.2", address].try_map(|address| record(HOST, "A", 300, &[address]))?;
+    provider.fail(fault);
+    assert_matches!(shop.publish([sent.clone()]).await, Err(DnsError::Provider(_)));
+    provider.put(owner, &sent)?;
+    let outcome = shop.publish([next.clone()]).await;
+    assert_eq!((outcome.is_ok(), provider.contents()), (standing == next, values([&standing])), "{outcome:?}");
     Ok(())
 }
 
 // --- [OTHER_OWNERS]
 
-#[property_test]
-fn records_of_others_stay_as_they_are_or_the_publication_is_refused_whole(
-    #[strategy = (any::<bool>(), any::<bool>())] kind: (bool, bool),
-    #[strategy = record_sets(OURS)] previous: Vec<RecordSet>,
-    #[strategy = record_sets(OURS)] desired: Vec<RecordSet>,
-    #[strategy = record_sets(THEIRS)] others: Vec<RecordSet>,
-) {
-    let runtime = Builder::new_current_thread().enable_all().build()?;
-    let names = |sets: &[RecordSet]| sets.iter().map(|set| set.key().name.clone()).collect::<BTreeSet<_>>();
-    let provider = InMemoryProvider::private(kind.0, kind.1);
-    others.iter().try_for_each(|set| provider.put(STRANGER, set))?;
-    previous.iter().try_for_each(|set| provider.put(SHOP, set))?;
-    let before = provider.contents();
-    let is_alone = names(&others).is_disjoint(&(&names(&previous) | &names(&desired)));
-    let outcome = runtime.block_on(async {
-        let zone = provider.client().await?;
-        zone.publish(Publication::new(zone.zone().clone(), SHOP, previous.clone()).revised(desired.clone()), WITHIN, async |_: &Publication| Ok::<_, DnsError>(())).await
-    });
-    match outcome {
-        Ok(_) => prop_assert_eq!(provider.contents(), &(&before - &values(&previous)) | &values(&desired), "{:?} beside {:?} became {:?}", previous, others, desired),
-        Err(error) => {
-            prop_assert!(!is_alone && error.is_rejected(), "{error} for {desired:?} beside {others:?}");
-            prop_assert_eq!(provider.contents(), before);
-        }
-    }
-}
-
 #[rstest]
-#[case::an_edited_record("A", "192.0.2.9", "A", "192.0.2.1", false)]
-#[case::an_alias_beside_text("TXT", "theirs", "CNAME", "shop.example.net.", false)]
-#[case::a_direct_address_of_the_other_family("AAAA", "2001:db8::1", "A", "192.0.2.1", true)]
+#[case::an_edited_record("A", "192.0.2.9", "A", "192.0.2.1", Ttl::Seconds(300))]
+#[case::an_alias_beside_text("TXT", "theirs", "CNAME", "shop.example.net.", Ttl::Seconds(300))]
+#[case::a_direct_address_of_the_other_family("AAAA", "2001:db8::1", "A", "192.0.2.1", Ttl::Proxied)]
 #[tokio::test]
-async fn a_name_that_others_hold_is_refused_by_its_key(#[case] held_kind: &str, #[case] held: &str, #[case] kind: &str, #[case] text: &str, #[case] is_proxied: bool) -> Outcome {
-    let provider = InMemoryProvider::private(true, true);
-    let zone = provider.client().await?;
+async fn a_name_that_others_hold_is_refused_by_its_key(#[case] held_kind: &str, #[case] held: &str, #[case] kind: &str, #[case] text: &str, #[case] ttl: Ttl) -> Outcome {
+    let provider = InMemoryProvider::new(Capabilities { proxies: true, ..OWNED_RECORDS });
     provider.put(STRANGER, &record(HOST, held_kind, 300, &[held])?)?;
-    let before = provider.contents();
-    let direct = record(HOST, kind, 300, &[text])?;
-    let desired = if is_proxied { direct.proxied()? } else { direct };
-    let refusal = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([desired.clone()])).await?.1;
-    assert_matches!(refusal, Err(DnsError::Refused { subject, .. }) if subject.starts_with(&desired.key().to_string()));
+    let (before, desired) = (provider.contents(), RecordSet::parse(HOST, kind, ttl, [text])?);
+    let refused = provider.publisher().await?.publish([desired.clone()]).await;
+    assert_matches!(refused, Err(DnsError::Refused { subject, .. }) if subject.starts_with(&desired.key().to_string()));
     assert_eq!(provider.contents(), before);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_record_somebody_changes_before_our_write_keeps_that_change() -> Outcome {
-    let provider = InMemoryProvider::private(false, false);
-    let zone = provider.client().await?;
-    let first = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([record(HOST, "A", 300, &["192.0.2.1"])?])).await?.1?;
+    let provider = InMemoryProvider::new(SETS);
+    let mut shop = provider.publisher().await?;
+    shop.publish([record(HOST, "A", 300, &["192.0.2.1"])?]).await?;
     let edited = record(HOST, "A", 300, &["198.51.100.1"])?;
     provider.fail(Fault::Overtaken(edited.clone()));
-    let (stored, refusal) = publish(&zone, first.revised([record(HOST, "A", 300, &["192.0.2.2"])?])).await?;
-    assert_matches!(refusal, Err(DnsError::Refused { subject, .. }) if subject == edited.key().to_string());
-    assert_matches!(stored.stage, Stage::Unsent { .. });
-    assert_eq!(provider.contents(), values(from_ref(&edited)));
+    assert_matches!(shop.publish([record(HOST, "A", 300, &["192.0.2.2"])?]).await, Err(DnsError::Refused { subject, .. }) if subject == edited.key().to_string());
+    assert_eq!(provider.contents(), values([&edited]));
     Ok(())
 }
 
 #[rstest]
 #[tokio::test]
-async fn one_of_two_publishers_leaves_a_name_to_the_other(#[values(false, true)] marks_records: bool) -> Outcome {
-    let provider = InMemoryProvider::private(true, marks_records);
-    let zone = provider.client().await?;
+async fn one_of_two_publishers_leaves_a_name_to_the_other(#[values(RECORDS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
+    let provider = InMemoryProvider::new(kind);
+    let mut shop = provider.publisher().await?;
     let other = record(HOST, "A", 300, &["198.51.100.1"])?;
     provider.fail(Fault::Overtaken(other.clone()));
-    let ours = publish(&zone, Publication::new(zone.zone().clone(), SHOP, []).revised([record(HOST, "A", 300, &["192.0.2.1"])?])).await?.1?;
-    assert_matches!(zone.changes(&ours).await, Err(DnsError::Refused { .. }), "visitors reach the addresses of both");
-    publish(&zone, ours.revised([])).await?.1?;
-    assert_eq!(provider.contents(), values(from_ref(&other)));
+    shop.publish([record(HOST, "A", 300, &["192.0.2.1"])?]).await?;
+    assert_matches!(shop.zone.changes(&shop.stored).await, Err(DnsError::Refused { .. }), "visitors reach the addresses of both");
+    shop.publish([]).await?;
+    assert_eq!(provider.contents(), values([&other]));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_publication_of_another_zone_is_refused() -> Outcome {
-    let (own, other) = (InMemoryProvider::private(false, false), InMemoryProvider::new("example.org", Visibility::Private, &[], Capabilities::default()));
-    let foreign = Observation { identity: zirbana_accounts::Identity { id: "other".to_owned(), immutable: "other".to_owned() }, ..other.client().await?.zone().clone() };
-    let publication = Publication::new(foreign, SHOP, []).revised([record(HOST, "A", 300, &["192.0.2.1"])?]);
-    let zone = own.client().await?;
-    assert_matches!(zone.changes(&publication).await, Err(DnsError::Refused { .. }));
-    assert_matches!(publish(&zone, publication).await?.1, Err(DnsError::Refused { .. }));
-    assert_eq!(own.contents(), BTreeSet::new());
+async fn a_publication_does_not_go_on_in_a_zone_that_was_made_again() -> Outcome {
+    let [former, current] = [SETS; 2].map(InMemoryProvider::new);
+    let mut shop = former.publisher().await?;
+    shop.zone = current.client().await?;
+    assert_matches!(shop.publish([record(HOST, "A", 300, &["192.0.2.1"])?]).await, Err(DnsError::Refused { .. }));
+    assert_eq!(current.contents(), BTreeSet::new());
     Ok(())
 }
 
 // --- [CHALLENGES]
 
 #[rstest]
+#[case::alone(&[], &[])]
+#[case::beside_a_text(&["theirs"], &["theirs"])]
+#[case::beside_a_text_that_comes_meanwhile(&["theirs"], &["theirs", "neighbour"])]
 #[tokio::test]
-async fn proofs_leave_the_text_of_others_with_its_values_and_lifetime(
-    #[values(false, true)] separate_records: bool,
-    #[values(&[], &["theirs"])] held: &[&str],
-    #[values(false, true)] is_overtaken: bool,
-) -> Outcome {
-    const NAME: &str = "_acme-challenge.example.com.";
-    let provider = InMemoryProvider::private(separate_records, separate_records);
-    let zone = provider.client().await?;
-    let texts = if is_overtaken { [held, &["neighbour"]].concat() } else { held.to_vec() };
-    let others = if texts.is_empty() { Vec::new() } else { vec![record(NAME, "TXT", 3_600, &texts)?] };
-    if !held.is_empty() {
-        provider.put(STRANGER, &record(NAME, "TXT", 3_600, held)?)?;
-    }
-    if is_overtaken {
-        provider.fail(Fault::Overtaken(record(NAME, "TXT", 3_600, &texts)?));
-    }
-    let location = ChallengeLocation { name: Name::from_ascii(NAME)?, zone: Name::from_ascii("example.com.")?, aliases: Vec::new() };
-    let proven = publish(&zone, zone.challenge(SHOP, &location, ["apex", "wildcard"])?).await?.1?;
-    let ttl = if separate_records || others.is_empty() { 5 } else { 3_600 };
-    assert_eq!(provider.contents(), values(others.iter().chain([&record(NAME, "TXT", ttl, &["apex", "wildcard"])?])), "both proofs stand beside {texts:?}");
-    publish(&zone, proven.revised([])).await?.1?;
+async fn proofs_leave_the_text_of_others_with_its_values_and_lifetime(#[case] before: &[&str], #[case] others: &[&str], #[values(SETS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
+    let provider = InMemoryProvider::new(Capabilities { ttl: TtlLimits { minimum: 60, .. }, ..kind });
+    let text = |texts: &[&str]| texts.first().map(|_| record(PROOFS, "TXT", 3_600, texts)).transpose();
+    let (before, others) = (text(before)?, text(others)?);
+    before.iter().try_for_each(|set| provider.put(STRANGER, set))?;
+    provider.fail(others.clone().filter(|_| before != others).map(Fault::Overtaken));
+    let mut shop = provider.publisher().await?;
+    shop.prove().await?;
+    let shared = others.as_ref().filter(|_| !kind.separate_records);
+    let proofs = RecordSet::parse(PROOFS, "TXT", shared.map_or(Ttl::Seconds(60), RecordSet::ttl), ["apex", "wildcard"])?;
+    assert_eq!(provider.contents(), values(others.iter().chain([&proofs])), "both proofs stand beside {others:?}");
+    shop.publish([]).await?;
     assert_eq!(provider.contents(), values(&others));
     Ok(())
 }
@@ -444,25 +446,22 @@ async fn proofs_leave_the_text_of_others_with_its_values_and_lifetime(
 // --- [CACHE_EXPIRY]
 
 #[rstest]
-#[case::lifetime_lowered(&[("A", Some(3_600), "192.0.2.1"), ("A", Some(300), "192.0.2.1")], None)]
-#[case::moved_after_it_was_lowered(&[("A", Some(3_600), "192.0.2.1"), ("A", Some(300), "192.0.2.1"), ("A", Some(300), "192.0.2.2")], Some(3_660))]
-#[case::shorter_than_browsers_hold(&[("A", Some(5), "192.0.2.1"), ("A", Some(5), "192.0.2.2")], Some(65))]
-#[case::behind_the_proxy(&[("A", Some(600), "192.0.2.1"), ("CNAME", None, "one.example.net.")], Some(660))]
-#[case::proxy_retargeted(&[("CNAME", None, "one.example.net."), ("CNAME", None, "two.example.net.")], None)]
-#[case::out_of_the_proxy(&[("CNAME", None, "one.example.net."), ("A", Some(600), "192.0.2.1")], Some(360))]
+#[case::lifetime_lowered(&[("A", Ttl::Seconds(3_600), "192.0.2.1"), ("A", Ttl::Seconds(300), "192.0.2.1")], None)]
+#[case::moved_after_it_was_lowered(&[("A", Ttl::Seconds(3_600), "192.0.2.1"), ("A", Ttl::Seconds(300), "192.0.2.1"), ("A", Ttl::Seconds(300), "192.0.2.2")], Some(3_660))]
+#[case::shorter_than_browsers_hold(&[("A", Ttl::Seconds(5), "192.0.2.1"), ("A", Ttl::Seconds(5), "192.0.2.2")], Some(65))]
+#[case::behind_the_proxy(&[("A", Ttl::Seconds(600), "192.0.2.1"), ("CNAME", Ttl::Proxied, "one.example.net.")], Some(660))]
+#[case::proxy_retargeted(&[("CNAME", Ttl::Proxied, "one.example.net."), ("CNAME", Ttl::Proxied, "two.example.net.")], None)]
+#[case::out_of_the_proxy(&[("CNAME", Ttl::Proxied, "one.example.net."), ("A", Ttl::Seconds(600), "192.0.2.1")], Some(360))]
 #[tokio::test]
-async fn a_browser_can_hold_a_former_answer_for_a_minute_beyond_its_longest_lifetime(#[case] steps: &[(&str, Option<u32>, &str)], #[case] seconds: Option<u64>) -> Outcome {
-    let provider = InMemoryProvider::private(false, false);
-    let zone = provider.client().await?;
-    let (start, mut publication) = (Timestamp::now(), Publication::new(zone.zone().clone(), SHOP, []));
+async fn a_browser_can_hold_a_former_answer_for_a_minute_beyond_its_longest_lifetime(#[case] steps: &[(&str, Ttl, &str)], #[case] seconds: Option<u64>) -> Outcome {
+    let mut shop = InMemoryProvider::new(Capabilities { proxies: true, ..SETS }).publisher().await?;
+    let start = Timestamp::now();
     for &(kind, ttl, text) in steps {
-        let set = RecordSet::parse(HOST, kind, ttl.map_or(Ttl::Automatic, Ttl::Seconds), [text])?;
-        let set = if ttl.is_some() { set } else { set.proxied()? };
-        publication = publish(&zone, publication.revised([set])).await?.1?;
+        shop.publish([RecordSet::parse(HOST, kind, ttl, [text])?]).await?;
     }
-    let span = seconds.map(Duration::from_secs).map(|lifetime| (start + lifetime)..=(Timestamp::now() + lifetime));
-    let until = publication.cached_until();
-    assert_eq!(until.is_some(), span.is_some(), "{until:?} for {span:?}");
-    assert!(until.zip(span.clone()).is_none_or(|(until, span)| span.contains(&until)), "{until:?} lies outside {span:?}");
+    let until = shop.stored.cached_until();
+    let replaced = until.zip(seconds).map(|(until, seconds)| until - Duration::from_secs(seconds));
+    assert_eq!(until.is_some(), seconds.is_some(), "{until:?}");
+    assert!(replaced.is_none_or(|replaced| (start..=Timestamp::now()).contains(&replaced)), "{until:?} is not {seconds:?} seconds after the last change");
     Ok(())
 }

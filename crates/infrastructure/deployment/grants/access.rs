@@ -1,52 +1,47 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
+use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
-use zirbana::environment::Environment;
-use zirbana::grant::{Access, Grant, KnownSince};
+use zirbana::grant::{Grant, KnownSince, Terms};
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, RecordedAddress};
-use zirbana::resource::connection::Property;
 use zirbana_state::Scope;
-use zirbana_state::exchange::{self, Effect, Lease, Ledger, Lending, Permit, Reading, Stage, Use};
+use zirbana_state::exchange::{self, Effect, Ledger, Permit, Reading, Stage, Use};
 
-use super::imports::{MissingImport, identified};
+use super::imports::{Absence, identified};
 use super::{Declaration, Grants};
 use crate::DeploymentError;
-use crate::definition::target;
 use crate::errors::refused;
-use crate::host::{Host, Run};
-use crate::operator::Operator;
-use crate::state::grants::Backends;
+use crate::operator::{Claimed, Operator};
+use crate::state::grants::{Backends, leases};
 use crate::state::{Snapshot, environment_address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [LISTS]
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantList {
     pub environment: Name,
     pub lent: Vec<LentObject>,
     pub borrowed: Vec<BorrowedObject>,
-    pub unread: BTreeMap<EnvironmentAddress, String>,
+    pub unread: BTreeMap<EnvironmentAddress, DeploymentError>,
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LentObject {
     pub object: Address,
     pub consumer: EnvironmentAddress,
-    pub access: Access,
-    pub fields: BTreeSet<Property>,
+    pub terms: Terms,
     pub permit: Permit,
     pub logins: Vec<LoginStage>,
     pub programs: BTreeMap<Address, ProgramUse>,
@@ -55,18 +50,17 @@ pub struct LentObject {
 }
 
 #[skip_serializing_none]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BorrowedObject {
     pub program: Address,
     pub contract: RecordedAddress,
-    pub access: Option<Access>,
-    pub fields: BTreeSet<Property>,
+    pub terms: Option<Terms>,
     pub usage: Option<ProgramUse>,
-    pub missing: Option<MissingImport>,
+    pub missing: Option<Absence>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum LoginStage {
     #[display("waits for the next `apply`")]
@@ -77,7 +71,7 @@ pub enum LoginStage {
     Ending,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramUse {
     pub on: BTreeSet<ComputeTarget>,
@@ -104,8 +98,8 @@ impl fmt::Display for ProgramUse {
 
 impl fmt::Display for LentObject {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { object, consumer, access, fields, permit, logins, programs, unused_since } = self;
-        write!(out, "  {object} to `{consumer}` to {access} [{}]", fields.iter().format_with(", ", |field, out| out(&field.member())))?;
+        let Self { object, consumer, terms, permit, logins, programs, unused_since } = self;
+        write!(out, "  {object} to `{consumer}` to {terms}")?;
         match permit {
             Permit::Offered => Ok(()),
             Permit::Withdrawn => write!(out, ", which the definition no longer offers"),
@@ -124,11 +118,11 @@ impl fmt::Display for LentObject {
 
 impl fmt::Display for BorrowedObject {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { program, contract, access, fields, usage, missing } = self;
+        let Self { program, contract, terms, usage, missing } = self;
         write!(out, "  {program} borrows `{contract}`")?;
-        access.iter().try_for_each(|access| write!(out, " to {access} [{}]", fields.iter().format_with(", ", |field, out| out(&field.member()))))?;
+        terms.iter().try_for_each(|terms| write!(out, " to {terms}"))?;
         usage.iter().try_for_each(|used| write!(out, "\n    {used}"))?;
-        missing.iter().try_for_each(|missing| write!(out, "\n    {missing}"))
+        missing.iter().try_for_each(|missing| write!(out, "\n    {}", missing.of(contract)))
     }
 }
 
@@ -143,20 +137,13 @@ impl fmt::Display for GrantList {
             [] => writeln!(out, "{environment} borrows nothing"),
             [_, ..] => writeln!(out, "{environment} borrows\n{}", borrowed.iter().format("\n")),
         }?;
-        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {reason}"))
+        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {}", Report::new(reason)))
     }
 }
 
 // --- [REVOCATIONS]
 
-#[derive(Debug, Clone)]
-pub struct Requested {
-    pub object: Address,
-    pub consumer: EnvironmentAddress,
-    pub withdraw: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Revocation {
     Planned,
@@ -166,7 +153,7 @@ pub enum Revocation {
     Withdrawn,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RevocationReport {
     pub environment: Name,
@@ -205,82 +192,22 @@ impl fmt::Display for RevocationReport {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn leases(Ledger { grants }: &Ledger<Backends>) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> {
-    grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
-}
-
-fn programs(ledger: &Ledger<Backends>, object: &Address, consumer: &EnvironmentAddress) -> BTreeMap<Address, ProgramUse> {
-    let held = leases(ledger).filter(|(lent, to, _)| *lent == object && *to == consumer);
-    held.flat_map(|(.., lease)| &lease.uses).map(|(program, used)| (program.clone(), used.into())).collect()
-}
-
-fn unread(reading: &Reading<Backends>, of: impl IntoIterator<Item = EnvironmentAddress>) -> impl Iterator<Item = (EnvironmentAddress, String)> {
+fn unread(reading: &Reading<Backends>, of: impl IntoIterator<Item = EnvironmentAddress>) -> impl Iterator<Item = (EnvironmentAddress, DeploymentError)> {
     of.into_iter().filter_map(|of| match reading.hosts(&of) {
-        Err(exchange::Absence::Unread(failure)) => Some((of, Report::new(failure).to_string())),
+        Err(exchange::Absence::Unread(failure)) => Some((of, failure.into())),
         Ok(_) | Err(_) => None,
     })
 }
 
 impl Grants {
-    pub(crate) fn standing(&self, named: &Environment, state: &Snapshot, scope: Scope) -> Declaration {
-        let Declaration { hosts, lending, borrowing } = self.recorded(named, state, scope);
-        Declaration { hosts, lending: Lending { offers: state.ledger().offers(), ..lending }, borrowing }
-    }
-
-    async fn listed(&self, own: &EnvironmentAddress, named: &Environment, state: &Snapshot) -> Result<GrantList, DeploymentError> {
-        let asked = Timestamp::now();
-        let (recorded, Declaration { lending, .. }) = (state.ledger(), self.standing(named, state, Scope::everything()));
-        let consumers = recorded.consumers(&lending);
-        let reading = OptionFuture::from(self.exchange.participant().map(|participant| participant.read(consumers.clone()))).await;
-        let ledger = match &reading {
-            Some(reading) => recorded.observe(reading, &lending)?,
-            None => recorded,
-        };
-        let lent = leases(&ledger).map(|(object, consumer, lease)| {
-            let logins = lease.logins.iter().map(|login| match login.stage {
-                Stage::Issuing => LoginStage::Waiting,
-                Stage::Active(_) => LoginStage::Issued,
-                Stage::Ending => LoginStage::Ending,
-            });
-            LentObject {
-                object: object.clone(),
-                consumer: consumer.clone(),
-                access: lease.terms.access,
-                fields: lease.terms.fields.keys().copied().collect(),
-                permit: lease.permit,
-                logins: logins.collect(),
-                programs: lease.uses.iter().map(|(program, used)| (program.clone(), used.into())).collect(),
-                unused_since: lease.unused.filter(|since| *since < asked),
-            }
-        });
-        let borrowed = self.borrowed(state);
-        let producers = borrowed.iter().map(|borrowed| borrowed.contract.producer.clone()).collect::<BTreeSet<_>>();
-        let silent = reading.iter().flat_map(|reading| unread(reading, consumers.iter().cloned().chain([own.clone()])));
-        let silent = silent.chain(self.exchange.reading().into_iter().flat_map(|reading| unread(reading, producers.iter().cloned())));
-        let failed = self.failure().map(|failure| (own.clone(), Report::new(failure).to_string()));
-        Ok(GrantList { environment: named.id.name().clone(), lent: lent.collect(), borrowed, unread: silent.chain(failed).collect() })
-    }
-
     fn borrowed(&self, state: &Snapshot) -> Vec<BorrowedObject> {
-        let running =
-            state.imports().into_iter().map(|(program, imports)| (program, imports.keys().map(|contract| (contract.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>())).collect::<Vec<_>>();
-        let waiting = self.waiting(state);
-        let missing = self.absences(running.iter().map(|(program, contracts)| (program, contracts, BTreeMap::new()))).into_iter().chain(waiting);
-        let missing = missing.flat_map(|(program, missing)| missing.into_iter().map(move |missing| ((program.clone(), missing.contract.clone()), missing))).collect::<BTreeMap<_, _>>();
-        let held = running.iter().flat_map(|(program, contracts)| contracts.keys().map(move |contract| (program, contract)));
-        let awaited = state.waiting.iter().flat_map(|(program, release)| release.imports.keys().map(move |contract| (program, contract)));
-        let (uses, offered) = (self.exchange.reading().into_iter().flat_map(Reading::uses).collect::<Vec<_>>(), self.exchange.reading().into_iter().flat_map(Reading::contracts).collect::<Vec<_>>());
-        let borrowed = held.chain(awaited).collect::<BTreeSet<_>>().into_iter().map(|(program, contract)| {
+        let running = state.imports().into_iter().flat_map(|(program, imports)| imports.keys().map(move |contract| ((program.clone(), contract), (None, BTreeMap::new()))));
+        let waiting = state.waiting.iter().flat_map(|(program, release)| release.imports.iter().map(move |(contract, fields)| ((program.clone(), contract), (Some(fields), release.copies()))));
+        let borrowed = running.chain(waiting).collect::<BTreeMap<_, _>>().into_iter().map(|((program, contract), (fields, on))| {
             let id = identified(contract);
-            let terms = offered.iter().find(|(offered, ..)| Some(offered) == id.as_ref()).map(|(_, contract, _)| &contract.terms);
-            BorrowedObject {
-                program: program.clone(),
-                contract: contract.clone(),
-                access: terms.map(|terms| terms.access),
-                fields: terms.map_or_default(|terms| terms.fields.keys().copied().collect()),
-                usage: uses.iter().find(|(user, used, _)| *user == program && Some(*used) == id.as_ref()).map(|(.., used)| (*used).into()),
-                missing: missing.get(&(program.clone(), contract.clone())).cloned(),
-            }
+            let usage = self.uses().find(|(user, used, _)| **user == program && Some(*used) == id.as_ref()).map(|(.., used)| used.into());
+            let missing = self.absence(&program, contract, fields.into_iter().flatten(), on.into_keys());
+            BorrowedObject { program, contract: contract.clone(), terms: self.contract(contract).map(|offered| offered.terms.clone()), usage, missing }
         });
         borrowed.collect()
     }
@@ -288,74 +215,98 @@ impl Grants {
 
 // --- [COMMANDS]
 
-pub(crate) async fn list(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<GrantList, DeploymentError> {
-    let named = target::environment(document, environment)?;
-    let operator = Operator::connecting(run, document, Some(named), host);
-    let own = EnvironmentAddress { backend: document.backend.clone(), environment: named.id.clone() };
-    let listing = run.bounded(async || {
-        let state = operator.state().await?;
-        Grants::read(&operator, Some(&state)).await.listed(&own, named, &state).await
-    });
-    listing.await
-}
-
-pub(crate) async fn revoke(
-    run: &Run,
-    document: &Document,
-    host: &Host,
-    environment: &Name,
-    Requested { object, consumer, withdraw }: Requested,
-    apply: bool,
-) -> Result<(RevocationReport, Vec<DeploymentError>), DeploymentError> {
-    let named = target::environment(document, environment)?;
-    let operator = Operator::connecting(run, document, Some(named), host);
-    let offered = named.grants.iter().filter(|grant| grant.from == object && grant.to.contains(&consumer)).map(Grant::terms).collect::<Vec<_>>();
-    let changed = |ledger: Ledger<Backends>| {
-        let holders = leases(&ledger).filter(|(lent, ..)| **lent == object).map(|(_, to, _)| to.clone()).collect::<BTreeSet<_>>();
-        let changed = if withdraw { ledger.restore(&object, &consumer, |terms| offered.contains(terms)) } else { ledger.revoke(&object, &consumer) };
-        changed.ok_or_else(|| {
-            let holders = if holders.is_empty() { "nobody".to_owned() } else { holders.iter().format_with(", ", |holder, out| out(&format_args!("`{holder}`"))).to_string() };
-            let refusal = if withdraw { "no access that was revoked" } else { "no access" };
-            refused(&object, format!("`{consumer}` has {refusal} to it. {environment} lends it to {holders}"))
-        })
-    };
-    (!(withdraw && offered.is_empty())).ok_or_else(|| refused(&object, format!("the definition does not offer it to `{consumer}`. State the grant and apply {environment}")))?;
-    let state = run.bounded(async || operator.state().await).await?;
-    changed(state.ledger())?;
-    let report = |outcome, programs, state: &Snapshot| RevocationReport {
-        environment: environment.clone(),
-        object: object.clone(),
-        consumer: consumer.clone(),
-        outcome,
-        programs,
-        is_offered: !offered.is_empty(),
-        is_stopped: state.is_stopped(),
-    };
-    let observed = run.bounded(async || {
-        let grants = Grants::read(&operator, Some(&state)).await;
-        Ok::<_, DeploymentError>(grants.observed(&state, &grants.standing(named, &state, Scope::everything())).await?)
-    });
-    let using = programs(&observed.await?, &object, &consumer);
-    if !apply {
-        return Ok((report(if withdraw { Revocation::Withdrawing } else { Revocation::Planned }, using, &state), Vec::new()));
+impl Operator<'_> {
+    pub(crate) async fn list_grants(&self) -> Result<GrantList, DeploymentError> {
+        let own = EnvironmentAddress { backend: self.document.backend.clone(), environment: self.environment.id.clone() };
+        let listing = self.run.bounded(async || {
+            let state = self.state().await?;
+            let (grants, asked, recorded) = (self.grants(Some(&state)).await, Timestamp::now(), state.ledger());
+            let Declaration { lending, .. } = grants.unchanged(&state, Scope::everything());
+            let consumers = recorded.consumers(&lending);
+            let reading = OptionFuture::from(grants.exchanged().ok().map(|exchanged| exchanged.participant.read(consumers.clone()))).await;
+            let ledger = match &reading {
+                Some(reading) => recorded.observe(reading, &lending)?,
+                None => recorded,
+            };
+            let lent = leases(&ledger.grants).map(|(object, consumer, lease)| {
+                let logins = lease.logins.iter().map(|login| match login.stage {
+                    Stage::Issuing => LoginStage::Waiting,
+                    Stage::Active(_) => LoginStage::Issued,
+                    Stage::Ending => LoginStage::Ending,
+                });
+                LentObject {
+                    object: object.clone(),
+                    consumer: consumer.clone(),
+                    terms: lease.terms.clone(),
+                    permit: lease.permit,
+                    logins: logins.collect(),
+                    programs: lease.uses.iter().map(|(program, used)| (program.clone(), used.into())).collect(),
+                    unused_since: lease.unused.filter(|since| *since < asked),
+                }
+            });
+            let borrowed = grants.borrowed(&state);
+            let producers = borrowed.iter().map(|borrowed| borrowed.contract.producer.clone()).collect::<BTreeSet<_>>();
+            let silent = reading.iter().flat_map(|reading| unread(reading, consumers.iter().cloned().chain([own.clone()])));
+            let silent = silent.chain(grants.exchanged().into_iter().flat_map(|exchanged| unread(&exchanged.reading, producers.iter().cloned())));
+            let failed = grants.failure().map(|failure| (own.clone(), Arc::clone(failure).into()));
+            let unread = silent.chain(failed).collect();
+            Ok::<_, DeploymentError>(GrantList { environment: self.name().clone(), lent: lent.collect(), borrowed, unread })
+        });
+        listing.await
     }
-    let lent = state.leases().filter(|(lent, to, _)| **lent == object && **to == consumer);
-    let servers = lent.flat_map(|(.., lease)| &lease.logins).filter_map(|login| Some(state.services.address(&login.server.as_ref()?.instance))).collect::<BTreeSet<_>>();
-    let scope = Scope::write([&object]).writing(&servers).reading([environment_address()]);
-    let changing = operator.claimed(run, scope, format!("grant revoke {environment} {object} {consumer}"), async |claim| {
-        claim.keep(&changed(claim.state().ledger())?).await?;
-        let recorded = claim.state();
-        let grants = Grants::read(&operator, Some(&recorded)).await;
-        let declaration = grants.standing(named, &recorded, claim.scope().clone());
-        let failures = grants.lend((run, &operator, named, claim), &declaration, |task| task.effect == Effect::End && task.object == object && task.consumer == consumer).await;
-        Ok((claim.state(), failures))
-    });
-    let (state, failures) = Box::pin(changing).await?;
-    let is_ending = state.leases().any(|(lent, to, lease)| *lent == object && *to == consumer && lease.logins.iter().any(|login| login.stage == Stage::Ending));
-    let outcome = match (withdraw, is_ending) {
-        (true, _) => Revocation::Withdrawn,
-        (false, true) => Revocation::Ending,
-        (false, false) => Revocation::Ended,
-    };
-    Ok((report(outcome, using, &state), failures))
+
+    pub(crate) async fn revoke_grant(&self, object: &Address, consumer: &EnvironmentAddress, withdraw: bool, apply: bool) -> Result<(RevocationReport, Vec<DeploymentError>), DeploymentError> {
+        let environment = self.name();
+        let is_held = |lent: &Address, to: &EnvironmentAddress| lent == object && to == consumer;
+        let offered = self.environment.grants.iter().filter(|grant| grant.from == *object && grant.to.contains(consumer)).map(Grant::terms).collect::<Vec<_>>();
+        let changed = |ledger: Ledger<Backends>| {
+            let holders = leases(&ledger.grants).filter(|(lent, ..)| *lent == object).map(|(_, to, _)| to.clone()).collect::<BTreeSet<_>>();
+            let changed = if withdraw { ledger.restore(object, consumer, |terms| offered.contains(terms)) } else { ledger.revoke(object, consumer) };
+            changed.ok_or_else(|| {
+                let holders = if holders.is_empty() { "nobody".to_owned() } else { holders.iter().format_with(", ", |holder, out| out(&format_args!("`{holder}`"))).to_string() };
+                let refusal = if withdraw { "no access that was revoked" } else { "no access" };
+                refused(object, format!("`{consumer}` has {refusal} to it. {environment} lends it to {holders}"))
+            })
+        };
+        (!(withdraw && offered.is_empty())).ok_or_else(|| refused(object, format!("the definition does not offer it to `{consumer}`. State the grant and apply {environment}")))?;
+        let state = self.state().await?;
+        changed(state.ledger())?;
+        let report = |outcome, programs, state: &Snapshot| RevocationReport {
+            environment: environment.clone(),
+            object: object.clone(),
+            consumer: consumer.clone(),
+            outcome,
+            programs,
+            is_offered: !offered.is_empty(),
+            is_stopped: state.is_stopped(),
+        };
+        let observed = self.run.bounded(async || {
+            let grants = self.grants(Some(&state)).await;
+            Ok::<_, DeploymentError>(grants.observed(&state, &grants.unchanged(&state, Scope::everything())).await?)
+        });
+        let observed = observed.await?.grants;
+        let using = leases(&observed).filter(|(lent, to, _)| is_held(lent, to)).flat_map(|(.., lease)| &lease.uses).map(|(program, used)| (program.clone(), used.into())).collect();
+        if !apply {
+            return Ok((report(if withdraw { Revocation::Withdrawing } else { Revocation::Planned }, using, &state), Vec::new()));
+        }
+        let lent = state.leases().filter(|(lent, to, _)| is_held(lent, to));
+        let servers = lent.flat_map(|(.., lease)| &lease.logins).filter_map(|login| Some(state.services.address(&login.server.as_ref()?.instance))).collect::<BTreeSet<_>>();
+        let scope = Scope::write([object]).writing(&servers).reading([environment_address()]);
+        let changing = self.claimed(scope, format!("grant revoke {environment} {object} {consumer}"), async |claimed: &Claimed<'_>| {
+            claimed.claim.record_grants(&changed(claimed.state().ledger())?).await?;
+            let recorded = claimed.state();
+            let grants = claimed.grants(Some(&recorded)).await;
+            let declaration = grants.unchanged(&recorded, claimed.claim.scope().clone());
+            let settled = grants.settle(claimed, &declaration, |task| task.effect == Effect::End && is_held(&task.object, &task.consumer)).await;
+            Ok((claimed.state(), settled.err().into_iter().collect()))
+        });
+        let (state, failures) = Box::pin(changing).await?;
+        let is_ending = state.leases().any(|(lent, to, lease)| is_held(lent, to) && lease.logins.iter().any(|login| login.stage == Stage::Ending));
+        let outcome = match (withdraw, is_ending) {
+            (true, _) => Revocation::Withdrawn,
+            (false, true) => Revocation::Ending,
+            (false, false) => Revocation::Ended,
+        };
+        Ok((report(outcome, using, &state), failures))
+    }
 }

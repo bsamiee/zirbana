@@ -1,4 +1,4 @@
-use core::{assert_matches, error::Error, fmt, time::Duration};
+use core::{assert_matches, error::Error, fmt};
 use std::collections::BTreeMap;
 use std::sync::{Arc, nonpoison::Mutex};
 
@@ -7,14 +7,13 @@ use http::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH,
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, response};
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::{DateTimeParser, DateTimePrinter};
-use uuid::Uuid;
-use zirbana_accounts::{ProviderError, Refusal, azure};
+use zirbana_accounts::azure;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, online, reply, swept};
-use zirbana_backup::{ArchiveId, Capture, Hold, Need, Repository, RepositoryError, RestorePoint, Store, Versions};
-use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, a_lock_starts_with_the_upload_and_never_gets_shorter, an_archive_keeps_its_first_contents, capture, contents, file, prune, subject};
+use zirbana_backup::{ArchiveId, Hold, Need, RepositoryError, Store, Versions};
+use zirbana_backup_tests::{Archives, a_lock_starts_with_the_upload_and_never_gets_shorter, a_store_keeps_what_a_backup_reports, contents};
 use zirbana_faults::{Failpoint, Fault};
 
-use crate::{object_name, query, remaining, scheduled};
+use crate::{object_name, query};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -152,8 +151,7 @@ impl State {
                     "HEAD" => built(Response::builder().header(CONTENT_LENGTH, contents.len()), Bytes::new())?,
                     _ => partial(request, contents)?,
                 };
-                let is_current = blob.current.as_ref() == Some(id);
-                let described = built(Response::builder().header(ETAG, etag(id)).header("x-ms-version-id", id).header("x-ms-is-current-version", is_current.to_string()), Bytes::new())?;
+                let described = built(Response::builder().header(ETAG, etag(id)).header("x-ms-version-id", id), Bytes::new())?;
                 answer.headers_mut().extend(headers.clone());
                 answer.headers_mut().extend(described.into_parts().0.headers);
                 Ok(answer)
@@ -191,8 +189,7 @@ fn at_azure(run: impl AsyncFnOnce(&Internet, Container, Store) -> Outcome) -> Ou
 #[test]
 fn azure_keeps_the_first_contents_and_the_lock_of_an_archive() -> Outcome {
     at_azure(async |_, _, store| {
-        an_archive_keeps_its_first_contents("sequence", store.clone()).await?;
-        a_cut_backup_keeps_what_it_reports(&Failpoint::off(), "kept", store.clone(), store.clone(), &contents(SEVERAL_BLOCKS)).await?;
+        a_store_keeps_what_a_backup_reports(store.clone(), &contents(SEVERAL_BLOCKS)).await?;
         for contents in [contents(9), contents(SEVERAL_BLOCKS)] {
             a_lock_starts_with_the_upload_and_never_gets_shorter(store.clone(), &contents).await?;
         }
@@ -205,13 +202,11 @@ fn a_deletion_at_azure_killed_after_any_request_is_finished_by_the_next_run() ->
     at_azure(async |internet, _, store| {
         let killed = async |point: &Arc<Failpoint>| {
             internet.reset().await?;
-            let (repository, orders, source) = (Repository::new(store.clone(), "killed"), subject("orders"), file(b"archive")?);
-            let save = async |slot| repository.save(scheduled(&orders, slot, source.path())).await;
-            let [_, newest] = [save(1).await?, save(2).await?];
-            let ended = internet.losing(point, Loss::Closed, point.run(prune(&repository, &orders, Duration::ZERO))).await;
-            let pruned = prune(&repository, &orders, Duration::ZERO).await?;
-            assert_matches!(pruned.findings.as_slice(), [], "the run after {point}, which left {ended:?}");
-            assert_eq!(repository.list(Some(&orders), Versions::All).await?.archives, [newest], "versions after {point}");
+            let orders = Archives::new(store.clone())?;
+            let [_, newest] = orders.saved([1, 2]).await?;
+            let ended = internet.losing(point, Loss::Closed, point.run(orders.expire())).await;
+            assert_matches!(orders.expire().await?.findings.as_slice(), [], "the run after {point}, which left {ended:?}");
+            assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest], "versions after {point}");
             Ok::<_, Box<dyn Error>>(())
         };
         swept(Fault::CrashAfter, killed).await
@@ -221,16 +216,15 @@ fn a_deletion_at_azure_killed_after_any_request_is_finished_by_the_next_run() ->
 #[test]
 fn a_login_that_may_delete_no_versions_at_azure_hides_no_archive() -> Outcome {
     at_azure(async |_, container, store| {
-        let (repository, orders, source) = (Repository::new(store, "denied"), subject("orders"), file(b"archive")?);
-        let save = async |slot| repository.save(scheduled(&orders, slot, source.path())).await;
-        let [older, newest] = [save(1).await?, save(2).await?];
+        let orders = Archives::new(store)?;
+        let [older, newest] = orders.saved([1, 2]).await?;
         container.0.lock().can_delete_versions = false;
-        let refused = prune(&repository, &orders, Duration::ZERO).await?;
+        let refused = orders.expire().await?;
         assert_matches!(refused.findings.as_slice(), [RepositoryError::Overdue { archive, .. }] if *archive == ArchiveId::from(&older));
-        assert_eq!(repository.list(Some(&orders), Versions::Current).await?.archives, [&newest, &older].map(Clone::clone));
+        assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest.clone(), older]);
         container.0.lock().can_delete_versions = true;
-        assert_matches!(prune(&repository, &orders, Duration::ZERO).await?.findings.as_slice(), []);
-        assert_eq!(repository.list(Some(&orders), Versions::All).await?.archives, [newest]);
+        assert_matches!(orders.expire().await?.findings.as_slice(), []);
+        assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest]);
         Ok(())
     })
 }
@@ -238,32 +232,20 @@ fn a_login_that_may_delete_no_versions_at_azure_hides_no_archive() -> Outcome {
 #[test]
 fn an_archive_locked_while_azure_deletes_it_is_reported_as_held_until_its_lock_ends() -> Outcome {
     at_azure(async |_, container, store| {
-        let (repository, orders, source) = (Repository::new(store, "late"), subject("orders"), file(b"archive")?);
-        let save = async |slot| repository.save(scheduled(&orders, slot, source.path())).await;
-        let [older, newest] = [save(1).await?, save(2).await?];
+        let orders = Archives::new(store)?;
+        let [older, newest] = orders.saved([1, 2]).await?;
         let end = Timestamp::from_second(Timestamp::now().as_second() + 3_600)?;
         container.0.lock().late_lock = Some(DateTimePrinter::new().timestamp_to_rfc9110_string(&end)?.try_into()?);
-        let needed = [remaining(&newest, Need::Recent), remaining(&older, Need::Held(Hold::Until(end)))];
+        let needed = [(newest.id, Need::Recent), (older.id, Need::Held(Hold::Until(end)))];
         for run in ["the run it came into", "the next run"] {
-            let pruned = prune(&repository, &orders, Duration::ZERO).await?;
+            let pruned = orders.expire().await?;
             assert_matches!((pruned.expired.as_slice(), pruned.findings.as_slice()), ([], []), "{run}");
-            assert_eq!((pruned.remaining.as_slice(), pruned.restorable_since), (needed.as_slice(), Some(older.captured)), "{run}");
+            let needs = pruned.remaining.iter().map(|remaining| (remaining.archive.id, remaining.need)).collect::<Vec<_>>();
+            assert_eq!((needs.as_slice(), pruned.restorable_since), (needed.as_slice(), Some(older.captured)), "{run}");
         }
         container.0.lock().blobs.values_mut().flat_map(|blob| blob.versions.values_mut()).for_each(|version| drop(version.headers.remove(LOCKED_UNTIL)));
-        assert_eq!(prune(&repository, &orders, Duration::ZERO).await?.expired, [RestorePoint::from(&older)]);
-        assert_eq!(repository.list(Some(&orders), Versions::All).await?.archives, [newest]);
-        Ok(())
-    })
-}
-
-#[test]
-fn a_description_larger_than_the_metadata_of_a_blob_is_refused_before_the_upload() -> Outcome {
-    at_azure(async |internet, _, store| {
-        let (repository, orders, source) = (Repository::new(store, "described"), subject("orders"), file(b"archive")?);
-        let incompressible = (0..600_u32).map(|index| Uuid::new_v5(&Uuid::nil(), &index.to_le_bytes())).collect::<Vec<_>>();
-        let refused = repository.save(Capture { description: &incompressible, ..capture(&orders, Uuid::nil(), source.path()) }).await;
-        assert_matches!(refused, Err(RepositoryError::Storage(ProviderError::Refused { refusal: Refusal::Invalid(_), .. })));
-        assert_eq!(internet.written(), 0, "requests that write");
+        assert_eq!(orders.expire().await?.expired, [older]);
+        assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest]);
         Ok(())
     })
 }

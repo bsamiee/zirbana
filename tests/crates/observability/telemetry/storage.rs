@@ -10,14 +10,14 @@ use proptest::collection::vec;
 use proptest::sample::{select, subsequence};
 use proptest::{option, prop_oneof, property_test, strategy::Strategy};
 use rstest::rstest;
-use sqlx::Connection;
+use sqlx::{AssertSqlSafe, Connection};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
 use zirbana_faults::{block_on, cancel_after, wire::served};
 use zirbana_telemetry::{
     Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore,
     export::Destination,
-    storage::{BatchFilter, ErrorFilter, JournalEntry, Query, QueueQuery, Queues, Retention},
+    storage::{BatchFilter, ErrorFilter, JournalEntry, Query, QueueFilter, Retention},
 };
 
 use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, everything, line, logs, temporary_store};
@@ -78,7 +78,7 @@ async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Resul
     let (_folder, store) = temporary_store()?;
     let write = async |position: &str, second| store.record_journal("journal", &[entry(position, "record")], at(second), &["collector"], |_| (ServiceIdentity::default(), line(NOW, "refused"))).await;
     write("first", NOW).await?;
-    let queue = async || store.read(&QueueQuery::default(), at(NOW + 1)).await.map(|Queues(queues)| queues);
+    let queue = async || store.read(&Query::from(QueueFilter::default()), at(NOW + 1)).await.map(|page| page.records);
     let bytes = queue().await?.first().ok_or("missing initial export queue")?.bytes;
     let policy = |limit, backlog| [(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: limit, backlog })];
     store.apply_retention(policy(None, NonZero::new(bytes)), at(NOW)).await?;
@@ -87,6 +87,8 @@ async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Resul
     let queues = queue().await?;
     let debt = queues.first().ok_or("missing retained export queue")?;
     assert_eq!((debt.bytes, debt.pending, debt.dropped, debt.oldest), (bytes, 1, 1, Some(at(NOW + 1))));
+    let of_another = Query { origin: ServiceIdentity { name: Some("another".to_owned()), ..ServiceIdentity::default() }, ..Query::from(QueueFilter::default()) };
+    assert_eq!(store.read(&of_another, at(NOW + 1)).await?.records.iter().map(|queue| queue.pending).collect::<Vec<_>>(), [0], "nothing of another service waits");
     let record = texts(&logs(&[], vec![line(NOW, "record")]));
     assert_eq!(stored(&store).await?, [record.clone(), record]);
     store.apply_retention(policy(NonZero::new(1), None), at(NOW + 1)).await?;
@@ -111,6 +113,20 @@ async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_i
     let want = [vec![first, second], vec!["refused".to_owned()], vec![fourth], vec![fifth]];
     let want = want.map(|lines| texts(&logs(&[], lines.iter().map(|text| line(NOW, text)).collect())));
     assert_eq!(stored(&store).await?, want, "entries read again after a restart are stored once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn entries_read_before_a_failure_are_stored_and_reading_goes_on_behind_them() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let refused = |_, _: &_| (ServiceIdentity::default(), line(NOW, "refused"));
+    let (first, second) = (entry("1", "first"), entry("2", "second"));
+    let failed = store.follow_journal::<Failure>("journal", stream::iter([Ok(first.clone()), Err("the reader ended".into())]), &[], refused).await;
+    assert_eq!(failed.map_err(|failure| failure.to_string()), Err("the reader ended".to_owned()));
+    assert_eq!(store.position("journal").await?.as_deref(), Some("1"));
+    store.follow_journal::<Failure>("journal", stream::iter([Ok(first), Ok(second)]), &[], refused).await?;
+    let want = ["first", "second"].map(|text| texts(&logs(&[], vec![line(NOW, text)])));
+    assert_eq!(stored(&store).await?, want);
     Ok(())
 }
 
@@ -164,6 +180,18 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
     })?;
 }
 
+#[tokio::test]
+async fn a_correction_takes_the_place_of_a_batch_that_waits_and_drops_it_where_it_is_not_sent() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    for (text, receivers) in [("first", &RECEIVERS[..]), ("corrected", &RECEIVERS[..1])] {
+        store.record(&note(text), at(NOW), Some(Uuid::nil()), receivers).await?;
+    }
+    let queues = store.read(&Query::from(QueueFilter::default()), at(NOW)).await?.records;
+    let read = queues.iter().map(|queue| (queue.destination.as_str(), queue.pending, queue.dropped)).collect::<Vec<_>>();
+    assert_eq!(read, [("archive", 0, 1), ("collector", 1, 0)]);
+    Ok(())
+}
+
 // --- [RECOVERY]
 
 #[tokio::test]
@@ -190,6 +218,7 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
                 sqlx::raw_sql("DROP TABLE telemetry_record").execute(&mut file).await?;
                 file.close().await?;
                 let is_indexed = cancel_after(polls, stored(&TelemetryStore::new(&path))).await.is_some();
+                let next = TelemetryStore::new(&path);
                 assert_eq!(stored(&next).await?, whole, "written and indexed again after {polls} polls");
                 let found = next.read(&everything(BatchFilter { contains: Some("second".to_owned()), ..BatchFilter::default() }), at(NOW)).await?;
                 assert_eq!(found.records.len(), 1, "words are found after {polls} polls");
@@ -199,6 +228,24 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
             .buffered(8)
     );
     while !stops.try_next().await?.ok_or("polls without an end")? {}
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_store_answers_whole_after_another_process_emptied_its_index() -> Result<(), Failure> {
+    let (folder, store) = temporary_store()?;
+    let failed = |second, text| LogRecord { severity_number: 17, ..line(second, text) };
+    for batch in [note("first"), logs(&[], vec![failed(NOW, "declined"), line(NOW, "paid"), failed(NOW + 1, "expired")]), note("third")] {
+        store.record(&batch, at(NOW), None, &[]).await?;
+    }
+    let failures = async || Ok::<_, Failure>(store.read(&everything(ErrorFilter::default()), at(10 * NOW)).await?.records.into_iter().filter_map(|group| group.exception.message).collect::<Vec<_>>());
+    let whole = stored(&store).await?;
+    assert_eq!(failures().await?, ["expired", "declined"], "a batch has more than one failure");
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
+    for table in ["source", "text", "record", "error", "resource", "usage"] {
+        sqlx::raw_sql(AssertSqlSafe(format!("DELETE FROM telemetry_{table}"))).execute(&mut file).await?;
+    }
+    assert_eq!((stored(&store).await?, failures().await?), (whole, vec!["expired".to_owned(), "declined".to_owned()]));
     Ok(())
 }
 

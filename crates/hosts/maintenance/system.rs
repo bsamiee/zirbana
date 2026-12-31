@@ -34,14 +34,11 @@ pub struct Boot {
 
 impl Boot {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        const MACHINE_ID: &str = "/etc/machine-id";
-        const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
-        let files = machine.contents::<Vec<u8>>([MACHINE_ID, BOOT_ID].map(Path::new)).await?;
-        let id = |path: &str| {
-            let text = files.get(Path::new(path)).ok_or_else(|| machine.malformed(format!("ID in `{path}`"), None))?;
-            Uuid::try_parse_ascii(text.trim_ascii()).map_err(|source| machine.malformed(format!("ID in `{path}`"), Some(source.into())))
-        };
-        Ok(Self { host: id(MACHINE_ID)?, id: id(BOOT_ID)? })
+        const SUBJECT: &str = "ID of itself or its boot";
+        const IDS: &str = r"for file in /etc/machine-id /proc/sys/kernel/random/boot_id; do cat -- $file && printf '\0' || exit; done";
+        let ids = machine.record::<2>(SUBJECT, shell(IDS)).await?;
+        let [host, id] = ids.try_map(|id| Uuid::try_parse_ascii(id.trim_ascii()).map_err(|source| machine.malformed(SUBJECT, Some(source.into()))))?;
+        Ok(Self { host, id })
     }
 }
 
@@ -55,7 +52,6 @@ pub struct System {
 
 impl System {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        const SUBJECT: &str = "kernel and pending restart";
         const FACTS: &str = r#"
             uname -r
             printf '\0'
@@ -71,11 +67,8 @@ impl System {
             done
             printf '\0'"#;
         let root = machine.root();
-        let (boot, reply) = join(Boot::observe(machine), root.exec(shell(&[RUNS_REPLACED_CODE, FACTS].join("\n")).args([PENDING]))).await;
-        let reply = reply?;
-        let records = machine.records::<4>(SUBJECT, &reply)?;
-        let [facts] = records.as_slice() else { return Err(machine.malformed(SUBJECT, None)) };
-        let [kernel, selected, written, waiting] = facts.map(String::from_utf8_lossy);
+        let (boot, facts) = join(Boot::observe(machine), root.record("kernel and pending restart", shell(&[RUNS_REPLACED_CODE, FACTS].join("\n")).args([PENDING]))).await;
+        let [kernel, selected, written, waiting] = facts?.map(String::from_utf8_lossy_owned);
         let version = |image: &str| Path::new(image).file_name()?.to_str()?.strip_prefix("vmlinuz-").map(str::to_owned);
         let (kernel, selected) = (kernel.trim_ascii().to_owned(), version(selected.trim_ascii()));
         let written = written.lines().filter_map(version).collect::<BTreeSet<_>>();

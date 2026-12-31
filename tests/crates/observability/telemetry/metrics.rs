@@ -1,16 +1,15 @@
-use std::collections::BTreeSet;
-
 use itertools::Itertools;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram as ExplicitHistogram, HistogramDataPoint, Metric, Sum, exponential_histogram_data_point::Buckets, metric,
 };
 use proptest::sample::{select, subsequence};
-use proptest::{collection::vec, option, prop_assert, prop_assert_eq, prop_oneof, property_test, strategy::Strategy, test_runner::TestCaseError};
+use proptest::{collection::vec, prop_assert, prop_assert_eq, prop_oneof, property_test, strategy::Strategy, test_runner::TestCaseError};
 use rstest::rstest;
-use zirbana_telemetry::metrics::{Histogram, Instrument, Point, Series, Spacing, number, points};
+use zirbana_telemetry::metrics::{Instrument, Observation, Point, number, points};
+use zirbana_telemetry::{Histogram, Spacing};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes};
+use crate::fixtures::{Failure, at, attributes};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -125,27 +124,10 @@ fn a_percentile_carries_the_bounds_that_are_certain(
 
 // --- [POINTS]
 
-#[property_test]
-fn points_read_back_as_stated_under_one_metric_for_each_name(
-    #[strategy = vec((select(vec!["done", "waiting"]), select(INSTRUMENTS.to_vec()), option::of(0..9_u64), 1..9_u64, 0..100_u32), 0..12)] sent: Vec<(&'static str, Instrument, Option<u64>, u64, u32)>,
-) {
-    let stated = sent.iter().map(|&(name, instrument, start, time, value)| Series { time: at(time), start: start.map(at), name, unit: "{job}", instrument }.point(number(value.into()), []));
-    let held = zirbana_telemetry::metrics::metrics(stated);
-    prop_assert_eq!(held.len(), sent.iter().map(|&(name, instrument, ..)| (name, instrument)).collect::<BTreeSet<_>>().len());
-    let read = held.iter().flat_map(points).flat_map(Point::readings);
-    let read = read.map(|reading| (reading.name.into_owned(), reading.instrument, reading.point.start_time_unix_nano, reading.point.time_unix_nano, reading.value));
-    let expected = sent
-        .into_iter()
-        .sorted_by_key(|&(name, instrument, ..)| (name, instrument))
-        .map(|(name, instrument, start, time, value)| (name.to_owned(), instrument, start.filter(|start| *start <= time).unwrap_or(0) * SECOND, time * SECOND, Some(f64::from(value))));
-    prop_assert_eq!(read.sorted_by_key(|(name, instrument, ..)| (name.clone(), *instrument)).collect::<Vec<_>>(), expected.collect::<Vec<_>>());
-}
-
 #[test]
 fn a_sum_of_an_unstated_period_claims_none() {
-    let (_, point) = Series { time: at(1), start: None, name: "jobs", unit: "", instrument: Instrument::Counter }.point(number(4), []);
-    let metric =
-        Metric { data: Some(metric::Data::Sum(Sum { data_points: vec![point], aggregation_temporality: AggregationTemporality::Unspecified.into(), is_monotonic: true })), ..Metric::default() };
+    let data_points = Observation { time: at(1), start: None }.points([], [("jobs", "", Instrument::Counter, Some(number(4)))]).map(|(_, point)| point).collect();
+    let metric = Metric { data: Some(metric::Data::Sum(Sum { data_points, aggregation_temporality: AggregationTemporality::Unspecified.into(), is_monotonic: true })), ..Metric::default() };
     assert_eq!(points(&metric).flat_map(Point::readings).map(|reading| (reading.instrument, reading.value)).collect::<Vec<_>>(), [(Instrument::Gauge, Some(4.0))]);
 }
 
@@ -153,7 +135,6 @@ fn a_sum_of_an_unstated_period_claims_none() {
 #[case::left("down", &[("down", 1), ("up", 0)])]
 #[case::unknown("lost", &[("down", 0), ("lost", 1), ("up", 0)])]
 fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] expected: &[(&str, i64)]) {
-    let link = Series { time: at(1), start: None, name: "link", unit: "", instrument: Instrument::UpDownCounter };
-    let sent = link.states("state", &["down", "up"], [held]).map(|(_, point)| (point.attributes, point.value)).collect::<Vec<_>>();
+    let sent = Observation { time: at(1), start: None }.states("link", "", "state", &["down", "up"], [held]).map(|(_, point)| (point.attributes, point.value)).collect::<Vec<_>>();
     assert_eq!(sent, expected.iter().map(|(state, count)| (attributes(&[("state", *state)]), Some(Value::AsInt(*count)))).collect::<Vec<_>>());
 }

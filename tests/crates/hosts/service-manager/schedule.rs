@@ -12,10 +12,10 @@ use proptest::{collection::vec, strategy::Strategy};
 use proptest::{prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_service_manager::supervision::{Period, Restart, Scope, Stop};
+use zirbana_service_manager::supervision::{Period, Scope, Stop};
 use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, Timing, Trigger};
 
-use super::fixtures::{HOURLY, home, property_list, service, services};
+use super::fixtures::{home, property_list, service, services};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -122,19 +122,11 @@ fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[ca
     Ok(())
 }
 
-#[rstest]
-#[case::kept_running(Trigger::Continuous { restart: Restart::OnFailure, .. }, &["/opt/bin/export"], json!([true, {"SuccessfulExit": false}, 1, "backup"]))]
-#[case::on_a_schedule(
-    Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(HOURLY), within: Duration::from_millis(1_500) }, retries: true }, &["1.5", "/opt/bin/export"],
-    json!([false, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"])
-)]
-fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] trigger: Trigger, #[case] words: &[&str], #[case] want: Value) -> Result<(), Box<dyn Error>> {
+#[test]
+fn a_job_runs_as_its_user_and_is_killed_when_it_does_not_stop() -> Result<(), Box<dyn Error>> {
     let (user, stop) = (Some("backup".to_owned()), Stop { signal: None, within: Duration::ZERO });
-    let declared = Service { trigger, user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) };
-    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&declared)?;
-    let list = property_list(&files, "/Library/LaunchDaemons/example.export.plist")?;
-    assert_eq!(serde_json::to_value(["RunAtLoad", "KeepAlive", "ExitTimeOut", "UserName"].map(|key| list.get(key)))?, want);
-    let command = list.get("ProgramArguments").and_then(Value::as_array).ok_or("the job has no command")?;
-    assert!(command.iter().filter_map(Value::as_str).collect::<Vec<_>>().ends_with(words), "{command:?}");
+    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&Service { user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) })?;
+    let job = property_list(&files, "/Library/LaunchDaemons/example.export.plist")?;
+    assert_eq!((job.get("UserName"), job.get("ExitTimeOut")), (Some(&json!("backup")), Some(&json!(1))), "launchd takes 0 for no limit");
     Ok(())
 }

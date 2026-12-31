@@ -22,7 +22,8 @@ use crate::reader::{Language, Reader};
 
 const LIBRARY: &str = "zirbana";
 const MARKER: &str = "__init__.py";
-const LOCKFILES: [&str; 3] = ["uv.lock", "poetry.lock", "pylock.toml"];
+const REQUIREMENTS: &str = "requirements.txt";
+const LOCKFILES: [&str; 4] = ["uv.lock", "poetry.lock", "pylock.toml", REQUIREMENTS];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,7 +40,7 @@ macro_rules! tables {
 tables! {
     Pyproject { build_system: Option<IgnoredAny>, project: Metadata, tool: Tool }
     Metadata { name: Option<String>, dependencies: Vec<String> }
-    Tool { hatch: Hatch, poetry: Poetry, setuptools: Setuptools, uv: Uv }
+    Tool { hatch: Hatch, poetry: Option<Poetry>, setuptools: Setuptools, uv: Uv }
     Hatch { build: HatchBuild }
     HatchBuild { packages: Option<Vec<PathBuf>>, targets: BTreeMap<String, HatchBuild> }
     Poetry { name: Option<String>, package_mode: Option<bool>, packages: Vec<PoetryPackage>, dependencies: Dependencies }
@@ -52,14 +53,20 @@ tables! {
 }
 
 impl Pyproject {
-    fn is_installed(&self) -> bool { self.tool.uv.package.or(self.tool.poetry.package_mode).unwrap_or(self.build_system.is_some()) }
+    fn package_setting(&self) -> Option<&'static str> {
+        let (is_package, setting) = match (self.tool.uv.package, &self.tool.poetry) {
+            (None, Some(poetry)) => (poetry.package_mode.unwrap_or(true), "tool.poetry.package-mode"),
+            (stated, _) => (stated.unwrap_or(self.build_system.is_some()), "tool.uv.package"),
+        };
+        is_package.then_some(setting)
+    }
 
     fn packages(&self) -> Vec<PathBuf> {
         let Tool { hatch, poetry, uv, .. } = &self.tool;
         let wheel = hatch.build.targets.get("wheel").and_then(|wheel| wheel.packages.as_ref());
         let configured = wheel.or(hatch.build.packages.as_ref()).into_iter().flatten().cloned();
-        let included = poetry.packages.iter().filter(|package| package.is_in_wheels()).map(|package| package.from.join(&package.include));
-        let named = self.project.name.as_ref().or(poetry.name.as_ref()).map(|name| distribution(name).replace('-', "_"));
+        let included = poetry.iter().flat_map(|poetry| &poetry.packages).filter(|package| package.is_in_wheels()).map(|package| package.from.join(&package.include));
+        let named = self.project.name.as_ref().or(poetry.as_ref().and_then(|poetry| poetry.name.as_ref())).map(|name| distribution(name).replace('-', "_"));
         let modules = uv.build_backend.name.as_ref().map_or_else(|| named.as_deref().into_iter().collect(), texts);
         let roots = uv.build_backend.root.clone().map_or_else(|| vec![PathBuf::from("src"), PathBuf::new()], |root| vec![root]);
         let built = modules.iter().cartesian_product(&roots).map(|(name, root)| root.join(name.split('.').collect::<PathBuf>()));
@@ -104,7 +111,7 @@ fn locate_in_folder(folder: &Path, root: &Path, has_clients: bool) -> Result<Rea
     let text = text.map_or_else(|| fs_err::read_dir(folder).map(|_| String::new()), Ok).map_err(inaccessible(folder))?;
     let project = &decode::<Pyproject>(file, &text)?;
     let parent = module_folder(file, folder, project)?;
-    let listed = project.tool.setuptools.packages.iter().filter(|_| project.is_installed()).flat_map(texts).collect_vec();
+    let listed = project.tool.setuptools.packages.iter().filter(|_| project.package_setting().is_some()).flat_map(texts).collect_vec();
     let package = listed.iter().find(|name| parent.ends_with(name.replace('.', "/"))).or(listed.first());
     let written = iter::chain([LAYOUT.folder.to_owned()], has_clients.then(|| format!("{}.clients", LAYOUT.folder)));
     let mut unlisted = written.filter_map(|resources| Some(format!("{}.{resources}", package?))).filter(|resources| !listed.contains(&resources.as_str()));
@@ -132,23 +139,23 @@ fn module_folder(file: &Path, folder: &Path, project: &Pyproject) -> Result<Path
     let source = folder.join("src");
     let (in_source, in_folder) = (directory_entries(&source)?, directory_entries(folder)?);
     let [has_source_scripts, has_scripts] = [&in_source, &in_folder].map(|entries| entries.iter().any(|path| path.extension().is_some_and(|extension| extension == "py")));
-    if !project.is_installed() {
-        return Ok(if has_source_scripts { source } else { folder.to_owned() });
-    }
+    let Some(setting) = project.package_setting() else { return Ok(if has_source_scripts { source } else { folder.to_owned() }) };
     let is_code = |path: &&PathBuf| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.') && !["test", "tests", LAYOUT.folder].contains(&name));
     let below = |entries: &BTreeSet<PathBuf>| entries.iter().filter(is_code).map(|child| directory_entries(child)).flatten_ok().collect::<Result<Vec<_>, _>>();
     let (below_source, below_folder) = (below(&in_source)?, below(&in_folder)?);
     let candidates = iter::chain(&in_source, &below_source).chain(&in_folder).chain(&below_folder).filter(is_code);
     let package = first_entry(candidates, MARKER, fs::Metadata::is_file)?.or(packages.first().filter(|_| !has_source_scripts && !has_scripts));
-    package.cloned().ok_or_else(|| refused(file, format_args!("installs no package for `{}`. Move its modules into one, or set `tool.uv.package = false`", LAYOUT.folder)))
+    package.cloned().ok_or_else(|| refused(file, format_args!("installs no package for `{}`. Move its modules into one, or set `{setting} = false`", LAYOUT.folder)))
 }
 
 fn distributions(project: &Pyproject, folder: &Path, root: &Path) -> Result<BTreeSet<String>, ProjectError> {
-    let requirements = &folder.join("requirements.txt");
-    let pinned = existing(fs_err::read_to_string(requirements)).map_err(inaccessible(requirements))?.unwrap_or_default();
+    let (lock, pinned) = match nearest(folder, root, &LOCKFILES)? {
+        Some((file, text)) if file.ends_with(REQUIREMENTS) => (Lock::default(), text),
+        Some((file, text)) => (decode::<Lock>(&file, &text)?, String::new()),
+        None => (Lock::default(), String::new()),
+    };
     let stated = project.project.dependencies.iter().map(String::as_str).chain(pinned.lines()).filter_map(certain_requirement);
-    let declared = iter::chain(stated, project.tool.poetry.dependencies.certain.iter().cloned()).collect_vec();
-    let lock = nearest(folder, root, &LOCKFILES)?.map(|(file, text)| decode::<Lock>(&file, &text)).transpose()?.unwrap_or_default();
+    let declared = iter::chain(stated, project.tool.poetry.iter().flat_map(|poetry| &poetry.dependencies.certain).cloned()).collect_vec();
     let packages = lock.package.iter().map(|package| (distribution(&package.name), &package.dependencies.certain)).collect_vec();
     let edges = packages.iter().flat_map(|(package, dependencies)| dependencies.iter().map(move |dependency| (package.as_str(), dependency.as_str())));
     let graph: DiGraphMap<&str, ()> = DiGraphMap::from_edges(edges);

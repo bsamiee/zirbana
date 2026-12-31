@@ -1,67 +1,58 @@
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use url::Url;
 use uuid::Uuid;
 use zirbana::app::api::Protocol;
 use zirbana::app::process::{Grpc, Probe, Ready};
-use zirbana::daemon::HostDuty;
 use zirbana::environment::Environment;
+use zirbana::errors::Subject;
 use zirbana::monitoring::{DefaultAlert, Indicator, Objective};
-use zirbana::names::Name;
-use zirbana::project::Document;
+use zirbana::names::{Name, VariableName};
 use zirbana::reference::{Address, Id, Kind};
 use zirbana::route::{Target, Visibility};
-use zirbana::telemetry::Alert;
+use zirbana::telemetry::{AlertReceiver, AlertTransport, Scrape};
 use zirbana_machine::Machine;
-use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{AlertIdentity, Evaluation, Receiver, Rule, Silence};
+use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, Coverage, Evaluation, Receiver, Rule, Silence};
 use zirbana_monitoring::thresholds::{MetricRule, Reading};
+use zirbana_monitoring::{InvalidSetting, MonitoringStore};
 use zirbana_placement::placement::Placement;
 use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
 use self::heartbeat::{Leadership, Report};
-use self::notifications::ReceiverSettings;
-use self::roles::{Roles, installed, installed_stores, judges};
+use self::roles::{Roles, Turn};
+use super::duties::HostDuties;
+use super::monitors::{StoreQuery, send};
+use super::service::Settings;
+use super::{Supplied, collection, supplied_headers};
 use crate::DeploymentError;
 use crate::accounts::Secrets;
+use crate::accounts::credentials::Secret;
+use crate::accounts::requirements::unset;
+use crate::definition::values::public_url;
 use crate::host::Run;
-use crate::host::paths::{EngineHome, Location};
-use crate::machines::daemons::settings_path;
-use crate::observation::collection;
-use crate::observation::duties::HostDuties;
-use crate::observation::service::Settings;
-use crate::observation::stores::{StoreQuery, first_answer};
 use crate::operator::Operator;
-use crate::plan::inventory::each;
-use crate::state::Snapshot;
 use crate::state::controllers::{Session, observe_enrollment};
-use crate::state::work::duties::MonitorSettings;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod continuity;
 mod evaluation;
 mod heartbeat;
-pub(crate) mod notifications;
 mod objectives;
 mod remote;
+mod reviews;
 mod roles;
 mod turns;
-
-pub(crate) use continuity::{backups, controller, dead_letters, drift, rehearsals};
-pub(crate) use heartbeat::{ControllerHealth, heartbeat_prerequisite, moved, tell_leadership};
-pub(crate) use roles::machines;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
-const ACCEPTANCE_TIME: Duration = Duration::from_mins(5);
 const DEFAULT_RETENTION: Duration = Duration::from_hours(90 * 24);
 const ROUTES: &str = "routes";
 
@@ -69,15 +60,14 @@ const ROUTES: &str = "routes";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Alerting {
-    judging: Option<Vec<Name>>,
-    probing: Option<Vec<Name>>,
+    turns: BTreeMap<Turn, Vec<Name>>,
     measurements: Option<Measurements>,
     accept_within: Duration,
     retain: Duration,
     recovery_point: Option<Duration>,
-    disabled: BTreeSet<DefaultAlert>,
-    rules: Vec<Alert>,
-    receivers: Vec<ReceiverSettings>,
+    defaults: BTreeSet<DefaultAlert>,
+    rules: Vec<zirbana::telemetry::Alert>,
+    receivers: Supplied<Vec<AlertReceiver>>,
     routes: Vec<Route>,
     objectives: Vec<Objective>,
     definitions: BTreeSet<String>,
@@ -86,34 +76,36 @@ pub(super) struct Alerting {
 
 impl Alerting {
     pub(super) fn new(duties: &HostDuties<'_>) -> Result<Option<Self>, DeploymentError> {
-        let HostDuties { operator, environment: named, placement, machine: id, entrances, .. } = *duties;
+        const ACCEPTANCE_TIME: Duration = Duration::from_mins(5);
+        let HostDuties { operator, placement, machine: id, entrances, .. } = *duties;
+        let named = operator.environment;
         if !evaluates(named, id, entrances) {
             return Ok(None);
         }
-        let (roles, options, public) = (Roles::new(named, entrances), named.monitoring.as_ref(), routes(operator.document, named, placement)?);
-        let (judging, probing) = (roles.judging(id), roles.probing(id));
-        let is_store = roles.is_store(id);
-        let is_judged = judging.is_some() && named.is_observed();
-        let receivers = receivers(named, &operator.held, NOTIFY_TIMEOUT).filter(|_| judging.is_some()).collect::<Result<_, _>>()?;
+        let (roles, options, public) = (Roles::new(named, entrances), named.monitoring.as_ref(), operator.probed_routes(placement)?);
+        let (turns, is_store, has_routes) = (roles.turns(id), roles.is_store(id), !public.is_empty());
+        let is_judged = turns.contains_key(&Turn::Judging) && named.is_observed();
+        let receivers = named.alert_receivers().filter(|_| turns.contains_key(&Turn::Judging)).cloned().collect::<Vec<_>>();
+        self::receivers(&receivers, &operator.secrets.names, NOTIFY_TIMEOUT).try_for_each(|receiver| receiver.map(drop))?;
+        let variables = receivers.iter().flat_map(AlertReceiver::variables).cloned().collect::<Vec<_>>();
         let is_known = |performers: &[&Id<{ Kind::Machine }>]| is_store || performers.contains(&id);
         let judged = is_judged.then_some(["metrics", "machines"]).into_iter().flatten().map(str::to_owned);
-        let has_routes = !public.is_empty();
         let probed = (has_routes && is_known(&roles.probers)).then(|| ROUTES.to_owned());
         let objectives = named.objectives.iter().filter(|declared| is_known(&roles.performers(declared))).map(|declared| format!("objectives/{}", declared.name));
-        let routes = if probing.is_some() { public } else { Vec::new() };
+        let is_delegated = |default: &DefaultAlert| *default == DefaultAlert::CertificateExpiring && named.is_observed() && !is_judged;
+        let routes = if turns.contains_key(&Turn::Probing) { public } else { Vec::new() };
         Ok(Some(Self {
-            judging,
-            probing,
+            turns,
             measurements: is_judged.then(|| Measurements {
-                hosts: machines(named).filter(|machine| *machine == id || is_store).map(|machine| machine.name().to_string()).collect(),
-                scrapes: named.prometheus.iter().filter(|_| is_store || machines(named).next() == Some(id)).map(zirbana::telemetry::Scrape::identity).collect(),
+                hosts: named.hosts().map(|machine| &machine.id).filter(|machine| *machine == id || is_store).map(|machine| machine.name().to_string()).collect(),
+                scrapes: named.prometheus.iter().filter(|_| is_store || named.hosts().next().is_some_and(|first| first.id == *id)).map(Scrape::identity).collect(),
             }),
             accept_within: options.and_then(|monitoring| monitoring.heartbeat.as_ref()).map_or(ACCEPTANCE_TIME, |heartbeat| heartbeat.every.into()),
             retain: options.and_then(|monitoring| monitoring.keep).map_or(DEFAULT_RETENTION, Into::into),
             recovery_point: named.backup.as_ref().and_then(|policy| policy.continuous.as_ref()).map(|continuous| continuous.recovery_point_objective.into()),
-            disabled: options.into_iter().flat_map(|monitoring| &monitoring.disabled).copied().chain((named.is_observed() && !is_judged).then_some(DefaultAlert::CertificateExpiring)).collect(),
+            defaults: named.default_alerts().into_iter().filter(|default| !is_delegated(default)).collect(),
             rules: named.alerts.clone(),
-            receivers,
+            receivers: Supplied::new(receivers, variables.iter(), &operator.secrets),
             routes,
             objectives: named.objectives.iter().filter(|declared| roles.performers(declared).contains(&id)).cloned().collect(),
             definitions: judged.chain(probed).chain(objectives).collect(),
@@ -121,17 +113,14 @@ impl Alerting {
         }))
     }
 
-    pub(super) async fn enroll(&self, duties: &HostDuties<'_>, machine: &Machine) -> Result<(), DeploymentError> {
-        let HostDuties { operator, environment, .. } = *duties;
+    pub(super) async fn enroll(&self, operator: &Operator<'_>, machine: &Machine, settings: &Path) -> Result<(), DeploymentError> {
         if self.report.is_none() {
             return Ok(());
         }
-        let main = operator.store().await?.environment(environment.id.name());
-        let settings = settings_path(&operator.project, HostDuty::Monitor.into_str());
-        let holder = operator.host.claimant("configure controller heartbeat");
+        let (main, holder) = (operator.partition().await?, operator.host.claimant("configure controller heartbeat"));
         observe_enrollment(&main, &holder, async |session, reader| {
             reader.require_current().await?;
-            send::<()>(machine, &settings, &Message::Leadership(session)).await
+            send::<()>(machine, settings, &Message::Leadership(session)).await
         })
         .await
     }
@@ -166,8 +155,9 @@ struct Monitor<'settings> {
 
 impl<'settings> Monitor<'settings> {
     fn new(settings: &'settings Settings, alerting: &'settings Alerting) -> Self {
-        let receivers = alerting.receivers.iter().filter_map(|declared| declared.receiver().inspect_err(|error| tracing::warn!(%error, "alert receiver unavailable")).ok());
-        Self { settings, alerting, alerts: MonitoringStore::new(&settings.database), observations: TelemetryStore::new(&settings.database), receivers: receivers.collect() }
+        let Supplied { declaration, secrets } = &alerting.receivers;
+        let receivers = receivers(declaration, secrets, NOTIFY_TIMEOUT).filter_map(|receiver| receiver.inspect_err(|error| tracing::warn!(%error, "alert receiver unavailable")).ok()).collect();
+        Self { settings, alerting, alerts: MonitoringStore::new(&settings.database), observations: TelemetryStore::new(&settings.database), receivers }
     }
 
     async fn answer(&self, request: Request, now: Timestamp) -> Result<serde_json::Value, DeploymentError> {
@@ -206,19 +196,67 @@ pub(crate) enum Request {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn metric(alert: &Alert, origin: &ServiceIdentity) -> (MetricRule, ServiceIdentity) {
+// --- [RULES]
+
+pub(crate) fn metric(alert: &zirbana::telemetry::Alert, origin: &ServiceIdentity) -> MetricRule {
     let (rule, reading) = (Rule { severity: alert.severity, ..alert.rule.clone() }, if alert.rate { Reading::Rate } else { Reading::Value });
-    (MetricRule { rule, metric: alert.metric.clone(), reading, .. }, ServiceIdentity { name: alert.service.as_ref().map(ToString::to_string), ..origin.clone() })
+    MetricRule { rule, metric: alert.metric.clone(), origin: ServiceIdentity { name: alert.service.as_ref().map(ToString::to_string), ..origin.clone() }, reading, .. }
 }
 
-pub(crate) fn receivers(named: &Environment, secrets: &Secrets, timeout: Duration) -> impl Iterator<Item = Result<ReceiverSettings, DeploymentError>> {
-    named.alert_receivers().map(move |receiver| ReceiverSettings::resolve(receiver, secrets, timeout))
+fn raised<Evidence>(rule: DefaultAlert, subject: impl IntoIterator<Item = (&'static str, String)>, state: AlertState, evidence: Evidence) -> Alert<Evidence> {
+    let subject = subject.into_iter().map(|(label, value)| (label.to_owned(), value)).collect();
+    Alert { rule: rule.to_string(), subject, state, severity: rule.severity(), since: None, evidence }
 }
+
+fn evaluation<Evidence>(
+    defaults: &BTreeSet<DefaultAlert>,
+    judged: impl IntoIterator<Item = DefaultAlert>,
+    alerts: impl IntoIterator<Item = Alert<Evidence>>,
+    coverage: Coverage,
+) -> Evaluation<Evidence> {
+    let rules = judged.into_iter().filter(|rule| defaults.contains(rule)).map(|rule| rule.to_string());
+    Evaluation { rules: rules.collect(), alerts: alerts.into_iter().collect(), coverage }
+}
+
+// --- [RECEIVERS]
+
+pub(crate) fn receivers<'declared>(
+    declared: impl IntoIterator<Item = &'declared AlertReceiver>,
+    secrets: &BTreeMap<String, SecretString>,
+    timeout: Duration,
+) -> impl Iterator<Item = Result<Receiver, DeploymentError>> {
+    declared.into_iter().map(move |declared| receiver(declared, secrets, timeout).map_err(|error| error.during(format!("configure alert receiver {}", declared.name))))
+}
+
+fn receiver(AlertReceiver { name, transport, minimum, timeout }: &AlertReceiver, secrets: &BTreeMap<String, SecretString>, default: Duration) -> Result<Receiver, DeploymentError> {
+    let secret = |variable: &VariableName| secrets.get(variable.as_ref()).ok_or_else(|| unset(&Secret::Named(variable.clone()), Subject::Backend));
+    let (name, timeout) = (name.as_ref(), timeout.map_or(default, Into::into));
+    let receiver = match transport {
+        AlertTransport::Webhook { endpoint, headers } => Receiver::webhook(name, endpoint.as_ref().clone(), supplied_headers(headers.iter().flatten(), secrets)?, timeout),
+        AlertTransport::Slack { url } => {
+            let endpoint = secret(url)?.expose_secret().parse().map_err(|_| InvalidSetting { setting: "Slack webhook", reason: "requires an HTTP or HTTPS URL".to_owned() })?;
+            Receiver::slack(name, endpoint, timeout)
+        }
+        AlertTransport::PagerDuty { routing_key, endpoint } => Receiver::pagerduty(name, endpoint.as_ref().map(|endpoint| endpoint.as_ref().clone()), secret(routing_key)?.clone(), timeout),
+        AlertTransport::Mail { relay, from, to } => Receiver::mail(name, secret(relay)?, from.as_ref(), to.as_ref(), timeout),
+    };
+    Ok(receiver?.with_minimum(*minimum))
+}
+
+// --- [REQUIREMENTS]
 
 pub(crate) fn enabled(named: &Environment) -> bool { named.is_observed() || !named.objectives.is_empty() }
 
+pub(crate) fn evaluates(named: &Environment, id: &Id<{ Kind::Machine }>, entrances: &BTreeSet<Id<{ Kind::Machine }>>) -> bool {
+    let roles = Roles::new(named, entrances);
+    enabled(named) && (roles.probes(id) || roles.turns(id).contains_key(&Turn::Judging))
+}
+
+pub(crate) fn needed(named: &Environment, id: &Id<{ Kind::Machine }>, entrances: &BTreeSet<Id<{ Kind::Machine }>>) -> bool { named.is_observed() || evaluates(named, id, entrances) }
+
 pub(crate) fn requirements(named: &Environment, secrets: &Secrets) -> impl Iterator<Item = DeploymentError> {
-    let defaults = (enabled(named) && judges(named).is_empty()).then(|| DeploymentError::Destination { name: named.id.to_string(), reason: "monitoring needs a deployed machine".to_owned() });
+    let has_machine = named.hosts().next().is_some() || collection::stores(named).next().is_some();
+    let defaults = (enabled(named) && !has_machine).then(|| DeploymentError::Destination { name: named.id.to_string(), reason: "monitoring needs a deployed machine".to_owned() });
     let period = collection::period(named);
     let objectives = named.objectives.iter().filter_map(move |declared| {
         let target = match &declared.of {
@@ -227,46 +265,40 @@ pub(crate) fn requirements(named: &Environment, secrets: &Secrets) -> impl Itera
         };
         target.and_then(|()| objectives::objective(declared, period)).err().map(|error| DeploymentError::from(error).during(format!("configure objective {}", declared.name)))
     });
-    let receivers = named
-        .alert_receivers()
-        .filter(move |receiver| receiver.variables().all(|name| secrets.names.contains_key(name.as_ref())))
-        .filter_map(move |receiver| ReceiverSettings::resolve(receiver, secrets, NOTIFY_TIMEOUT).and_then(|settings| settings.receiver().map(drop)).err());
-    defaults.into_iter().chain(objectives).chain(receivers)
+    let supplied = named.alert_receivers().filter(|receiver| receiver.variables().all(|name| secrets.names.contains_key(name.as_ref())));
+    let receivers = receivers(supplied, &secrets.names, NOTIFY_TIMEOUT).filter_map(Result::err);
+    let is_apart = named.monitoring.as_ref().is_some_and(|monitoring| monitoring.heartbeat.is_some()) && collection::stores(named).next().is_none() && named.hosts().nth(1).is_some();
+    let heartbeat = is_apart.then(|| crate::errors::unsupported_by(named.id.name(), "a monitoring heartbeat across machines needs a shared observation store"));
+    defaults.into_iter().chain(objectives).chain(receivers).chain(heartbeat)
 }
 
-fn rule(disabled: Option<&BTreeSet<DefaultAlert>>, alerts: &[Alert], default: DefaultAlert) -> Option<String> {
-    let name = default.to_string();
-    (disabled.is_none_or(|disabled| !disabled.contains(&default)) && !alerts.iter().any(|alert| alert.rule.name == name)).then_some(name)
+impl Operator<'_> {
+    pub(crate) fn probed_routes(&self, placement: &Placement) -> Result<Vec<Route>, DeploymentError> {
+        let health = |target: &Address| {
+            let run = placement.run(target)?;
+            let process = self.document.apps.iter().find(|app| app.id == run.process.app)?.process(&run.process.process)?;
+            match process.lifecycle(run.port).ready {
+                Some(Ready { probe: Probe::Grpc(Grpc { service, .. }), .. }) if process.protocol() == Protocol::Http2 => Some(Question::Health { service }),
+                _ => None,
+            }
+        };
+        let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public && route.hostname.wildcard_domain().is_none());
+        let routes = public.filter_map(|route| Some((route, route.route.target.declared()?, public_url(self.environment, route).ok()?))).map(|(route, target, url)| {
+            let path = route.route.path.as_ref().map_or("/", AsRef::as_ref);
+            let endpoint = format!("{url}{path}").parse().map_err(|error: url::ParseError| InvalidSetting { setting: "route", reason: error.to_string() })?;
+            Ok(Route { endpoint, target: route.route.target.clone(), question: health(target).filter(|_| path == "/").unwrap_or(Question::Page) })
+        });
+        routes.collect()
+    }
 }
 
-pub(crate) fn needed(named: &Environment, id: &Id<{ Kind::Machine }>, entrances: &BTreeSet<Id<{ Kind::Machine }>>) -> bool { named.is_observed() || evaluates(named, id, entrances) }
+// --- [MACHINE]
 
-pub(crate) fn evaluates(named: &Environment, id: &Id<{ Kind::Machine }>, entrances: &BTreeSet<Id<{ Kind::Machine }>>) -> bool {
-    let roles = Roles::new(named, entrances);
-    enabled(named) && (roles.judging(id).is_some() || roles.probes(id))
-}
-
-pub(crate) fn routes(document: &Document, named: &Environment, placement: &Placement) -> Result<Vec<Route>, DeploymentError> {
-    let health = |target: &Address| {
-        let run = placement.processes.iter().find(|run| Address::from(&run.process) == *target)?;
-        let process = document.apps.iter().find(|app| app.id == run.process.app)?.process(&run.process.process)?;
-        match process.lifecycle(run.port).ready {
-            Some(Ready { probe: Probe::Grpc(Grpc { service, .. }), .. }) if process.protocol() == Protocol::Http2 => Some(Question::Health { service }),
-            _ => None,
-        }
-    };
-    let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public && route.hostname.wildcard_domain().is_none());
-    let routes = public.filter_map(|route| Some((route, route.route.target.declared()?, crate::definition::values::public_url(named, route).ok()?))).map(|(route, target, url)| {
-        let path = route.route.path.as_ref().map_or("/", AsRef::as_ref);
-        let endpoint = format!("{url}{path}").parse().map_err(|error: url::ParseError| zirbana_monitoring::InvalidSetting { setting: "route", reason: error.to_string() })?;
-        Ok(Route { endpoint, target: route.route.target.clone(), question: health(target).filter(|_| path == "/").unwrap_or(Question::Page) })
-    });
-    routes.collect()
-}
-
-pub(super) async fn evaluate(run: &Run, settings: &Settings, alerting: &Alerting) -> Result<(), DeploymentError> {
-    let monitor = Monitor::new(settings, alerting);
-    run.serve(async || monitor.watch(run).await).await
+impl Settings {
+    pub(super) async fn evaluate(&self, run: &Run, alerting: &Alerting) -> Result<(), DeploymentError> {
+        let monitor = Monitor::new(self, alerting);
+        run.serve(async || monitor.watch(run).await).await
+    }
 }
 
 pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin) -> Result<(), DeploymentError> {
@@ -274,7 +306,7 @@ pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output:
     input.read_to_end(&mut encoded).await?;
     let settings = async || Settings::read(path).await;
     let answer = match zirbana::decoding::read(&encoded)? {
-        Message::Leadership(session) => serde_json::to_value(Leadership::revise(path, move |held| held.told(session)).await?)?,
+        Message::Leadership(session) => serde_json::to_value(Leadership::revise(path, move |leadership| leadership.told(session)).await?)?,
         Message::Query(query) => query.answer(&TelemetryStore::new(&settings().await?.database)).await?,
         Message::Alerts(request) => {
             let settings = settings().await?;
@@ -287,50 +319,6 @@ pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output:
     Ok(())
 }
 
-async fn connection(operator: &Operator<'_>, named: &Environment, state: &Snapshot, id: &Id<{ Kind::Machine }>) -> Result<Machine, DeploymentError> {
-    let declared = named.machines.iter().find(|machine| machine.id == *id).ok_or_else(|| DeploymentError::Unplanned { name: id.name().clone() })?;
-    Ok(Machine::from(operator.connections(named).client(declared, state).await?))
-}
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(super) async fn exchange<Answer: DeserializeOwned>(
-    operator: &Operator<'_>,
-    named: &Environment,
-    state: &Snapshot,
-    id: &Id<{ Kind::Machine }>,
-    message: &Message,
-) -> Result<Answer, DeploymentError> {
-    let machine = connection(operator, named, state, id).await?;
-    send(&machine, &settings_path(&operator.project, HostDuty::Monitor.into_str()), message).await
-}
-
-async fn send<Answer: DeserializeOwned>(machine: &Machine, settings: &Path, message: &Message) -> Result<Answer, DeploymentError> {
-    let engine = EngineHome::System.path(Location::CurrentEngine);
-    let answer = machine.root().open([engine.as_os_str(), "internal".as_ref(), "alert-request".as_ref(), settings.as_os_str()]).await?.success(serde_json::to_vec(message)?.as_slice()).await?;
-    Ok(zirbana::decoding::read(&answer)?)
-}
-
-pub(crate) async fn on_monitors<Answer: DeserializeOwned>(
-    run: &Run,
-    operator: &Operator<'_>,
-    named: &Environment,
-    selected: Option<&Name>,
-    message: &Message,
-) -> Result<Vec<(Name, Result<Answer, DeploymentError>)>, DeploymentError> {
-    run.bounded(async || {
-        let state = &operator.state().await?;
-        let deployed = state.declared.as_deref().unwrap_or(named);
-        let ask = async |id: &Id<{ Kind::Machine }>| exchange(operator, deployed, state, id, message).await;
-        let stores = installed_stores(deployed, state);
-        if selected.is_none() && !stores.is_empty() {
-            let asked = first_answer(stores, ask).await;
-            let asked = asked.map_or_else(|failures| failures.into_iter().map(|(id, error)| (id, Err(error))).collect(), |(id, answer)| vec![(id, Ok(answer))]);
-            return Ok(asked.into_iter().map(|(id, answer)| (id.name().clone(), answer)).collect());
-        }
-        let is_asked = |(id, settings): &(&Id<{ Kind::Machine }>, &MonitorSettings)| selected.map_or_else(|| settings.alerting.is_some(), |chosen| id.name() == chosen);
-        let candidates = installed(deployed, state).filter(is_asked).map(|(id, _)| id).collect::<Vec<_>>();
-        (!candidates.is_empty())
-            .ok_or_else(|| DeploymentError::Destination { name: selected.unwrap_or_else(|| deployed.id.name()).to_string(), reason: "no deployed monitoring machine matches".to_owned() })?;
-        Ok(each(candidates, run.parallel, async |id| (id.name().clone(), ask(id).await)).await)
-    })
-    .await
-}
+pub(crate) use heartbeat::{ControllerHealth, moved};

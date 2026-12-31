@@ -3,26 +3,30 @@ use core::iter;
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{Declaration, Holder, Identity, ObjectReference, Records, Refusal, Survey, SyncStatus};
-use zirbana_accounts_tests::{Internet, Outcome, Shelf, online, swept};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::{Declaration, Holder, Identity, ObjectReference, Records, Refusal, Survey, Surveyed, SyncStatus};
+use zirbana_accounts_tests::{Internet, Outcome, Shelf, accounts, online, swept};
+use zirbana_compute::Compute;
 use zirbana_compute::addresses::Address;
 use zirbana_compute::attachments::Attachment;
-use zirbana_compute::inventory::{AttachmentDeclaration, Compute, Declared, Inventory};
+use zirbana_compute::inventory::{AttachmentDeclaration, Declared, Inventory};
 use zirbana_compute::machines::{Change, Machine, Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SurveySummary {
-    resources: Vec<(String, Holder, Vec<(&'static str, SyncStatus)>)>,
+    resources: Vec<(String, Holder, Vec<(String, SyncStatus)>)>,
     absent: Vec<String>,
     unread: usize,
 }
 
 impl SurveySummary {
     fn new<T>(survey: Survey<T>) -> Self {
-        let rows = survey.resources.into_iter().map(|resource| (resource.found.identity.id, resource.holder, resource.declared));
+        let rows = survey
+            .resources
+            .into_iter()
+            .map(|Surveyed { found, holder, declared, .. }| (found.identity.id, holder, declared.into_iter().map(|(field, status)| (field.into_owned(), status)).collect()));
         Self { resources: rows.sorted_by(|(left, ..), (right, ..)| left.cmp(right)).collect(), absent: survey.absent, unread: survey.failures.len() }
     }
 }
@@ -44,7 +48,7 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
         ["192.0.2.1", "192.0.2.2"].into_iter().for_each(|ip| objects.stock("reserved_ips", &format!("reserved_ips/{ip}"), &json!({ "ip": ip })));
         objects.stock("reserved_ipv6", "reserved_ipv6/2001:db8::1", &json!({ "ip": "2001:db8::1", "region_slug": "nyc1", "reserved_at": "2026-06-01T00:00:00Z" }));
     });
-    online(shelf, async |internet| run(internet, &Team::new(Client::connect("token")?, Some("nyc1".to_owned()))).await)
+    online(shelf, async |internet| run(internet, &accounts::digitalocean(Some("nyc1"))?).await)
 }
 
 async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
@@ -54,11 +58,11 @@ async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
     let objects = iter::once(ObjectReference::new::<Machine>(identity("1", "1"), Some(Uuid::from_u128(1)))).chain(addresses).collect();
     let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), .. });
     let declared = Declared {
-        machines: ["4", "5"].map(|id| Declaration::new(id, [Change::Resize(&size)])).into(),
-        disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&web) }, None), (AttachmentDeclaration { id: "gone", .. }, None)],
-        snapshots: vec![Declaration::new("nightly", [])],
-        images: vec![Declaration::new("golden", [])],
-        addresses: vec![AttachmentDeclaration { id: "192.0.2.1", attachment: Some(&web) }],
+        machines: ["4", "5"].map(|id| Declaration { id, changes: vec![Change::Resize(&size)] }).into(),
+        disks: vec![AttachmentDeclaration { id: "data", attachment: Some(&web), .. }, AttachmentDeclaration { id: "gone", .. }],
+        snapshots: vec![Declaration { id: "nightly", changes: Vec::new() }],
+        images: vec![Declaration { id: "golden", changes: Vec::new() }],
+        addresses: vec![AttachmentDeclaration { id: "192.0.2.1", attachment: Some(&web), .. }],
     };
     let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects, requests: [Uuid::from_u128(2)].into() }, &declared).await;
     [
@@ -75,8 +79,8 @@ async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
 #[test]
 fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_changes_or_conflicts_with() -> Outcome {
     account(async |_, team| {
-        let row = |id: &str, holder, declared: &[_]| (id.to_owned(), holder, declared.to_vec());
-        let [owner, size, attached, assigned] = ["owner", "size", "attached", "assigned"].map(|field| (field, SyncStatus::OutOfSync));
+        let row = |id: &str, holder, declared: &[(&str, SyncStatus)]| (id.to_owned(), holder, declared.iter().map(|&(field, status)| (field.to_owned(), status)).collect());
+        let [owner, size, attached] = ["owner", "size", "attached"].map(|field| (field, SyncStatus::OutOfSync));
         let machines = vec![
             row("1", Holder::Project, &[]),
             row("2", Holder::Project, &[]),
@@ -84,7 +88,7 @@ fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_changes_or_
             row("4", Holder::Other("payments".to_owned()), &[("owner", SyncStatus::Refused(Refusal::Foreign)), size]),
             row("5", Holder::Nobody, &[owner, size]),
         ];
-        let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", SyncStatus::Synced), assigned]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
+        let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", SyncStatus::Synced), attached]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
         let others = [row("data", Holder::Nobody, &[owner, attached]), row("nightly", Holder::Nobody, &[owner]), row("golden", Holder::Nobody, &[owner])];
         let [disks, snapshots, images] = others.map(|row| vec![row]);
         let want = [(machines, vec![]), (disks, vec!["gone".to_owned()]), (snapshots, vec![]), (images, vec![]), (addresses, vec![])];
@@ -115,13 +119,13 @@ fn a_kind_that_could_not_be_read_is_unread_and_never_absent_while_the_others_sta
 }
 
 #[test]
-fn a_disk_declared_at_a_machine_nobody_read_is_said_to_be_uncompared() -> Outcome {
+fn a_disk_declared_in_other_letters_at_a_machine_nobody_read_is_found_and_said_to_be_uncompared() -> Outcome {
     account(async |_, team| {
         let gone = Attachment { machine: "9".to_owned(), .. };
-        let declared = Declared { disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&gone) }, None)], ..Declared::default() };
+        let declared = Declared { disks: vec![AttachmentDeclaration { id: "DATA", attachment: Some(&gone), .. }], ..Declared::default() };
         let compute: &dyn Compute = team;
         let disks = compute.survey(&Records::default(), &declared).await.disks.map(SurveySummary::new);
-        let data = ("data".to_owned(), Holder::Nobody, vec![("owner", SyncStatus::OutOfSync)]);
+        let data = ("data".to_owned(), Holder::Nobody, vec![("owner".to_owned(), SyncStatus::OutOfSync)]);
         assert_eq!(disks, Some(SurveySummary { resources: vec![data], absent: Vec::new(), unread: 1 }));
         Ok(())
     })

@@ -1,5 +1,4 @@
 use core::iter;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -86,7 +85,6 @@ pub struct StoredVersion {
 }
 
 impl StoredVersion {
-    #[must_use]
     pub fn retain(&self, is_needed: bool, keep: SignedDuration, now: Timestamp) -> Option<Self> {
         let unused_since = (!is_needed).then(|| self.unused_since.unwrap_or(now));
         let is_expired = unused_since.is_some_and(|since| now.duration_since(since) >= keep);
@@ -127,9 +125,15 @@ pub struct VersionFolders {
 impl VersionFolders {
     fn all(&self) -> impl Iterator<Item = Uuid> { iter::chain(self.versions.values().map(|stored| stored.folder), self.restorations.values().filter_map(RestoredVersion::folder)) }
 
+    pub(crate) fn renew(&mut self, id: &VersionId) -> Option<Uuid> {
+        let stored = self.versions.get_mut(id)?;
+        stored.unused_since = None;
+        Some(stored.folder)
+    }
+
     pub(crate) fn admit(&mut self, id: VersionId, stored: StoredVersion) {
-        if let Entry::Vacant(entry) = self.versions.entry(id) {
-            entry.insert(stored);
+        if self.renew(&id).is_none() {
+            self.versions.insert(id, stored);
         }
     }
 
@@ -180,5 +184,4 @@ impl Record {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn subpath(folder: Uuid) -> PathBuf { Path::new(&folder.to_string()).join(FILES) }

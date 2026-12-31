@@ -4,16 +4,14 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use oci_spec::image::{Arch, Os};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-use uuid::Uuid;
-use zirbana_machine::facts::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap};
+use zirbana_machine::facts::{DiskActivity, Fact, Host, Memory, Swap};
 use zirbana_machine::{Machine, facts::storage::Filesystem};
 use zirbana_telemetry::metrics::points;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn host() -> Result<Host, Box<dyn Error>> {
+async fn host() -> Result<Host, Box<dyn Error>> {
     let capacity = |bytes| NonZero::new(bytes).ok_or("a capacity holds a byte");
     let disk = |mount: &str, free_bytes| Filesystem {
         device: "/dev/vdb".into(),
@@ -27,32 +25,20 @@ fn host() -> Result<Host, Box<dyn Error>> {
         free_inodes: 0,
     };
     let traffic = DiskActivity { number: Some("254:16".to_owned()), reads: Some(3), read_bytes: 512, writes: None, written_bytes: 0 };
-    let link = InterfaceActivity { received_bytes: 640, receive_errors: 0, sent_bytes: 320, send_errors: 1 };
     Ok(Host {
-        architecture: Arch::ARM64,
-        operating_system: Os::Linux,
-        kernel: "7.3.9".to_owned(),
-        distribution: Fact(Ok(Distribution { id: "debian".to_owned(), like: Vec::new(), version: None, codename: None, name: "Debian".to_owned() })),
-        boot_id: Fact(Ok(Uuid::from_u128(1))),
-        cpus: Fact(Ok(NonZero::<u32>::MIN)),
         memory: Fact(Ok(Memory { total: capacity(8_192)?, available: Some(2_048), swap: Some(Swap { total: capacity(4_096)?, free: 1_024 }) })),
-        load: Fact(Ok([0.5, 0.25, 0.125])),
-        pressure: BTreeMap::new(),
-        activity: Activity {
-            uptime_seconds: Fact(Ok(4_210.5)),
-            cpu_seconds: Fact(Ok(BTreeMap::from([("user", 12.5), ("idle", 40.0)]))),
-            disks: Fact(Ok(BTreeMap::from([("vdb".to_owned(), traffic)]))),
-            interfaces: Fact(Ok(BTreeMap::from([("eth0".to_owned(), link)]))),
-            filesystems: Fact(Ok(vec![disk("/", 400), disk("/srv", 350)])),
-        },
+        uptime_seconds: Fact(Ok(4_210.5)),
+        disks: Fact(Ok(BTreeMap::from([("vdb".to_owned(), traffic)]))),
+        filesystems: Fact(Ok(vec![disk("/", 400), disk("/srv", 350)])),
+        ..Host::observe(&Machine::LOCAL).await?
     })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_metric() -> Result<(), Box<dyn Error>> {
-    let (host, observed) = (host()?, "2026-12-23T10:00:00Z".parse::<Timestamp>()?);
+#[tokio::test]
+async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_metric() -> Result<(), Box<dyn Error>> {
+    let (host, observed) = (host().await?, "2026-12-23T10:00:00Z".parse::<Timestamp>()?);
     let metrics = host.metrics(observed).collect::<Vec<_>>();
     let sums = |name: &str| {
         let values = metrics.iter().filter(|metric| metric.name == name).flat_map(points).map(|point| {
@@ -73,10 +59,10 @@ fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_metric(
     Ok(())
 }
 
-#[test]
-fn a_counter_states_the_boot_it_counts_from_and_a_level_has_no_start() -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn a_counter_states_the_boot_it_counts_from_and_a_level_has_no_start() -> Result<(), Box<dyn Error>> {
     let observed = "2026-12-23T10:00:00Z".parse::<Timestamp>()?;
-    let host = host()?;
+    let host = host().await?;
     let sums = host.metrics(observed).filter_map(|metric| match metric.data {
         Some(Data::Sum(sum)) => Some(sum),
         _ => None,

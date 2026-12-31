@@ -5,10 +5,10 @@ with startup as materialized (
            case when last_msg_send_time <> last_msg_receipt_time then latest_end_time else pg_last_xact_replay_timestamp() end as latest_end_time
     from startup left join pg_catalog.pg_stat_wal_receiver on true
 ), receiving as materialized (
-    select receiver.*, pg_last_wal_receive_lsn() as received_lsn from receiver
+    select receiver.*, pg_last_wal_receive_lsn() as received_lsn, case when not pg_is_in_recovery() then pg_current_wal_flush_lsn() end as flushed_lsn from receiver
 ), wal as materialized (
     select receiving.*, last_replayed_end_lsn as replayed_lsn, pause_state <> 'not paused' as is_paused,
-           coalesce(greatest(received_tli, last_replayed_tli), (pg_split_walfile_name(pg_walfile_name(case when not pg_is_in_recovery() then pg_current_wal_flush_lsn() end))).timeline_id) as timeline
+           coalesce(greatest(received_tli, last_replayed_tli), (pg_split_walfile_name(pg_walfile_name(flushed_lsn))).timeline_id) as timeline
     from receiving left join pg_catalog.pg_stat_recovery on true
 ), history as materialized (
     select newest, fork[1]::bigint as ended, fork[2]::pg_lsn as lsn, lead(fork[1]::bigint, 1, newest) over (partition by newest order by fork[1]::bigint) as successor
@@ -21,7 +21,7 @@ select jsonb_build_object(
     'time', statement_timestamp(),
     'name', nullif(current_setting('primary_slot_name'), ''),
     'position', concat_ws('-', system_identifier, timeline,
-        case when replayed_lsn is null then pg_current_wal_flush_lsn() when awaits_wal then replayed_lsn
+        case when replayed_lsn is null then flushed_lsn when awaits_wal then replayed_lsn
              else greatest(replayed_lsn, least(received_lsn, (select lsn from lineage where ended = timeline))) end),
     'ancestors', (select coalesce(jsonb_object_agg(ended, lsn), '{}') from lineage where ended < timeline),
     'successors', (select coalesce(jsonb_object_agg(successor, lsn), '{}') from lineage where ended >= timeline),
@@ -32,7 +32,10 @@ select jsonb_build_object(
                        and classid::bigint << 32 | objid::bigint = hashtextextended('writer', 0)),
     'role', case when replayed_lsn is not null then jsonb_build_object('standby', jsonb_build_object(
         'receiver', status, 'received', received_lsn, 'replayed', replayed_lsn, 'awaits_wal', awaits_wal, 'is_paused', is_paused,
+        'saved', (select case when pg_input_is_valid(content, 'jsonb') then content::jsonb end from pg_read_file('last_position.json', true) content),
         'writer', case when latest_end_lsn is not null and latest_end_time is not null then jsonb_build_object('lsn', latest_end_lsn, 'time', latest_end_time) end))
     else jsonb_build_object('writer', jsonb_build_object(
+        'archived', case when current_setting('archive_mode') <> 'off' then least(flushed_lsn, (select restart_lsn from pg_catalog.pg_replication_slots where slot_name = 'unarchived_wal'),
+            (select min((substr(name, 9, 8) || '/' || substr(name, 23, 2) || '000000')::pg_lsn) from pg_ls_archive_statusdir() where name ~ '^[0-9A-F]{24}\.ready$')) end,
         'slots', (select coalesce(jsonb_object_agg(slot_name, case when invalidation_reason is null then restart_lsn end), '{}') from pg_catalog.pg_replication_slots where slot_type = 'physical'))) end)
 from wal, pg_control_system()

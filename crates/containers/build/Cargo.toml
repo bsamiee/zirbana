@@ -21,38 +21,38 @@ path = "../../../tests/crates/containers/build/main.rs"
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
-bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
+bollard-buildkit-proto.workspace = true
 bytes.workspace = true
 cargo-lock.workspace = true
 cargo_metadata.workspace = true
-derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 gix = { workspace = true, features = ["max-performance", "worktree-mutation"] }
 globset.workspace = true
 hyper = { workspace = true, features = ["http2", "server"] }
-hyper-util = { workspace = true, features = ["service", "tokio"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
+hyper-util = { workspace = true, features = ["service"] }
+itertools.workspace = true
+jiff.workspace = true
 jsonc-parser = { workspace = true, features = ["serde"] }
 nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-notify = { workspace = true, features = ["macos_fsevent", "tokio"] }
+notify = { workspace = true, features = ["tokio"] }
 nutype.workspace = true
-oci-spec = { workspace = true, features = ["distribution", "image"] }
+oci-spec = { workspace = true, features = ["distribution"] }
 parse-dockerfile.workspace = true
-petgraph = { workspace = true, features = ["std"] }
+petgraph.workspace = true
 prost.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
-regex-automata = { workspace = true, features = ["hybrid", "syntax"] }
+regex-automata.workspace = true
 rpds.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 secrecy.workspace = true
 semver.workspace = true
-serde-saphyr.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

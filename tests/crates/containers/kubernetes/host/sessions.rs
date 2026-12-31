@@ -5,18 +5,22 @@ use core::pin::pin;
 use core::time::Duration;
 use std::io::ErrorKind;
 
-use futures::{StreamExt, TryStreamExt};
-use k8s_openapi::api::core::v1::Pod;
-use kube::ResourceExt;
-use kube::api::{ListParams, PostParams};
+use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout_at;
 use zirbana_kubernetes::KubernetesError;
-use zirbana_kubernetes::sessions::{Limits, Selection};
-use zirbana_kubernetes_tests::{PORT, SharedCluster, deadline, get_page, pod, wait_ready};
+use zirbana_kubernetes::sessions::{Limits, Line, Selection};
+use zirbana_kubernetes_tests::{PORT, SharedCluster, deadline, get_page, pod, run_pod};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
-use crate::host::tasks::WAITS_FOR_WORD;
+use crate::host::{WAITS_FOR_WORD, give_word};
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn printed(lines: impl Stream<Item = Result<Line, KubernetesError>>) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let lines = lines.map_ok(|line| String::from_utf8_lossy(line.bytes.trim_ascii_end()).into_owned());
+    Ok(timeout_at(deadline(), lines.try_collect()).await??)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -24,10 +28,8 @@ use crate::host::tasks::WAITS_FOR_WORD;
 async fn a_pod_answers_commands_and_connections() -> Result<(), Box<dyn Error + Send + Sync>> {
     const CLOSED: NonZero<u16> = NonZero::new(9).unwrap();
     const INPUT: &[u8] = b"\0\xff\n";
-    let shared = SharedCluster::of_this_run().await?;
-    let namespace = shared.namespace("session").await?;
-    namespace.objects::<Pod>().create(&PostParams::default(), &pod("web", &shared.web("page"))).await?;
-    wait_ready(&namespace, "web").await?;
+    let (shared, namespace) = SharedCluster::with_namespace("session").await?;
+    run_pod(&namespace, &pod("web", &shared.web("page"))).await?;
 
     let sh = |script: &str| ["sh", "-c", script].map(str::to_owned);
     let output = namespace.capture("web", None, &sh("cat; echo problem >&2; exit 4"), Some(INPUT), Limits { .. }).await?;
@@ -43,38 +45,21 @@ async fn a_pod_answers_commands_and_connections() -> Result<(), Box<dyn Error + 
 }
 
 #[tokio::test]
-async fn the_log_of_a_program_goes_on_after_its_restart_and_keeps_what_came_before() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let shared = SharedCluster::of_this_run().await?;
-    let namespace = shared.namespace("log").await?;
+async fn the_log_of_a_program_goes_on_after_its_restart_keeps_what_came_before_and_ends_with_its_pod() -> Result<(), Box<dyn Error + Send + Sync>> {
+    const FOLLOWING: Selection = Selection { follow: true, .. };
+    let (shared, namespace) = SharedCluster::with_namespace("log").await?;
     let version = namespace.version("worker", "r1");
     version.start(version.workload(&shared.program(WAITS_FOR_WORD)), 1, deadline()).await?;
-    let pods = namespace.objects::<Pod>().list(&ListParams::default()).await?;
-    let [pod] = &*pods.items else { return Err(format!("one copy should run: {pods:?}").into()) };
+    let copy = version.observe().await?.and_then(|rollout| rollout.pods.into_iter().next()).ok_or("the version has no copy")?;
 
-    let following = timeout_at(deadline(), namespace.logs(&version.labels(), Selection { follow: true, .. }).take(2).try_collect::<Vec<_>>());
-    let name = pod.name_any();
-    let restart = ["touch", "/tmp/word"].map(str::to_owned);
-    let (followed, restarted) = tokio::join!(following, namespace.capture(&name, None, &restart, None, Limits { .. }));
+    let (followed, restarted) = tokio::join!(printed(namespace.logs(&version.labels(), FOLLOWING).take(2)), give_word(&namespace, &copy.name));
     restarted?;
-    let stored = timeout_at(deadline(), namespace.logs(&version.labels(), Selection { .. }).try_collect::<Vec<_>>()).await??;
-    let printed = [followed??, stored].map(|lines| lines.into_iter().map(|line| line.bytes.trim_ascii_end().to_vec()).collect::<Vec<_>>());
-    assert_eq!(printed, [vec![b"ran".to_vec(); 2], vec![b"ran".to_vec(); 2]]);
-    Ok(())
-}
+    assert_eq!(followed?, ["ran"; 2]);
+    assert_eq!(printed(namespace.logs(&version.labels(), Selection { .. })).await?, ["ran"; 2]);
 
-#[tokio::test]
-async fn whoever_follows_the_log_of_one_pod_is_done_once_it_is_gone() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let shared = SharedCluster::of_this_run().await?;
-    let namespace = shared.namespace("pod-log").await?;
-    let version = namespace.version("worker", "r1");
-    version.start(version.workload(&shared.program(WAITS_FOR_WORD)), 1, deadline()).await?;
-    let pods = namespace.objects::<Pod>().list(&ListParams::default()).await?;
-    let [pod] = &*pods.items else { return Err(format!("one copy should run: {pods:?}").into()) };
-
-    let mut lines = pin!(namespace.pod_logs(&pod.name_any(), Selection { follow: true, .. }));
-    let first = timeout_at(deadline(), lines.try_next()).await??;
-    assert_eq!(first.map(|line| line.bytes.trim_ascii_end().to_vec()), Some(b"ran".to_vec()));
+    let mut lines = pin!(namespace.pod_logs(&copy.name, FOLLOWING));
+    assert_eq!(printed(lines.by_ref().take(2)).await?, ["ran"; 2]);
     version.end(deadline()).await?;
-    assert_eq!(timeout_at(deadline(), lines.try_next()).await??, None);
+    assert_eq!(printed(lines).await?, [""; 0], "nothing follows once the pod is gone");
     Ok(())
 }

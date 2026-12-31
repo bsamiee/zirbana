@@ -3,19 +3,18 @@ use std::collections::BTreeMap;
 use std::error::Report;
 use std::path::{Path, PathBuf};
 
-use futures::{TryFutureExt, future::join_all};
-use rmcp::model::{CallToolResult, JsonObject};
+use futures::future::join_all;
+use rmcp::model::JsonObject;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zirbana_deployment::definition::Language;
-use zirbana_deployment::requests::{Answer, Kind, Operation, OperationResult, Project, Surface, perform};
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::requests::{Arguments, Call, Invocation, Kind, Operation, Project, Request, Surface};
 use zirbana_deployment::{Cancel, DeploymentError, Failure, FailureClass};
-use zirbana_terminal::process::ExitStatus;
 
-use crate::calls::{Call, failure};
 use crate::server::{Connection, ConnectionState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -46,9 +45,7 @@ impl Surface for Updates {
         Ok(())
     }
 
-    fn settled(&mut self) { self.0.send_modify(|progress| progress.has_settled = true); }
-
-    fn ended(&mut self, _: Result<ExitStatus, Cancel>) {}
+    fn settle(&mut self) { self.0.send_modify(|progress| progress.has_settled = true); }
 }
 
 // --- [SESSIONS]
@@ -82,32 +79,44 @@ impl Sessions {
     }
 }
 
+#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
+#[derive(Deserialize, JsonSchema, clap::Args)]
+pub(crate) struct Down {}
+
+impl Arguments for Down {
+    type On = Project;
+
+    fn on(&self) -> Project { Project::Directory }
+}
+
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct Stopped {
     ended: bool,
 }
 
 impl Connection {
-    pub(crate) async fn start<O: Operation>(self, operation: O, call: Call) -> Result<CallToolResult, Box<Failure<Value>>> {
-        let directory = call.place.directory.clone();
-        let started = self.hold(operation, call).await;
-        started.map(|result| CallToolResult::structured(json!(OperationResult::Completed { result }))).map_err(|error| failure(&error, None, directory.as_deref()))
+    pub(crate) async fn start<O: Operation>(self, request: Request<O>, run: Run, host: Host) -> Invocation {
+        match request.open(run, &host).await {
+            Ok(call) => call.run.clone().answer(self.hold(call).await),
+            Err(refused) => refused.into(),
+        }
     }
 
-    async fn hold<O: Operation>(&self, operation: O, call: Call) -> Result<Value, DeploymentError> {
+    async fn hold<O: Operation>(&self, call: Call<O>) -> Result<Value, DeploymentError> {
         let ConnectionState { children, sessions: Sessions(sessions), .. } = self.0.as_ref();
-        let (stop, directory) = (call.stop.clone(), call.place.directory.clone());
-        let (run, host) = self.prepare(O::NAME, operation.project(), call).await?;
-        let root = host.root.clone();
-        let is_exclusive = matches!(<O::Answer<'static> as Answer>::KIND, Kind::Watch { overlaps: false });
+        let (run, root) = (call.run.clone(), call.host.root.clone());
+        let stop = run.cancellation().clone();
+        let is_exclusive = matches!(O::KIND, Kind::Watch { overlaps: false });
         let former = is_exclusive.then(|| sessions.borrow_mut().get_mut(&root)?.remove(O::ID)).flatten();
         drop(Session::finish(former.unwrap_or_default()).await);
         let (updates, mut progress) = watch::channel(Progress::default());
         let running = children.spawn_local(async move {
+            let run = call.run.clone();
             let mut updates = Updates(updates);
-            perform(operation, &run, &host, None, &mut updates).await.inspect_err(|error| {
+            let ended = call.perform(&mut updates).await;
+            ended.map(drop).inspect_err(|error| {
                 tracing::warn!(command = O::NAME, error = %Report::new(error), "session ended");
-                updates.0.send_modify(|progress| progress.status = Status::Lost(failure(error, None, directory.as_deref())));
+                updates.0.send_modify(|progress| progress.status = Status::Lost(run.failure(error, None)));
             })
         });
         sessions.borrow_mut().entry(root.clone()).or_default().entry(O::ID).or_default().push(Session { stop: stop.clone(), progress: progress.clone(), running });
@@ -115,7 +124,7 @@ impl Connection {
             Ok(Progress { status: Status::Running(report), .. }) => Some(report.clone()),
             Ok(Progress { status: Status::Starting | Status::Lost(_), .. }) | Err(_) => None,
         };
-        let cancelled = || DeploymentError::Ended { command: O::NAME, cancel: Cancel::Requested };
+        let cancelled = || run.ended(Cancel::Requested);
         let (report, replaced) = {
             let mut sessions = sessions.borrow_mut();
             let held = sessions.get_mut(&root).and_then(|held| held.get_mut(O::ID)).ok_or_else(cancelled)?;
@@ -136,17 +145,20 @@ impl Connection {
         }
     }
 
-    pub(crate) async fn stop(self, Call { place, .. }: Call) -> Result<CallToolResult, Box<Failure<Value>>> {
-        let ConnectionState { host, sessions: Sessions(sessions), .. } = self.0.as_ref();
-        let directory = host.root.join(place.directory.as_deref().unwrap_or(&host.root));
-        let project = Project::Directory
-            .resolve(&directory, &host.definition)
-            .and_then(async |folder| {
-                let (root, language) = Language::project_at(&folder).await?;
-                Ok((folder, language.map(|_| root)))
-            })
-            .await;
-        let refused = |error: &DeploymentError| failure(error, None, place.directory.as_deref());
+    pub(crate) async fn stop(self, request: Request<Down>, run: Run, host: Host) -> Invocation {
+        let stated = request.place.directory.as_ref().map(|directory| host.root.join(directory));
+        let directory = stated.clone().unwrap_or_else(|| host.root.clone());
+        let run = run.with_directory(stated);
+        let opened = request.open(run.clone(), &host).await;
+        run.answer(self.end(&directory, opened).await.map(|stopped| json!(stopped)))
+    }
+
+    async fn end(&self, directory: &Path, opened: Result<Call<Down>, DeploymentError>) -> Result<Stopped, DeploymentError> {
+        let Sessions(sessions) = &self.0.sessions;
+        let project = match opened {
+            Ok(Call { host: Host { root: folder, .. }, .. }) => Language::project_at(&folder).await.map(|(root, language)| (folder, language.map(|_| root))),
+            Err(refused) => Err(refused),
+        };
         let held = {
             let mut sessions = sessions.borrow_mut();
             let mut take = |path: &Path| {
@@ -155,11 +167,10 @@ impl Connection {
             };
             match project {
                 Ok((folder, root)) => folder.ancestors().take_while(|path| root.as_ref().is_none_or(|root| path.starts_with(root))).find_map(take),
-                Err(error) => Some(take(&directory).ok_or_else(|| refused(&error))?),
+                Err(error) => Some(take(directory).ok_or(error)?),
             }
         };
-        let result = Stopped { ended: held.is_some() };
-        Session::finish(held.unwrap_or_default()).await.map_err(|error| refused(&error))?;
-        Ok(CallToolResult::structured(json!(OperationResult::Completed { result })))
+        let stopped = Stopped { ended: held.is_some() };
+        Session::finish(held.unwrap_or_default()).await.map(|()| stopped)
     }
 }

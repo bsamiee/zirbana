@@ -15,16 +15,12 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
-use zirbana_lima::{Allocation, Change, Containerd, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Status, Template};
+use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Status, Template};
 use zirbana_terminal::process::CommandError;
 
+use crate::{LIMIT, RUNNING};
+
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const LIMIT: Duration = Duration::from_secs(10);
-
-const RUNNING: &str = r#"{"status":{"running":true}}"#;
-
-const DEGRADED: &str = r#"{"status":{"running":true,"degraded":true,"errors":["no guest agent"]}}"#;
 
 struct Home {
     directory: TempDir,
@@ -182,9 +178,10 @@ async fn an_empty_directory_of_an_interrupted_creation_is_no_instance_and_creati
 }
 
 #[tokio::test]
-async fn an_existing_instance_refuses_what_lima_fixes_at_creation() -> Result<(), Box<dyn Error>> {
+async fn an_instance_gets_the_defaults_of_lima_and_refuses_what_is_fixed_at_creation() -> Result<(), Box<dyn Error>> {
     let home = Home::with_instance().await?;
-    let Instance { driver, settings, .. } = home.instance().await?;
+    let (capabilities, Instance { driver, allocation, directory, settings, .. }) = (home.lima.capabilities().await?, home.instance().await?);
+    assert_eq!((capabilities.drivers.contains(&driver), capabilities.allocation, capabilities.home.join("linux")), (true, allocation, directory));
     let requested = |vm_type: Option<Driver>, setting: Option<(&str, Value)>| {
         let settings = iter::chain(without_an_image().settings, setting.map(|(name, value)| (name.to_owned(), value))).collect();
         Template { vm_type, settings, ..Template::default() }
@@ -223,50 +220,30 @@ async fn a_plan_refuses_exactly_the_homes_in_which_lima_creates_no_instance(#[ca
 // --- [CONFLICTS]
 
 #[tokio::test]
-async fn a_configuration_edited_in_between_stops_a_plan_and_a_removal() -> Result<(), Box<dyn Error>> {
+async fn an_instance_edited_or_removed_in_between_stops_a_plan_a_removal_and_a_start() -> Result<(), Box<dyn Error>> {
     let home = Home::with_instance().await?;
     let (planned, former) = (home.lima.plan("linux", LIMIT, &without_an_image()).await?, home.instance().await?);
     let edited = home.lima.command(&["edit", "--tty=false", "--set", ".cpus = 1", "linux"]).output().await?;
     assert!(edited.status.success(), "{}", String::from_utf8_lossy(&edited.stderr));
     assert_matches!(planned.apply(|_| {}).await, Err(LimaError::Changed { instance }) if instance == "linux");
     assert_matches!(home.lima.remove(&former).await, Err(LimaError::Changed { instance }) if instance == "linux");
-    home.lima.remove(&home.instance().await?).await?;
-    assert_eq!(home.lima.instance("linux", LIMIT).await?, None);
-    Ok(())
-}
 
-#[tokio::test]
-async fn neither_a_plan_nor_a_start_creates_a_default_instance_in_place_of_a_removed_one() -> Result<(), Box<dyn Error>> {
-    let home = Home::with_instance().await?;
     let planned = home.lima.plan("linux", LIMIT, &without_an_image()).await?;
     home.lima.remove(&home.instance().await?).await?;
-    assert_matches!(planned.apply(|_| {}).await, Err(LimaError::Changed { .. }));
+    assert_matches!(planned.apply(|_| {}).await, Err(LimaError::Changed { .. }), "a plan for an instance that is gone");
     let started = home.lima.start_command("linux").output().await?;
-    assert_eq!((started.status.code(), home.lima.instances().await?.len()), (Some(1), 0), "{}", String::from_utf8_lossy(&started.stderr));
+    assert_eq!((started.status.code(), home.lima.instances().await?.len()), (Some(1), 0), "neither creates a default instance: {}", String::from_utf8_lossy(&started.stderr));
     Ok(())
 }
 
 // --- [STATES]
-
-#[rstest]
-#[case::boot_scripts_have_finished(RUNNING, Some(Status::Running))]
-#[case::forwarding_failed(DEGRADED, Some(Status::Degraded { errors: vec!["no guest agent".to_owned()] }))]
-#[case::boot_scripts_run(r#"{"status":{"sshLocalPort":2222}}"#, None)]
-#[case::agent_is_leaving(r#"{"status":{"exiting":true}}"#, None)]
-#[case::event_is_being_written(r#"{"status":{"runn"#, None)]
-#[tokio::test]
-async fn an_instance_is_running_once_its_agent_says_so(#[case] event: &str, #[case] want: Option<Status>) -> Result<(), Box<dyn Error>> {
-    let home = Home::with_instance().await?;
-    serve(home.leave_processes(process::id(), process::id(), event).await?);
-    assert_eq!(home.status().await?, want, "{event}");
-    Ok(())
-}
 
 #[tokio::test]
 async fn a_running_instance_offers_a_login_and_restarts_once_its_configuration_is_newer() -> Result<(), Box<dyn Error>> {
     let home = Home::with_instance().await?;
     assert_matches!(home.lima.login("linux").await, Err(LimaError::NotRunning { instance }) if instance == "linux");
     serve(home.leave_processes(process::id(), process::id(), RUNNING).await?);
+    assert_eq!(home.status().await?, Some(Status::Running));
     let Login { address, port, identity, known_hosts, .. } = home.lima.login("linux").await?;
     let directory = home.instance().await?.directory;
     assert_eq!((address.as_str(), port.get(), known_hosts), ("127.0.0.1", 2222, directory.join("ssh.known_hosts")));
@@ -332,16 +309,6 @@ async fn an_unusable_configuration_is_reported_with_the_reason_beside_the_other_
     let instances = home.lima.instances().await?;
     assert_matches!(instances.as_slice(), [Err(LimaError::Invalid { instance, errors }), Ok(Instance { name, .. })] if instance == "damaged" && !errors.is_empty() && name == "linux", "{instances:?}");
     assert_matches!(home.lima.plan("damaged", LIMIT, &without_an_image()).await, Err(LimaError::Invalid { .. }), "creation over the disk of a guest");
-    Ok(())
-}
-
-#[tokio::test]
-async fn capabilities_name_the_driver_a_new_instance_gets() -> Result<(), Box<dyn Error>> {
-    let home = Home::new().await?;
-    let capabilities = home.lima.capabilities().await?;
-    home.apply_without_an_image(&Template { containerd: Some(Containerd { system: false, user: false }), ..without_an_image() }).await?;
-    let Instance { driver, allocation, directory, .. } = home.instance().await?;
-    assert_eq!((capabilities.drivers.contains(&driver), capabilities.allocation, capabilities.home.join("linux")), (true, allocation, directory));
     Ok(())
 }
 

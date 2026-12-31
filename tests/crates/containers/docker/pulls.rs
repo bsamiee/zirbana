@@ -1,6 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{assert_matches, error::Error, num::NonZero};
-use std::io;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use axum::http::StatusCode;
@@ -9,28 +8,14 @@ use axum::{Json, Router};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Value, json};
-use tempfile::TempDir;
-use tokio::net::UnixListener;
-use tokio_util::task::AbortOnDropHandle;
+use zirbana_docker::DockerError;
 use zirbana_docker::output::Stream;
 use zirbana_docker::progress::{Event, Observer, Progress};
-use zirbana_docker::{Docker, DockerError, Host};
 use zirbana_registry::PinnedImage;
 
+use crate::transport::daemon;
+
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(super) struct Daemon {
-    pub(super) docker: Docker,
-    _home: TempDir,
-    _serving: AbortOnDropHandle<io::Result<()>>,
-}
-
-pub(super) fn daemon(router: Router) -> Result<Daemon, Box<dyn Error>> {
-    let home = TempDir::new_in("/tmp")?;
-    let socket = home.path().join("docker.sock");
-    let serving = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(&socket)?, router).into_future()));
-    Ok(Daemon { docker: Docker::connect(Host::socket(&socket))?, _home: home, _serving: serving })
-}
 
 fn web() -> String { format!("ghcr.io/acme/web@sha256:{}", "0".repeat(64)) }
 
@@ -78,14 +63,10 @@ async fn a_pull_reports_each_layer_once_per_change_and_its_own_end(#[case] failu
         json!({ "id": "latest", "status": "Pulling from library/web" }),
         status("aa", "Pulling fs layer", json!({})),
         status("bb", "Already exists", json!({})),
-        status("bb", "Pulling fs layer", json!({})),
         status("aa", "Downloading", json!({ "current": 10, "total": 40 })),
         status("aa", "Downloading", json!({ "current": 10, "total": 40 })),
-        status("aa", "Downloading", json!({ "current": 40, "total": 40 })),
         status("aa", "Download complete", json!({ "hidecounts": true })),
         status("aa", "Extracting", json!({ "current": 1, "units": "s" })),
-        status("aa", "Extracting", json!({ "current": 2, "units": "s" })),
-        status("bb", "Pull complete", json!({ "hidecounts": true })),
         status("aa", "Pull complete", json!({ "hidecounts": true })),
     ];
     let failed = failure.map(|message| json!({ "errorDetail": { "message": message }, "error": message }));
@@ -108,7 +89,6 @@ async fn a_pull_reports_each_layer_once_per_change_and_its_own_end(#[case] failu
         part("bb", Event::Started),
         part("bb", Event::Completed { cached: true }),
         part("aa", Event::Advanced { done: 10, total: NonZero::new(40) }),
-        part("aa", Event::Advanced { done: 40, total: NonZero::new(40) }),
         part("aa", Event::Completed { cached: false }),
         part("extracting aa", Event::Started),
         part("extracting aa", Event::Completed { cached: false }),

@@ -3,12 +3,13 @@ use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use bytesize::ByteSize;
 use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 use zirbana_filesystem::Download;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -79,25 +80,30 @@ pub enum Provision {
 
 // --- [TEMPLATES]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Template {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub base: Vec<String>,
     pub vm_type: Option<Driver>,
     pub cpus: Option<NonZero<u16>>,
+    #[serde(serialize_with = "size")]
     pub memory: Option<NonZero<u64>>,
+    #[serde(serialize_with = "size", skip_serializing_if = "Option::is_none")]
     pub disk: Option<NonZero<u64>>,
     pub additional_disks: Vec<String>,
     pub mounts: Vec<Mount>,
     pub containerd: Option<Containerd>,
     pub param: BTreeMap<String, String>,
     pub provision: Vec<Provision>,
+    #[serde(rename = "hostResolver", serialize_with = "resolver")]
     pub hosts: BTreeMap<String, String>,
     pub port_forwards: Vec<PortForward>,
+    #[serde(flatten)]
     pub settings: Map<String, Value>,
 }
 
 impl Template {
-    #[must_use]
     pub fn docker(base: &str, release: impl Display, installer: &Download<'_>, socket: &str) -> Self {
         const INSTALL: &str = r#"#!/bin/sh
 set -eu
@@ -127,24 +133,10 @@ exec sh "$script" --version "$PARAM_release"
         }
     }
 
-    pub(crate) fn settings(&self, inherited: Option<&Path>) -> (Map<String, Value>, Map<String, Value>) {
-        let locators = iter::chain(inherited.map(|file| file.display().to_string()), self.base.iter().cloned()).collect::<Vec<_>>();
-        let settings = [
-            ("vmType", json!(self.vm_type)),
-            ("cpus", json!(self.cpus)),
-            ("memory", json!(self.memory.map(size))),
-            ("additionalDisks", json!(self.additional_disks)),
-            ("mounts", json!(self.mounts)),
-            ("containerd", json!(self.containerd)),
-            ("param", json!(self.param)),
-            ("provision", json!(self.provision)),
-            ("hostResolver", json!({ "hosts": self.hosts })),
-            ("portForwards", json!(self.port_forwards)),
-        ];
-        let base = (!locators.is_empty()).then(|| ("base", json!(locators)));
-        let disk = self.disk.map(|bytes| ("disk", json!(size(bytes))));
-        let settings = settings.into_iter().chain(base).chain(disk).map(|(key, value)| (key.to_owned(), value)).chain(self.settings.clone()).collect::<Map<_, _>>();
-        settings.into_iter().partition(|(_, value)| value.is_null())
+    pub(crate) fn settings(&self, inherited: Option<&Path>) -> io::Result<(Map<String, Value>, Map<String, Value>)> {
+        let base = iter::chain(inherited.map(|file| file.display().to_string()), self.base.iter().cloned()).collect();
+        let Value::Object(settings) = serde_json::to_value(Self { base, ..self.clone() })? else { return Err(ErrorKind::InvalidData.into()) };
+        Ok(settings.into_iter().partition(|(_, value)| value.is_null()))
     }
 }
 
@@ -155,7 +147,10 @@ pub(crate) const fn whole_mebibytes(bytes: NonZero<u64>) -> u64 {
     bytes.get().div_ceil(MEBIBYTE).saturating_mul(MEBIBYTE)
 }
 
-fn size(bytes: NonZero<u64>) -> String { whole_mebibytes(bytes).to_string() }
+#[expect(clippy::ref_option, clippy::trivially_copy_pass_by_ref, reason = "Serde passes a field by reference")]
+fn size<S: Serializer>(bytes: &Option<NonZero<u64>>, serializer: S) -> Result<S::Ok, S::Error> { bytes.map(|bytes| whole_mebibytes(bytes).to_string()).serialize(serializer) }
+
+fn resolver<S: Serializer>(hosts: &BTreeMap<String, String>, serializer: S) -> Result<S::Ok, S::Error> { BTreeMap::from([("hosts", hosts)]).serialize(serializer) }
 
 fn bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NonZero<u64>, D::Error> {
     let ByteSize(bytes) = String::deserialize(deserializer)?.parse::<ByteSize>().map_err(D::Error::custom)?;

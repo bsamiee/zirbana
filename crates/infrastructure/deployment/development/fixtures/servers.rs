@@ -15,12 +15,11 @@ use reqwest::Client;
 use sqlx::{Connection, PgConnection};
 use tokio::time::timeout;
 use zirbana::app::process::Ready;
-use zirbana::local::Local;
 use zirbana::names::Name;
 use zirbana::resource::connection::Property;
 use zirbana_docker::ports::{Reservation, lasting, reserve};
-use zirbana_docker::projects::plan::{Plan, Policy};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project, Resource};
+use zirbana_docker::projects::plan::Desired;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project, ProjectClient, Resource};
 use zirbana_leases::pool::Shared;
 use zirbana_placement::catalog::interface;
 use zirbana_placement::services::{Instance, ShareKind, reverse_proxy};
@@ -32,9 +31,9 @@ use super::Isolation;
 use crate::host::ownership::{Component, NAMESPACE};
 use crate::host::paths::{EngineHome, path_digest};
 use crate::host::processors;
-use crate::services::containers::{ServiceHost, ServiceLifetime, specs};
+use crate::services::containers::{ServiceHost, ServiceLifetime, assemble};
 use crate::services::traefik::Overwrites;
-use crate::services::{ServiceTarget, issued, postgres};
+use crate::services::{ServiceTarget, Terms, issued, postgres};
 use crate::state::checkouts::Records;
 use crate::state::record::{Cluster, Engine, Location, Member, MemberRecord, Record};
 use crate::{DeploymentError, FailureClass};
@@ -52,22 +51,18 @@ pub(in crate::development) struct Server {
 }
 
 pub(in crate::development) struct Servers<'process> {
-    pub(super) docker: &'process Docker,
+    pub(in crate::development) docker: ProjectClient,
     pub(super) home: EngineHome<'process>,
-    pub(in crate::development) project: Project,
     owner: Owner,
-    pub(super) bound: NonZero<usize>,
     ports: nonpoison::Mutex<BTreeMap<Name, BTreeSet<NonZero<u16>>>>,
 }
 
 impl<'process> Servers<'process> {
-    pub(super) fn new(docker: &'process Docker, home: EngineHome<'process>, owner: Owner) -> Self {
-        Self { docker, home, project: project(owner.clone()), owner, bound: processors(), ports: nonpoison::Mutex::default() }
+    pub(in crate::development) fn new(docker: &Docker, home: EngineHome<'process>, owner: Owner) -> Self {
+        Self { docker: docker.project(&project(owner.clone()), processors()), home, owner, ports: nonpoison::Mutex::default() }
     }
 
-    pub(super) const fn target<'target>(&'target self, stored: MemberRecord<'target>) -> ServiceTarget<'target> {
-        ServiceTarget { docker: self.docker, project: &self.project, stored, bound: self.bound }
-    }
+    pub(super) const fn target<'target>(&'target self, stored: MemberRecord<'target>) -> ServiceTarget<'target> { ServiceTarget { docker: &self.docker, stored } }
 
     pub(super) async fn open(&self, source: &Instance, isolation: Isolation) -> Result<Arc<Server>, DeploymentError> {
         let is_taken = |leaf: &DeploymentError| matches!(leaf, DeploymentError::Foreign(failure) if matches!(failure.downcast_ref(), Some(DockerError::PortAllocated { .. })));
@@ -86,13 +81,12 @@ impl<'process> Servers<'process> {
     }
 
     async fn opened(&self, source: &Instance, isolation: Isolation) -> Result<Arc<Server>, DeploymentError> {
-        let Self { docker, project, owner, .. } = self;
+        let Self { docker, owner, .. } = self;
         let front = interface(source.category).is_proxied.then(|| Ok::<_, DeploymentError>(Instance { name: proxy(source.name())?, ..reverse_proxy(None, |engine| engine) })).transpose()?;
         let sources = iter::once(Instance { shares: Vec::new(), ..source.clone() }).chain(front).collect::<Vec<_>>();
         let mut record = issued(Record::default(), &sources)?;
         let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
         let reserved = self.reserve(source, &Records::read(self.home).await?.0.ports)?;
-        record.instances.values_mut().for_each(|held| _ = held.members.entry(Location::Local).or_default());
         if let Some(held) = record.instances.get_mut(source.name()) {
             let ports = reserved.iter().map(|(&port, reservation)| (port, reservation.port)).collect();
             held.members.insert(Location::Local, Member { ports, ..Member::default() });
@@ -107,19 +101,21 @@ impl<'process> Servers<'process> {
         };
         let overwrites = if is_locked(source) { Overwrites::Refused } else { Overwrites::Allowed };
         let fronts = record.fronts(None, overwrites, |_| true);
-        let services = record.instances.keys().map(|name| self.target(record.member(name, None)?).service(lifetime, &fronts)).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let containers = specs(project, ServiceHost { gateway: docker.daemon().await?.gateway, lifetime, .. }, services, &[])?;
+        let services = record.instances.keys().map(|name| {
+            let target = self.target(record.member(name, None)?);
+            target.service(Terms { lifetime, memory: target.memory(), fronts: &fronts, .. })
+        });
+        let services = services.collect::<Result<Vec<_>, DeploymentError>>()?;
+        let assembled = assemble(&docker.project, ServiceHost { gateway: docker.daemon().await?.gateway, lifetime, .. }, services, &[])?;
+        let containers = assembled.into_iter().map(|service| service.containers).collect::<Vec<_>>();
         drop(reserved);
-        let subject = project.container_name(source.name());
+        let subject = docker.project.container_name(source.name());
         let container = self.start(&containers).await?.remove(&Resource::Container(subject.clone())).ok_or(DockerError::Missing { subject })?;
         Ok(Arc::new(Server { record, container, containers }))
     }
 
     async fn start(&self, containers: &[NEVec<ContainerSpec>]) -> Result<BTreeMap<Resource, String>, DeploymentError> {
-        let Self { docker, project, bound, .. } = self;
-        let observed = Box::pin(docker.observe_project(project, *bound)).await?;
-        let plan = Plan::new(&[], containers, &observed, &Policy { keeps_undeclared: true, .. })?;
-        Ok(Box::pin(docker.apply_plan(plan, *bound)).await?)
+        Ok(Box::pin(self.docker.converge(&Desired { containers: containers.to_vec(), keeps_undeclared: true, .. })).await?)
     }
 
     pub(super) async fn withdraw(&self, server: &Server, record: &Record, instance: &Instance) -> Result<(), DeploymentError> {
@@ -147,9 +143,9 @@ impl Shared for Servers<'_> {
     }
 
     async fn close(&self, name: &Name) -> Result<(), DeploymentError> {
-        let Self { docker, project, .. } = self;
-        let (parts, unit) = ([name.clone(), proxy(name)?], project.container_name(name));
-        let listed = docker.project_containers(project).await?;
+        let docker = &self.docker;
+        let (parts, unit) = ([name.clone(), proxy(name)?], docker.project.container_name(name));
+        let listed = docker.summaries().await?;
         let own = listed.iter().filter(|held| matches!(Component::read(held.labels.as_ref()), Some(Component::Service { instance, .. }) if parts.contains(&instance)));
         let removed = join_all(own.filter_map(|held| held.id.as_deref()).map(|id| docker.remove(id))).await;
         DeploymentError::all(removed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
@@ -166,13 +162,12 @@ pub(super) fn project(owner: Owner) -> Project {
     Project::new(NAMESPACE, name).owned_by(owner)
 }
 
-pub(super) fn place(requested: impl IntoIterator<Item = Instance>, local: &Local, tenant: Option<&Name>) -> Result<Vec<Instance>, DeploymentError> {
+pub(super) fn place(requested: impl IntoIterator<Item = Instance>, tenant: Option<&Name>) -> Result<Vec<Instance>, DeploymentError> {
     let placed = requested.into_iter().map(|instance| {
         let installation = instance.postgres_installation().map_err(postgres::invalid(instance.name()))?;
-        let settings = installation.as_ref().map_or_else(|| instance.settings.clone(), |_| instance.startup(&local.postgres));
-        let claim = Fingerprint::of(&(instance.category, instance.hosting, instance.hosting.image(), &installation, &settings, is_locked(&instance), tenant))?;
+        let claim = Fingerprint::of(&(instance.category, instance.hosting, instance.hosting.image(), &installation, &instance.settings, is_locked(&instance), tenant))?;
         let name = Name::derived(&zirbana_placement::catalog::instance(instance.category), &claim.to_string(), Some(POOLER))?;
-        Ok(Instance { name, declared: None, settings, ..instance })
+        Ok(Instance { name, declared: None, ..instance })
     });
     let placed = placed.collect::<Result<Vec<_>, DeploymentError>>()?;
     let merged = placed.into_iter().into_grouping_map_by(|instance| instance.name.clone()).reduce(|mut held, _, next| {

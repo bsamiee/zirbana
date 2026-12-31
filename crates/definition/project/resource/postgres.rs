@@ -49,7 +49,6 @@ pub struct Postgres {
 }
 
 impl Postgres {
-    #[must_use]
     pub fn check(&self, at: &Site) -> Vec<Refusal> {
         let repeated = self.extensions.iter().map(Extension::name).duplicates();
         let repeated = repeated.map(|name| at.key("extensions").refuse(format!("`{name}` is listed more than once. State one version of it, or none")));
@@ -100,14 +99,12 @@ pub enum Extension {
 }
 
 impl Extension {
-    #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Name(name) | Self::Version { name, .. } => name.as_ref(),
         }
     }
 
-    #[must_use]
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::Name(_) => None,
@@ -133,10 +130,8 @@ pub struct Structure {
 }
 
 impl Structure {
-    #[must_use]
     pub fn approved(&self) -> BTreeSet<Hazard> { self.allow.iter().flat_map(|(&kind, paths)| paths.iter().map(move |path| Hazard { kind, path: path.clone() })).collect() }
 
-    #[must_use]
     pub fn partitioned(&self) -> BTreeMap<QualifiedName, Partitioning> {
         let tables = self.partitions.iter().filter_map(|(table, &partitioning)| Some((AsRef::<str>::as_ref(table).split_once('.')?, partitioning)));
         tables.map(|((schema, name), partitioning)| (QualifiedName { schema: schema.to_owned(), name: name.to_owned() }, partitioning)).collect()

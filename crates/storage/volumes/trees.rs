@@ -148,12 +148,10 @@ pub struct Tree {
 }
 
 impl Tree {
-    #[must_use]
     pub fn new(machine: Machine, path: impl Into<PathBuf>) -> Self { Self { machine, path: path.into(), manifest: None } }
 
     pub(crate) fn with_manifest(self, folder: PathBuf) -> Self { Self { manifest: Some(folder), ..self } }
 
-    #[must_use]
     pub fn path(&self) -> &Path { &self.path }
 
     // --- [READING]
@@ -184,12 +182,11 @@ impl Tree {
 
     async fn nodes(&self) -> Result<BTreeMap<OsString, Node>, VolumeError> {
         const NODES: &str = r#"cd -- "$1" && exec find . -mindepth 1 -printf '%y %m %s\0%P\0%l\0'"#;
-        let own = match self.machine.client() {
-            None => {
-                let (machine, path) = (self.machine.clone(), self.path.clone());
-                spawn_blocking(move || walk(&machine, &path, Path::new(""))).await.map_err(io::Error::from).map_err(MachineError::from)?.map(Some)
-            }
-            Some(_) => Ok(None),
+        let own = if self.machine.is_local() {
+            let (machine, path) = (self.machine.clone(), self.path.clone());
+            spawn_blocking(move || walk(&machine, &path, Path::new(""))).await.map_err(io::Error::from).map_err(MachineError::from)?.map(Some)
+        } else {
+            Ok(None)
         };
         match own {
             Ok(Some(nodes)) => Ok(nodes.into_iter().collect()),
@@ -201,18 +198,14 @@ impl Tree {
 
     async fn digests(&self, files: impl IntoIterator<Item = &OsString>) -> Result<BTreeMap<OsString, [u8; 32]>, VolumeError> {
         const DIGESTS: &str = r#"cd -- "$1" && exec xargs -0r sha256sum --zero --"#;
-        match self.machine.client() {
-            None => {
-                let files = files.into_iter().map(|file| (self.path.join(file), file)).collect::<BTreeMap<_, _>>();
-                let digests = self.machine.contents::<[u8; 32]>(files.keys().map(PathBuf::as_path)).await?;
-                Ok(digests.into_iter().filter_map(|(path, digest)| Some(((*files.get(&path)?).clone(), digest))).collect())
-            }
-            Some(_) => {
-                let names = files.into_iter().flat_map(|file| [b"./", file.as_bytes(), b"\0"]).collect::<Vec<_>>().concat();
-                let digests = self.machine.open(shell(DIGESTS).args([&self.path])).await?.success(names.as_slice()).await?;
-                read_digests(&self.machine, &digests)
-            }
+        if self.machine.is_local() {
+            let files = files.into_iter().map(|file| (self.path.join(file), file)).collect::<BTreeMap<_, _>>();
+            let digests = self.machine.contents::<[u8; 32]>(files.keys().map(PathBuf::as_path)).await?;
+            return Ok(digests.into_iter().filter_map(|(path, digest)| Some(((*files.get(&path)?).clone(), digest))).collect());
         }
+        let names = files.into_iter().flat_map(|file| [b"./", file.as_bytes(), b"\0"]).collect::<Vec<_>>().concat();
+        let digests = self.machine.open(shell(DIGESTS).args([&self.path])).await?.success(names.as_slice()).await?;
+        read_digests(&self.machine, &digests)
     }
 
     // --- [TRANSFER]
@@ -237,11 +230,11 @@ impl Tree {
             exec tar --create --file=- --directory="$1" --no-xattrs --no-acls --no-recursion --null --files-from=-"#;
         const UNPACK: &str = r#"exec tar --extract --file=- --directory="$1" --no-same-owner --same-permissions"#;
         let names = contents.names();
-        if self.is_beside(stage) {
+        if self.machine.is_beside(&stage.machine) {
             let relay = stage.machine.open(shell(RELAY).args([&self.path, &stage.path])).await?;
             return Ok(relay.success(names.as_slice()).await.map(drop)?);
         }
-        let (archive, mut selection) = tokio::io::split(self.machine.hold(shell(PACK).args([&self.path])).await?.fail_on_exit_status());
+        let (archive, mut selection) = tokio::io::split(self.machine.hold(shell(PACK).args([&self.path])).await?);
         let selecting = async {
             selection.write_all(&names).await?;
             selection.shutdown().await
@@ -300,7 +293,7 @@ impl Tree {
         let command = shell(&[CLONES, COPY].join("\n")).args([self.path.as_os_str(), target.as_os_str(), OsStr::new(kind), basis.as_os_str(), acls, xattrs]);
         let output = self.machine.run(&command).await?;
         let errors = String::from_utf8_lossy(output.stderr.trim_ascii_end()).into_owned();
-        let reply = String::from_utf8_lossy_owned(self.machine.require_success(output, || line(&command))?);
+        let reply = String::from_utf8_lossy_owned(self.machine.require_success(output, line(&command))?);
         let read = || {
             let [acls, xattrs, status, files] = reply.split(' ').collect_array()?;
             Some((status, files.parse::<u64>().ok()?, Attributes { acls: !acls.is_empty(), xattrs: !xattrs.is_empty() }))
@@ -309,14 +302,6 @@ impl Tree {
         match (status, writers) {
             ("24", Writers::Stopped(_)) => Err(self.changed()),
             _ => Ok(Copied { files, attributes, remarks: attributes.remarks(&errors) }),
-        }
-    }
-
-    fn is_beside(&self, other: &Self) -> bool {
-        match (self.machine.client(), other.machine.client()) {
-            (None, None) => true,
-            (Some(client), Some(other)) => client.host_key() == other.host_key(),
-            (None, Some(_)) | (Some(_), None) => false,
         }
     }
 }
@@ -347,7 +332,7 @@ fn walk(machine: &Machine, root: &Path, folder: &Path) -> Result<Vec<(OsString, 
 }
 
 fn read_nodes(machine: &Machine, root: &Path, listing: &[u8]) -> Result<BTreeMap<OsString, Node>, VolumeError> {
-    let nodes = machine.records::<3>("files of a volume", listing)?.into_iter().map(|[kind, path, target]| {
+    let nodes = machine.split_records::<3>("files of a volume", listing)?.into_iter().map(|[kind, path, target]| {
         let path = OsStr::from_bytes(path);
         Node::read(kind, target).map(|node| (path.to_owned(), node)).ok_or_else(|| special(machine, root.join(path)))
     });
@@ -355,7 +340,7 @@ fn read_nodes(machine: &Machine, root: &Path, listing: &[u8]) -> Result<BTreeMap
 }
 
 fn read_digests(machine: &Machine, listing: &[u8]) -> Result<BTreeMap<OsString, [u8; 32]>, VolumeError> {
-    let digests = machine.records::<1>("digests of a volume", listing)?.into_iter().map(|[line]| {
+    let digests = machine.split_records::<1>("digests of a volume", listing)?.into_iter().map(|[line]| {
         let (digest, path) = line.split_at_checked(2 * size_of::<[u8; 32]>()).ok_or_else(|| machine.malformed("digest of a file", None))?;
         let digest =
             <[u8; 32]>::try_from(hex::decode(digest).map_err(|source| machine.malformed("digest of a file", Some(source.into())))?).map_err(|_| machine.malformed("digest of a file", None))?;

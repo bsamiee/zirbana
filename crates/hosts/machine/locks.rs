@@ -1,18 +1,18 @@
-use core::{future::pending, iter, time::Duration};
+use core::{iter, time::Duration};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use shlex::bytes::try_join;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, empty, split};
+use futures::future::OptionFuture;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, empty};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_terminal::process::{CommandOutput, ExitStatus, line};
 
-use crate::commands::{Shell, shell};
+use crate::commands::{Shell, quoted, shell};
 use crate::errors::MachineError;
-use crate::machine::{Machine, Transport};
+use crate::machine::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,9 +32,9 @@ impl ShellSession {
     pub async fn exec(&self, command: Shell) -> Result<Vec<u8>, MachineError> {
         let (reply, answer) = oneshot::channel();
         let lost = || io::Error::new(ErrorKind::BrokenPipe, "the shell ended before it answered");
-        let words = try_join((&command).into_iter().map(|word| word.as_encoded_bytes())).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))?;
+        let words = quoted(&command)?;
         self.requests.send(Request { words, reply }).await.map_err(|_| lost())?;
-        self.machine.require_success(answer.await.map_err(|_| lost())?, || line(&command))
+        self.machine.require_success(answer.await.map_err(|_| lost())?, line(&command))
     }
 }
 
@@ -90,40 +90,29 @@ impl Machine {
                 test "$sign" = . || { read -r size && words=$(dd bs="$size" count=1 iflag=fullblock status=none) && test "${#words}" -eq "$size" && answer "$words"; } || exit
             done"#;
         let running = Box::pin(async move {
-            let (interval, limit) = self.keepalive().unzip();
+            let (interval, limit) = self.connection.as_ref().and_then(|connection| connection.keepalive()).unzip();
             let limit = limit.map_or_default(|limit| limit.as_secs().max(1).to_string());
             let command = iter::chain(wrapper.into_iter().map(|word| word.as_ref().to_owned()), shell(SERVE).args([limit])).collect::<Vec<_>>();
-            let (replies, mut signs) = split(self.hold(command).await?);
-            let mut replies = BufReader::new(replies);
+            let mut process = self.hold(command).await?;
+            let mut replies = BufReader::new(&mut process.stdout);
             let outcome = match replies.read_u8().await {
                 Ok(0) => {
                     let (requests, received) = mpsc::channel(1);
                     tokio::select! {
                         biased;
-                        () = relay(&mut replies, &mut signs, received, interval) => None,
+                        () = relay(&mut replies, &mut process.stdin, received, interval) => None,
                         outcome = Box::pin(work(ShellSession { machine: self.clone(), requests })) => Some(outcome),
                     }
                 }
                 _ => None,
             };
-            let ended = replies.into_inner().unsplit(signs).success(empty()).await;
+            let ended = process.success(empty()).await;
             match outcome.transpose() {
                 Err(failure) => Ok(Err(failure)),
                 Ok(value) => ended.and_then(|_| value.ok_or_else(|| self.failed("keep a shell until the work in it is done", None))).map(Ok),
             }
         });
         async move { running.await.map_err(failed).flatten() }
-    }
-
-    fn keepalive(&self) -> Option<(Duration, Duration)> {
-        match &self.transport {
-            Transport::Local => None,
-            #[cfg(feature = "ssh")]
-            Transport::Ssh(client) => {
-                let config = client.config();
-                config.keepalive.map(|interval| (interval, interval.saturating_mul(config.unanswered.get().saturating_add(2))))
-            }
-        }
     }
 }
 
@@ -133,7 +122,7 @@ async fn relay(replies: &mut (impl AsyncBufRead + Unpin), signs: &mut (impl Asyn
             biased;
             _ = replies.fill_buf() => break,
             Some(Request { words, reply }) = requests.recv() => exchange(replies, signs, &words).await.map(|output| drop(reply.send(output))),
-            () = rest(interval) => send(signs, b".").await,
+            Some(()) = OptionFuture::from(interval.map(sleep)) => send(signs, b".").await,
         };
         if sent.is_err() {
             break;
@@ -157,11 +146,4 @@ async fn exchange(replies: &mut (impl AsyncBufRead + Unpin), signs: &mut (impl A
 async fn send(signs: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     signs.write_all(bytes).await?;
     signs.flush().await
-}
-
-async fn rest(interval: Option<Duration>) {
-    match interval {
-        Some(interval) => sleep(interval).await,
-        None => pending().await,
-    }
 }

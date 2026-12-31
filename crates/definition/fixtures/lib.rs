@@ -80,7 +80,7 @@ impl<S: Selection, I: Instance> IntoFuture for FixtureRequest<S, I> {
         let Self { engine, selection, .. } = self;
         Box::pin(async move {
             let (lease, Values { resources, processes, variables }) = engine.acquire(selection.subject()?, I::ISOLATION).await?;
-            let contents = selection.contents::<I>(Connections { handle: lease.handle().clone(), resources, processes })?;
+            let contents = selection.contents::<I>(Connections { lease: lease.clone(), resources, processes })?;
             Ok(Fixture { contents, variables, lease })
         })
     }
@@ -106,7 +106,6 @@ impl<C: fmt::Debug> fmt::Debug for Fixture<C> {
 }
 
 impl<C> Fixture<C> {
-    #[must_use]
     pub const fn variables(&self) -> &BTreeMap<String, String> { &self.variables }
 
     pub async fn release(self) -> Result<(), FixtureError> { self.lease.release().await }

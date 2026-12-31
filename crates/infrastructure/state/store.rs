@@ -17,6 +17,7 @@ use crate::errors::StateFailure;
 mod files;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod replaceable;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,7 +35,6 @@ pub enum Since {
 }
 
 impl Since {
-    #[must_use]
     pub fn new(known: Option<&UpdateVersion>, current: Option<Stored>) -> Self { if current.as_ref().map(|stored| &stored.version) == known { Self::Unchanged } else { Self::Changed(current) } }
 }
 
@@ -142,16 +142,6 @@ pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVe
     }
 }
 
-pub(crate) async fn require_conditional_writes(store: &dyn Store, key: &Path, at: &UpdateVersion, [first, second]: [Bytes; 2]) -> Result<(), StateFailure> {
-    let recreated = match write_confirmed(store, key, None, &first).await? {
-        Some(_) => write_confirmed(store, key, None, &second).await?,
-        None => None,
-    };
-    write_confirmed(store, key, Some(at), &first).await?;
-    let stale = write_confirmed(store, key, Some(at), &second).await?;
-    recreated.or(stale).map_or(Ok(()), |_| Err(StateFailure::Unconditional { store: store.to_string() }))
-}
-
 pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
     let unread = |source: Box<dyn core::error::Error + Send + Sync>| StateFailure::unread(format_args!("`{key}` of {store}"), source);
@@ -172,3 +162,4 @@ fn missing_container(answer: &RetryError) -> bool {
 pub use files::Files;
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
+pub use replaceable::Replaceable;

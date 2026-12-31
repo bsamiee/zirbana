@@ -59,7 +59,6 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    #[must_use]
     pub const fn loopback(port: NonZero<u16>) -> Self { Self { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port, tls: Tls::Disabled } }
 
     pub fn url(&self, Login { user, password }: Login<'_>) -> Result<Url, ParseError> {
@@ -75,7 +74,6 @@ impl Endpoint {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn key_prefix(namespace: &str) -> String { format!("{}:", utf8_percent_encode(namespace, RESERVED)) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

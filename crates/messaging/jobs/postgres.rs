@@ -65,7 +65,6 @@ impl Postgres {
         Ok(Self::new(pool, Schema::default()).with_notifications(direct))
     }
 
-    #[must_use]
     pub fn new(pool: PgPool, schema: Schema) -> Self {
         let leases = PgPoolOptions::new().max_connections(Self::CONNECTIONS / 2).test_before_acquire(false).before_acquire(|connection, used| {
             Box::pin(async move {
@@ -77,22 +76,17 @@ impl Postgres {
         Self(Arc::new(Database { pool, leases, schema, subscriptions: Arc::default(), upkeep: OnceLock::new() }))
     }
 
-    #[must_use]
     pub fn pool(&self) -> &PgPool { &self.0.pool }
 
-    #[must_use]
     pub fn schema(&self) -> &Schema { &self.0.schema }
 
-    #[must_use]
     pub fn with_notifications(self, direct: PgConnectOptions) -> Self {
         drop(self.0.subscriptions.direct.set(direct));
         self
     }
 
-    #[must_use]
     pub fn queue(&self, name: String, config: WorkerConfig) -> Worker { self.worker(name, None, config) }
 
-    #[must_use]
     pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker { self.worker(name, Some((group, from)), config) }
 
     fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
@@ -164,6 +158,14 @@ impl Subscriptions {
 
 // --- [REQUESTS]
 
+macro_rules! ask {
+    ($schema:expr, $executor:expr, $question:literal $(, $value:expr)* $(,)?) => {{
+        let asked = sqlx::query_scalar($schema.sql(concat!("SELECT coalesce(to_json(", $question, "), 'null')")))$(.bind($value))*.fetch_one($executor).await;
+        let sqlx::types::Json(answer) = asked.map_err($crate::errors::JobsError::from)?;
+        answer
+    }};
+}
+
 fn with_application_name(options: &PgConnectOptions) -> PgConnectOptions { options.clone().application_name(options.get_application_name().unwrap_or(env!("CARGO_PKG_NAME"))) }
 
 async fn with_connection<T, E>(pool: &PgPool, limit: Duration, question: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>) -> Result<T, JobsError>
@@ -202,12 +204,11 @@ async fn connect_listener(options: &PgConnectOptions) -> Result<PgListener, Jobs
 }
 
 async fn subscribe_channels(schema: &Schema, listener: &mut PgListener, queues: &[Option<String>]) -> Result<(), JobsError> {
-    let channels = sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(queues);
-    Ok(with_timeout(SILENCE_LIMIT, async {
-        let channels = channels.fetch_all(&mut *listener).await?;
-        listener.listen_all(channels.iter().map(String::as_str)).await
-    })
-    .await?)
+    let subscribing = async {
+        let channels: Vec<String> = ask!(schema, &mut *listener, "array(SELECT jobs.channel(queue) FROM unnest($1::text[]) queue)", queues);
+        Ok(listener.listen_all(channels.iter().map(String::as_str)).await?)
+    };
+    with_timeout(SILENCE_LIMIT, subscribing).await
 }
 
 async fn receive_notification(listener: &mut PgListener) -> Result<PgNotification, sqlx::Error> {
@@ -221,7 +222,9 @@ async fn receive_notification(listener: &mut PgListener) -> Result<PgNotificatio
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::queue::{ConflictResolution, ConflictingMessage, ConsumerGroup, DeadLetterEvent, Queue, Stream};
-pub use self::relay::{Clocks, OutboxRelay, Reconnection, RunningRelay, Wait};
-pub use self::statistics::{Backlog, GroupStatistics, OpenWork, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics, WorkerDrain, WorkerStatistics};
+use ask;
+
+pub use self::queue::{ConflictResolution, ConflictingMessage, DeadLetterEvent, Queue, Stream};
+pub use self::relay::{Clocks, Login, OutboxRelay, Reconnection};
+pub use self::statistics::{Backlog, GroupStatistics, OpenWork, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics, Throughput, WorkerDrain, WorkerStatistics};
 pub use self::streams::{Changes, Cursor, StreamPage, StreamRecord};

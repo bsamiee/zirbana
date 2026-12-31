@@ -9,7 +9,6 @@ use tempfile::TempDir;
 mod cache;
 mod downloads;
 mod locks;
-mod ownership;
 mod replacement;
 
 // --- [FIXTURES] ------------------------------------------------------------------------

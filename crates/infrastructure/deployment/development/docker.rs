@@ -2,12 +2,11 @@ use core::fmt::Display;
 use core::time::Duration;
 use std::io::ErrorKind;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use semver::Version;
 use zirbana::app::process::Ready;
-use zirbana::project::Document;
-use zirbana::reference::Segment;
-use zirbana_docker::{Daemon, Docker, DockerError, Project};
+use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_machine::Machine;
 use zirbana_machine::Privilege;
 use zirbana_machine::docker::{Configuration, GROUP, Installation, Membership, RELEASE, Registries};
@@ -21,15 +20,50 @@ use crate::host::Run;
 use crate::host::docker::{LocalEngine, Provider, identified, is_forbidden};
 use crate::host::paths::{EngineHome, Location};
 use crate::host::progress::{Phase, Progress};
-use crate::machines::registries;
+use crate::operator::Context;
 use crate::plan::report::local::{self, Effect};
 use crate::state::work::sessions::HostAction;
+use crate::state::work::steps::StepKind;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod guest;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+enum Remedy<'home> {
+    Guest(Guest<'home>),
+    Program(Provider, &'static [&'static str]),
+    Installation(Installation, Version),
+    Unknown(DockerError),
+}
+
+impl Remedy<'_> {
+    async fn effects(&self, context: &Context<'_>) -> Result<Vec<Effect>, DeploymentError> {
+        match self {
+            Self::Guest(guest) => guest.effects(&context.project, &context.document.local.docker).await,
+            Self::Program(provider, _) => Ok(vec![Effect { action: HostAction::Start, subject: provider.to_string(), reason: Reason::Stopped, .. }]),
+            Self::Installation(installation, release) => Ok(local::engine(&installation.changes(release)).collect()),
+            Self::Unknown(_) => Ok(Vec::new()),
+        }
+    }
+
+    async fn apply(self, run: &Run, declared: Option<&Context<'_>>) -> Result<(), DeploymentError> {
+        match self {
+            Self::Guest(guest) => guest.converge(run, declared.map(|context| (&context.project, &context.document.local.docker))).await,
+            Self::Program(provider, command) => {
+                preparing(run, provider);
+                Ok(Machine::LOCAL.exec(command).await.map(drop)?)
+            }
+            Self::Installation(installation, release) => {
+                preparing(run, format_args!("{} {release}", Provider::System));
+                let _terminal = run.foreground();
+                Ok(installation.prepare(Machine::LOCAL, &release, &EngineHome::System.path(Location::DockerReceipt), Duration::from_mins(2)).await.map(drop)?)
+            }
+            Self::Unknown(refused) => Err(refused.into()),
+        }
+    }
+}
 
 struct MissingRegistries {
     registries: Registries,
@@ -44,35 +78,38 @@ impl MissingRegistries {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl LocalEngine<'_> {
+impl<'home> LocalEngine<'home> {
     // --- [CHANGES]
 
-    pub(crate) async fn plan(&self, project: &Project, document: &Document) -> Result<(Option<(Docker, Daemon)>, Vec<Effect>), DeploymentError> {
-        let (engine, effects) = match self.provider {
-            Provider::Guest => {
-                let guest = Guest::new(self)?;
-                let (engine, effects) = tokio::join!(self.observe(), guest.effects(project, &document.local.docker));
-                both(engine, effects)?
-            }
-            Provider::System => match self.host().answer(Duration::ZERO).await {
-                Ok(docker) => (Some(identified(docker).await?), Vec::new()),
-                Err(refused) if refused.is_stopped() || is_forbidden(&refused) => {
-                    let (installation, release) = missing(&refused).await?;
-                    match installation.changes(&release) {
-                        changes if changes.is_empty() => return Err(refused.into()),
-                        changes => (None, local::engine(&changes).collect()),
-                    }
+    async fn examine(&self, is_declared: bool) -> Result<(Option<Docker>, Option<Remedy<'home>>), DeploymentError> {
+        let remedy = match (self.provider, self.host().answer(Duration::ZERO).await) {
+            (Provider::Guest, Ok(docker)) if is_declared => return Ok((Some(docker), Some(Remedy::Guest(Guest::new(self)?)))),
+            (_, Ok(docker)) => return Ok((Some(docker), None)),
+            (Provider::System, Err(refused)) => {
+                let installation = Installation::observe(&Machine::LOCAL, GROUP).await?;
+                let release = installation.release.clone().unwrap_or(RELEASE);
+                match installation.membership {
+                    Membership::NextLogin if is_forbidden(&refused) => return Err(DeploymentError::Regroup),
+                    _ if installation.changes(&release).is_empty() => return Err(refused.into()),
+                    Membership::Effective | Membership::NextLogin | Membership::Absent => Remedy::Installation(installation, release),
                 }
-                Err(refused) => return Err(refused.into()),
-            },
-            Provider::Desktop | Provider::Rootless => match self.observe().await? {
-                None => (None, vec![Effect { action: HostAction::Start, subject: self.provider.to_string(), reason: Reason::Stopped, .. }]),
-                engine => (engine, Vec::new()),
-            },
-            Provider::Other => (self.observe().await?, Vec::new()),
+            }
+            (_, Err(refused)) if is_forbidden(&refused) => return Err(refused.into()),
+            (Provider::Guest, Err(_)) => Remedy::Guest(Guest::new(self)?),
+            (Provider::Desktop, Err(_)) => Remedy::Program(self.provider, &["docker", "desktop", "start"]),
+            (Provider::Rootless, Err(_)) => Remedy::Program(self.provider, &["systemctl", "--user", "start", "docker.service"]),
+            (Provider::Other, Err(refused)) => Remedy::Unknown(refused),
         };
+        Ok((None, Some(remedy)))
+    }
+
+    pub(crate) async fn plan(&self, context: &Context<'_>) -> Result<(Option<(Docker, Daemon)>, Vec<Effect>), DeploymentError> {
+        let (docker, remedy) = self.examine(true).await?;
+        let engine = async { Ok::<_, DeploymentError>(OptionFuture::from(docker.map(identified)).await.transpose()?) };
+        let (engine, effects) = tokio::join!(engine, OptionFuture::from(remedy.as_ref().map(|remedy| remedy.effects(context))));
+        let (engine, effects) = both(engine, effects.unwrap_or(Ok(Vec::new())))?;
         let missing = match &engine {
-            Some(_) => self.missing_registries(&registries(document)).await?,
+            Some(_) => self.missing_registries(&context.reachable_registries()).await?,
             None => None,
         };
         let allowed = missing.iter().flat_map(|missing| {
@@ -82,9 +119,8 @@ impl LocalEngine<'_> {
         Ok((engine, effects.into_iter().chain(allowed).collect()))
     }
 
-    pub(crate) async fn start(&self, run: &Run, declared: Option<(&Project, &Document)>) -> Result<(Docker, Daemon), DeploymentError> {
-        let request = declared.map(|(project, document)| (project, &document.local.docker));
-        let answering = match (self.provider, request) {
+    pub(crate) async fn start(&self, run: &Run, declared: Option<&Context<'_>>) -> Result<(Docker, Daemon), DeploymentError> {
+        let answering = match (self.provider, declared) {
             (Provider::Guest, Some(_)) => None,
             (Provider::Guest | Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other, _) => self.host().answer(Duration::ZERO).await.ok(),
         };
@@ -92,17 +128,18 @@ impl LocalEngine<'_> {
             Some(docker) => identified(docker).await?,
             None => {
                 let starting = async {
-                    self.launch(run, request).await?;
+                    let (_, remedy) = self.examine(declared.is_some()).await?;
+                    OptionFuture::from(remedy.map(|remedy| remedy.apply(run, declared))).await.unwrap_or(Ok(()))?;
                     self.answered().await
                 };
                 let engine = self.while_locked(starting).await?;
-                run.progressed(Progress::Change { address: here(Some(Segment::Runtime)), phase: Phase::Completed });
+                run.progressed(Progress::Change { address: here(StepKind::Runtime), phase: Phase::Completed });
                 engine
             }
         };
-        let Some((_, document)) = declared else { return Ok(engine) };
-        let Some(missing) = self.missing_registries(&registries(document)).await? else { return Ok(engine) };
-        run.doing(&here(Some(Segment::Runtime)), format_args!("letting Docker reach {}", missing.registries.hosts().join(", ")));
+        let Some(context) = declared else { return Ok(engine) };
+        let Some(missing) = self.missing_registries(&context.reachable_registries()).await? else { return Ok(engine) };
+        run.doing(&here(StepKind::Runtime), format_args!("letting Docker reach {}", missing.registries.hosts().join(", ")));
         if missing.restarts() {
             tracing::warn!(engine = %self.provider, "Docker restarts to reach the declared registries, which stops its containers");
         }
@@ -119,29 +156,6 @@ impl LocalEngine<'_> {
             Provider::Guest | Provider::Desktop | Provider::Rootless | Provider::Other => (self.home.path(Location::DockerLock), Privilege::User),
         };
         Box::pin(Machine::LOCAL.with_privilege(privilege).while_locked(&lock, changing, DeploymentError::from)).await
-    }
-
-    async fn launch(&self, run: &Run, request: Option<(&Project, &zirbana::local::Docker)>) -> Result<(), DeploymentError> {
-        let execute = async |command: &[&str]| {
-            preparing(run, self.provider);
-            Ok::<_, DeploymentError>(Machine::LOCAL.exec(command).await.map(drop)?)
-        };
-        match (self.provider, self.host().answer(Duration::ZERO).await) {
-            (Provider::Guest, Ok(_)) if request.is_none() => Ok(()),
-            (Provider::Guest, _) => Guest::new(self)?.converge(run, request).await,
-            (Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other, Ok(_)) => Ok(()),
-            (Provider::Desktop, Err(_)) => execute(&["docker", "desktop", "start"]).await,
-            (Provider::Rootless, Err(_)) => execute(&["systemctl", "--user", "start", "docker.service"]).await,
-            (Provider::System, Err(refused)) => match missing(&refused).await? {
-                (installation, release) if installation.changes(&release).is_empty() => Err(refused.into()),
-                (installation, release) => {
-                    preparing(run, format_args!("{} {release}", self.provider));
-                    let _terminal = run.foreground();
-                    Ok(installation.prepare(Machine::LOCAL, &release, &EngineHome::System.path(Location::DockerReceipt), Duration::from_mins(2)).await.map(drop)?)
-                }
-            },
-            (Provider::Other, Err(refused)) => Err(refused.into()),
-        }
     }
 
     // --- [REGISTRIES]
@@ -170,15 +184,4 @@ impl LocalEngine<'_> {
     }
 }
 
-async fn missing(refused: &DockerError) -> Result<(Installation, Version), DeploymentError> {
-    let installation = Installation::observe(&Machine::LOCAL, GROUP).await?;
-    match installation.membership {
-        Membership::NextLogin if is_forbidden(refused) => Err(DeploymentError::Regroup),
-        Membership::Effective | Membership::NextLogin | Membership::Absent => {
-            let release = installation.release.clone().unwrap_or(RELEASE);
-            Ok((installation, release))
-        }
-    }
-}
-
-fn preparing(run: &Run, step: impl Display) { run.doing(&here(Some(Segment::Runtime)), format_args!("starting {step}")); }
+fn preparing(run: &Run, step: impl Display) { run.doing(&here(StepKind::Runtime), format_args!("starting {step}")); }

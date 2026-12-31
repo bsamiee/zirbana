@@ -492,22 +492,26 @@ Run [`state move`](../../cli/README.md#047-teammate_needs_access) before changin
 
 Move reports list `completed` and `remaining` entries for environments, previews and the preview index. An interrupted environment goes on in its former store until its whole content is copied. From then on, both stores refuse it until the move is repeated. After a partial move, keep the old definition and repeat the operation until `remaining` is empty. Then set `state` to the destination and reinstall [controllers](releases.md#041-controllers) for that shared store. After a move to local files, remove `state`.
 
+Records that programs revise without a claim, such as heartbeats and the events of a run, can change until their own turn comes, also after their environment has left. More than one command can work on the same move, for example when the first one seems to hang and somebody repeats it. Before each write at the destination, a command therefore reads the old record again and proves that this move still stands (`Place::carry` in [`tree.rs`](../../crates/infrastructure/state/tree.rs)). Without that second look, the slower command could put an earlier value over a later one, or bring a removed one back.
+
+Removed records leave the store. Stores delete an object whatever it holds by then, so the program first marks the record as going and then has half a [lease](releases.md#041-controllers) to delete it (`Partition::erase`). Others wait for that, or take the record over once the lease has passed. A move compares both places after the environment has left, and clears copies of what was removed since an earlier attempt.
+
 ## [06]-[APP_ACCESS]
 
 In a server app, resource `db` supplies `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and other connection fields. Setting `profile` gives `ZIRBANA_PROFILE`. Choose keys distinct after ignoring case and underscores. The compiler also refuses collisions between variables, such as setting `dbUrl` beside database `db`.
 
 `zirbana generate` writes readers. `up`, `exec` and app builds refresh the readers they use. [Named queries](postgresql.md#07-named_queries) of a server app become functions in a file beside its reader, such as `zirbana/queries.ts`, `app_resources/queries.py`, `zirbana/Queries.g.cs` or `resources/queries.rs`. One run reports every wrong SQL file.
 
-| [INDEX] | [APP]                      | [GENERATED_FILE]            | [FOLDER]                             |
-| :-----: | :------------------------- | :-------------------------- | :----------------------------------- |
-|  [01]   | Node                       | `zirbana/resources.ts`      | Compiler-selected folder or app root |
-|  [02]   | Node, only `jsconfig.json` | `zirbana/resources.js`      | Compiler-selected folder             |
-|  [03]   | `files('public')`          | `zirbana/resources.js`      | `public`                             |
-|  [04]   | Python                     | `app_resources/__init__.py` | App package or module folder         |
-|  [05]   | C#                         | `zirbana/Zirbana.g.cs`      | Project file folder                  |
-|  [06]   | Rust                       | `resources/mod.rs`          | Target source folder                 |
+| [INDEX] | [APP]                            | [GENERATED_FILE]            | [FOLDER]                             |
+| :-----: | :------------------------------- | :-------------------------- | :----------------------------------- |
+|  [01]   | Node                             | `zirbana/resources.ts`      | Compiler-selected folder or app root |
+|  [02]   | Built site, only `jsconfig.json` | `zirbana/resources.js`      | Compiler-selected folder             |
+|  [03]   | `files('public')`                | `zirbana/resources.js`      | `public`                             |
+|  [04]   | Python                           | `app_resources/__init__.py` | App package or module folder         |
+|  [05]   | C#                               | `zirbana/Zirbana.g.cs`      | Project file folder                  |
+|  [06]   | Rust                             | `resources/mod.rs`          | Target source folder                 |
 
-JavaScript readers have their types beside them, in `zirbana/resources.d.ts`.
+JavaScript apps import `./zirbana/resources.ts` too, as Node removes its types. Older releases of Node, `checkJs` and some tools [need a setting](../../crates/definition/configuration/README.md#033-javascript_apps) for that. `generate` names the `jsconfig.json` that refuses these imports. Sites in rows 02 and 03 have the types of their reader beside it, in `zirbana/resources.ts`.
 
 Importing a generated file opens no connection. A reader reports missing or malformed values at each call. To read a server app's settings and connections at startup use `resources()` in Node or Python, `Resources.Load()` in C# or `resources::RESOURCES.read()` in Rust. Programs from a container image or Dockerfile read environment variables directly. Printed records hide their credentials. In Node, a copy such as `{ ...getDb() }` leaves them out, so pass each by its field. Printing an individual field in Node or Python can show its value.
 
@@ -613,10 +617,11 @@ export const cancel = async (id: string, signal: AbortSignal): Promise<string> =
 | [INDEX] | [LANGUAGE] | [FILE]                            | [CLIENT]                                |
 | :-----: | :--------- | :-------------------------------- | :-------------------------------------- |
 |  [01]   | TypeScript | `zirbana/clients/orders.ts`       | `ordersClient()`                        |
-|  [02]   | JavaScript | `zirbana/clients/orders.js`       | `ordersClient()`                        |
-|  [03]   | Python     | `app_resources/clients/orders.py` | `OrdersClient()`, `AsyncOrdersClient()` |
-|  [04]   | C#         | `zirbana/OrdersApi.g.cs`          | `new OrdersClient(connection)`          |
-|  [05]   | Rust       | `resources/clients/orders.rs`     | `orders::Client::new(&process)`         |
+|  [02]   | Python     | `app_resources/clients/orders.py` | `OrdersClient()`, `AsyncOrdersClient()` |
+|  [03]   | C#         | `zirbana/OrdersApi.g.cs`          | `new OrdersClient(connection)`          |
+|  [04]   | Rust       | `resources/clients/orders.rs`     | `orders::Client::new(&process)`         |
+
+JavaScript apps import the TypeScript file.
 
 Clients over gRPC need packages of their language:
 - TypeScript and JavaScript: `@connectrpc/connect`, `@connectrpc/connect-node`, `@bufbuild/protobuf` and `protoc-gen-es`
@@ -634,6 +639,7 @@ These rules hold in every language:
 - Documented statuses decide, also where there is only one
 - JSON that states another content type, or comes without a body, is an answer nobody documented
 - Whole numbers stay exact beyond 2^53
+- Text is sent as UTF-8, also where the description states another charset
 - Server-sent events of a name the description lacks arrive as unrecognized ones
 - Events described without a name stand for all of them, with their type
 - Streams have the status and the content type that the description states

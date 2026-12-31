@@ -25,25 +25,25 @@ opentelemetry = ["dep:jiff", "dep:opentelemetry", "dep:opentelemetry-proto", "de
 ssh = ["dep:zirbana-ssh"]
 
 [dependencies]
+async-trait.workspace = true
 backon.workspace = true
 base64 = { workspace = true, features = ["std"] }
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["into_iterator"] }
+derive_more = { workspace = true, features = ["debug", "from", "into_iterator"] }
 fs-err = { workspace = true, features = ["tokio"] }
-futures = { workspace = true, features = ["alloc"] }
+futures.workspace = true
 hex = { workspace = true, features = ["std"] }
 hex-literal.workspace = true
-ipnet = { workspace = true, features = ["serde", "schemars1"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"], optional = true }
-nix = { workspace = true, features = ["user"] }
-oci-spec = { workspace = true, features = ["image"] }
+ipnet = { workspace = true, features = ["serde"] }
+itertools.workspace = true
+jiff = { workspace = true, optional = true }
+oci-spec.workspace = true
 opentelemetry = { workspace = true, optional = true }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
-opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+opentelemetry-proto = { workspace = true, optional = true }
+opentelemetry-semantic-conventions = { workspace = true, optional = true }
 procfs-core = { workspace = true, features = ["serde1"] }
 rustix = { workspace = true, features = ["process", "system"] }
-schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
+schemars = { workspace = true, features = ["uuid1"] }
 secrecy.workspace = true
 semver = { workspace = true, features = ["std"] }
 serde.workspace = true
@@ -55,7 +55,7 @@ shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-tokio-util.workspace = true
+tracing.workspace = true
 uuid = { workspace = true, features = ["serde", "std"] }
 zirbana-filesystem = { workspace = true, features = ["downloads"] }
 zirbana-ssh = { workspace = true, optional = true }
@@ -63,14 +63,12 @@ zirbana-telemetry = { workspace = true, features = ["signals"], optional = true 
 zirbana-terminal.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-sysctl.workspace = true
-sysinfo = { workspace = true, features = ["disk", "network"] }
+sysinfo.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net", "sync"] }
 zirbana-compute.workspace = true
 zirbana-faults.workspace = true
 zirbana-ssh-tests.workspace = true

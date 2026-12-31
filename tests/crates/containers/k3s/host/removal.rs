@@ -62,7 +62,7 @@ async fn neither_a_mounted_volume_nor_a_foreign_k3s_is_passed_over() -> Result<(
     drop(halt(hosts.machine("a")?, policy.grace).await?);
 
     hosts.system("a")?.exec(&["sh", "-ec", "cat >/etc/systemd/system/k3s.service"], FOREIGN)?;
-    let refused = Members { topology: &topology, machines: &hosts.machines, policy: &policy, .. }.converge(Duration::from_mins(1), |_| ()).await;
+    let refused = Members { topology: &topology, machines: &hosts.machines, policy: &policy, .. }.converge(Duration::from_mins(1), async |_| ()).await;
     assert_matches!(refused, Err(K3sError::Foreign { path, .. }) if path.ends_with("k3s.service"));
     assert_eq!(hosts.sh("a", "cat /etc/systemd/system/k3s.service")?, FOREIGN);
     Ok(())

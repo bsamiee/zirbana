@@ -1,21 +1,21 @@
 use core::fmt::Display;
-use core::marker::PhantomData;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWrite;
 use zirbana_terminal::capture::{Capture, Contents};
+use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
 
-use super::Operation;
+use super::{Call, Open, Operation, Request};
 use crate::definition::disclosure::Printable;
 use crate::host::{Host, Run};
+use crate::releases::reviews::Rendered;
 use crate::{Cancel, DeploymentError, Failure, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [KINDS]
+// --- [ANSWERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -25,168 +25,78 @@ pub enum Kind {
     Process,
 }
 
-#[diagnostic::on_unimplemented(message = "`{Self}` is no answer of an operation", note = "answer with `Single<Report>`, `Followed<Report>`, `List<Report>`, `Watch<Report>` or `Process`")]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no answer of an operation",
+    note = "answer with a report that is `Serialize`, `JsonSchema` and `Display` and holds no secret, or with `Partial` of one"
+)]
 pub impl(crate) trait Answer {
-    type Item;
-    type Output: Serialize + JsonSchema;
+    type Report: Serialize + JsonSchema + Display + Printable;
 
-    const KIND: Kind;
+    fn into_partial(self) -> Partial<Self::Report>;
+}
 
-    fn deliver(item: &Self::Item, surface: &mut impl Surface) -> Result<(), DeploymentError>;
+impl<Whole: Serialize + JsonSchema + Display + Printable> Answer for Whole {
+    type Report = Self;
+
+    fn into_partial(self) -> Partial<Self> { Partial::new(self, []) }
+}
+
+impl<Report: Serialize + JsonSchema + Display + Printable> Answer for Partial<Report> {
+    type Report = Report;
+
+    fn into_partial(self) -> Self { self }
 }
 
 #[derive(Debug)]
-pub struct Single<Report>(PhantomData<Report>);
-
-#[derive(Debug)]
-pub struct Followed<Report>(PhantomData<Report>);
-
-#[derive(Debug)]
-pub struct List<Report>(PhantomData<Report>);
-
-#[derive(Debug)]
-pub struct Watch<Report>(PhantomData<Report>);
-
-#[derive(Debug)]
-pub struct Process;
-
-impl<Report: Serialize + JsonSchema + Display + Printable> Answer for Single<Report> {
-    type Item = Report;
-    type Output = Report;
-
-    const KIND: Kind = Kind::Single;
-
-    fn deliver(report: &Report, surface: &mut impl Surface) -> Result<(), DeploymentError> { surface.report(report) }
+pub struct Partial<Report> {
+    pub report: Report,
+    pub failures: Vec<DeploymentError>,
 }
 
-impl<Report: Serialize + JsonSchema + Display + Printable> Answer for Followed<Report> {
-    type Item = Report;
-    type Output = Report;
-
-    const KIND: Kind = Kind::Single;
-
-    fn deliver(report: &Report, surface: &mut impl Surface) -> Result<(), DeploymentError> { surface.report(report) }
+impl<Report> Partial<Report> {
+    pub fn new(report: Report, failures: impl IntoIterator<Item = DeploymentError>) -> Self { Self { report, failures: failures.into_iter().collect() } }
 }
 
-impl<Report: Serialize + JsonSchema + Display + Printable> Answer for List<Report> {
-    type Item = Report;
-    type Output = Vec<Report>;
-
-    const KIND: Kind = Kind::List;
-
-    fn deliver(report: &Report, surface: &mut impl Surface) -> Result<(), DeploymentError> { surface.report(report) }
-}
-
-pub trait Watched {
-    const OVERLAPS: bool = true;
-
-    fn is_settled(&self) -> bool { true }
-}
-
-impl<Report: Serialize + JsonSchema + Display + Printable + Watched> Answer for Watch<Report> {
-    type Item = Report;
-    type Output = Report;
-
-    const KIND: Kind = Kind::Watch { overlaps: Report::OVERLAPS };
-
-    fn deliver(report: &Report, surface: &mut impl Surface) -> Result<(), DeploymentError> {
-        surface.report(report)?;
-        if report.is_settled() {
-            surface.settled();
-        }
-        Ok(())
+impl<Report: Serialize + Display + Printable> Partial<Rendered<Report>> {
+    pub(super) fn failing<Failures: IntoIterator<Item = DeploymentError>>(report: Report, failures: impl FnOnce(Report) -> Failures) -> Result<Self, DeploymentError> {
+        Ok(Self::new(Rendered::new(&report)?, failures(report)))
     }
 }
 
-impl Answer for Process {
-    type Item = Result<ExitStatus, Cancel>;
-    type Output = Execution;
-
-    const KIND: Kind = Kind::Process;
-
-    fn deliver(ended: &Self::Item, surface: &mut impl Surface) -> Result<(), DeploymentError> {
-        surface.ended(*ended);
-        Ok(())
-    }
+impl<Report, Failures: IntoIterator<Item = DeploymentError>> From<(Report, Failures)> for Partial<Report> {
+    fn from((report, failures): (Report, Failures)) -> Self { Self::new(report, failures) }
 }
-
-#[diagnostic::on_unimplemented(message = "`{Self}` is answered once", note = "reply with `send`, or answer with `Followed<Report>`, `List<Report>` or `Watch<Report>`")]
-pub impl(crate) trait Repeated {}
-
-impl<Report> Repeated for Followed<Report> {}
-
-impl<Report> Repeated for List<Report> {}
-
-impl<Report> Repeated for Watch<Report> {}
 
 // --- [REPLIES]
-
-#[derive(derive_more::Debug)]
-#[debug("Streams")]
-pub struct Streams<'run> {
-    pub stdout: &'run mut (dyn AsyncWrite + Unpin),
-    pub stderr: &'run mut (dyn AsyncWrite + Unpin),
-}
-
-#[derive(derive_more::Debug)]
-#[debug("Reply")]
-pub struct Reply<'run, O: Operation> {
-    send: &'run mut dyn FnMut(&<O::Answer<'_> as Answer>::Item) -> Result<(), DeploymentError>,
-    streams: Option<Streams<'run>>,
-}
-
-#[derive(Debug)]
-#[must_use]
-pub struct Answered(());
-
-impl<'run, O: Operation> Reply<'run, O> {
-    pub fn new(send: &'run mut dyn FnMut(&<O::Answer<'_> as Answer>::Item) -> Result<(), DeploymentError>) -> Self { Self { send, streams: None } }
-
-    pub fn send(self, item: &<O::Answer<'_> as Answer>::Item) -> Result<Answered, DeploymentError> { (self.send)(item).map(Answered) }
-
-    pub(crate) fn send_partial<'answer, Failures: IntoIterator<Item = DeploymentError>>(
-        self,
-        item: <O::Answer<'answer> as Answer>::Item,
-        failures: impl FnOnce(<O::Answer<'answer> as Answer>::Item) -> Failures,
-    ) -> Result<Answered, DeploymentError> {
-        let sent = self.send(&item);
-        Answered::with(sent, failures(item))
-    }
-}
-
-impl<O: for<'answer> Operation<Answer<'answer>: Repeated>> Reply<'_, O> {
-    pub async fn send_each(
-        self,
-        work: impl AsyncFnOnce(&mut dyn FnMut(&<O::Answer<'_> as Answer>::Item) -> Result<(), DeploymentError>) -> Result<(), DeploymentError>,
-    ) -> Result<Answered, DeploymentError> {
-        work(self.send).await.map(Answered)
-    }
-}
-
-impl<'run, O: for<'answer> Operation<Answer<'answer> = Process>> Reply<'run, O> {
-    pub const fn streams(&mut self) -> Option<Streams<'run>> { self.streams.take() }
-}
-
-impl Answered {
-    pub(crate) fn with(sent: Result<Self, DeploymentError>, failures: impl IntoIterator<Item = DeploymentError>) -> Result<Self, DeploymentError> {
-        DeploymentError::all(sent.err().into_iter().chain(failures)).map(|()| Self(()))
-    }
-}
-
-// --- [SURFACES]
 
 pub trait Surface {
     fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError>;
 
-    fn settled(&mut self) {}
+    fn settle(&mut self) {}
 
-    fn ended(&mut self, ended: Result<ExitStatus, Cancel>);
+    fn console(&mut self) -> Option<Console<'_>> { None }
 }
 
-#[derive(Default)]
+pub impl(crate) trait Reply<O: Operation> {
+    fn send(&mut self, report: &O::Report<'_>) -> Result<(), DeploymentError>;
+
+    fn settled(&mut self);
+
+    fn output(&mut self) -> Option<Console<'_>>;
+}
+
+impl<O: Operation, S: Surface> Reply<O> for S {
+    fn send(&mut self, report: &O::Report<'_>) -> Result<(), DeploymentError> { self.report(report) }
+
+    fn settled(&mut self) { self.settle(); }
+
+    fn output(&mut self) -> Option<Console<'_>> { self.console() }
+}
+
 struct Collected {
     reports: Vec<Value>,
-    ended: Option<Result<ExitStatus, Cancel>>,
+    stdout: Capture,
+    stderr: Capture,
 }
 
 impl Surface for Collected {
@@ -195,13 +105,14 @@ impl Surface for Collected {
         Ok(())
     }
 
-    fn ended(&mut self, ended: Result<ExitStatus, Cancel>) { self.ended = Some(ended); }
+    fn console(&mut self) -> Option<Console<'_>> { Some(Console::new(&mut self.stdout, &mut self.stderr)) }
 }
 
 // --- [RESULTS]
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
+#[schemars(extend("x-result" = stringify!(OperationResult)))]
 pub enum OperationResult<T> {
     Completed { result: T },
     Failed { failure: Box<Failure<T>> },
@@ -209,19 +120,32 @@ pub enum OperationResult<T> {
 
 #[derive(Debug)]
 pub struct Invocation {
-    pub result: Value,
-    pub is_successful: bool,
+    pub result: OperationResult<Value>,
+    pub ended: Result<Result<ExitStatus, Cancel>, DeploymentError>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+impl Invocation {
+    pub const fn is_successful(&self) -> bool { matches!(self.ended, Ok(Ok(ExitStatus::Exited(0)))) }
+}
+
+impl From<DeploymentError> for Invocation {
+    fn from(error: DeploymentError) -> Self { Self { result: OperationResult::Failed { failure: Box::new(Failure::from_error(&error, None)) }, ended: Err(error) } }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(untagged)]
 pub enum CapturedText {
     Whole(String),
-    Ends { first: String, last: String },
+    #[display("{first}{last}")]
+    Ends {
+        first: String,
+        last: String,
+    },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
+#[display("{value}")]
 pub struct CapturedStream {
     pub value: CapturedText,
     pub omitted_bytes: usize,
@@ -236,8 +160,9 @@ impl From<Capture> for CapturedStream {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
+#[display("{stdout}{stderr}")]
 pub struct Execution {
     pub exit_code: Option<u32>,
     pub signal: Option<i32>,
@@ -278,29 +203,49 @@ impl From<Cancel> for Interruption {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn perform<O: Operation>(operation: O, run: &Run, host: &Host, mut streams: Option<Streams<'_>>, surface: &mut impl Surface) -> Result<(), DeploymentError> {
-    let mut send = |item: &<O::Answer<'_> as Answer>::Item| <O::Answer<'_> as Answer>::deliver(item, surface);
-    let streams = streams.as_mut().map(|Streams { stdout, stderr }| Streams { stdout: &mut **stdout, stderr: &mut **stderr });
-    let Answered(()) = Box::pin(operation.answer(run, host, Reply { send: &mut send, streams })).await?;
-    Ok(())
+impl<O: Operation> Call<O> {
+    pub async fn perform(self, reply: &mut dyn Reply<O>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let Self { run, host, input } = self;
+        let on = input.on();
+        Box::pin(on.open(&run, &host, async |at| Box::pin(input.perform(at, reply)).await)).await
+    }
 }
 
-pub async fn invoke<O: Operation>(operation: O, run: &Run, host: &Host, capture: impl Fn() -> Capture) -> Result<Invocation, (Box<DeploymentError>, Option<Value>)> {
-    let (mut stdout, mut stderr, mut collected) = (capture(), capture(), Collected::default());
-    let outcome = perform(operation, run, host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr }), &mut collected).await;
-    let Collected { mut reports, ended } = collected;
-    let is_successful = ended.is_none_or(|ended| matches!(ended, Ok(ExitStatus::Exited(0))));
-    let result = match <O::Answer<'static> as Answer>::KIND {
-        Kind::Single | Kind::Watch { .. } => reports.pop(),
-        Kind::List => (outcome.is_ok() || !reports.is_empty()).then_some(Value::Array(reports)),
-        Kind::Process => {
-            let has_output = !(stdout.is_empty() && stderr.is_empty());
-            (outcome.is_ok() || has_output).then(|| json!(Execution::new(ended, stdout, stderr)))
+impl<O: Operation> Request<O> {
+    pub async fn invoke(self, run: Run, host: &Host, capture: impl Fn() -> Capture) -> Invocation {
+        let call = match self.open(run, host).await {
+            Ok(call) => call,
+            Err(refused) => return refused.into(),
+        };
+        let run = call.run.clone();
+        let mut collected = Collected { reports: Vec::new(), stdout: capture(), stderr: capture() };
+        let ended = call.perform(&mut collected).await;
+        let Collected { mut reports, stdout, stderr } = collected;
+        let result = match O::KIND {
+            Kind::Single | Kind::Watch { .. } => reports.pop(),
+            Kind::List => (ended.is_ok() || !reports.is_empty()).then_some(Value::Array(reports)),
+            Kind::Process => {
+                let has_output = !(stdout.is_empty() && stderr.is_empty());
+                (ended.is_ok() || has_output).then(|| json!(Execution::new(ended.as_ref().ok().copied(), stdout, stderr)))
+            }
+        };
+        match (ended, result) {
+            (Ok(ended), Some(result)) => Invocation { result: OperationResult::Completed { result }, ended: Ok(ended) },
+            (Ok(_), None) => run.failed(DeploymentError::reported(FailureClass::Defect, format!("{} ended before reporting its result", O::NAME)), None),
+            (Err(error), partial) => run.failed(error, partial),
         }
-    };
-    match (outcome, result) {
-        (Ok(()), Some(result)) => Ok(Invocation { result, is_successful }),
-        (Ok(()), None) => Err((Box::new(DeploymentError::reported(FailureClass::Defect, format!("{} ended before reporting its result", O::NAME))), None)),
-        (Err(error), result) => Err((Box::new(error), result)),
+    }
+}
+
+impl Run {
+    pub fn failure(&self, error: &DeploymentError, partial: Option<Value>) -> Box<Failure<Value>> { Box::new(Failure::from_error(error, partial).in_directory(self.directory())) }
+
+    fn failed(&self, error: DeploymentError, partial: Option<Value>) -> Invocation { Invocation { result: OperationResult::Failed { failure: self.failure(&error, partial) }, ended: Err(error) } }
+
+    pub fn answer(&self, outcome: Result<Value, DeploymentError>) -> Invocation {
+        match outcome {
+            Ok(result) => Invocation { result: OperationResult::Completed { result }, ended: Ok(Ok(ExitStatus::Exited(0))) },
+            Err(error) => self.failed(error, None),
+        }
     }
 }

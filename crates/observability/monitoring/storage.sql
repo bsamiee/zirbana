@@ -23,17 +23,9 @@ CREATE INDEX IF NOT EXISTS monitoring_check_own ON monitoring_check (probe, star
 
 CREATE TABLE IF NOT EXISTS monitoring_evaluation (
     definition TEXT PRIMARY KEY,
-    through INTEGER NOT NULL,
-    continued INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS monitoring_series (
-    definition TEXT NOT NULL,
-    rule TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    through INTEGER NOT NULL,
-    latest TEXT NOT NULL,
-    PRIMARY KEY (definition, rule, subject)
+    through INTEGER NOT NULL DEFAULT 0,
+    continued INTEGER NOT NULL DEFAULT 1,
+    series TEXT NOT NULL DEFAULT '[]'
 ) STRICT, WITHOUT ROWID;
 
 -- --- [OCCURRENCES]
@@ -43,6 +35,7 @@ CREATE TABLE IF NOT EXISTS monitoring_occurrence (
     opened INTEGER NOT NULL,
     through INTEGER NOT NULL,
     transition TEXT NOT NULL,
+    delay INTEGER NOT NULL DEFAULT 0,
     record TEXT NOT NULL,
     definition TEXT GENERATED ALWAYS AS (record ->> '$.alert.definition') VIRTUAL,
     rule TEXT GENERATED ALWAYS AS (record ->> '$.alert.rule') VIRTUAL,
@@ -57,24 +50,21 @@ CREATE INDEX IF NOT EXISTS monitoring_occurrence_history ON monitoring_occurrenc
 CREATE TABLE IF NOT EXISTS monitoring_queue (
     occurrence TEXT NOT NULL REFERENCES monitoring_occurrence ON DELETE CASCADE,
     receiver TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
+    permitted INTEGER NOT NULL DEFAULT 0,
     due INTEGER NOT NULL,
-    PRIMARY KEY (occurrence, receiver, endpoint)
+    PRIMARY KEY (occurrence, receiver)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS monitoring_queue_due ON monitoring_queue (receiver, endpoint, due);
+CREATE INDEX IF NOT EXISTS monitoring_queue_due ON monitoring_queue (receiver, due);
 
 CREATE TABLE IF NOT EXISTS monitoring_throttle (
-    receiver TEXT NOT NULL,
-    endpoint TEXT NOT NULL,
-    until INTEGER NOT NULL,
-    PRIMARY KEY (receiver, endpoint)
+    receiver TEXT PRIMARY KEY,
+    until INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS monitoring_silence (
-    silence TEXT PRIMARY KEY,
-    until INTEGER NOT NULL,
-    record TEXT NOT NULL
+    record TEXT PRIMARY KEY,
+    until INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- --- [PEERS]

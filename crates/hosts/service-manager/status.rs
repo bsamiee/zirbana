@@ -8,7 +8,7 @@ use zirbana_terminal::process::ExitStatus;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProcessState {
     #[default]
@@ -20,25 +20,36 @@ pub enum ProcessState {
     Ended(ExitStatus),
 }
 
+impl ProcessState {
+    pub const fn pid(self) -> Option<NonZero<u32>> {
+        match self {
+            Self::Running { pid } => Some(pid),
+            Self::NotLoaded | Self::Ended(_) => None,
+        }
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, zbus::Type)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
+#[zbus(signature = "s")]
 pub enum ActiveState {
     Active,
     Activating,
-    #[strum(serialize = "reloading", serialize = "refreshing")]
+    #[serde(alias = "refreshing")]
     Reloading,
     Deactivating,
     Inactive,
     Failed,
+    #[serde(other)]
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display, zbus::Type)]
+#[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
+#[zbus(signature = "s")]
 pub enum LoadState {
     BadSetting,
     Error,
@@ -47,6 +58,7 @@ pub enum LoadState {
     Merged,
     NotFound,
     Stub,
+    #[serde(other)]
     Other,
 }
 
@@ -105,7 +117,7 @@ pub struct Execution {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,
@@ -135,9 +147,7 @@ pub struct ServiceStatus {
 }
 
 impl ServiceStatus {
-    #[must_use]
     pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
 
-    #[must_use]
-    pub fn needs_stop(&self) -> bool { self.is_active() || matches!(self.process, ProcessState::Running { .. }) }
+    pub fn needs_stop(&self) -> bool { self.is_active() || self.process.pid().is_some() }
 }

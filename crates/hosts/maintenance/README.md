@@ -16,9 +16,9 @@ use core::time::Duration;
 
 use jiff::Timestamp;
 use zirbana_machine::{Machine, MachineError};
-use zirbana_maintenance::{Answer, Maintenance, MaintenanceError, Next};
+use zirbana_maintenance::{Answer, Maintenance, Next, ServiceError};
 
-async fn maintain(connect: impl AsyncFn() -> Result<Machine, MachineError>, save: impl AsyncFn(&Maintenance), mut maintenance: Maintenance) -> Result<Next, MaintenanceError> {
+async fn maintain(connect: impl AsyncFn() -> Result<Machine, MachineError>, save: impl AsyncFn(&Maintenance), mut maintenance: Maintenance) -> Result<Next, ServiceError> {
     loop {
         let answer = match connect().await {
             Ok(machine) => maintenance.perform(&machine).await?,
@@ -62,7 +62,7 @@ It works as `root`, or through `sudo` without a password, and needs systemd on t
 |  [04]   | `Kernel`      | It runs another kernel than its boot loader selects    | Installs updates and restarts no more, unless asked |
 |  [05]   | `Replaced`    | Another machine answers                                | Needs the `Boot` of that machine                    |
 
-Leave time after `Interrupted`, as an update that takes the host down would do so again at once. After `Kernel`, repair the boot loader and begin a maintenance with `with_kernel_retry(true)`. It restarts the host once more for that kernel.
+Leave time after `Interrupted`, as an update that takes the host down would do so again at once. After `Kernel`, repair the boot loader and begin a maintenance with `Updates::retries_kernel`. It restarts the host once more for that kernel.
 
 ## [03]-[UPDATES]
 
@@ -73,7 +73,7 @@ Leave time after `Interrupted`, as an update that takes the host down would do s
 |  [03]   | Fedora, RHEL, AlmaLinux, Rocky, Oracle Linux | Packages with a security advisory                                          |
 |  [04]   | CentOS Stream                                | All updates, as its repositories publish no advisories                     |
 
-`supports` answers for a `Distribution` of `zirbana-machine`. Others end in `MaintenanceError::Unsupported`.
+`supports` answers for a `Distribution` of `zirbana-machine`. For others, `perform` returns an error of the kind `Unsupported`.
 
 - `Updates::packages` are upgraded too where they are installed, from any repository. Use it for software of another supplier, such as `docker-ce`
 - `Updates::services` run again afterwards when they ran or had failed before, however the updates end

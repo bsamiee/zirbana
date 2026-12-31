@@ -14,15 +14,13 @@ use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::supervision::{Check, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Stop};
-use zirbana_service_manager::{Activation, Control, File, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
+use zirbana_service_manager::{Activation, Control, File, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
 use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{PARALLEL, changed};
-use crate::fixtures::first;
+use super::fixtures::{DEADLINE, PARALLEL, changed, until};
+use crate::fixtures::{first, folders};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const DEADLINE: Duration = Duration::from_secs(30);
 
 struct Session {
     home: TempDir,
@@ -34,7 +32,7 @@ impl Session {
     fn new() -> Result<Self, Box<dyn Error>> {
         let home = TempDir::new()?;
         let root = home.path().to_owned();
-        let folders = Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root.clone() };
+        let folders = folders(root.clone());
         Ok(Self { home, prefix: format!("probe.{}.", id()), services: ServiceManager::new(Machine::LOCAL, root, folders.clone(), folders) })
     }
 
@@ -54,29 +52,12 @@ impl Session {
 
     async fn status(&self, service: &Service) -> Result<ServiceStatus, ServiceError> { self.services.status(&service.id).await.map(Option::unwrap_or_default) }
 
-    async fn ended(&self, service: &Service) -> Result<ServiceStatus, Box<dyn Error>> {
-        let ending = async {
-            loop {
-                match self.status(service).await? {
-                    ServiceStatus { process: ProcessState::Running { .. }, .. } => sleep(Duration::from_millis(50)).await,
-                    ended => break Ok::<_, Box<dyn Error>>(ended),
-                }
-            }
-        };
-        timeout(DEADLINE, ending).await?
-    }
+    async fn ended(&self, service: &Service) -> Result<ServiceStatus, Box<dyn Error>> { Ok(timeout(DEADLINE, self.services.wait_until_ended(&service.id)).await??) }
 
     async fn logged(&self, service: &Service, lines: usize) -> Result<Vec<String>, Box<dyn Error>> {
-        let log = self.services.log_path(&service.id);
-        let reading = async {
-            loop {
-                match fs_err::read_to_string(&log) {
-                    Ok(held) if held.lines().count() >= lines => break held.lines().map(str::to_owned).collect(),
-                    _ => sleep(Duration::from_millis(50)).await,
-                }
-            }
-        };
-        Ok(timeout(DEADLINE, reading).await?)
+        let written = || fs_err::read_to_string(self.services.log_path(&service.id)).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+        until(async || Ok(written().len() >= lines)).await?;
+        Ok(written())
     }
 }
 
@@ -103,7 +84,7 @@ async fn a_job_is_left_alone_returns_after_a_failed_change_and_leaves_nothing() 
     session.reconcile(from_ref(&job)).await?;
     assert_eq!(session.status(&job).await?, running, "a second apply leaves the process alone");
 
-    let readiness = Readiness::Check { check: Check::Tcp(const { NonZero::new(9).unwrap() }), within: Duration::from_secs(1), runner: Vec::new() };
+    let readiness = Readiness::Check { check: Check::Tcp(const { NonZero::new(9).unwrap() }), within: Duration::from_secs(1), .. };
     let refused = session.reconcile(&[Service { trigger: Trigger::Continuous { readiness: Some(readiness), .. }, ..session.script("exec sleep 700") }]).await;
     assert_matches!(refused, Err(ServiceError::NotReady { .. }));
     let ProcessState::Running { pid } = session.status(&job).await?.process else { return Err("the job did not return".into()) };
@@ -194,15 +175,16 @@ async fn a_reload_command_runs_as_its_job_does_and_again_for_the_former_file_whe
 }
 
 #[tokio::test]
-async fn a_finished_job_does_not_run_again_when_only_its_log_limits_change() -> Result<(), Box<dyn Error>> {
+async fn a_job_runs_again_after_a_failure_and_once_it_finished_not_for_its_log_limits() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let job = Service { trigger: Trigger::Continuous { restart: Restart::OnFailure, .. }, ..session.script("echo ran") };
+    let job = Service { trigger: Trigger::Continuous { restart: Restart::OnFailure, .. }, ..session.script("echo ran; ! mkdir failed 2>/dev/null") };
     session.reconcile(from_ref(&job)).await?;
+    session.logged(&job, 2).await?;
     session.ended(&job).await?;
     let limited = Service { logs: Some(Logs::default()), ..job };
     session.reconcile(from_ref(&limited)).await?;
     assert_eq!(session.ended(&limited).await?.process, ProcessState::Ended(ExitStatus::Exited(0)));
-    assert_eq!(session.logged(&limited, 1).await?, ["ran"]);
+    assert_eq!(session.logged(&limited, 2).await?, ["ran"; 2]);
     assert_eq!(session.changed(from_ref(&limited)).await?, []);
     Ok(())
 }
@@ -222,18 +204,20 @@ async fn a_start_enables_a_disabled_job() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn a_schedule_waits_for_its_time_and_runs_on_request() -> Result<(), Box<dyn Error>> {
+async fn a_schedule_waits_for_its_time_runs_on_request_and_repeats_a_run_that_took_too_long() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 29 2 *".parse()?], zone: None }, within: Duration::from_mins(1) };
-    let job = Service { trigger: Trigger::Schedule { schedule, retries: true }, ..session.script("echo ran") };
+    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 29 2 *".parse()?], zone: None }, within: Duration::from_secs(2) };
+    let job = Service { trigger: Trigger::Schedule { schedule, retries: true }, ..session.script("echo ran; exec sleep 600") };
     session.reconcile(from_ref(&job)).await?;
     session.ended(&job).await?;
     assert!(!fs_err::exists(session.services.log_path(&job.id))?, "it ran as it was loaded");
     session.services.control(&job.id, Control::Start).await?;
     session.logged(&job, 1).await?;
+    assert_eq!(session.ended(&job).await?.process, ProcessState::Ended(ExitStatus::Signalled(14)), "`ALRM` says that its time was over");
+    session.logged(&job, 2).await?;
     session.services.control(&job.id, Control::Stop).await?;
     session.services.control(&job.id, Control::Start).await?;
-    assert_eq!(session.logged(&job, 2).await?, ["ran"; 2]);
+    assert_eq!(session.logged(&job, 3).await?, ["ran"; 3]);
     Ok(())
 }
 

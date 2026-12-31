@@ -4,10 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
+from zirbana import _values
 lazy import zirbana
 lazy from zirbana._lists import ListOf
-lazy from typing import Literal, NotRequired, TypedDict
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
     "Blob",
@@ -71,7 +73,7 @@ type Security = Literal["standard", "trusted-launch"]
 """`trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images."""
 
 
-class VirtualMachine(Declaration):
+class VirtualMachine(_values.Declaration):
     """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
@@ -98,7 +100,7 @@ def virtual_machine(
         resource_group: Resource group for the machine and the objects created with it. Required with `launch`.
         zone: A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.
     """
-    return build(
+    return _values.build(
         VirtualMachine,
         {
             "subscription": subscription,
@@ -113,7 +115,7 @@ def virtual_machine(
     )
 
 
-class Files(Declaration):
+class Files(_values.Declaration):
     """Azure Files share with NFS in a subscription and location."""
 
     __slots__ = ()
@@ -150,7 +152,7 @@ def files(
         subnet: The ARM resource ID of an existing subnet for the private endpoint of the share. Leave it out when a declared subnet lists the machines that mount it.
         throughput: Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size.
     """
-    return build(
+    return _values.build(
         Files,
         {
             "subscription": subscription,
@@ -170,7 +172,7 @@ def files(
     )
 
 
-class FlexibleServer(Declaration):
+class FlexibleServer(_values.Declaration):
     """Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
@@ -196,7 +198,7 @@ def flexible_server(
         size: The Flexible Server SKU name.
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
-    return build(
+    return _values.build(
         FlexibleServer,
         {
             "subscription": subscription,
@@ -211,7 +213,7 @@ def flexible_server(
     )
 
 
-class VirtualNetwork(Declaration):
+class VirtualNetwork(_values.Declaration):
     """Azure virtual network in one region of a resource group."""
 
     __slots__ = ()
@@ -226,14 +228,14 @@ def virtual_network(
     credential: str | None = None,
 ) -> VirtualNetwork:
     """Azure virtual network in one region of a resource group."""
-    return build(
+    return _values.build(
         VirtualNetwork,
         {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential},
         tag="azure.virtualNetwork",
     )
 
 
-class KeyVault(Declaration):
+class KeyVault(_values.Declaration):
     """An Azure Key Vault secret holding a JSON object of string values."""
 
     __slots__ = ()
@@ -246,14 +248,14 @@ def key_vault(vault: str, secret: str, /, *, credential: str | None = None, vers
         credential: Credential variable prefix. Omit to allow the machine's Azure identity.
         version: Version identifier. Omit to read the current version.
     """
-    return build(
+    return _values.build(
         KeyVault,
         {"vault": vault, "secret": secret, "credential": credential, "version": version},
         tag="azure.keyVault",
     )
 
 
-class Blob(Declaration):
+class Blob(_values.Declaration):
     """Existing Azure Blob Storage container."""
 
     __slots__ = ()
@@ -266,10 +268,14 @@ def blob(account: str, container: str, /, *, credential: str | None = None) -> B
         account: Storage account name.
         credential: Credential variable prefix for Azure.
     """
-    return build(Blob, {"account": account, "container": container, "credential": credential}, tag="azure.blob")
+    return _values.build(
+        Blob,
+        {"account": account, "container": container, "credential": credential},
+        tag="azure.blob",
+    )
 
 
-class Dns(Declaration):
+class Dns(_values.Declaration):
     """A public Azure DNS zone in its subscription and resource group."""
 
     __slots__ = ()
@@ -298,7 +304,7 @@ def dns(
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(
+    return _values.build(
         Dns,
         {
             "id": f"zone:{domain}",

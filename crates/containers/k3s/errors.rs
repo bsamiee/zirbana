@@ -78,7 +78,6 @@ pub enum K3sError {
 }
 
 impl K3sError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(failure) | Self::Service(ServiceError::Machine(failure)) if failure.is_connection_lost() => ErrorKind::ConnectionAborted,

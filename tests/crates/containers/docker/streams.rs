@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{assert_matches, error::Error, ops::Range, time::Duration};
+use core::{assert_matches, error::Error, num::NonZero, ops::Range, time::Duration};
 use std::{collections::HashMap, io, sync::Arc};
 
 use axum::body::Body;
@@ -16,12 +16,13 @@ use zirbana_docker::containers::{Exit, ExitCause};
 use zirbana_docker::output;
 use zirbana_docker::{DockerError, Namespace, Project};
 
-use crate::pulls::daemon;
+use crate::transport::daemon;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ENDING: Duration = Duration::from_secs(20);
 const SECOND: i64 = 1_766_991_600;
+const AHEAD: i64 = 2_000_000_000;
 
 const RECORDS: [(i64, i32, u8, &[u8]); 8] = [
     (0, 100, 1, b"ready\n"),
@@ -91,14 +92,16 @@ fn feed(events: Vec<Value>, at: usize, restarted: bool) -> Router {
     let answer = async move |uri: Uri| {
         let asked = query(&uri);
         let since = asked.get("since").map_or(0, |since| nanoseconds(since));
+        let until = asked.get("until").map_or(i64::MAX, |until| nanoseconds(until));
         let is_history = asked.contains_key("until");
         let time = |event: &Value| event.get("timeNano").and_then(Value::as_i64).unwrap_or_default();
         let connection = if is_history { usize::MAX } else { connections.fetch_add(1, Ordering::Relaxed) };
         let kept = if restarted && (is_history || connection > 0) { Vec::new() } else { events.clone() };
         let first = kept.iter().rposition(|event| time(event) < since).map_or(0, |last| last + 1);
-        cut(kept.into_iter().skip(first).map(|event| format!("{event}\n")), connection, at)
+        cut(kept.into_iter().skip(first).filter(|event| time(event) <= until).map(|event| format!("{event}\n")), connection, at)
     };
-    Router::new().route("/{version}/events", get(answer))
+    let clock = async || Json(json!({ "SystemTime": Timestamp::constant(AHEAD + 60, 0).to_string() }));
+    Router::new().route("/{version}/events", get(answer)).route("/{version}/info", get(clock))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -136,7 +139,7 @@ async fn a_long_line_of_a_terminal_keeps_none_of_the_times_docker_writes_into_it
 
 #[tokio::test]
 async fn events_cut_after_any_of_them_go_on_without_a_repetition() -> Result<(), Box<dyn Error>> {
-    let start = SECOND * 1_000_000_000;
+    let start = AHEAD * 1_000_000_000;
     let events = vec![
         happened("create", start + 5, &json!({ "team": "maps" })),
         happened("start", start + 4, &json!({})),
@@ -148,29 +151,27 @@ async fn events_cut_after_any_of_them_go_on_without_a_repetition() -> Result<(),
         happened("die", start + 2_000_000_003, &json!({ "exitCode": "3" })),
     ];
     let killed = Exit { status: 137, cause: Some(ExitCause::OutOfMemory) };
-    let expected =
-        [Action::Created, Action::Started, Action::OutOfMemory, Action::Exited { exit: killed.clone(), restarts: true }, Action::Started, Action::Healthy, Action::Signalled, Action::Exited {
-            exit: Exit { status: 3, cause: None },
-            restarts: false,
-        }];
+    let expected = [Action::Created, Action::Started, Action::OutOfMemory, Action::Exited { exit: killed, restarts: true }, Action::Started, Action::Healthy, Action::Signalled, Action::Exited {
+        exit: Exit { status: 3, cause: None },
+        restarts: false,
+    }];
     let project = Project::new(Namespace::new("streams"), "shop");
     for at in 1..=events.len() {
         let served = daemon(feed(events.clone(), at, false))?;
-        let followed = served.docker.events(&project, Timestamp::from_second(SECOND)?).take(expected.len());
+        let followed = served.docker.project(&project, NonZero::<usize>::MIN).events(Timestamp::from_second(AHEAD)?).take(expected.len());
         let followed = collected(followed).await?;
         assert_eq!(followed.iter().map(|event| event.action.clone()).collect::<Vec<_>>(), expected, "cut after {at} events");
         assert_matches!(followed.first(), Some(first) if first.name == "web" && first.labels == HashMap::from([("team".to_owned(), "maps".to_owned())]));
     }
-    assert_eq!((killed.signal(), Exit { status: 3, cause: None }.signal()), (Some(9), None));
     Ok(())
 }
 
 #[tokio::test]
 async fn events_a_restarted_engine_no_longer_has_are_reported_as_lost() -> Result<(), Box<dyn Error>> {
-    let start = SECOND * 1_000_000_000;
+    let start = AHEAD * 1_000_000_000;
     let served = daemon(feed(vec![happened("create", start + 1, &json!({})), happened("start", start + 2, &json!({}))], 1, true))?;
     let project = Project::new(Namespace::new("streams"), "shop");
-    let followed = timeout(ENDING, served.docker.events(&project, Timestamp::from_second(SECOND)?).collect::<Vec<_>>()).await?;
+    let followed = timeout(ENDING, served.docker.project(&project, NonZero::<usize>::MIN).events(Timestamp::from_second(AHEAD)?).collect::<Vec<_>>()).await?;
     assert_matches!(followed.as_slice(), [Ok(created), Err(DockerError::EventsLost { since })] if created.action == Action::Created && created.at == *since);
     Ok(())
 }

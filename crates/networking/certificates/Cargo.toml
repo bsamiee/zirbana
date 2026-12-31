@@ -22,10 +22,8 @@ required-features = ["acme"]
 [features]
 acme = [
     "derive_more/debug",
-    "dep:aws-lc-rs",
-    "dep:backon",
+    "dep:base64",
     "dep:bytes",
-    "dep:data-encoding",
     "dep:http",
     "dep:http-body-util",
     "dep:instant-acme",
@@ -38,19 +36,17 @@ acme = [
 ]
 
 [dependencies]
-aws-lc-rs = { workspace = true, optional = true }
-backon = { workspace = true, optional = true }
+base64 = { workspace = true, features = ["std"], optional = true }
 bytes = { workspace = true, optional = true }
-data-encoding = { workspace = true, features = ["std"], optional = true }
-derive_more = { workspace = true, features = ["as_ref", "display", "from"] }
+derive_more = { workspace = true, features = ["as_ref", "from"] }
 hex.workspace = true
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-instant-acme = { workspace = true, optional = true }
+instant-acme = { workspace = true, features = ["x509-parser"], optional = true }
 ipnet = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["std"] }
+jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 reqwest = { workspace = true, features = ["http2", "rustls"], optional = true }
 rustls-pki-types.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
@@ -62,7 +58,7 @@ sha1.workspace = true
 sha2.workspace = true
 strum = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"], optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 url.workspace = true
 x509-cert = { workspace = true, features = ["pem", "std"] }
 
@@ -71,8 +67,6 @@ axum.workspace = true
 hex-literal.workspace = true
 rstest.workspace = true
 rustls-webpki.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true

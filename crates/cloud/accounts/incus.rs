@@ -1,25 +1,23 @@
-use core::iter;
 use std::{collections::BTreeMap, path::Path};
 
 use async_trait::async_trait;
-use futures::future::{OptionFuture, join};
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use derive_more::Deref;
+use futures::{future::join, stream::BoxStream};
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::header::{DATE, ETAG, HeaderValue, IF_MATCH};
-use reqwest::{Certificate, Identity, Method, RequestBuilder, StatusCode, Url};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use reqwest::{Certificate, Identity, Method, StatusCode, Url};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, value::RawValue};
 use uuid::Uuid;
 
-use crate::errors::ProviderError;
-use crate::http;
+use crate::errors::{ProviderError, present};
+use crate::http::{self, Protocol, Response};
 use crate::natives::{Kind, Natives};
-use crate::operations::{Operation, OperationReceipt, Progress};
+use crate::operations::{Operation, Progress};
 use crate::orders::Submission;
 use crate::provider::Provider;
-use crate::resource::{Location, Lookup, NativeScope, Observation};
+use crate::resource::{Condition, Location, Lookup, NativeScope, Observation};
 use crate::supplier::{Scope, Supplier};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -30,15 +28,16 @@ const PROVIDER: Provider = Provider::Incus;
 
 // --- [CLIENTS]
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deref)]
 pub struct Client {
+    #[deref]
     api: http::Client,
     project: String,
 }
 
 impl Client {
     pub fn unix(socket: &Path, project: &str) -> Result<Self, ProviderError> {
-        let http = http::builder().unix_socket(socket).build().map_err(ProviderError::Client)?;
+        let http = http::builder().unix_socket(socket).build().map_err(ProviderError::sdk(PROVIDER, "open an HTTP client"))?;
         let mut client = Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "address the Unix socket"))?, project)?;
         client.api.host = socket.display().to_string();
         Ok(client)
@@ -47,7 +46,7 @@ impl Client {
     pub fn https(endpoint: Url, identity: &[u8], authority: Option<&[u8]>, project: &str) -> Result<Self, ProviderError> {
         let identity = Identity::from_pem(identity).map_err(ProviderError::sdk(PROVIDER, "decode the client identity"))?;
         let roots = authority.map(Certificate::from_pem_bundle).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the server CA"))?;
-        let http = http::builder().https_only(true).identity(identity).tls_certs_merge(roots.into_iter().flatten()).build().map_err(ProviderError::Client)?;
+        let http = http::builder().https_only(true).identity(identity).tls_certs_merge(roots.into_iter().flatten()).build().map_err(ProviderError::sdk(PROVIDER, "open an HTTPS client"))?;
         Self::new(http, endpoint, project)
     }
 
@@ -55,78 +54,51 @@ impl Client {
         endpoint.set_path("/1.0");
         endpoint.set_fragment(None);
         endpoint.query_pairs_mut().clear().append_pair("project", project);
-        Ok(Self { api: http::Client::new(PROVIDER, http, endpoint)?, project: project.to_owned() })
+        Ok(Self { api: http::Client::new(PROVIDER, http, endpoint)?.with_protocol(Protocol { open, .. }), project: project.to_owned() })
     }
 
-    #[must_use]
     pub const fn project(&self) -> &str { self.project.as_str() }
 
-    pub async fn read<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
-        self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
-    }
-
-    pub fn rows<'client>(&'client self, path: Vec<&'client str>, filter: Option<String>) -> BoxStream<'client, Result<Row, ProviderError>> {
-        let listed = async move {
-            let query = iter::chain([("recursion", "2")], filter.as_deref().map(|filter| ("filter", filter))).collect::<Vec<_>>();
-            self.read::<Vec<Value>>(&path, &query).await
-        };
-        listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(named))).try_flatten().boxed()
-    }
-
-    pub async fn find<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<T>, ProviderError>
-    where T: DeserializeOwned {
-        Ok(self.versioned(path, query).await?.map(|(found, _)| found))
-    }
-
-    pub async fn versioned<T>(&self, path: &[&str], query: &[(&str, &str)]) -> Result<Option<(T, Option<HeaderValue>)>, ProviderError>
-    where T: DeserializeOwned {
-        let response = self.api.send(self.api.request(Method::GET, path.iter().copied())?.query(query)).await?;
-        if response.status == StatusCode::NOT_FOUND && http::parse::<Failure>(&response.body).is_ok_and(|failure| failure.error_code == 404) {
-            return Ok(None);
-        }
-        let etag = response.headers.get(ETAG).cloned();
-        response.decode::<Envelope<T>>().map(|answer| Some((answer.metadata, etag)))
+    pub fn local_path(&self, address: &str) -> Option<String> {
+        let place = Url::parse("http://localhost").ok()?.join(address).ok()?;
+        let project = place.query_pairs().find_map(|(key, named)| (key == "project").then_some(named));
+        (project.as_deref().unwrap_or("default") == self.project).then(|| place.path().to_owned())
     }
 
     pub async fn unfinished(&self) -> Result<Vec<Task>, ProviderError> {
-        let by_status = self.read::<BTreeMap<String, Vec<Task>>>(&["operations"], &[("recursion", "1")]).await?;
+        let by_status = self.get::<BTreeMap<String, Vec<Task>>>(["operations"], &[("recursion", "1")]).await?;
         Ok(by_status.into_values().flatten().filter(|task| task.class == Class::Task && !task.status.is_final()).collect())
     }
 
-    pub async fn members(&self) -> Result<Vec<Member>, ProviderError> { self.read(&["cluster", "members"], &[("recursion", "1")]).await }
+    pub async fn members(&self) -> Result<Vec<Member>, ProviderError> { self.list(["cluster", "members"], [("recursion", "1")]).await }
 
-    pub async fn member(&self, name: &str) -> Result<Option<Member>, ProviderError> { self.find(&["cluster", "members", name], &[]).await }
+    pub async fn member(&self, name: &str) -> Result<Option<Member>, ProviderError> { self.find(["cluster", "members", name]).await }
 
     pub async fn booted_at(&self, member: &str) -> Result<Option<Timestamp>, ProviderError> {
-        let response = self.api.send(self.api.request(Method::GET, ["cluster", "members", member, "state"])?).await?;
+        let response = self.send(self.request(Method::GET, ["cluster", "members", member, "state"])?).await?;
         let answered_at = response.headers.get(DATE).and_then(|date| DateTimeParser::new().parse_timestamp(date.to_str().ok()?).ok());
-        let Envelope { metadata: MemberState { sysinfo } } = response.decode()?;
+        let MemberState { sysinfo } = response.decode()?;
         Ok(answered_at.and_then(|at| at.checked_sub(SignedDuration::from_secs(sysinfo.uptime)).ok()))
     }
-
-    pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
-        self.submit_to(None, method, path, etag, body).await
-    }
-
-    async fn submit_to(&self, member: Option<&str>, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
-        let request = self.api.request(method, path.iter().copied())?.query(&[("target", member)]).headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
-        let started = self.api.send(body.iter().fold(request, RequestBuilder::json)).await.and_then(|response| match response.status {
-            StatusCode::ACCEPTED => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.into()))),
-            _ => response.accepted().map(|_| None),
-        });
-        started.map_err(ProviderError::mutation)
-    }
 }
 
-#[derive(Deserialize)]
-struct Envelope<T> {
-    metadata: T,
-}
-
-#[derive(Deserialize)]
-struct Failure {
-    error_code: u16,
+fn open(answer: Response) -> Result<Response, ProviderError> {
+    #[derive(Deserialize)]
+    struct Envelope<'body> {
+        #[serde(borrow)]
+        metadata: &'body RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Failure {
+        error_code: u16,
+    }
+    let is_foreign = answer.status == StatusCode::NOT_FOUND && !answer.decode::<Failure>().is_ok_and(|failure| failure.error_code == 404);
+    (!is_foreign).ok_or_else(|| answer.call.failed("read the answer", "the server knows no such path"))?;
+    let answer = answer.accepted()?;
+    let Envelope { metadata } = answer.decode()?;
+    let opened = Response { body: answer.body.slice_ref(metadata.get().as_bytes()), ..answer };
+    let started = (opened.status == StatusCode::ACCEPTED).then(|| opened.decode::<Background>()).transpose()?;
+    Ok(Response { operation: started.map_or_default(|started| Operation::new(started.id)), ..opened })
 }
 
 #[derive(Deserialize)]
@@ -147,15 +119,6 @@ pub struct Task {
     status: Status,
 }
 
-impl Task {
-    fn concerns(&self, project: &str, path: &str) -> bool {
-        self.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| match address.split_once('?') {
-            None => address == path,
-            Some((resource, query)) => resource == path && query.split('&').filter_map(|pair| pair.strip_prefix("project=")).all(|name| name == project),
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Class {
@@ -164,47 +127,29 @@ enum Class {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display, strum::FromRepr)]
+#[repr(u16)]
 #[serde(from = "u16")]
 pub enum Status {
-    Stopped,
-    Running,
-    Frozen,
-    Error,
-    Ready,
-    Success,
-    Failure,
-    Cancelled,
+    Stopped = 102,
+    Running = 103,
+    Frozen = 110,
+    Error = 112,
+    Ready = 113,
+    Success = 200,
+    Failure = 400,
+    Cancelled = 401,
     #[display("status {_0}")]
+    #[strum(disabled)]
     Other(u16),
 }
 
 impl Status {
-    #[must_use]
-    pub const fn is_final(self) -> bool { matches!(self, Self::Success | Self::Failure | Self::Cancelled | Self::Other(200..)) }
+    const fn is_final(self) -> bool { matches!(self, Self::Success | Self::Failure | Self::Cancelled | Self::Other(200..)) }
 }
 
 impl From<u16> for Status {
-    fn from(code: u16) -> Self {
-        match code {
-            102 => Self::Stopped,
-            103 => Self::Running,
-            110 => Self::Frozen,
-            112 => Self::Error,
-            113 => Self::Ready,
-            200 => Self::Success,
-            400 => Self::Failure,
-            401 => Self::Cancelled,
-            code => Self::Other(code),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Named {
-    #[serde(alias = "fingerprint")]
-    name: String,
-    snapshots: Option<Vec<Value>>,
+    fn from(code: u16) -> Self { Self::from_repr(code).unwrap_or(Self::Other(code)) }
 }
 
 // --- [CLUSTERS]
@@ -214,6 +159,8 @@ pub struct Member {
     pub server_name: String,
     pub status: MemberStatus,
     pub message: String,
+    pub architecture: String,
+    pub config: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -239,10 +186,6 @@ struct SystemInformation {
 
 // --- [PROJECTS]
 
-pub trait Native<T>: DeserializeOwned {
-    fn identified(&self, id: &str) -> Result<Observation<()>, ProviderError>;
-}
-
 #[derive(Debug, Clone)]
 pub struct Project {
     pub client: Client,
@@ -251,25 +194,33 @@ pub struct Project {
 }
 
 impl Project {
-    #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, member: None } }
 
-    pub async fn current<T: Kind<Self, Native = Row>, N: Native<T>>(&self, found: &Observation<T>) -> Result<(N, HeaderValue), ProviderError> {
-        let id = &found.identity.id;
-        let versioned = self.client.versioned::<N>(&T::ENDPOINT.at(id)?, &[]).await?;
-        let current = versioned.map(|(native, etag)| native.identified(id).map(|identified| identified.map(|()| (native, etag)))).transpose()?;
-        let (native, etag) = found.confirm(PROVIDER, current)?.observed;
-        Ok((native, etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?))
+    pub async fn post<T>(&self, id: String, body: Value) -> Result<Submission, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
+        let collection = T::ENDPOINT.at(&id)?.into_iter().dropping_back(1);
+        let request = self.client.request(Method::POST, collection)?.query(&[("target", &self.member)]).json(&body);
+        self.client.send(request).await.map(|answer| Submission::new(id, answer.operation))
     }
 
-    pub async fn post<T: Kind<Self, Native = Row>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
-        let path = T::ENDPOINT.at(&id)?;
-        let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
-        let operation = self.client.submit_to(self.member.as_deref(), Method::POST, collection, None, Some(body)).await?;
-        Ok(Submission::new(id, operation))
+    pub async fn update<T>(&self, method: Method, id: &str, etag: Option<HeaderValue>, body: &Value) -> Result<Operation, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        let request = self.client.request(method, T::ENDPOINT.at(id)?)?.header(IF_MATCH, etag).json(body);
+        self.client.send(request).await.map(|answer| answer.operation)
     }
 
-    pub async fn order<T: Kind<Self, Native = Row>>(&self, id: String, body: impl Future<Output = Result<Value, ProviderError>>) -> Result<Submission, ProviderError> {
+    pub async fn order<T>(&self, id: String, body: impl Future<Output = Result<Value, ProviderError>>) -> Result<Submission, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
         let (unfinished, body) = join(self.unfinished::<T>(&id), body).await;
         match unfinished? {
             Some(operation) => Ok(Submission::new(id, operation)),
@@ -277,16 +228,25 @@ impl Project {
         }
     }
 
-    pub async fn ordered<T: Kind<Self, Native = Row>>(&self, id: &str) -> Result<Option<Observation<T>>, ProviderError> {
-        let current = Supplier::<T>::find(self, Lookup::Id(id)).await?;
-        let unfinished = OptionFuture::from(current.is_some().then(|| self.unfinished::<T>(id))).await.transpose()?.flatten();
-        Ok(current.map(|current| Observation { ready: current.ready && unfinished.is_none(), ..current }))
+    pub async fn ordered<T>(&self, id: &str) -> Result<Option<Observation<T>>, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
+        let Some(current) = Supplier::<T>::find(self, Lookup::Id(id)).await? else { return Ok(None) };
+        let condition = self.unfinished::<T>(id).await?.map_or(current.condition, |_| Condition::Pending);
+        Ok(Some(Observation { condition, ..current }))
     }
 
-    pub async fn unfinished<T: Kind<Self, Native = Row>>(&self, id: &str) -> Result<Option<Operation>, ProviderError> {
-        let path = format!("/1.0/{}", T::ENDPOINT.at(id)?.join("/"));
-        let tasks = self.client.unfinished().await?.into_iter().filter(|task| task.concerns(self.client.project(), &path));
-        Ok(tasks.min_by_key(|task| task.created_at).map(|task| Operation::new(PROVIDER, task.id.into())))
+    pub async fn unfinished<T>(&self, id: &str) -> Result<Option<Operation>, ProviderError>
+    where
+        T: Kind<Self>,
+        Self: Natives<T::Native, Endpoint = Endpoint>,
+    {
+        let path = Some(format!("/1.0/{}", T::ENDPOINT.at(id)?.join("/")));
+        let is_worked_on = |task: &Task| task.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| self.client.local_path(address) == path);
+        let tasks = self.client.unfinished().await?.into_iter().filter(is_worked_on);
+        Ok(tasks.min_by_key(|task| task.created_at).map(|task| Operation::new(task.id)))
     }
 }
 
@@ -294,15 +254,14 @@ impl Project {
 impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
 
-    fn native_scope(&self, _: Option<&Location>) -> NativeScope { NativeScope { provider: PROVIDER.to_string(), location: Location::default() } }
+    fn native_scope(&self, _: Option<&Location>) -> NativeScope { NativeScope { provider: PROVIDER.name(), location: Location::default() } }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.api.host, self.client.project()))) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.host, self.client.project()))) }
 
-    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
-        let id = receipt.decode::<String>(PROVIDER)?;
-        match self.client.find::<Background>(&["operations", &id], &[]).await? {
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
+        let id = PROVIDER.decode::<String>(receipt)?;
+        match self.client.find::<Background>(["operations", &id]).await? {
             None => Ok(Progress::Expired),
-            Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
             Some(Background { status: Status::Success, .. }) => Ok(Progress::Finished),
             Some(Background { status, err, .. }) if status.is_final() || status == Status::Error => Ok(Progress::Failed { reason: format!("operation {id} ended with {status}: {err}") }),
             Some(_) => Ok(Progress::Pending { after: None }),
@@ -310,10 +269,29 @@ impl Scope for Project {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Row {
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "Value", bound(deserialize = "N: DeserializeOwned"))]
+pub struct Row<N> {
     pub id: String,
-    pub native: Value,
+    pub etag: Option<HeaderValue>,
+    pub native: N,
+}
+
+impl<N> Row<N> {
+    pub fn below(self, holder: &str) -> Self { Self { id: format!("{holder}/{}", self.id), ..self } }
+}
+
+impl<N: DeserializeOwned> TryFrom<Value> for Row<N> {
+    type Error = ProviderError;
+
+    fn try_from(native: Value) -> Result<Self, ProviderError> {
+        #[derive(Deserialize)]
+        struct Named {
+            #[serde(alias = "fingerprint")]
+            name: String,
+        }
+        Ok(Self { id: PROVIDER.decode::<Named>(&native)?.name, etag: None, native: PROVIDER.decode(native)? })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -331,29 +309,17 @@ impl Endpoint {
 }
 
 #[async_trait]
-impl Natives<Row> for Project {
+impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<Row<N>> for Project {
     type Endpoint = Endpoint;
 
-    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec(), None) }
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row<N>, ProviderError>> { self.client.rows(endpoint.names.iter().copied(), [("recursion", "2")]) }
 
-    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row>, ProviderError> {
-        Ok(self.client.find(&endpoint.at(id)?, endpoint.query).await?.map(|native| Row { id: id.to_owned(), native }))
+    async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row<N>>, ProviderError> {
+        let request = self.client.request(Method::GET, endpoint.at(id)?)?.query(endpoint.query);
+        let Some(answer) = present(self.client.send(request).await)? else { return Ok(None) };
+        let etag = answer.headers.get(ETAG).cloned();
+        Ok(Some(Row { id: id.to_owned(), etag, native: answer.decode()? }))
     }
 
-    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.submit(Method::DELETE, &endpoint.at(&found.identity.id)?, None, None).await
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn named(native: Value) -> Result<Row, ProviderError> { PROVIDER.decode::<Named>(&native).map(|held| Row { id: held.name, native }) }
-
-pub fn snapshots(holders: BoxStream<'_, Result<Row, ProviderError>>) -> BoxStream<'_, Result<Row, ProviderError>> {
-    let taken = holders.map(|holder| {
-        let Row { id, native } = holder?;
-        let held = PROVIDER.decode::<Named>(native)?.snapshots.unwrap_or_default().into_iter();
-        Ok(stream::iter(held.map(move |snapshot| named(snapshot).map(|taken| Row { id: format!("{id}/{}", taken.id.rsplit('/').next().unwrap_or_default()), ..taken }))))
-    });
-    taken.try_flatten().boxed()
+    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.client.delete(endpoint.at(&found.identity.id)?).await }
 }

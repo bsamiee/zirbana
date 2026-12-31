@@ -85,51 +85,42 @@ pub struct Scope {
 }
 
 impl Scope {
-    #[must_use]
     pub fn everything() -> Self { Self::write([""]) }
 
     pub fn write(addresses: impl IntoIterator<Item: Display>) -> Self { Self::default().writing(addresses) }
 
-    #[must_use]
     pub fn writing(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
         self.write.extend(addresses);
         self
     }
 
-    #[must_use]
     pub fn reading(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
         self.read.extend(addresses);
         self
     }
 
-    #[must_use]
     pub fn except(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
         self.except.extend(addresses);
         self
     }
 
-    #[must_use]
     pub fn map(self, mut rename: impl FnMut(&str) -> String) -> Self {
         let mut renamed = |addresses: Addresses| addresses.0.iter().map(|address| rename(address.name().unwrap_or_default())).collect();
         Self { write: renamed(self.write), read: renamed(self.read), except: renamed(self.except) }
     }
 
-    #[must_use]
     pub fn is_everything(&self) -> bool { Self::everything().excess(self).is_none() }
 
-    #[must_use]
     pub fn writes(&self, address: &impl Display) -> bool {
         let address = Subtree::of(address);
         self.write.contains(&address) && !self.except.contains(&address)
     }
 
-    #[must_use]
     pub fn covers(&self, address: &impl Display) -> bool {
         let address = Subtree::of(address);
         self.sides().any(|side| side.contains(&address)) && !self.except.contains(&address)
     }
 
-    #[must_use]
     pub fn excess(&self, granted: &Self) -> Option<String> {
         let written = self.write.0.iter().filter(|address| !granted.write.contains(address));
         let read = self.read.0.iter().filter(|address| !granted.sides().any(|side| side.contains(address)));
@@ -138,11 +129,6 @@ impl Scope {
     }
 
     pub(crate) fn unwritten(self) -> Self { Self { write: Addresses::default(), read: Addresses(self.read.0.into_iter().chain(self.write.0).collect()), except: self.except } }
-
-    pub(crate) fn overlaps(&self, address: &impl Display) -> bool {
-        let address = Subtree::of(address);
-        self.sides().any(|side| side.common(&address).any(|common| !self.except.contains(common)))
-    }
 
     pub(crate) fn conflict<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope Subtree> {
         let pairs = [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)];

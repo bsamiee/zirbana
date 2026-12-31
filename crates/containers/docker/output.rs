@@ -35,7 +35,6 @@ impl LineBuffer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn text(line: &[u8]) -> String { String::from_utf8_lossy(line).lines().collect() }
 
 pub(crate) async fn capture(frames: impl futures::Stream<Item = Result<LogOutput, Error>>, each_end: NonZero<usize>) -> Result<String, DockerError> {

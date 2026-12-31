@@ -4,17 +4,17 @@ use std::io::{self, ErrorKind};
 use std::{env, path::Path};
 
 use futures::TryStreamExt;
-use gix::{bstr::ByteSlice, remote::Direction, url::Scheme};
+use gix::{ObjectId, bstr::ByteSlice, remote::Direction, url::Scheme};
 use http::StatusCode;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use serde_with::{As, DisplayFromStr};
 use tempfile::TempDir;
 use url::Url;
 use zirbana_accounts::http::Client;
-use zirbana_accounts::{Provider, ProviderError, present};
+use zirbana_accounts::{Provider, ProviderError};
 
-use self::api::{Api, Listing};
 use crate::checkout::{CheckoutError, Commit, Remote};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -62,6 +62,12 @@ struct Repository {
     clone_url: Url,
 }
 
+#[derive(Deserialize)]
+struct Object {
+    #[serde(with = "As::<DisplayFromStr>")]
+    sha: ObjectId,
+}
+
 // --- [PULL_REQUESTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -73,18 +79,21 @@ pub struct Origin {
 pub struct Revision {
     #[serde(rename = "ref")]
     pub branch: String,
-    pub sha: String,
+    #[serde(with = "As::<DisplayFromStr>")]
+    pub sha: ObjectId,
     #[serde(rename = "repo")]
     pub repository: Option<Origin>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PullRequest {
-    pub merged: bool,
-    #[serde(rename = "state", deserialize_with = "is_open")]
-    pub is_open: bool,
+    pub number: NonZero<u64>,
     #[serde(rename = "created_at")]
     pub created: Timestamp,
+    #[serde(rename = "closed_at")]
+    pub closed: Option<Timestamp>,
+    #[serde(rename = "merged_at")]
+    pub merged: Option<Timestamp>,
     pub base: Revision,
     pub head: Revision,
 }
@@ -102,8 +111,6 @@ pub enum GitHubError {
     GitHub(ProviderError),
     #[error("GitHub takes no further requests from this caller until {until}")]
     Limited { until: Timestamp, source: ProviderError },
-    #[error("the commit {sha} has an invalid object ID")]
-    Commit { sha: String, source: gix::Error },
     #[error("the commit belongs to repository {commit}, and the selected one is {selected}")]
     OtherRepository { commit: NonZero<u64>, selected: NonZero<u64> },
     #[error("no job of {run} has ended a deployment to `{environment}`")]
@@ -132,7 +139,6 @@ impl From<ProviderError> for GitHubError {
 }
 
 impl GitHubError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::GitHub(source) => source.kind(),
@@ -140,7 +146,7 @@ impl GitHubError {
             Self::Checkout(source) => source.kind(),
             Self::Io(source) => source.kind(),
             Self::Git(_) => ErrorKind::Other,
-            Self::Address | Self::Commit { .. } | Self::OtherRepository { .. } | Self::Variable(_) | Self::Event(_) => ErrorKind::InvalidInput,
+            Self::Address | Self::OtherRepository { .. } | Self::Variable(_) | Self::Event(_) => ErrorKind::InvalidInput,
         }
     }
 }
@@ -149,7 +155,7 @@ impl GitHubError {
 
 #[derive(Debug, Clone)]
 pub struct GitHub {
-    api: Api,
+    api: Client,
     repository: Repository,
 }
 
@@ -168,42 +174,35 @@ impl GitHub {
     pub async fn by_id(client: Client, id: NonZero<u64>) -> Result<Self, GitHubError> { Self::lookup(client, ["repositories", &id.to_string()]).await }
 
     async fn lookup<'path>(client: Client, path: impl IntoIterator<Item = &'path str>) -> Result<Self, GitHubError> {
-        let api = Api::new(client);
-        let repository = api.get::<Repository>(path).await?;
+        let api = api::connect(client);
+        let repository = api.get::<Repository>(path, &[]).await?;
         Ok(Self { api: api.at(["repositories", &repository.id.to_string()])?, repository })
     }
 
-    #[must_use]
     pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
     where F: Future<Output = io::Result<()>> + Send + 'static {
         Self { api: self.api.fenced(fence), ..self }
     }
 
-    #[must_use]
     pub const fn id(&self) -> NonZero<u64> { self.repository.id }
 
-    #[must_use]
     pub fn default_branch(&self) -> &str { &self.repository.default_branch }
 
     // --- [COMMITS]
 
-    pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> { commit(self.id(), sha) }
-
-    fn require_repository(&self, Commit { repository: commit, .. }: Commit) -> Result<(), GitHubError> {
+    fn own(&self, Commit { repository: commit, id }: Commit) -> Result<ObjectId, GitHubError> {
         let selected = self.id();
-        (commit == selected).ok_or(GitHubError::OtherRepository { commit, selected })
+        (commit == selected).then_some(id).ok_or(GitHubError::OtherRepository { commit, selected })
     }
 
-    fn sha(&self, commit: Commit) -> Result<String, GitHubError> { self.require_repository(commit).map(|()| commit.id.to_string()) }
-
     pub async fn checkout(&self, commit: Commit, token: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
-        self.require_repository(commit)?;
+        let id = self.own(commit)?;
         let url = &self.repository.clone_url;
         let ssh_addresses: &[&str] = match url.host_str() {
             Some("github.com") => &["ssh://git@ssh.github.com:443/"],
             Some(_) | None => &[],
         };
-        Ok(Remote { url, login: token.map(|token| ("x-access-token", token)), ssh_addresses }.checkout(commit.id, scratch).await?)
+        Ok(Remote { url, login: token.map(|token| ("x-access-token", token)), ssh_addresses }.checkout(id, scratch).await?)
     }
 
     pub async fn head(&self, branch: &str) -> Result<Commit, GitHubError> {
@@ -211,53 +210,29 @@ impl GitHub {
         struct Reference {
             object: Object,
         }
-        #[derive(Deserialize)]
-        struct Object {
-            sha: String,
-        }
-        let Reference { object } = self.api.get(iter::chain(["git", "ref", "heads"], branch.split('/'))).await?;
-        self.commit(&object.sha)
+        let Reference { object: Object { sha } } = self.api.get(iter::chain(["git", "ref", "heads"], branch.split('/')), &[]).await?;
+        Ok(Commit { repository: self.id(), id: sha })
     }
 
     // --- [PULL_REQUESTS]
 
-    pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { Ok(self.api.get(["pulls", &number.to_string()]).await?) }
+    pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { Ok(self.api.get(["pulls", &number.to_string()], &[]).await?) }
 
     pub async fn merged_pulls(&self, commits: impl IntoIterator<Item = Commit>, branch: &str) -> Result<BTreeSet<NonZero<u64>>, GitHubError> {
         const LOOKUPS: usize = 100;
-        let mut open = commits.into_iter().map(|commit| self.sha(commit)).collect::<Result<Vec<_>, _>>()?;
+        let mut open = commits.into_iter().map(|commit| self.own(commit)).collect::<Result<Vec<_>, _>>()?;
         let mut pulls = BTreeSet::new();
         for _ in 0..LOOKUPS {
             let Some(sha) = open.pop() else { break };
-            for pull in self.merged_with(&sha, branch).await? {
-                if pulls.insert(pull) && !open.is_empty() {
-                    let own = self.commits_of(pull).await?;
+            let associated = self.api.rows::<PullRequest>(["commits", &sha.to_string(), "pulls"], []);
+            for PullRequest { number, .. } in associated.try_filter(|pull| ready(pull.merged.is_some() && pull.base.branch == branch)).try_collect::<Vec<_>>().await? {
+                if pulls.insert(number) && !open.is_empty() {
+                    let own = self.api.rows::<Object>(["pulls", &number.to_string(), "commits"], []).map_ok(|commit| commit.sha).try_collect::<BTreeSet<_>>().await?;
                     open.retain(|sha| !own.contains(sha));
                 }
             }
         }
         Ok(pulls)
-    }
-
-    async fn merged_with(&self, sha: &str, branch: &str) -> Result<Vec<NonZero<u64>>, GitHubError> {
-        #[derive(Deserialize)]
-        struct Associated {
-            number: NonZero<u64>,
-            base: Revision,
-            merged_at: Option<Timestamp>,
-        }
-        let associated = self.api.rows::<Vec<Associated>>(Listing { path: &["commits", sha, "pulls"], .. });
-        let merged = associated.try_filter(|pull| ready(pull.merged_at.is_some() && pull.base.branch == branch));
-        Ok(merged.map_ok(|pull| pull.number).try_collect().await?)
-    }
-
-    async fn commits_of(&self, pull: NonZero<u64>) -> Result<BTreeSet<String>, GitHubError> {
-        #[derive(Deserialize)]
-        struct Listed {
-            sha: String,
-        }
-        let listed = self.api.rows::<Vec<Listed>>(Listing { path: &["pulls", &pull.to_string(), "commits"], .. });
-        Ok(listed.map_ok(|commit| commit.sha).try_collect().await?)
     }
 
     // --- [WORKFLOW_RUNS]
@@ -267,26 +242,12 @@ impl GitHub {
         struct Reported {
             conclusion: Option<String>,
         }
-        let reported = present(self.api.get::<Reported>(["actions", "runs", &run.id.to_string(), "attempts", &run.attempt.to_string()]).await)?;
+        let reported = self.api.find::<Reported>(["actions", "runs", &run.id.to_string(), "attempts", &run.attempt.to_string()]).await?;
         Ok(reported.is_none_or(|reported| reported.conclusion.is_some()))
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn commit(repository: NonZero<u64>, sha: &str) -> Result<Commit, GitHubError> { sha.parse().map(|id| Commit { repository, id }).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source }) }
-
-fn is_open<'de, D: serde::Deserializer<'de>>(state: D) -> Result<bool, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum State {
-        Open,
-        Closed,
-    }
-    State::deserialize(state).map(|state| matches!(state, State::Open))
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use deployments::{Deployment, DeploymentRecord, DeploymentState, DeploymentStatus, DeploymentTier};
-pub use publications::{Attempt, Check, CheckOutput, CheckState, Comment, CommitState, CommitStatus, Conclusion};
+pub use publications::{Attempt, Check, CheckOutput, CheckState, Comment, CommitState, CommitStatus, Conclusion, Publication};

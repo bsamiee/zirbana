@@ -4,13 +4,13 @@ Write new code of ours in [TypeScript](../typescript/TypeScript.md), whose guide
 
 ## [01]-[FILES]
 
-| [INDEX] | [FILE]                                                 | [RUNS_ON]                               | [WRITTEN_BY]                  |
-| :-----: | :----------------------------------------------------- | :-------------------------------------- | :---------------------------- |
-|  [01]   | Readers and queries of an app without TypeScript       | Node that the app chooses, or a browser | [Templates][templates]        |
-|  [02]   | `dist/` of the SDK                                     | Node 26 and later                       | Compiler, from the TypeScript |
-|  [03]   | [Stand-in for the engine][engine], apps under `tests/` | Node of the shell or image              | Hand                          |
+| [INDEX] | [FILE]                                                 | [RUNS_ON]                  | [WRITTEN_BY]                  |
+| :-----: | :----------------------------------------------------- | :------------------------- | :---------------------------- |
+|  [01]   | Readers of sites without TypeScript                    | Browser                    | [Templates][templates]        |
+|  [02]   | `dist/` of the SDK                                     | Node 26 and later          | Compiler, from the TypeScript |
+|  [03]   | [Stand-in for the engine][engine], apps under `tests/` | Node of the shell or image | Hand                          |
 
-Generated files get their types from a `.d.ts` beside them. [Code in apps](../architecture/TypeScript.md#05-code_in_apps) says how one template gives both languages, and [hosts](../typescript/TypeScript.md#01-hosts) which members a reader can use.
+Generated readers get their types from the TypeScript file beside them. [Code in apps](../architecture/TypeScript.md#05-code_in_apps) says what both files share, and [hosts](../typescript/TypeScript.md#01-hosts) which members a reader can use.
 
 - Test for a missing function where a reader can do without it. Syntax is read before any test runs, so an older host refuses the whole file
 - `.js` is a module under `"type": "module"`, and without a `type` when it has an `import` or `export`. Under `commonjs`, `export` fails to parse

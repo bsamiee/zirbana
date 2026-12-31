@@ -2,14 +2,14 @@ use core::{fmt, iter, num::NonZero};
 use std::{fs::File, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use jiff::Timestamp;
 use object_store::{Attribute, Attributes, Error, GetOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, path::Path};
 use tokio::io::AsyncReadExt;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
-use super::{Backend, CONCURRENT_PARTS, Creation, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Removal, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
+use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, occupied, part_bytes, write_to};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,8 +25,7 @@ impl fmt::Debug for Objects {
 }
 
 impl Store {
-    #[must_use]
-    pub fn objects(objects: Objects) -> Self { Self::new(objects) }
+    pub fn objects(objects: Objects) -> Self { Self::new(Tracked { objects, uploads: TaskTracker::new() }) }
 }
 
 impl Objects {
@@ -46,7 +45,7 @@ impl Objects {
         Ok(contents.into())
     }
 
-    async fn create_multipart(self, path: Path, file: fs_err::tokio::File, length: u64, attributes: Attributes, cancellation: CancellationToken) -> Result<Creation, ProviderError> {
+    async fn create_multipart(self, path: Path, file: fs_err::tokio::File, length: u64, attributes: Attributes, cancellation: CancellationToken) -> Result<(), ProviderError> {
         const MAX_PARTS: NonZero<u64> = NonZero::new(10_000).unwrap();
         let parts = stream::try_unfold((file, length, part_bytes(length, self.part_bytes, MAX_PARTS).get()), async |(mut reader, remaining, capacity)| match remaining.min(capacity) {
             0 => Ok::<_, Error>(None),
@@ -59,25 +58,26 @@ impl Objects {
                 self.head(&path).await
             };
             let existing = cancellation.run_until_cancelled(sending).await.unwrap_or_else(|| Err(ProviderError::sdk(self.provider, UPLOAD)("its caller stopped waiting")))?;
-            match existing {
-                Some(_) => Ok(Creation::Exists),
-                None => upload.complete().await.map(|_| Creation::Stored { version: None }).map_err(|source| ProviderError::sdk(self.provider, UPLOAD)(source).unconfirmed()),
-            }
+            existing.is_none().ok_or_else(|| occupied(self.provider))?;
+            upload.complete().await.map(drop).map_err(|source| ProviderError::sdk(self.provider, UPLOAD)(source).unconfirmed())
         }
         .await;
-        match created {
-            Ok(Creation::Stored { .. }) => created,
-            Ok(Creation::Exists) => upload.abort().await.map(|()| Creation::Exists).map_err(ProviderError::sdk(self.provider, "abort the unfinished archive upload")),
-            Err(failure) => {
-                drop(upload.abort().await);
-                Err(failure)
-            }
+        if created.is_err() {
+            drop(upload.abort().await);
         }
+        created
     }
 }
 
+#[derive(Debug, derive_more::Deref)]
+struct Tracked {
+    #[deref]
+    objects: Objects,
+    uploads: TaskTracker,
+}
+
 #[async_trait]
-impl Backend for Objects {
+impl Backend for Tracked {
     fn provider(&self) -> Provider { self.provider }
 
     async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError> {
@@ -105,29 +105,27 @@ impl Backend for Objects {
         }))
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, metadata, .. }: Upload<'_>, uploads: &TaskTracker) -> Result<Creation, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, bytes, content_type, metadata, retain_until }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+        OptionFuture::from(retain_until.map(|until| self.retain_until(key, None, until))).await.transpose()?;
         let path = self.path(key, None)?;
         let mut contents = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
-        let length = contents.metadata().await.map_err(ProviderError::sdk(self.provider, UPLOAD))?.len();
         let names = metadata.into_iter().map(|(name, value)| (Attribute::Metadata(name.into()), value));
         let attributes = iter::once((Attribute::ContentType, content_type.to_owned())).chain(names).collect::<Attributes>();
-        match length.div_ceil(self.part_bytes.get()) {
+        match bytes.div_ceil(self.part_bytes.get()) {
             0 | 1 => {
                 let options = PutOptions { mode: PutMode::Create, attributes, ..PutOptions::default() };
-                let payload = Self::read_part(&mut contents, length).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
-                let answer = self.client.put_opts(&path, payload, options).await;
-                answer.map(|_| Creation::Stored { version: None }).map_err(|source| ProviderError::sdk(self.provider, UPLOAD)(source).mutation())
+                let payload = Objects::read_part(&mut contents, bytes).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
+                self.client.put_opts(&path, payload, options).await.map_err(|source| ProviderError::sdk(self.provider, UPLOAD)(source).mutation())?;
             }
-            _ => match self.head(&path).await? {
-                Some(_) => Ok(Creation::Exists),
-                None => {
-                    let cancellation = CancellationToken::new();
-                    let _caller = cancellation.clone().drop_guard();
-                    let uploading = uploads.spawn(self.clone().create_multipart(path, contents, length, attributes, cancellation));
-                    uploading.await.unwrap_or_else(|stopped| Err(ProviderError::sdk(self.provider, UPLOAD)(stopped).unconfirmed()))
-                }
-            },
+            _ => {
+                self.head(&path).await?.is_none().ok_or_else(|| occupied(self.provider))?;
+                let cancellation = CancellationToken::new();
+                let _caller = cancellation.clone().drop_guard();
+                let uploading = self.uploads.spawn(self.objects.clone().create_multipart(path, contents, bytes, attributes, cancellation));
+                uploading.await.unwrap_or_else(|stopped| Err(ProviderError::sdk(self.provider, UPLOAD)(stopped).unconfirmed()))?;
+            }
         }
+        Ok(None)
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
@@ -146,7 +144,12 @@ impl Backend for Objects {
         write_to(file, parts.buffered(CONCURRENT_PARTS.get()), self.provider).await.map(|()| true)
     }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<Removal, ProviderError> {
-        present(self.client.delete(&self.path(key, version)?).await.map_err(|source| ProviderError::sdk(self.provider, DELETE)(source).mutation())).map(|_| Removal::Deleted)
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        present(self.client.delete(&self.path(key, version)?).await.map_err(|source| ProviderError::sdk(self.provider, DELETE)(source).mutation())).map(drop)
+    }
+
+    async fn finished(&self) {
+        self.uploads.close();
+        self.uploads.wait().await;
     }
 }

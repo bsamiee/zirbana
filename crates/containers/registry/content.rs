@@ -25,6 +25,8 @@ pub(crate) trait Content: Sync {
 
     fn referrers(&self, subject: &Digest) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send;
 
+    fn attachments(&self, _: &Digest) -> impl Future<Output = Result<Vec<(String, Digest)>, RegistryError>> + Send { core::future::ready(Ok(Vec::new())) }
+
     fn blob(&self, id: &Digest) -> impl Future<Output = Result<BlobStream, RegistryError>> + Send;
 
     fn mount_source(&self, _: &Host) -> Option<&Reference> { None }

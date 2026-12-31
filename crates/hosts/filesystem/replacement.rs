@@ -55,7 +55,6 @@ pub enum Content {
 }
 
 impl Content {
-    #[must_use]
     pub fn file(bytes: impl Into<Vec<u8>>, mode: u32) -> Self { Self::File { source: Source::Bytes(SecretSlice::from(Into::<Vec<u8>>::into(bytes))), mode, .. } }
 
     fn write(&self, destination: &Path, batch: &str) -> io::Result<()> {
@@ -118,7 +117,6 @@ impl Batch {
         Ok(Self { steps: steps? })
     }
 
-    #[must_use]
     pub fn placements(self, changed: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> { self.steps.into_iter().filter(|step| changed.contains(step.outermost())).map(|step| step.placement).collect() }
 }
 
@@ -197,14 +195,14 @@ impl Staged<'_> {
             Action::Remove => existing(fs_err::rename(path, temporary)).map(drop),
             Action::Rename => return fs_err::rename(temporary, path),
         };
-        let is_unsupported =
-            moved.map(|()| false).or_else(|refused| matches!(refused.kind(), ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported).then_some(true).ok_or(refused))?;
-        cleanup.remove(temporary);
-        let replace = || {
-            sync(parent(path)).and_then(|()| clear(path))?;
-            existing(fs_err::rename(temporary, path))
-        };
-        is_unsupported.then(replace).transpose().map(drop)
+        match moved {
+            Err(refused) if matches!(refused.kind(), ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+                cleanup.remove(temporary);
+                sync(parent(path)).and_then(|()| clear(path))?;
+                existing(fs_err::rename(temporary, path)).map(drop)
+            }
+            moved => moved.map(|()| _ = cleanup.remove(temporary)),
+        }
     }
 }
 

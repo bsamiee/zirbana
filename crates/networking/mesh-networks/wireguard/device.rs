@@ -1,15 +1,13 @@
-use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZero;
+use core::net::Ipv4Addr;
+use core::slice;
 use core::time::Duration;
-use core::{fmt, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_firewall::{Family, Table};
 use zirbana_machine::commands::shell;
@@ -24,55 +22,12 @@ use crate::mesh::MeshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONFIGURATION]
-
 #[derive(Debug)]
-pub(super) struct InterfaceSection {
-    pub(super) port: NonZero<u16>,
-    pub(super) mtu: NonZero<u16>,
-    pub(super) addresses: BTreeSet<Ipv4Net>,
-}
-
-#[derive(Debug)]
-pub(super) struct PeerSection {
-    pub(super) key: PublicKey,
-    pub(super) endpoint: Option<SocketAddr>,
-    pub(super) keeps_alive: bool,
-    pub(super) addresses: BTreeSet<Ipv4Addr>,
-}
-
-impl fmt::Display for PeerSection {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const KEEPALIVE_SECONDS: u16 = 25;
-        writeln!(formatter, "\n[Peer]\nPublicKey = {}", self.key)?;
-        self.addresses.iter().try_for_each(|address| writeln!(formatter, "AllowedIPs = {address}/32"))?;
-        self.endpoint.iter().try_for_each(|endpoint| writeln!(formatter, "Endpoint = {endpoint}"))?;
-        self.keeps_alive.then_some(KEEPALIVE_SECONDS).iter().try_for_each(|interval| writeln!(formatter, "PersistentKeepalive = {interval}"))
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Connections {
-    pub(super) peers: Vec<PeerSection>,
-    pub(super) relayed: BTreeSet<Ipv4Addr>,
-}
-
-// --- [KEYS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Keys {
-    pub(super) current: PublicKey,
-    pub(super) next: Option<PublicKey>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Registration {
     pub(super) name: String,
     pub(super) request: Uuid,
+    pub(super) keys: NEVec<PublicKey>,
 }
-
-// --- [DEVICES]
 
 #[derive(Debug)]
 pub(super) struct Device<'network> {
@@ -84,37 +39,34 @@ pub(super) struct Device<'network> {
 impl<'network> Device<'network> {
     pub(super) fn new(machine: &Machine, interface: &'network str) -> Self { Self { machine: machine.root(), interface, folder: Path::new("/etc/wireguard").join(interface) } }
 
-    // --- [KEYS]
-
-    pub(super) async fn register(&self, registration: &Registration) -> Result<PublicKey, MachineError> {
-        let key = match self.registered().await? {
-            Some((held, keys)) if held.request == registration.request => keys.current,
-            Some(_) | None => {
-                self.prepare_key().await?;
-                self.switch_key().await?
-            }
-        };
-        let record = serde_json::to_vec(registration).map_err(|source| self.machine.failed("record its membership", Some(source.into())))?;
-        self.machine.place([(self.folder.join("member"), Content::file(record, 0o600))]).await?;
-        Ok(key)
+    async fn read<T>(&self, subject: &str, script: &str, argument: impl AsRef<OsStr>, parse: impl FnOnce(&str) -> Option<T>) -> Result<T, MachineError> {
+        let reply = self.machine.text(shell(script).args([argument])).await?;
+        parse(&reply).ok_or_else(|| self.machine.malformed(subject, None))
     }
 
-    pub(super) async fn registered(&self) -> Result<Option<(Registration, Keys)>, MachineError> {
-        const SUBJECT: &str = "membership in WireGuard";
+    // --- [KEYS]
+
+    pub(super) async fn register(&self, name: &str, request: Uuid) -> Result<(), MachineError> {
+        if self.registered().await?.is_none_or(|registration| registration.request != request) {
+            self.prepare_key().await?;
+            self.switch_key().await?;
+        }
+        self.machine.place([(self.folder.join("member"), Content::file(format!("{request} {name}\n"), 0o600))]).await.map(drop)
+    }
+
+    pub(super) async fn registered(&self) -> Result<Option<Registration>, MachineError> {
         const READ: &str = r#"
             test ! -e "$1/member" || {
-                cat -- "$1/member" && printf '\0' && wg pubkey <"$1/key" && printf '\0' || exit
-                test ! -e "$1/next" || wg pubkey <"$1/next" && printf '\0'
+                cat -- "$1/member" && wg pubkey <"$1/key" || exit
+                test ! -e "$1/next" || wg pubkey <"$1/next"
             }"#;
-        let reply = self.machine.exec(shell(READ).args([&self.folder])).await?;
-        let read = |&[registration, current, next]: &[&[u8]; 3]| {
-            let next = match next {
-                [] => None,
-                next => Some(self.public_key(next)?),
-            };
-            Ok((self.machine.decode(SUBJECT, registration)?, Keys { current: self.public_key(current)?, next }))
+        let parse = |reply: &str| {
+            let Some((member, keys)) = reply.split_once('\n') else { return reply.is_empty().then_some(None) };
+            let (request, name) = member.split_once(' ')?;
+            let keys = keys.lines().map(|key| key.parse().ok()).collect::<Option<Vec<_>>>()?;
+            Some(Some(Registration { name: name.to_owned(), request: request.parse().ok()?, keys: NEVec::try_from_vec(keys)? }))
         };
-        self.machine.records::<3>(SUBJECT, &reply)?.first().map(read).transpose()
+        self.read("membership in WireGuard", READ, &self.folder, parse).await
     }
 
     pub(super) async fn prepare_key(&self) -> Result<(), MachineError> {
@@ -129,23 +81,17 @@ impl<'network> Device<'network> {
         const SWITCH: &str = r#"
             test ! -e "$1/next" || { mv -- "$1/next" "$1/key" && sync -- "$1"; } || exit
             exec wg pubkey <"$1/key""#;
-        self.public_key(&self.machine.exec(shell(SWITCH).args([&self.folder])).await?)
-    }
-
-    fn public_key(&self, text: &[u8]) -> Result<PublicKey, MachineError> {
-        str::from_utf8(text).ok().and_then(|text| text.trim_ascii().parse().ok()).ok_or_else(|| self.machine.malformed("public key of WireGuard", None))
+        self.read("public key of WireGuard", SWITCH, &self.folder, |key| key.trim_ascii().parse().ok()).await
     }
 
     // --- [INTERFACE]
 
-    pub(super) async fn configure(&self, InterfaceSection { port, mtu, addresses }: &InterfaceSection, connections: Option<&Connections>) -> Result<(), MeshError> {
-        let connected = connections.map(|Connections { peers, relayed }| [("peers", peers.iter().format("").to_string()), ("relay.nft", self.relay(relayed))]);
-        let files = connected.into_iter().flatten().map(|(name, text)| (self.folder.join(name), Content::file(text, 0o600)));
-        self.machine.place(files.chain([(self.script(), Content::file(include_bytes!("interface.sh"), 0o600))])).await?;
-        let settings = [port.to_string(), mtu.to_string()].into_iter().chain(addresses.iter().map(Ipv4Net::to_string));
-        let command = self.command("start", settings);
-        self.machine.exec(&command).await?;
-        let (units, unit) = (self.units().await?, self.unit(command));
+    pub(super) async fn start(&self, settings: impl IntoIterator<Item = String>, connections: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), MeshError> {
+        let files = connections.into_iter().chain([("interface.sh", include_str!("interface.sh").to_owned())]);
+        self.machine.place(files.map(|(name, text)| (self.folder.join(name), Content::file(text, 0o600)))).await?;
+        let start = self.command("start", settings);
+        self.machine.exec(&start).await?;
+        let (units, unit) = (self.units().await?, self.unit(start));
         units.install(slice::from_ref(&unit)).await?;
         Ok(units.start([&unit]).await?)
     }
@@ -159,7 +105,7 @@ impl<'network> Device<'network> {
         Ok(())
     }
 
-    fn relay(&self, relayed: &BTreeSet<Ipv4Addr>) -> String {
+    pub(super) fn relay(&self, relayed: &BTreeSet<Ipv4Addr>) -> String {
         let (family, interface) = (Family::Netdev, self.interface);
         let table = relayed.first().map(|_| {
             let forward = format!(r#"ip daddr {{ {} }} fwd ip to ip daddr device "{interface}""#, relayed.iter().format(", "));
@@ -177,7 +123,7 @@ impl<'network> Device<'network> {
 
     // --- [BOOT]
 
-    fn units(&self) -> BoxFuture<'_, Result<Units<'_>, ServiceError>> { Box::pin(Units::connect(&self.machine, Scope::System)) }
+    fn units(&self) -> BoxFuture<'_, Result<Units, ServiceError>> { Box::pin(Units::connect(&self.machine, Scope::System)) }
 
     fn unit_name(&self) -> UnitName { UnitName::new(&format!("wireguard-{}", self.interface), UnitType::Service) }
 
@@ -204,36 +150,23 @@ impl<'network> Device<'network> {
     // --- [CONTACTS]
 
     pub(super) async fn contacts(&self) -> Result<BTreeMap<PublicKey, Contact>, MachineError> {
-        const SUBJECT: &str = "peers of WireGuard";
-        const READ: &str = r#"for table in allowed-ips endpoints latest-handshakes transfer; do wg show "$1" "$table" && printf '\0' || exit; done; date +%s && printf '\0'"#;
-        let reply = self.machine.exec(shell(READ).args([self.interface])).await?;
-        let records = self.machine.records::<5>(SUBJECT, &reply)?;
-        let read = || {
-            let [tables @ .., clock] = records.first()?;
-            let [addresses, endpoints, handshakes, transfers] = tables.try_map(rows)?;
-            let now = str::from_utf8(clock).ok()?.trim_ascii().parse::<u64>().ok()?;
-            let contacts = addresses.into_iter().map(|(key, addresses)| {
-                let (received, sent) = transfers.get(&key)?.split_once('\t')?;
+        const READ: &str = r#"peers=$(wg show "$1" dump) && date +%s && printf '%s\n' "$peers" | tail -n +2"#;
+        let parse = |reply: &str| {
+            let (clock, peers) = reply.split_once('\n')?;
+            let now = clock.parse::<u64>().ok()?;
+            let contacts = peers.lines().map(|peer| {
+                let [key, _, endpoint, addresses, handshake, received, sent, _] = peer.split('\t').map(|field| Some(field).filter(|field| *field != "(none)")).collect_array()?;
                 let contact = Contact {
-                    addresses: addresses.split(' ').filter(|address| *address != NONE).map(|address| address.parse::<IpNet>().ok()).collect::<Option<_>>()?,
-                    endpoint: Some(*endpoints.get(&key)?).filter(|endpoint| *endpoint != NONE).map(str::parse).transpose().ok()?,
-                    last_handshake: Some(handshakes.get(&key)?.parse::<u64>().ok()?).filter(|second| *second > 0).map(|second| Duration::from_secs(now.saturating_sub(second))),
-                    received: received.parse().ok()?,
-                    sent: sent.parse().ok()?,
+                    addresses: addresses.into_iter().flat_map(|addresses| addresses.split(',')).map(|address| address.parse().ok()).collect::<Option<_>>()?,
+                    endpoint: endpoint.map(str::parse).transpose().ok()?,
+                    last_handshake: Some(handshake?.parse::<u64>().ok()?).filter(|second| *second > 0).map(|second| Duration::from_secs(now.saturating_sub(second))),
+                    received: received?.parse().ok()?,
+                    sent: sent?.parse().ok()?,
                 };
-                Some((key, contact))
+                Some((key?.parse().ok()?, contact))
             });
-            contacts.collect::<Option<BTreeMap<_, _>>>()
+            contacts.collect()
         };
-        read().ok_or_else(|| self.machine.malformed(SUBJECT, None))
+        self.read("peers of WireGuard", READ, self.interface, parse).await
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const NONE: &str = "(none)";
-
-fn rows(table: &[u8]) -> Option<BTreeMap<PublicKey, &str>> {
-    let rows = str::from_utf8(table).ok()?.lines().map(|row| row.split_once('\t'));
-    rows.map(|row| row.and_then(|(key, value)| Some((key.parse().ok()?, value)))).collect()
 }

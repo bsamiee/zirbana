@@ -143,13 +143,9 @@ pub enum JobsError {
     #[cfg(feature = "postgres")]
     #[error("could not reconcile job schema {schema}")]
     Schema { schema: String, source: Arc<zirbana_postgres::PostgresError> },
-    #[cfg(feature = "postgres")]
-    #[error("another session uses job schema {schema}")]
-    SchemaInUse { schema: String, source: Arc<zirbana_postgres::PostgresError> },
 }
 
 impl JobsError {
-    #[must_use]
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::UnreadSteps { .. } | Self::ChangedStep { .. } => Some(ErrorCode::NonDeterministic),
@@ -171,18 +167,17 @@ impl JobsError {
             #[cfg(feature = "postgres")]
             Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
             #[cfg(feature = "postgres")]
-            Self::SchemaInUse { .. } | Self::UnexpectedReceiver { .. } => Some(ErrorCode::Unavailable),
+            Self::UnexpectedReceiver { .. } => Some(ErrorCode::Unavailable),
             #[cfg(feature = "postgres")]
             Self::CommitUnknown { .. } => None,
             Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } | Self::ExternalUnknown { .. } | Self::ExternalAbsent { .. } | Self::Undispatched { .. } => None,
         }
     }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             #[cfg(feature = "postgres")]
-            Self::Schema { source, .. } | Self::SchemaInUse { source, .. } => source.kind(),
+            Self::Schema { source, .. } => source.kind(),
             #[cfg(feature = "postgres")]
             Self::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
             #[cfg(feature = "postgres")]
@@ -194,7 +189,6 @@ impl JobsError {
         }
     }
 
-    #[must_use]
     pub fn is_transient(&self) -> bool { self.code() == Some(ErrorCode::Unavailable) }
 }
 

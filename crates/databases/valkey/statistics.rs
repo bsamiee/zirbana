@@ -29,7 +29,6 @@ impl From<&str> for Reading {
 }
 
 impl Reading {
-    #[must_use]
     pub fn number(&self) -> Option<u64> {
         match self {
             Self::Count(count) => Some(*count),
@@ -69,7 +68,6 @@ pub struct ServerSample {
 }
 
 impl ServerSample {
-    #[must_use]
     pub fn from_info(reply: &str, received: Timestamp) -> Self {
         let fields = reply.lines().filter_map(|line| line.split_once(':'));
         let (databases, info): (_, BTreeMap<_, _>) = fields.partition_map(|(name, value)| {
@@ -80,13 +78,10 @@ impl ServerSample {
         Self { time: clock.unwrap_or(received), info, databases }
     }
 
-    #[must_use]
     pub fn keys(&self) -> u64 { self.databases.values().map(|database| database.keys).sum() }
 
-    #[must_use]
     pub fn used_memory(&self) -> Option<u64> { self.info.get("used_memory")?.number() }
 
-    #[must_use]
     pub fn max_memory(&self) -> Option<u64> { self.info.get("maxmemory")?.number() }
 }
 

@@ -92,7 +92,6 @@ pub enum HandshakeError {
 }
 
 impl HandshakeError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Obstacles { .. } => ErrorKind::Unsupported,
@@ -134,7 +133,6 @@ pub enum ServerError {
 }
 
 impl ServerError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Obstacles { .. } | Self::Unidentified { .. } | Self::Sessionless { .. } => ErrorKind::Unsupported,
@@ -188,7 +186,6 @@ pub enum VolumeError {
 }
 
 impl VolumeError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Mount { refusal, .. } => refusal.kind(),

@@ -3,20 +3,27 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use itertools::Itertools;
+use bollard::models::ContainerStateStatusEnum;
+use itertools::{Itertools, chain, iproduct};
 use serde::{Deserialize, Serialize};
-use zirbana::machine::StorageDisposition;
+use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind};
-use zirbana_accounts::{ObjectReference, Provider};
+use zirbana_accounts::Provider;
 use zirbana_compute::machines::{DiskRetention, Lifecycle, MachineDisk, PowerState};
 use zirbana_dns::records::RecordSet;
 use zirbana_state::records::Fingerprint;
 
-use crate::continuity::recovery::former::Retention;
+use super::{Difference, RemovalError};
+use crate::DeploymentError;
+use crate::continuity::recovery::Retention;
+use crate::machines::removal::Uninstall;
 use crate::state::volumes::Volumes;
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SUBJECTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -35,16 +42,191 @@ pub enum Target {
 }
 
 impl Target {
-    pub(super) const fn resource(&self) -> Option<&Address> {
-        match self {
-            Self::Resource(address) => Some(address),
-            Self::Container { .. } | Self::Network { .. } | Self::Volume { .. } | Self::Program { .. } => None,
+    pub(super) const fn resource(&self) -> Option<&Address> { if let Self::Resource(address) = self { Some(address) } else { None } }
+}
+
+// --- [REMOVALS]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Removals {
+    pub docker: Vec<DockerRemoval>,
+    pub programs: Vec<ProgramRemoval>,
+    pub resources: BTreeMap<Address, Effect>,
+}
+
+impl Removals {
+    pub(super) fn steps(&self) -> impl Iterator<Item = (Target, Address)> {
+        chain!(
+            self.docker.iter().map(|removal| (removal.target(), removal.step())),
+            self.programs.iter().map(|removal| (removal.target(), removal.step())),
+            self.resources.keys().map(|address| (address.clone().into(), address.clone())),
+        )
+    }
+
+    pub(super) fn targets(&self) -> BTreeSet<Target> { self.steps().map(|(target, _)| target).collect() }
+
+    pub(super) fn difference(&self, current: &Self) -> Option<Difference> {
+        let resources = self.resources.iter().filter_map(|(address, reviewed)| Some((reviewed, current.resources.get(address)?)));
+        let replaced = resources.clone().flat_map(|(reviewed, current)| reviewed.replaced_volumes(current)).collect::<BTreeSet<_>>();
+        let is_confirmed = resources.clone().all(|(reviewed, current)| reviewed.is_confirmed(current))
+            && iproduct!(&self.docker, &current.docker).all(|(reviewed, current)| reviewed.id != current.id || reviewed.is_confirmed(current))
+            && iproduct!(&self.programs, &current.programs).all(|(reviewed, current)| reviewed.target() != current.target() || reviewed.is_confirmed(current));
+        match (replaced.is_empty(), is_confirmed) {
+            (false, _) => Some(Difference::Volume(replaced)),
+            (true, false) => Some(Difference::Observed),
+            (true, true) => None,
         }
     }
 }
 
+impl fmt::Display for Removals {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.docker.iter().try_for_each(|removal| writeln!(out, "  {removal}"))?;
+        self.programs.iter().try_for_each(|removal| writeln!(out, "  {}: {}", removal.target(), removal.program))?;
+        self.resources.iter().try_for_each(|(address, effect)| writeln!(out, "  {address}: {effect}"))
+    }
+}
+
+// --- [DOCKER]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stage {
+    Workload,
+    ServiceFrontend,
+    Service,
+    Network,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ProviderImpact {
+pub struct DockerRemoval {
+    pub machine: Id<{ Kind::Machine }>,
+    pub name: String,
+    pub id: String,
+    pub stage: Stage,
+    #[schemars(description = "Containers that end first, as they use this container or network")]
+    pub before: BTreeSet<String>,
+    pub owner: Option<Address> = None,
+    #[schemars(with = "Option<String>")]
+    pub status: Option<ContainerStateStatusEnum> = None,
+    pub volumes: BTreeSet<String> = BTreeSet::new(),
+}
+
+impl DockerRemoval {
+    pub(super) fn target(&self) -> Target {
+        let (machine, name, id) = (self.machine.clone(), self.name.clone(), self.id.clone());
+        match self.stage {
+            Stage::Workload | Stage::ServiceFrontend | Stage::Service => Target::Container { machine, name, id },
+            Stage::Network => Target::Network { machine, name, id },
+        }
+    }
+
+    pub(super) fn step(&self) -> Address {
+        Address::from(match self.stage {
+            Stage::Workload => StepKind::MachineRelease(self.machine.name()),
+            Stage::ServiceFrontend | Stage::Service => StepKind::Services(self.machine.name()),
+            Stage::Network => StepKind::Runtime(self.machine.name()),
+        })
+    }
+
+    fn is_confirmed(&self, current: &Self) -> bool {
+        self.owner == current.owner
+            && self.stage == current.stage
+            && (self.status == current.status || current.status != Some(ContainerStateStatusEnum::RUNNING))
+            && current.before.is_subset(&self.before)
+            && current.volumes.is_subset(&self.volumes)
+    }
+}
+
+impl fmt::Display for DockerRemoval {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}: remove it", self.target())?;
+        self.status.iter().filter(|status| **status != ContainerStateStatusEnum::EMPTY).try_for_each(|status| write!(out, " ({status})"))?;
+        if self.stage != Stage::Network {
+            out.write_str(" and discard its writable layer")?;
+        }
+        self.volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
+    }
+}
+
+// --- [PROGRAMS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ProgramRemoval {
+    pub cluster: Id<{ Kind::Cluster }>,
+    pub name: String,
+    pub owner: Option<Address>,
+    pub program: Program,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "ClusterProgram")]
+pub enum Program {
+    #[display("end it and its {copies} copies")]
+    Version { copies: u32 },
+    #[display("remove it ({progress})")]
+    Task { uid: String, progress: String },
+}
+
+impl ProgramRemoval {
+    pub(super) fn target(&self) -> Target { Target::Program { cluster: self.cluster.clone(), name: self.name.clone() } }
+
+    pub(super) fn step(&self) -> Address { StepKind::ClusterRelease(self.cluster.name()).into() }
+
+    fn is_confirmed(&self, current: &Self) -> bool {
+        self.owner == current.owner
+            && match (&self.program, &current.program) {
+                (Program::Version { .. }, Program::Version { .. }) => true,
+                (Program::Task { uid, .. }, Program::Task { uid: current, .. }) => uid == current,
+                (Program::Version { .. } | Program::Task { .. }, _) => false,
+            }
+    }
+}
+
+// --- [RESOURCES]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Effect {
+    Units,
+    Server(ServerRemoval),
+    Host { engine: Uninstall, settings: BTreeSet<HostSetting> },
+    Records(BTreeSet<RecordSet>),
+    Object(Option<String>),
+    Release(String),
+    Storage { deleted: BTreeMap<Name, Volumes>, forgotten: Volumes, data: BTreeSet<Address>, identities: BTreeSet<(String, Fingerprint)> },
+    Claim { cluster: Id<{ Kind::Cluster }>, name: String, uid: String },
+    Forgotten(Forgotten),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Forgotten {
+    #[display("as {_0} left the definition. What is on that server stays there")]
+    Machine(Address),
+    #[display("and leave its namespace to whoever made that")]
+    Namespace,
+    #[display("as it does not answer{}", if _0.is_empty() { String::new() } else { format!(". What is there stays, and nothing removes it later: {}", _0.iter().format(", ")) })]
+    Cluster(BTreeSet<Address>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostSetting {
+    #[display("mounts of shared filesystems")]
+    Mounts,
+    #[display("NFS exports")]
+    Exports,
+    #[display("firewall rules")]
+    Firewall,
+    #[display("kernel settings at boot")]
+    Sysctls,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ServerRemoval {
     pub provider: Provider,
     pub id: String,
     pub immutable_id: String,
@@ -64,61 +246,110 @@ impl Allocation {
     fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
 }
 
-impl ProviderImpact {
-    fn confirms(&self, found: &Self) -> bool {
+impl ServerRemoval {
+    fn is_confirmed(&self, current: &Self) -> bool {
         let is_named = |held: &Allocation| self.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
-        (self.provider, &self.id, &self.immutable_id, self.storage) == (found.provider, &found.id, &found.immutable_id, found.storage)
-            && found.allocation.as_ref().is_none_or(is_named)
-            && found.volumes.is_subset(&self.volumes)
+        (self.provider, &self.id, &self.immutable_id, self.storage) == (current.provider, &current.id, &current.immutable_id, current.storage)
+            && current.allocation.as_ref().is_none_or(is_named)
+            && current.volumes.is_subset(&self.volumes)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Effect {
-    Container(ContainerRemoval),
-    Network(NetworkRemoval),
-    Units,
-    Machine(ProviderImpact),
-    Host(HostCleanup),
-    Records(BTreeSet<RecordSet>),
-    Object(Option<String>),
-    Order { object: Box<ObjectReference>, is_adopted: bool, found: Option<String>, machine: Option<Box<ProviderImpact>> },
-    Storage { deleted: BTreeMap<Name, Volumes>, forgotten: Volumes, data: BTreeSet<Address>, identities: BTreeSet<(String, Fingerprint)> },
-    Program(ProgramRemoval),
-    Claim(VolumeClaimRemoval),
-    Cluster(ClusterRemoval),
-    Abandoned(Address),
-}
-
-impl Settlement {
-    pub(super) fn unavailable(error: impl Error) -> Self { Self::Unavailable(Report::new(error).to_string()) }
-}
-
-impl Effect {
-    pub(super) fn is_confirmed(&self, found: &Self) -> bool {
-        match (self, found) {
-            (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
-            (Self::Machine(reviewed), Self::Machine(found)) => reviewed.confirms(found),
-            (Self::Host(reviewed), Self::Host(current)) => reviewed.is_confirmed(current),
-            (Self::Object(_) | Self::Cluster(_), Self::Object(None)) => true,
-            (Self::Order { object: reviewed, is_adopted: was_adopted, found: expected, machine: planned }, Self::Order { object, is_adopted, found, machine }) =>
-                (reviewed, was_adopted) == (object, is_adopted)
-                    && (found.is_none() || found == expected)
-                    && match (planned, machine) {
-                        (Some(planned), Some(machine)) => planned.confirms(machine),
-                        (None, None) => true,
-                        _ => false,
-                    },
-            (Self::Network(reviewed), Self::Network(current)) => current.before.is_subset(&reviewed.before),
-            (Self::Storage { deleted, forgotten, data, identities }, Self::Storage { deleted: removed, forgotten: lost, data: left, identities: current }) =>
-                (deleted, forgotten) == (removed, lost) && left.is_subset(data) && current.is_subset(identities),
-            (Self::Container(reviewed), Self::Container(current)) => reviewed.is_confirmed(current),
-            (Self::Program(reviewed), Self::Program(current)) => reviewed.is_confirmed(current),
-            (reviewed, found) => reviewed == found,
+impl fmt::Display for ServerRemoval {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { provider, id, allocation, .. } = self;
+        match allocation {
+            None => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
+            Some(Allocation { lifecycle: Lifecycle::Prepaid, .. }) => write!(out, "turn off the renewal of {provider} server {id}. It runs until its paid term ends, and its disk goes with it"),
+            Some(held) => {
+                let removal = if held.lifecycle == Lifecycle::Ephemeral || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
+                write!(out, "{removal} {provider} server {id} ({})", held.power)?;
+                held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
+                    Some(disk) => write!(out, ", and erase its boot disk {disk}"),
+                    None => out.write_str(", and erase its boot disk"),
+                })?;
+                match held.disks_to(DiskRetention::Retain).filter_map(|disk| disk.id.as_deref()).collect::<Vec<_>>().as_slice() {
+                    [] => Ok(()),
+                    kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
+                }
+            }
         }
     }
 }
+
+impl Effect {
+    pub(super) fn is_recorded(&self, step: &Address) -> bool {
+        match self {
+            Self::Units | Self::Host { .. } => false,
+            Self::Forgotten(Forgotten::Machine(machine)) => machine != step,
+            Self::Server(_) | Self::Records(_) | Self::Object(_) | Self::Release(_) | Self::Storage { .. } | Self::Claim { .. } | Self::Forgotten(Forgotten::Namespace | Forgotten::Cluster(_)) => true,
+        }
+    }
+
+    pub(super) fn is_confirmed(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::Server(reviewed), Self::Server(current)) => reviewed.is_confirmed(current),
+            (Self::Host { engine, settings }, Self::Host { engine: current, settings: left }) => left.is_subset(settings) && engine.is_confirmed(current),
+            (Self::Records(reviewed), Self::Records(current)) => current.is_subset(reviewed),
+            (Self::Server(_) | Self::Object(_) | Self::Forgotten(Forgotten::Namespace | Forgotten::Cluster(_)), Self::Object(None)) => true,
+            (Self::Storage { deleted, forgotten, data, identities }, Self::Storage { deleted: removed, forgotten: lost, data: left, identities: current }) =>
+                (deleted, forgotten) == (removed, lost) && left.is_subset(data) && current.is_subset(identities),
+            (reviewed, current) => reviewed == current,
+        }
+    }
+
+    fn replaced_volumes(&self, current: &Self) -> BTreeSet<String> {
+        if let (Self::Storage { identities, .. }, Self::Storage { identities: current, .. }) = (self, current) {
+            (current - identities).into_iter().map(|(name, _)| name).collect()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    pub(super) fn settlement(&self) -> Settlement {
+        match self {
+            Self::Server(ServerRemoval { allocation: Some(Allocation { lifecycle: Lifecycle::Prepaid, .. }), .. }) =>
+                Settlement::Kept(Reason::Stated("its renewal is off, so it runs until its paid term ends. Its record is gone".to_owned())),
+            Self::Host { .. } => Settlement::Emptied,
+            Self::Object(None) => Settlement::Absent,
+            Self::Release(_) => Settlement::Released,
+            Self::Forgotten(_) => Settlement::Forgotten,
+            Self::Storage { deleted, .. } if deleted.is_empty() => Settlement::Forgotten,
+            Self::Units | Self::Server(_) | Self::Records(_) | Self::Object(Some(_)) | Self::Storage { .. } | Self::Claim { .. } => Settlement::Removed,
+        }
+    }
+}
+
+impl fmt::Display for Effect {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
+            Self::Server(server) => server.fmt(out),
+            Self::Host { engine, settings } => {
+                engine.fmt(out)?;
+                settings.iter().try_for_each(|setting| write!(out, ". Remove this environment's {setting}"))
+            }
+            Self::Records(records) if records.is_empty() => out.write_str("forget it, as nothing written here is left in its zone"),
+            Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
+            Self::Object(Some(object)) => write!(out, "delete {object}"),
+            Self::Object(None) => out.write_str("forget it, as its provider holds none"),
+            Self::Release(object) => write!(out, "release {object}, whose adoption failed, and delete nothing"),
+            Self::Storage { deleted, forgotten, data, .. } => {
+                let deletions = deleted.values().flat_map(Volumes::iter).map(|volume| match volume.directory() {
+                    Some((disk, directory)) => format!("delete volume {} holding {} and its directory {directory} on {disk}", volume.name(), volume.owner()),
+                    None => format!("delete volume {} holding {volume}", volume.name()),
+                });
+                let left = forgotten.iter().map(|volume| format!("forget volume {} holding {volume} and leave its files on the machine", volume.name()));
+                write!(out, "{}", deletions.chain(left).format(", "))?;
+                data.iter().try_for_each(|owner| write!(out, ", including {owner}"))
+            }
+            Self::Claim { cluster, name, .. } => write!(out, "delete claim {name} in {cluster}, and its data unless its storage class keeps it"),
+            Self::Forgotten(cause) => write!(out, "forget it, {cause}"),
+        }
+    }
+}
+
+// --- [OUTCOMES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -151,7 +382,7 @@ pub enum Reason {
     Shared(String),
     #[display("its archives stay in {store} under `{prefix}`, and nothing expires them now. `backup list` and `backup remove` reach them only while the environment is declared")]
     Archived { store: Box<str>, prefix: Box<str> },
-    #[display("{}", super::protected(_0))]
+    #[display("{_0} is protected. Declare it with `protect` set to `false` and apply that before it can go")]
     Protected(Address),
     #[display("{object} is in use by {}. Run this command again once those uses have ended", users.iter().format(", "))]
     Granted { object: Box<Address>, users: BTreeSet<EnvironmentAddress> },
@@ -177,6 +408,10 @@ pub enum Reason {
     Stated(String),
 }
 
+impl From<Reason> for DeploymentError {
+    fn from(reason: Reason) -> Self { RemovalError::Kept(Box::new(reason)).into() }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Settlement {
@@ -189,24 +424,14 @@ pub enum Settlement {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Outcome {
-    pub target: Target,
-    pub settlement: Settlement,
-}
+impl Settlement {
+    pub(super) fn unavailable(error: impl Error) -> Self { Self::Unavailable(Report::new(error).to_string()) }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Outcome {
-    pub(super) fn kept(target: impl Into<Target>, reason: Reason) -> Self { Self { target: target.into(), settlement: Settlement::Kept(reason) } }
-
-    pub(super) fn unavailable(target: impl Into<Target>, error: impl Error) -> Self { Self { target: target.into(), settlement: Settlement::unavailable(error) } }
-
-    pub(super) const fn blocks_retirement(&self) -> bool {
+    const fn blocks_retirement(&self) -> bool {
         matches!(
-            self.settlement,
-            Settlement::Unavailable(_)
-                | Settlement::Kept(
+            self,
+            Self::Unavailable(_)
+                | Self::Kept(
                     Reason::Ingress
                         | Reason::Transition
                         | Reason::Unidentified
@@ -220,13 +445,35 @@ impl Outcome {
                 )
         )
     }
+}
+
+impl From<DeploymentError> for Settlement {
+    fn from(error: DeploymentError) -> Self {
+        match error.into_source() {
+            Ok(RemovalError::Kept(reason)) => Self::Kept(*reason),
+            Ok(refusal) => Self::unavailable(refusal),
+            Err(error) => Self::unavailable(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Outcome {
+    pub target: Target,
+    pub settlement: Settlement,
+}
+
+impl Outcome {
+    pub(super) fn kept(target: impl Into<Target>, reason: Reason) -> Self { Self { target: target.into(), settlement: Settlement::Kept(reason) } }
+
+    pub(super) const fn blocks_retirement(&self) -> bool { self.settlement.blocks_retirement() }
 
     pub(super) const fn is_unresolved(&self) -> bool {
         matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) || self.blocks_retirement() && !matches!(self.settlement, Settlement::Kept(Reason::Moving(_)))
     }
 
-    pub(super) fn blocks_provider(&self, retiring: &BTreeSet<Address>) -> bool {
-        let is_retiring = matches!(&self.target, Target::Resource(address) if retiring.contains(address));
+    pub(super) fn blocks_provider(&self, retiring: &BTreeMap<Address, &Retirement>) -> bool {
+        let is_retiring = self.target.resource().is_some_and(|address| retiring.contains_key(address));
         !is_retiring && self.blocks_retirement() || self.settlement == Settlement::Kept(Reason::Recovery)
     }
 }
@@ -245,62 +492,3 @@ impl fmt::Display for Outcome {
         }
     }
 }
-
-impl fmt::Display for Effect {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Container(removal) => removal.fmt(out),
-            Self::Network(removal) => removal.fmt(out),
-            Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
-            Self::Machine(ProviderImpact { provider, id, allocation: None, .. }) => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
-            Self::Machine(ProviderImpact { provider, id, allocation: Some(Allocation { lifecycle: Lifecycle::Prepaid, .. }), .. }) =>
-                write!(out, "turn off the renewal of {provider} server {id}. It runs until its paid term ends, and its disk goes with it"),
-            Self::Machine(ProviderImpact { provider, id, allocation: Some(held), .. }) => {
-                let removal = if held.lifecycle == Lifecycle::Ephemeral || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
-                write!(out, "{removal} {provider} server {id} ({})", held.power)?;
-                held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
-                    Some(disk) => write!(out, ", and erase its boot disk {disk}"),
-                    None => out.write_str(", and erase its boot disk"),
-                })?;
-                match held.disks_to(DiskRetention::Retain).filter_map(|disk| disk.id.as_deref()).collect::<Vec<_>>().as_slice() {
-                    [] => Ok(()),
-                    kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
-                }
-            }
-            Self::Host(cleanup) => cleanup.fmt(out),
-            Self::Program(removal) => removal.program.fmt(out),
-            Self::Claim(removal) => removal.fmt(out),
-            Self::Cluster(removal) => removal.fmt(out),
-            Self::Records(records) if records.is_empty() => out.write_str("forget it, as nothing written here is left in its zone"),
-            Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
-            Self::Object(Some(object)) => write!(out, "delete {object}"),
-            Self::Order { object, is_adopted, found, machine } => {
-                match (machine, found) {
-                    (Some(machine), _) => write!(out, "{}", Self::Machine(machine.as_ref().clone()))?,
-                    (None, Some(found)) if *is_adopted => write!(out, "release {found}, whose adoption failed, and delete nothing")?,
-                    (None, Some(found)) => write!(out, "delete {found} of the failed order")?,
-                    (None, None) => write!(out, "forget {}, which its provider no longer holds", object.identity.id)?,
-                }
-                object.scope.iter().try_for_each(|scope| write!(out, " at {}", scope.provider))?;
-                object.account.iter().try_for_each(|account| write!(out, " in account {account}"))
-            }
-            Self::Storage { deleted, forgotten, data, .. } => {
-                let deletions = deleted.values().flat_map(Volumes::iter).map(|volume| match volume.directory() {
-                    Some((disk, directory)) => format!("delete volume {} holding {} and its directory {directory} on {disk}", volume.name(), volume.owner()),
-                    None => format!("delete volume {} holding {volume}", volume.name()),
-                });
-                let left = forgotten.iter().map(|volume| format!("forget volume {} holding {volume} and leave its files on the machine", volume.name()));
-                write!(out, "{}", deletions.chain(left).format(", "))?;
-                data.iter().try_for_each(|owner| write!(out, ", including {owner}"))
-            }
-            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. What is on that server stays there"),
-            Self::Object(None) => out.write_str("forget it, as its provider holds none"),
-        }
-    }
-}
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use super::clusters::{ClusterRemoval, ProgramRemoval, Running, VolumeClaimRemoval};
-pub use super::hosts::{HostCleanup, HostSetting};
-pub use super::workloads::{ContainerRemoval, NetworkRemoval, Stage};

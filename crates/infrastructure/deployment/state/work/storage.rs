@@ -1,203 +1,114 @@
-use core::net::IpAddr;
-use core::num::NonZero;
-use std::path::PathBuf;
-
-use serde::{Deserialize, Serialize};
-use zirbana::file::{FileMode, FileOwner};
+use serde_json::Value;
 use zirbana::machine::assets::{AddressFamily, DiskFilesystem, DiskKind, DiskPlacement, SnapshotSource};
-use zirbana::names::{Name, VariableName};
-use zirbana::provider::{ProviderLocation, ProviderName, incus};
+use zirbana::provider::ProviderName;
 use zirbana::quantities::Size;
-use zirbana::reference::{ComputeTarget, Id, Kind, Origin};
-use zirbana::volume::{Access, Storage};
+use zirbana::reference::{Id, Kind, Origin};
+use zirbana::volume;
 use zirbana_accounts::{Identity, ObjectReference};
-use zirbana_compute::{disks, hardware};
-use zirbana_volumes::mounts::{self, Format, Mount, Source};
+use zirbana_compute::hardware;
+use zirbana_placement::candidates::Assignment;
+use zirbana_volumes::mounts::{self, Format, Mount};
 
-use super::{Rewrite, Staged};
+use super::{Infrastructure, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LOCATIONS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderScope {
-    pub credential: Option<VariableName>,
-    pub location: Location,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
-pub enum Location {
-    Aws { region: String, zone: Option<String> },
-    Azure { subscription: String, region: String, zone: Option<String> },
-    Digitalocean { region: Option<String> },
-    Google { project: String, zone: Option<String> },
-    Hostinger { data_center: Option<NonZero<u64>> },
-    Incus { endpoint: incus::Endpoint, project: String },
-}
-
-impl From<ProviderLocation<'_>> for Location {
-    fn from(location: ProviderLocation<'_>) -> Self {
-        let owned = |zone: Option<&str>| zone.map(str::to_owned);
-        match location {
-            ProviderLocation::Aws { region, zone } => Self::Aws { region: region.to_owned(), zone: owned(zone) },
-            ProviderLocation::Azure { subscription, region, zone } => Self::Azure { subscription: subscription.to_owned(), region: region.to_owned(), zone: owned(zone) },
-            ProviderLocation::Digitalocean { region } => Self::Digitalocean { region: owned(region) },
-            ProviderLocation::Google { project, zone } => Self::Google { project: project.to_owned(), zone: owned(zone) },
-            ProviderLocation::Hostinger { data_center } => Self::Hostinger { data_center },
-            ProviderLocation::Incus { endpoint, project } => Self::Incus { endpoint: endpoint.clone(), project: project.to_owned() },
-        }
-    }
-}
-
 // --- [DISKS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Disk {
-    pub scope: ProviderScope,
-    pub size: Option<Size>,
-    pub kind: Option<DiskKind>,
-    pub snapshot: Option<Id<{ Kind::Snapshot }>>,
-    pub filesystem: Option<DiskFilesystem>,
-    pub placement: Option<DiskPlacement>,
+    pub scope: Value,
+    pub size: Option<Size> = None,
+    pub kind: Option<DiskKind> = None,
+    pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
+    pub filesystem: Option<DiskFilesystem> = None,
+    pub placement: Option<DiskPlacement> = None,
     pub origin: Origin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct DiskDetails {
-    pub bytes: Option<u64>,
-    pub kind: Option<hardware::DiskKind>,
-    pub initialization: Option<mounts::DiskFilesystem>,
+    pub bytes: Option<u64> = None,
+    pub kind: Option<hardware::DiskKind> = None,
+    pub initialization: Option<mounts::DiskFilesystem> = None,
 }
 
 // --- [FILESYSTEMS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Filesystem {
     pub on: Id<{ Kind::Machine }>,
     pub format: Format,
-    pub size: Option<Size>,
+    pub size: Option<Size> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DiskMount {
-    pub path: PathBuf,
-    pub filesystem: mounts::DiskFilesystem,
-}
-
-impl From<DiskMount> for Mount {
-    fn from(DiskMount { path, filesystem }: DiskMount) -> Self { Self { path, source: Source::Device(filesystem) } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct MountedDisk {
     pub disk: Identity,
     pub machine: Identity,
-    pub mount: DiskMount,
+    pub mount: Mount,
     pub device_bytes: u64,
     pub capacity_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(flattened)]
 pub struct Volume {
-    pub on: Option<ComputeTarget>,
-    pub storage: Option<Storage>,
-    pub access: Access,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<Size>,
-    pub owner: Option<FileOwner>,
-    pub mode: Option<FileMode>,
+    pub on: Assignment,
+    #[serde(flatten)]
+    pub declared: volume::Volume,
 }
 
 // --- [ATTACHMENTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Attachment {
-    pub machine: Id<{ Kind::Machine }>,
-    pub interface: Option<String>,
+    pub on: Id<{ Kind::Machine }>,
+    pub interface: Option<String> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct AttachedServer {
     pub machine: Id<{ Kind::Machine }>,
     pub object: ObjectReference,
-    pub interface: Option<String>,
+    pub interface: Option<String> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Detachment {
     pub attachment: AttachedServer,
-    pub mount: Option<DiskMount>,
+    pub mount: Option<Mount> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Rewrite, strum::IntoStaticStr)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase", const_into_str)]
+#[stored(stage, Copy)]
 pub enum DetachmentStage {
     Stopping,
     Detaching,
 }
 
-impl Staged for DetachmentStage {
-    fn stage(&self) -> &'static str { self.into_str() }
-
-    fn exclusion(&self, _: &Name) -> Option<String> { None }
-}
-
 // --- [SNAPSHOTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Snapshot {
     pub source: SnapshotSource,
-    pub scope: ProviderScope,
+    pub scope: Value,
     pub origin: Origin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SnapshotDetails {
-    pub observed: disks::Snapshot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Image {
     pub machine: Id<{ Kind::Machine }>,
-    pub scope: ProviderScope,
+    pub scope: Value,
     pub origin: Origin,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ImageDetails {
-    pub observed: disks::Image,
 }
 
 // --- [ADDRESSES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct ReservedAddress {
-    pub scope: ProviderScope,
+    pub scope: Value,
     pub family: AddressFamily,
-    pub resource_group: Option<ProviderName>,
+    pub resource_group: Option<ProviderName> = None,
     pub origin: Origin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AddressDetails {
-    pub ip: Option<IpAddr>,
-}
+zirbana::Rewrite! { Infrastructure: Format, Mount, hardware::DiskKind, mounts::DiskFilesystem }

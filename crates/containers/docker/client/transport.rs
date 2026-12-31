@@ -1,7 +1,5 @@
 use core::time::Duration;
-#[cfg(feature = "ssh")]
-use std::sync::OnceLock;
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, sync::OnceLock};
 
 use bollard::{API_DEFAULT_VERSION, BollardRequest, errors::Error};
 use futures::future::{BoxFuture, OptionFuture};
@@ -10,39 +8,32 @@ use http::{Method, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
 use tokio::sync::Notify;
-#[cfg(feature = "ssh")]
-use tokio_util::either::Either;
 use tower::service_fn;
-#[cfg(feature = "ssh")]
-use zirbana_ssh::{Endpoint, SshError};
+use zirbana_machine::{Duplex, Machine, MachineError};
+use zirbana_terminal::process::Process;
 
-#[cfg(feature = "ssh")]
-use crate::client::hosts::SYSTEM_SOCKET;
 use crate::client::{Host, within};
 use crate::errors::{ConnectionError, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) trait EngineStream: AsyncRead + AsyncWrite + Send + Unpin {
+pub(super) trait EngineStream: Duplex {
     fn connected(&self) -> Connected { Connected::new() }
 }
 
-impl EngineStream for UnixStream {}
+impl EngineStream for Box<dyn Duplex> {}
 
-#[cfg(feature = "ssh")]
-impl<Channel, Process> EngineStream for Either<Channel, Process>
-where Self: AsyncRead + AsyncWrite + Send + Unpin
-{
+impl EngineStream for Process<ConnectionError> {
     fn connected(&self) -> Connected {
         let connected = Connected::new();
-        if matches!(self, Self::Right(_)) {
-            connected.poison();
-        }
+        connected.poison();
         connected
     }
+}
+
+impl Connection for Box<dyn EngineStream> {
+    fn connected(&self) -> Connected { EngineStream::connected(&**self) }
 }
 
 #[derive(Clone, Default, derive_more::Debug)]
@@ -53,58 +44,36 @@ pub(super) struct RequestPolicy {
     pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync>>,
 }
 
-impl Connection for Box<dyn EngineStream> {
-    fn connected(&self) -> Connected { EngineStream::connected(&**self) }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Connector {
     pub(super) host: Host,
-    #[cfg(feature = "ssh")]
     is_direct: Arc<OnceLock<bool>>,
 }
 
 impl Connector {
-    pub(super) fn new(host: Host) -> Self {
-        Self {
-            host,
-            #[cfg(feature = "ssh")]
-            is_direct: Arc::default(),
-        }
-    }
+    pub(super) fn new(host: Host) -> Self { Self { host, is_direct: Arc::default() } }
 
     pub(super) async fn open(&self) -> Result<Box<dyn EngineStream>, ConnectionError> {
-        match &self.host {
-            Host::Socket(socket) | Host::VirtualMachine(socket) => {
-                let stream = UnixStream::connect(socket).await.map_err(|source| ConnectionError::Socket { socket: socket.to_path_buf(), source: Arc::new(source) })?;
-                Ok(Box::new(stream))
-            }
-            #[cfg(feature = "ssh")]
-            Host::Ssh(client) => {
-                let client = client.current().await.map_err(ConnectionError::Ssh)?;
-                Ok(Box::new(match self.channel(&client).await? {
-                    Some(channel) => Either::Left(channel),
-                    None => {
-                        let process = client.hold(["docker", "system", "dial-stdio"]).await?;
-                        Either::Right(process.fail_on_exit_status().map_err(ConnectionError::from))
-                    }
-                }))
-            }
+        let socket = Arc::clone(&self.host.socket);
+        let unreached = move |source| ConnectionError { socket: Arc::clone(&socket), source: Arc::new(source) };
+        let machine = self.host.machine.current().await.map_err(&unreached)?;
+        match self.channel(&machine).await.map_err(&unreached)? {
+            Some(channel) => Ok(Box::new(channel)),
+            None => Ok(Box::new(machine.hold(["docker", "system", "dial-stdio"]).await.map_err(&unreached)?.map_err(unreached))),
         }
     }
 
-    #[cfg(feature = "ssh")]
-    async fn channel(&self, client: &zirbana_ssh::Client) -> Result<Option<impl AsyncRead + AsyncWrite + Send + Unpin + use<>>, SshError> {
+    async fn channel(&self, machine: &Machine) -> Result<Option<Box<dyn Duplex>>, MachineError> {
         let known = self.is_direct.get().copied();
         if known == Some(false) {
             return Ok(None);
         }
-        match client.direct(Endpoint::Unix(SYSTEM_SOCKET.into())).await {
+        match machine.connect(self.host.socket.to_path_buf()).await {
             Ok(channel) => {
                 self.is_direct.get_or_init(|| true);
                 Ok(Some(channel))
             }
-            Err(refusal @ SshError::ChannelOpen { .. }) if known.is_none() => {
+            Err(MachineError::Connection(refusal)) if known.is_none() && refusal.is_channel_refused() => {
                 if !refusal.is_retryable() {
                     self.is_direct.get_or_init(|| false);
                 }

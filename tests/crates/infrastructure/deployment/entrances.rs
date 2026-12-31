@@ -1,170 +1,121 @@
-use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use rstest::rstest;
-use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
-use zirbana::project::{self, Document};
+use zirbana::literal;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::{Project, literal};
+use zirbana::route::{Route, Target};
 use zirbana_accounts_tests::Outcome;
-use zirbana_deployment::host::Run;
-use zirbana_deployment::plan::drift;
 use zirbana_deployment::state::Snapshot;
-use zirbana_deployment::state::work::routes::{Carrier, Entrance, Exposure, Occupancy, OpenConnections, Publication, Version, Withdrawal, WithdrawalCause};
-use zirbana_monitoring::contact::{Contact, StoreTime};
+use zirbana_deployment::state::work::routes::{self, Carrier, Entrance, Exposure, Occupancy, OpenConnections, Publication, Version, Withdrawal, WithdrawalCause};
+use zirbana_kubernetes::routes::{Listener, Split};
+use zirbana_kubernetes::traffic::Traffic;
+use zirbana_monitoring::contact::{Contact, Silence, StoreTime};
 use zirbana_reverse_proxy::traefik::startup::EntryPoint;
-use zirbana_reverse_proxy::traefik::{Change, HttpRoute, RouteState, Routes};
+use zirbana_reverse_proxy::traefik::{self, Http, RouteState, Routes};
 use zirbana_state::records::Revision;
-use zirbana_state::{Scope, StateFailure};
-
-use crate::environments::{Checkout, holder};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn entrance() -> Outcome<Id<{ Kind::Machine }>> { Ok("machine:web".parse()?) }
+const FORMER: (&str, u128) = ("former", 1);
+
+const NEXT: (&str, u128) = ("next", 2);
+
+fn workload() -> Address { Address::from(Segment::App(literal!(Name, "web"))).child(Segment::Process(literal!(Name, "serve"))) }
 
 fn routed(host: &str) -> Outcome<Routes> {
-    let route = HttpRoute { entry_point: EntryPoint { name: "public", port: 80, .. }, host: Some(host), revisions: BTreeMap::new(), .. };
-    Ok(Routes::new([route.into()])?)
+    let http = Some(Http { host: Some(host.to_owned()), .. });
+    Ok(Routes::new([traefik::Route { entry_point: EntryPoint { name: "public", port: 80, .. }.into(), http, revisions: BTreeMap::new() }])?)
 }
 
-fn served(copy: &str, release: u128) -> Outcome<BTreeMap<Revision, Version>> {
-    let routes = json!({ "hostnames": { (format!("{copy}.test")): [{ "target": "app:web/process:serve" }] }, "edges": {} });
-    let version = Version { weight: NonZero::<u32>::MIN, backends: BTreeMap::from([(copy.to_owned(), entrance()?.into())]), routes: Deserialize::deserialize(routes)? };
-    Ok(BTreeMap::from([(Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(release) }, version)]))
+fn served(versions: &[(&str, u128)]) -> Outcome<BTreeMap<Revision, Version>> {
+    let version = |&(copy, release): &(&str, u128)| -> Outcome<_> {
+        let hostnames = BTreeMap::from([(format!("{copy}.test").parse()?, vec![Route { target: Target::Declared(workload()), .. }])]);
+        let backends = BTreeMap::from([(copy.to_owned(), literal!(Id<Machine>, "web").into())]);
+        Ok((Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(release) }, Version { weight: NonZero::<u32>::MIN, backends, routes: routes::Routes { hostnames, .. } }))
+    };
+    versions.iter().map(version).collect()
 }
 
-fn published(stage: fn(BTreeMap<Carrier, Change>) -> RouteState<Carrier>, entrances: &[(Id<{ Kind::Machine }>, bool)]) -> Outcome<BTreeMap<Address, Publication>> {
-    let changes = entrances.iter().map(|(machine, is_carried)| {
-        let change = if *is_carried { Change { previous: routed("former.test")?, next: routed("next.test")? } } else { Change { previous: Routes::default(), next: Routes::default() } };
-        Ok((Carrier::Entrance(machine.clone()), change))
-    });
-    let routes = stage(changes.collect::<Outcome<_>>()?);
-    let publication = Publication { file: "web".to_owned(), split: served("next", 2)?, former: Some(served("former", 1)?), routes, clusters: RouteState::Serving(BTreeMap::new()) };
-    Ok(BTreeMap::from([("app:web/process:serve".parse::<Address>()?.child(Segment::Ingress), publication)]))
+fn published(is_switching: bool, versions: &[(&str, u128)], entrances: &[&str]) -> Outcome<Publication> {
+    let at_each = |routes: Routes| entrances.iter().map(|machine| (Carrier::Entrance(literal!(Id<Machine>, machine)), routes.clone())).collect::<BTreeMap<_, _>>();
+    let open = RouteState { serving: at_each(routed("former.test")?), next: at_each(routed("next.test")?), ..RouteState::default() };
+    let routes = if is_switching { open } else { open.completed() };
+    Ok(Publication { file: "web".to_owned(), split: served(versions)?, former: Some(served(&[FORMER])?), routes, clusters: RouteState::default() })
+}
+
+fn entered(publication: Publication, entrances: impl IntoIterator<Item = (&'static str, Entrance)>) -> Outcome<Snapshot> {
+    let mut state = Snapshot::default();
+    let entrances = entrances.into_iter().map(|(place, entrance)| Ok((place.parse::<Address>()?.child(Segment::Ingress), entrance)));
+    state.entrances = entrances.collect::<Outcome<_>>()?;
+    state.publications.insert(workload().child(Segment::Ingress), publication);
+    Ok(state)
+}
+
+pub(crate) fn carried(state: &mut Snapshot, carrier: fn(Id<{ Kind::Machine }>) -> Carrier) -> Outcome {
+    let routes = RouteState { serving: BTreeMap::from([(carrier(literal!(Id<Machine>, "web")), routed("next.test")?)]), ..RouteState::default() };
+    state.publications.insert(workload().child(Segment::Ingress), Publication { former: None, routes, ..published(false, &[NEXT], &[])? });
+    Ok(())
 }
 
 const fn second(second: i64) -> Timestamp { Timestamp::constant(second, 0) }
 
 const fn reached(at: i64) -> Contact<&'static str, &'static str> { Contact::Reachable { boot: None, at: StoreTime(second(at)), missed_by: BTreeSet::new() } }
 
-const fn missed() -> Contact<&'static str, &'static str> { Contact::Silent { since: StoreTime(Timestamp::UNIX_EPOCH), observers: NonZero::<usize>::MIN, of: NonZero::<usize>::MIN } }
+const fn missed() -> Contact<&'static str, &'static str> { Contact::Silent(Silence { since: StoreTime(second(0)), observers: NonZero::<usize>::MIN, of: NonZero::<usize>::MIN }) }
+
+const fn unreached() -> WithdrawalCause { WithdrawalCause::Unreached { evidence: String::new() } }
+
+const fn unserving() -> WithdrawalCause { WithdrawalCause::Unserving { evidence: String::new() } }
 
 fn withdrawn(cached_until: Option<i64>) -> Withdrawal {
-    Withdrawal {
-        cause: WithdrawalCause::Leaving,
-        at: Timestamp::UNIX_EPOCH,
-        cached_until: cached_until.map(second),
-        backends: BTreeSet::new(),
-        drain: Duration::from_secs(30).try_into().ok(),
-        connectors: BTreeMap::new(),
-    }
+    let drain = Duration::from_secs(30).try_into().ok();
+    Withdrawal { cause: WithdrawalCause::Leaving, at: second(0), cached_until: cached_until.map(second), backends: BTreeSet::new(), drain, connectors: BTreeMap::new() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::while_nobody_knows_which_side_it_serves(RouteState::Switching, &["former", "next"])]
-#[case::once_it_serves_the_next_version(RouteState::Switched, &["next"])]
-fn an_entrance_taken_out_still_leads_to_every_copy_it_can_serve(#[case] stage: fn(BTreeMap<Carrier, Change>) -> RouteState<Carrier>, #[case] copies: &[&str]) -> Outcome {
-    let mut state = Snapshot::default();
-    state.publications = published(stage, &[(entrance()?, true)])?;
-    let withdrawal = Withdrawal::new(&state, &entrance()?, WithdrawalCause::Lost, Timestamp::UNIX_EPOCH);
-    assert_eq!(withdrawal.backends, copies.iter().map(|&copy| copy.to_owned()).collect::<BTreeSet<_>>());
+#[case::of_the_former_version_while_nobody_knows_which_side_it_serves(true, &[NEXT], &["former.test"], &["former", "next"])]
+#[case::of_the_next_version_once_it_serves_that(false, &[NEXT], &["next.test"], &["next"])]
+#[case::of_both_versions_while_both_get_visitors(false, &[FORMER, NEXT], &["former.test", "next.test"], &["former", "next"])]
+fn an_entrance_answers_at_the_names_and_leads_to_the_copies(#[case] is_switching: bool, #[case] versions: &[(&str, u128)], #[case] names: &[&str], #[case] copies: &[&str]) -> Outcome {
+    let publication = published(is_switching, versions, &["web"])?;
+    assert_eq!(publication.hostnames().map(AsRef::<str>::as_ref).collect::<BTreeSet<_>>(), names.iter().copied().collect());
+    let state = entered(publication, [("machine:web", Entrance::default())])?;
+    let withdrawal = Withdrawal::new(&state, &literal!(Id<Machine>, "web"), WithdrawalCause::Lost, second(0));
+    assert_eq!(withdrawal.backends, copies.iter().map(|&copy| copy.to_owned()).collect(), "one taken out keeps every copy it can still lead to");
     Ok(())
 }
 
 #[rstest]
-#[case::another_one_carries_its_routes(Entrance::default(), true, false)]
-#[case::another_one_has_no_routes_yet(Entrance::default(), false, true)]
-#[case::another_one_is_withdrawn(Entrance { withdrawal: Some(withdrawn(None)), ..Entrance::default() }, true, true)]
-fn an_entrance_is_the_only_one_while_no_other_would_answer_its_names(#[case] other: Entrance, #[case] is_carried: bool, #[case] expected: bool) -> Outcome {
-    let (own, spare) = (entrance()?, "machine:spare".parse::<Id<{ Kind::Machine }>>()?);
-    let entrances = [(&own, Entrance::default()), (&spare, other)].map(|(machine, entrance)| (Address::from(machine).child(Segment::Ingress), entrance));
-    let mut state = Snapshot::default();
-    (state.entrances, state.publications) = (entrances.into(), published(RouteState::Switched, &[(own.clone(), true), (spare, is_carried)])?);
-    assert_eq!(state.is_only_entrance(&own), expected);
+#[case::both_carry_the_routes(&["edge", "web"], None, false, false)]
+#[case::the_other_has_no_routes_yet(&["web"], None, true, true)]
+#[case::the_other_is_out_of_service(&["web"], Some(withdrawn(None)), true, false)]
+#[case::nobody_has_routes_yet(&[], None, false, false)]
+fn an_entrance_is_the_only_one_and_another_lacks_its_routes_while(#[case] carrying: &[&str], #[case] withdrawal: Option<Withdrawal>, #[case] is_only: bool, #[case] is_lacking: bool) -> Outcome {
+    let entrances = [("machine:edge", Entrance { withdrawal, ..Entrance::default() }), ("machine:web", Entrance::default())];
+    let state = entered(published(false, &[NEXT], carrying)?, entrances)?;
+    let lacking = is_lacking.then(workload);
+    assert_eq!((state.is_only_entrance(&literal!(Id<Machine>, "web")), state.lacking(&literal!(Id<Machine>, "edge"))), (is_only, lacking.into_iter().collect()));
     Ok(())
 }
 
 #[rstest]
-#[case::it_shows_an_address(&["203.0.113.9"], true, false)]
-#[case::it_shows_no_address_yet(&[], true, true)]
-#[case::it_has_no_route_yet(&["203.0.113.9"], false, true)]
-fn an_entrance_is_the_only_one_until_a_gateway_would_answer_its_names(#[case] addresses: &[&str], #[case] is_routed: bool, #[case] expected: bool) -> Outcome {
-    let (own, cluster) = (entrance()?, "cluster:main".parse::<Id<{ Kind::Cluster }>>()?);
-    let listener = json!({ "namespace": "shop", "gateway": "public", "name": "https" });
-    let route = json!({ "listener": listener, "hostname": "next.test", "path": "/", "timeout": null, "split": {} });
-    let traffic = json!({ "routes": if is_routed { json!({ "route-next": route }) } else { json!({}) }, "services": {} });
-    let public = addresses.iter().map(|address| address.parse()).collect::<Result<_, _>>()?;
-    let gateway = Entrance { exposure: Exposure { public, ..Exposure::default() }, ..Entrance::default() };
-    let clusters = RouteState::Serving(BTreeMap::from([(cluster.clone(), Deserialize::deserialize(traffic)?)]));
-    let mut state = Snapshot::default();
-    state.entrances = [(Address::from(&own), Entrance::default()), (Address::from(&cluster), gateway)].map(|(place, entrance)| (place.child(Segment::Ingress), entrance)).into();
-    let published = published(RouteState::Switched, &[(own.clone(), true)])?.into_iter();
-    state.publications = published.map(|(address, publication)| (address, Publication { clusters: clusters.clone(), ..publication })).collect();
-    assert_eq!(state.is_only_entrance(&own), expected);
-    Ok(())
-}
-
-#[test]
-fn what_leads_into_a_cluster_is_recorded_for_the_process_that_answers() -> Outcome {
-    let (main, other) = ("cluster:main".parse::<Id<{ Kind::Cluster }>>()?, "cluster:other".parse()?);
-    let service = json!({ "origin": { "created": { "port": 8080 } }, "backend": { "external": { "sockets": ["192.0.2.1:8080"], "protocol": "http1" } } });
-    let traffic = json!({ "routes": {}, "services": { "web--serve": service } });
-    let clusters = RouteState::Serving(BTreeMap::from([(main.clone(), Deserialize::deserialize(traffic)?)]));
-    let published = published(RouteState::Switched, &[(entrance()?, true)])?.into_iter();
-    let mut state = Snapshot::default();
-    state.publications = published.map(|(address, publication)| (address, Publication { clusters: clusters.clone(), ..publication })).collect();
-    let led = |cluster: &Id<{ Kind::Cluster }>| state.led_into(cluster).map(|(workload, _)| workload).collect::<Vec<_>>();
-    assert_eq!([led(&main), led(&other)], [vec!["app:web/process:serve".parse::<Address>()?], Vec::new()]);
-    Ok(())
-}
-
-#[rstest]
-#[case::another_one_carries_them(true, None, true)]
-#[case::nobody_carries_them_yet(false, None, false)]
-#[case::it_is_out_of_service(true, Some(withdrawn(None)), false)]
-fn an_entrance_lacks_the_routes_that_visitors_get_at_another_one(#[case] is_carried: bool, #[case] withdrawal: Option<Withdrawal>, #[case] expected: bool) -> Outcome {
-    let [web, edge] = [entrance()?, "machine:edge".parse()?];
-    let mut state = Snapshot::default();
-    let entrances = [(&web, Entrance { withdrawal, ..Entrance::default() }), (&edge, Entrance::default())];
-    state.entrances = entrances.map(|(machine, entrance)| (Address::from(machine).child(Segment::Ingress), entrance)).into();
-    state.publications = published(RouteState::Switched, &[(web.clone(), false), (edge.clone(), is_carried)])?;
-    let lacking = if expected { BTreeSet::from(["app:web/process:serve".parse::<Address>()?]) } else { BTreeSet::new() };
-    assert_eq!([state.lacking(&web), state.lacking(&edge)], [lacking, BTreeSet::new()]);
-    Ok(())
-}
-
-#[rstest]
-#[case::while_a_change_is_open(|publication| publication)]
-#[case::once_it_is_settled(|publication: Publication| Publication { former: None, routes: publication.routes.settled(), ..publication })]
-fn an_entrance_that_joins_gets_both_sides_of_an_open_change_and_leaves_the_way_back_of_the_others(#[case] stage: fn(Publication) -> Publication) -> Outcome {
-    let [web, edge] = [entrance()?, "machine:edge".parse()?];
-    let present = |entrances: &[_]| Ok::<_, Box<dyn Error>>(published(RouteState::Switched, entrances)?.into_values().map(stage).collect::<Vec<_>>());
-    let joining = [(Carrier::Entrance(web.clone()), Change { previous: routed("former.test")?, next: routed("next.test")? })];
-    let joined = present(&[(edge.clone(), true)])?.into_iter().map(|publication| publication.joined(joining.clone())).collect::<Vec<_>>();
-    assert_eq!(joined, present(&[(web, true), (edge, true)])?);
-    Ok(())
-}
-
-#[rstest]
-#[case::while_nobody_knows_which_side_they_serve(RouteState::Switching, &[("next", 2)], &["former.test"])]
-#[case::once_all_visitors_get_the_next_version(RouteState::Switched, &[("next", 2)], &["next.test"])]
-#[case::while_both_versions_get_visitors(RouteState::Switched, &[("former", 1), ("next", 2)], &["former.test", "next.test"])]
-fn the_entrances_answer_at_the_hostnames_of_the_versions_they_serve(
-    #[case] stage: fn(BTreeMap<Carrier, Change>) -> RouteState<Carrier>,
-    #[case] versions: &[(&str, u128)],
-    #[case] expected: &[&str],
-) -> Outcome {
-    let split = versions.iter().map(|&(copy, release)| served(copy, release)).collect::<Outcome<Vec<_>>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
-    let publications = published(stage, &[(entrance()?, true)])?.into_values().map(|publication| Publication { split: split.clone(), ..publication }).collect::<Vec<_>>();
-    assert_eq!(publications.iter().flat_map(Publication::hostnames).map(AsRef::<str>::as_ref).collect::<BTreeSet<_>>(), expected.iter().copied().collect::<BTreeSet<_>>());
+#[case::it_shows_an_address(&["203.0.113.9"], &["route-next"], false)]
+#[case::it_shows_no_address_yet(&[], &["route-next"], true)]
+#[case::it_has_no_route_yet(&["203.0.113.9"], &[], true)]
+fn an_entrance_is_the_only_one_until_a_gateway_would_answer_its_names(#[case] addresses: &[&str], #[case] routes: &[&str], #[case] want: bool) -> Outcome {
+    let listener = Listener { namespace: "shop".to_owned(), gateway: "public".to_owned(), name: "https".to_owned() };
+    let route = zirbana_kubernetes::routes::Route { listener, hostname: "next.test".to_owned(), path: "/".to_owned(), timeout: None, split: Split(BTreeMap::new()) };
+    let traffic = Traffic { routes: routes.iter().map(|&name| (name.to_owned(), route.clone())).collect(), services: BTreeMap::new() };
+    let clusters = RouteState { serving: BTreeMap::from([(literal!(Id<Cluster>, "main"), traffic)]), ..RouteState::default() };
+    let gateway = Entrance { exposure: Exposure { public: addresses.iter().map(|address| address.parse()).collect::<Result<_, _>>()?, ..Exposure::default() }, ..Entrance::default() };
+    let state = entered(Publication { clusters, ..published(false, &[NEXT], &["web"])? }, [("cluster:main", gateway), ("machine:web", Entrance::default())])?;
+    assert_eq!(state.is_only_entrance(&literal!(Id<Machine>, "web")), want);
     Ok(())
 }
 
@@ -175,20 +126,19 @@ fn the_entrances_answer_at_the_hostnames_of_the_versions_they_serve(
 #[case::a_visitor_is_still_connected(Some(60), Some((1, 61)), 89, Some(Occupancy::Connected { until: second(90) }))]
 #[case::the_last_visitor_left(Some(60), Some((0, 60)), 60, None)]
 #[case::its_longest_drain_passed(Some(60), Some((1, 89)), 90, None)]
-fn an_entrance_is_empty_once_resolvers_forgot_it_and_its_visitors_left(#[case] cached_until: Option<i64>, #[case] counted: Option<(u64, i64)>, #[case] now: i64, #[case] expected: Option<Occupancy>) {
+fn an_entrance_is_empty_once_resolvers_forgot_it_and_its_visitors_left(#[case] cached_until: Option<i64>, #[case] counted: Option<(u64, i64)>, #[case] now: i64, #[case] want: Option<Occupancy>) {
     let connections = counted.map(|(count, at)| OpenConnections { count, at: second(at) });
-    let entrance = Entrance { connections, withdrawal: Some(withdrawn(cached_until)), ..Entrance::default() };
-    assert_eq!(entrance.occupancy(second(now)), expected);
+    assert_eq!(Entrance { connections, withdrawal: Some(withdrawn(cached_until)), ..Entrance::default() }.occupancy(second(now)), want);
 }
 
 #[rstest]
-#[case::a_controller_reached_it_since(WithdrawalCause::Unreached { evidence: String::new() }, Some(reached(1)), true)]
-#[case::it_answered_last_before_it_was_taken_out(WithdrawalCause::Unreached { evidence: String::new() }, Some(reached(0)), false)]
-#[case::nobody_reaches_it(WithdrawalCause::Unserving { evidence: String::new() }, Some(missed()), false)]
-#[case::nobody_looks_and_its_host_decides(WithdrawalCause::Unserving { evidence: String::new() }, None, true)]
-#[case::nobody_looks_at_one_that_visitors_did_not_reach(WithdrawalCause::Unreached { evidence: String::new() }, None, false)]
-fn an_entrance_that_did_not_serve_comes_back_on_the_word_of_those_who_missed_it(#[case] cause: WithdrawalCause, #[case] seen: Option<Contact<&'static str, &'static str>>, #[case] expected: bool) {
-    assert_eq!(Withdrawal { cause, ..withdrawn(None) }.is_over(seen.as_ref()), expected);
+#[case::a_controller_reached_it_since(unreached(), Some(reached(1)), true)]
+#[case::it_answered_last_before_it_was_taken_out(unreached(), Some(reached(0)), false)]
+#[case::nobody_reaches_it(unserving(), Some(missed()), false)]
+#[case::nobody_looks_and_its_host_decides(unserving(), None, true)]
+#[case::nobody_looks_at_one_that_visitors_did_not_reach(unreached(), None, false)]
+fn an_entrance_that_did_not_serve_comes_back_on_the_word_of_those_who_missed_it(#[case] cause: WithdrawalCause, #[case] seen: Option<Contact<&'static str, &'static str>>, #[case] want: bool) {
+    assert_eq!(Withdrawal { cause, ..withdrawn(None) }.is_over(seen.as_ref()), want);
 }
 
 #[rstest]
@@ -196,51 +146,11 @@ fn an_entrance_that_did_not_serve_comes_back_on_the_word_of_those_who_missed_it(
 #[case::the_longest_of_the_routes_that_went(&[20, 40], None, 25)]
 #[case::the_time_of_every_route_is_over(&[10], None, 0)]
 #[case::resolvers_gave_its_addresses_until_later(&[40], Some(20), 35)]
-fn a_closing_proxy_has_the_time_that_its_last_routes_left(#[case] routes: &[i64], #[case] cached_until: Option<i64>, #[case] expected: u64) -> Outcome {
-    let mut state = Snapshot::default();
+fn a_closing_proxy_has_the_time_that_its_last_routes_left(#[case] routes: &[i64], #[case] cached_until: Option<i64>, #[case] want: u64) -> Outcome {
+    let entrance = Entrance { withdrawal: cached_until.map(|until| withdrawn(Some(until))), ..Entrance::default() };
+    let mut state = entered(published(false, &[NEXT], &[])?, [("machine:web", entrance)])?;
     let draining = routes.iter().map(|&until| Ok((format!("container:page-{until}/ingress").parse::<Address>()?, second(until))));
     state.draining = draining.collect::<Outcome<_>>()?;
-    let withdrawal = cached_until.map(|until| withdrawn(Some(until)));
-    state.entrances = BTreeMap::from([(Address::from(&entrance()?).child(Segment::Ingress), Entrance { withdrawal, ..Entrance::default() })]);
-    assert_eq!(state.drain_left(&entrance()?, second(15)), Duration::from_secs(expected));
-    Ok(())
-}
-
-#[rstest]
-#[case::for_visitors(Carrier::Entrance, "machine:web/ingress")]
-#[case::between_programs(Carrier::ServiceProxy, "machine:web/services")]
-#[tokio::test]
-async fn a_drift_review_names_each_proxy_whose_routes_it_could_not_read(#[case] carrier: fn(Id<{ Kind::Machine }>) -> Carrier, #[case] proxy: &str) -> Outcome {
-    let web = json!({ "id": entrance()?, "capacity": { "ssh": { "host": "127.0.0.1", "port": 1 } } });
-    let document = json!({ "schema": project::Version::VERSION, "backend": "shop", "environments": [{ "id": "environment:production", "machines": [web] }] });
-    let trial = Checkout::of(Project::from_json(document.to_string().as_bytes())?.into_document())?;
-    let routes = RouteState::Serving(BTreeMap::from([(carrier(entrance()?), routed("next.test")?)]));
-    let publications = published(RouteState::Switched, &[(entrance()?, true)])?.into_iter();
-    let publications = publications.map(|(address, publication)| (address, Publication { former: None, routes: routes.clone(), ..publication })).collect();
-    trial.update(|state| state.publications = publications).await?;
-
-    let run = Run::new("drift", trial.host.started);
-    let report = Box::pin(drift::observe(&run, &trial.document, &trial.environment, &trial.host)).await?;
-    let unread = report.unread.iter().filter_map(|unread| unread.address.as_ref()).filter(|address| matches!(address.kind(), Kind::Ingress | Kind::Services));
-    assert_eq!(unread.collect::<BTreeSet<_>>(), BTreeSet::from([&proxy.parse::<Address>()?]), "{report}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_step_records_the_routes_it_switched_beside_the_deployment_it_belongs_to() -> Outcome {
-    let (trial, publications) = (Checkout::of(Document::new(literal!(Name, "shop")))?, published(RouteState::Switched, &[(entrance()?, true)])?);
-    let deployment = trial.store.open(&trial.environment, Scope::everything().except([Segment::Operation]), &holder()).await?;
-    let step = trial.store.open(&trial.environment, Scope::write(publications.keys().map(Address::operation)), &holder()).await?;
-    let switching = step.update(|state| {
-        state.publications.clone_from(&publications);
-        Ok::<_, StateFailure>(())
-    });
-    switching.await?;
-    step.release().await?;
-    let host = entrance()?;
-    deployment.update(|state| Ok::<_, StateFailure>(state.hosts.insert(host.clone(), "ssh-ed25519 key".to_owned()))).await?;
-    deployment.release().await?;
-    let state = trial.state().await?;
-    assert_eq!((state.publications, state.hosts.contains_key(&host)), (publications, true));
+    assert_eq!(state.drain_left(&literal!(Id<Machine>, "web"), second(15)), Duration::from_secs(want));
     Ok(())
 }

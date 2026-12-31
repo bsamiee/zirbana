@@ -1,37 +1,31 @@
-use core::{iter, num::NonZero, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::Environment;
 use zirbana::daemon::HostDuty;
-use zirbana::monitoring::{Heartbeat, Indicator};
+use zirbana::monitoring::{DefaultAlert, Heartbeat, Indicator};
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_filesystem::{existing, replace};
 use zirbana_provisioning::record::Waiting;
-use zirbana_state::StateFailure;
-use zirbana_telemetry::metrics::{Instrument, Series, metrics, number};
+use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
 use zirbana_telemetry::signals::resource_metrics;
 use zirbana_telemetry::storage::{Query, SeriesFilter};
 use zirbana_telemetry::{Batch, ServiceIdentity};
 
-use super::roles::{Roles, installed_judges, machines};
-use super::{Message, Monitor, ROUTES, send};
+use super::roles::Roles;
+use super::{Monitor, ROUTES};
 use crate::errors::both;
-use crate::host::{Host, Run};
-use crate::machines::daemons::settings_path;
 use crate::observation::{FRESH_PERIODS, collection};
-use crate::operator::Operator;
-use crate::plan::inventory::each;
+use crate::operator::Context;
 use crate::state::Snapshot;
 use crate::state::controllers::{Duty, Failure, Session, UnmetDemand, has_enrollment, observe_enrollment};
 use crate::{DeploymentError, FailureClass};
@@ -120,9 +114,9 @@ impl Leadership {
             let _lock = LockFile::new(path.with_added_extension("lock")).lock(Access::Exclusive)?;
             let recorded = existing(fs_err::read(&path))?;
             let is_recorded = recorded.is_some();
-            let held = Self::decode(recorded)?;
-            let next = next(held);
-            if is_recorded && next == held { Ok(()) } else { Ok(replace(&path, Some(0o600), serde_json::to_vec(&next)?.as_slice()).map(drop)?) }
+            let leadership = Self::decode(recorded)?;
+            let next = next(leadership);
+            if is_recorded && next == leadership { Ok(()) } else { Ok(replace(&path, Some(0o600), serde_json::to_vec(&next)?.as_slice()).map(drop)?) }
         });
         revising.await.map_err(std::io::Error::from)?
     }
@@ -132,7 +126,7 @@ impl Leadership {
 pub(super) struct Machines {
     through: Timestamp,
     pub(super) waiting: BTreeMap<Name, Waiting>,
-    pub(super) reached: BTreeSet<Name>,
+    reached: BTreeSet<Name>,
     off: BTreeMap<Name, Timestamp>,
 }
 
@@ -150,6 +144,8 @@ impl Machines {
     pub(super) fn last_off(&self, machine: &str) -> Option<Timestamp> { self.off.get(machine).copied() }
 
     pub(super) fn is_off(&self, machine: &str, latest: Option<Timestamp>) -> bool { self.last_off(machine).is_some_and(|at| at == self.through && latest <= Some(at)) }
+
+    pub(super) fn silence(&self, machine: &str) -> DefaultAlert { if self.reached.contains(machine) { DefaultAlert::CollectionLate } else { DefaultAlert::MachineSilent } }
 
     async fn write(self, database: &Path) -> Result<(), DeploymentError> {
         let (path, contents) = (database.with_file_name(MACHINES), serde_json::to_vec(&self)?);
@@ -169,7 +165,7 @@ pub(crate) struct ControllerHealth {
 impl ControllerHealth {
     pub(super) async fn record(self, monitor: &Monitor<'_>, reached: BTreeSet<Name>, off: BTreeSet<Name>) -> Result<(), DeploymentError> {
         let (Self { session, through, failures, waiting, .. }, database) = (self, &monitor.settings.database);
-        Leadership::revise(database, move |held| held.reported(session)).await?;
+        Leadership::revise(database, move |leadership| leadership.reported(session)).await?;
         monitor.report(leader(session.id), through, failures.is_empty()).await?;
         let is_collected = |machine: &Name| monitor.alerting.measurements.iter().any(|sources| sources.hosts.contains::<str>(machine.as_ref()));
         let returned = Machines::recorded(database).await?.off.into_iter().filter(|(machine, _)| is_collected(machine));
@@ -182,10 +178,9 @@ impl Monitor<'_> {
     pub(super) fn reporting(&self) -> ServiceIdentity { ServiceIdentity::new(self.settings.backend.as_ref(), self.settings.environment.as_ref(), HostDuty::Monitor.into_str()) }
 
     pub(super) async fn report(&self, worker: String, through: Timestamp, succeeded: bool) -> Result<(), DeploymentError> {
-        let series = Series { time: through, start: None, name: METRIC, unit: "1", instrument: Instrument::Gauge };
-        let point = series.point(number(u64::from(succeeded)), [KeyValue::new(WORKER, worker)]);
-        let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(self.reporting().attributes(), metrics([point]))] });
-        self.publish(&batch, through).await
+        let reading = (METRIC, "1", Instrument::Gauge, Some(number(succeeded.into())));
+        let points = Observation { time: through, start: None }.points([KeyValue::new(WORKER, worker)], [reading]);
+        self.publish(&resource_metrics(self.reporting().attributes(), metrics(points)).into(), through).await
     }
 
     pub(super) async fn publish(&self, batch: &Batch, at: Timestamp) -> Result<(), DeploymentError> {
@@ -207,13 +202,13 @@ impl Monitor<'_> {
         let through = Timestamp::now();
         let query = Query {
             origin: self.reporting(),
-            limit: Some(NonZero::<u32>::MAX),
             since: Some(through.saturating_sub(horizon).unwrap_or(Timestamp::MIN)),
             until: Some(through),
             ..Query::from(SeriesFilter { metric: Some(METRIC.to_owned()), ..SeriesFilter::default() })
         };
-        let (page, excused) = tokio::join!(self.observations.read(&query, through), self.excused(through));
-        let (page, excused) = both(page.map_err(DeploymentError::from), excused)?;
+        let (page, absent) = tokio::join!(self.observations.read(&query, through), self.absent(through));
+        let (page, absent) = both(page.map_err(DeploymentError::from), absent)?;
+        let excused = self.excused(absent);
         let session = session().await?;
         let latest = page.records.iter().filter_map(|series| Some((series.attributes.get(WORKER)?.as_str()?, series.samples.last()?))).sorted_by_key(|(_, sample)| sample.at);
         let latest = latest.collect::<BTreeMap<_, _>>();
@@ -233,48 +228,27 @@ pub(super) fn leader(enrollment: Uuid) -> String { format!("controller:{enrollme
 
 pub(super) fn unreachable(source: reqwest::Error) -> DeploymentError { DeploymentError::foreign(FailureClass::Unavailable, source.without_url()).during("contact the monitoring heartbeat receiver") }
 
-pub(crate) async fn tell_leadership(operator: &Operator<'_>, state: &Snapshot, session: Option<Session>, current: impl AsyncFn() -> Result<(), StateFailure>) -> Vec<DeploymentError> {
-    let Some(named) = state.declared.as_deref().filter(|named| !state.is_stopped() && named.monitoring.as_ref().is_some_and(|monitor| monitor.heartbeat.is_some())) else { return Vec::new() };
-    let settings = settings_path(&operator.project, HostDuty::Monitor.into_str());
-    let told = each(installed_judges(named, state).into_iter().filter(|id| !state.is_down(id.name())), operator.parallel, async |id| {
-        let telling = async {
-            let machine = super::connection(operator, named, state, id).await?;
-            current().await?;
-            send::<()>(&machine, &settings, &Message::Leadership(session)).await
-        };
-        telling.await.map_err(|error: DeploymentError| error.during(format!("tell the monitor on {id} who leads")))
-    });
-    told.await.into_iter().filter_map(Result::err).collect()
-}
+pub(super) fn worker(objective: &Name) -> String { format!("objective:{objective}") }
 
-pub(crate) async fn moved(run: &Run, target: &Document, host: &Host, main: &zirbana_state::Partition, preview: bool) -> Result<(), DeploymentError> {
+pub(crate) async fn moved(context: &Context<'_>, main: &zirbana_state::Partition, preview: bool) -> Result<(), DeploymentError> {
     if !has_enrollment(main).await? {
         return Ok(());
     }
-    let holder = host.claimant("refresh controller heartbeat after moving state");
+    let holder = context.host.claimant("refresh controller heartbeat after moving state");
     let scope = zirbana_state::Scope::default().reading([crate::state::environment_address()]);
     let claim = main.claim::<Address, Snapshot>(scope, &holder).await?;
-    let refresh = async {
+    let refreshing = claim.during(async |claim| {
         let mut state = Snapshot::from(claim.found());
-        let Some(named) = state.declared.as_deref_mut() else { return Ok(()) };
-        named.preview = preview;
-        let operator = Operator::connecting(run, target, state.declared.as_deref(), host);
+        state.declared.iter_mut().for_each(|named| named.preview = preview);
+        let Some(operator) = state.declared.as_deref().map(|named| context.recorded(named)) else { return Ok(()) };
         observe_enrollment(main, &holder, async |session, reader| {
             let current = async || {
                 claim.require_current().await?;
                 reader.require_current().await
             };
-            run.bounded(async || DeploymentError::all(tell_leadership(&operator, &state, session, current).await)).await
+            context.run.bounded(async || DeploymentError::all(operator.monitors(&state).tell_leadership(session, current).await)).await
         })
         .await
-    };
-    DeploymentError::cleaned(refresh.await, claim.release().await.map_err(DeploymentError::from))
-}
-
-pub(super) fn worker(objective: &Name) -> String { format!("objective:{objective}") }
-
-pub(crate) fn heartbeat_prerequisite(named: &Environment) -> Option<DeploymentError> {
-    named.monitoring.as_ref()?.heartbeat.as_ref()?;
-    let is_apart = collection::stores(named).next().is_none() && machines(named).nth(1).is_some();
-    is_apart.then(|| crate::errors::unsupported_by(named.id.name(), "a monitoring heartbeat across machines needs a shared observation store"))
+    });
+    refreshing.await
 }

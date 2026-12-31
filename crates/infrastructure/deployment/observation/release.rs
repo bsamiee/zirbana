@@ -1,7 +1,5 @@
-use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeMap;
-use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Itertools, chain};
@@ -13,37 +11,34 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::DEPLOYMENT_STATUS;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{log_record, resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{BatchFilter, Export, Query};
-use zirbana_telemetry::{Batch, ServiceIdentity, Signal};
+use zirbana_telemetry::{Batch, ServiceIdentity, Signal, TelemetryStore};
 
-use crate::DeploymentError;
-use crate::host::{Host, Run};
 use crate::observation::Recorder;
 use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::work::Infrastructure;
+use crate::{DeploymentError, Failure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct Import<'document> {
-    pub environment: &'document Name,
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Import {
+    pub environment: Name,
     pub releases: Vec<Deployment>,
-    pub exported: BTreeMap<String, Export>,
+    pub exported: BTreeMap<String, Export<Failure>>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Deployment {
     pub revision: Revision,
     #[schemars(with = "Option<String>")]
@@ -51,13 +46,13 @@ pub struct Deployment {
     pub signals: Vec<StoredSignal>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StoredSignal {
     pub signal: Signal,
     pub sequence: Option<i64>,
 }
 
-impl fmt::Display for Import<'_> {
+impl fmt::Display for Import {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "{} · {} releases", self.environment, self.releases.len())?;
         self.releases.iter().try_for_each(|Deployment { revision, ended, signals }| {
@@ -77,7 +72,7 @@ impl fmt::Display for Import<'_> {
         self.exported.iter().try_for_each(|(destination, Export { accepted, pending, refused, failures, .. })| {
             writeln!(out, "{destination} accepted {accepted} batches and refused {}, with {pending} pending", refused.len())?;
             refused.iter().try_for_each(|batch| writeln!(out, "  {} batch {} refused · {}", batch.signal, batch.sequence, batch.reason))?;
-            failures.iter().try_for_each(|failure| writeln!(out, "  {} waiting · {}", failure.signal, Report::new(&failure.error)))
+            failures.iter().try_for_each(|(signal, failure)| writeln!(out, "  {signal} waiting · {failure}"))
         })
     }
 }
@@ -101,7 +96,6 @@ impl Release<'_> {
 
 struct Operation<'state> {
     release: Uuid,
-    parent: Option<Uuid>,
     id: Uuid,
     address: Address,
     action: Action,
@@ -111,14 +105,11 @@ struct Operation<'state> {
 }
 
 impl<'state> Operation<'state> {
-    fn root(Revision { at, id }: Revision, ended: Option<Timestamp>) -> Self {
-        Self { release: id, parent: None, id, address: Segment::Release.into(), action: Action::Update, began: at, ended, failure: None }
-    }
+    fn root(Revision { at, id }: Revision, ended: Option<Timestamp>) -> Self { Self { release: id, id, address: Segment::Release.into(), action: Action::Update, began: at, ended, failure: None } }
 
     fn requested(release: Uuid, address: Address, request: &'state Request<Infrastructure>) -> Self {
         Self {
             release,
-            parent: Some(release),
             id: request.id,
             address,
             action: request.action,
@@ -128,6 +119,8 @@ impl<'state> Operation<'state> {
         }
     }
 
+    fn is_release(&self) -> bool { self.id == self.release }
+
     fn origin(&self, backend: &Name, environment: &Name) -> ServiceIdentity {
         let release = self.release.to_string();
         let service = self.address.root().try_as_app_ref().map_or(env!("CARGO_PKG_NAME"), AsRef::<str>::as_ref);
@@ -136,7 +129,7 @@ impl<'state> Operation<'state> {
     }
 
     fn attributes(&self) -> impl Iterator<Item = KeyValue> {
-        let settled = self.ended.filter(|_| self.parent.is_none()).map(|_| KeyValue::new(DEPLOYMENT_STATUS, self.failure.map_or("succeeded", |_| "failed")));
+        let settled = self.ended.filter(|_| self.is_release()).map(|_| KeyValue::new(DEPLOYMENT_STATUS, self.failure.map_or("succeeded", |_| "failed")));
         chain!([KeyValue::new("deployment.action.target", self.address.to_string()), KeyValue::new("deployment.action.id", self.id.to_string())], settled)
     }
 
@@ -145,7 +138,7 @@ impl<'state> Operation<'state> {
             name: self.action.to_string(),
             trace_id: self.release.as_bytes().to_vec(),
             span_id: span_id(self.id),
-            parent_span_id: self.parent.map_or_default(span_id),
+            parent_span_id: if self.is_release() { Vec::new() } else { span_id(self.release) },
             kind: SpanKind::Internal.into(),
             start_time_unix_nano: unix_nanos(self.began),
             end_time_unix_nano: unix_nanos(self.ended?),
@@ -167,37 +160,33 @@ fn span_id(request: Uuid) -> Vec<u8> { request.as_u64_pair().1.to_be_bytes().to_
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn import<'document>(
-    run: &Run,
-    Recorder { store, destinations }: Recorder<'_>,
-    document: &'document Document,
-    environment: &'document Environment,
-    host: &Host,
-) -> Result<Import<'document>, DeploymentError> {
-    let operator = Operator::connecting(run, document, Some(environment), host);
-    let state = run.bounded(async || operator.state().await).await?;
-    let (name, at) = (environment.id.name(), Timestamp::now());
-    let read = stream::iter(releases(&state)).map(async |release| {
-        let query = Query {
-            origin: ServiceIdentity { namespace: Some(document.backend.to_string()), environment: Some(name.to_string()), ..ServiceIdentity::default() },
-            limit: Some(NonZero::<u32>::MAX),
-            filter: BatchFilter { trace: Some(release.revision.id), ..BatchFilter::default() },
-            ..Query::<BatchFilter>::default()
-        };
-        let stored = store.read(&query, at).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
-        Ok::<_, DeploymentError>((stored, release))
-    });
-    let imported = read.buffered(run.parallel.get()).and_then(async |(stored, release)| {
-        let record = async |batch: &Batch| {
-            let identity = Uuid::new_v5(&release.revision.id, &batch.to_protobuf());
-            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence: store.record(batch, at, Some(identity), destinations).await? })
-        };
-        stream::iter(destinations.first().iter().flat_map(|_| &stored)).map(Ok).try_for_each(async |batch| record(batch).await.map(drop)).await?;
-        let is_known = |batch: &Batch| stored.iter().any(|known| known.signal() == batch.signal());
-        let unstored = release.unstored(&document.backend, name, &stored).into_iter().filter(|batch| !batch.is_empty() || is_known(batch)).collect::<Vec<_>>();
-        Ok(Deployment { revision: release.revision, ended: release.ended, signals: stream::iter(&unstored).then(record).try_collect().await? })
-    });
-    Ok(Import { environment: name, releases: imported.try_collect().await?, exported: BTreeMap::new() })
+impl Operator<'_> {
+    pub async fn import_releases(&self, store: &TelemetryStore, otlp: bool) -> Result<(Import, Option<DeploymentError>), DeploymentError> {
+        let (releases, exported) = self.export(store, otlp, async |recorder| self.record_releases(recorder).await).await?;
+        let unresolved = exported.values().any(|export| !export.is_complete()).then_some(DeploymentError::Unresolved("telemetry exports"));
+        let exported = exported.into_iter().map(|(destination, export)| (destination, export.map(|error| DeploymentError::from(error).into())));
+        Ok((Import { environment: self.name().clone(), releases, exported: exported.collect() }, unresolved))
+    }
+
+    async fn record_releases(&self, Recorder { store, destinations }: Recorder<'_>) -> Result<Vec<Deployment>, DeploymentError> {
+        let (state, backend, name, at) = (self.state().await?, &self.document.backend, self.name(), Timestamp::now());
+        let read = stream::iter(releases(&state)).map(async |release| {
+            let query = Query { origin: self.origin(), filter: BatchFilter { trace: Some(release.revision.id), ..BatchFilter::default() }, ..Query::<BatchFilter>::default() };
+            let stored = store.read(&query, at).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
+            Ok::<_, DeploymentError>((stored, release))
+        });
+        let imported = read.buffered(self.run.parallel.get()).and_then(async |(stored, release)| {
+            let record = async |batch: &Batch| {
+                let identity = Uuid::new_v5(&release.revision.id, &batch.to_protobuf());
+                Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence: store.record(batch, at, Some(identity), destinations).await? })
+            };
+            stream::iter(destinations.first().iter().flat_map(|_| &stored)).map(Ok).try_for_each(async |batch| record(batch).await.map(drop)).await?;
+            let is_known = |batch: &Batch| stored.iter().any(|known| known.signal() == batch.signal());
+            let unstored = release.unstored(backend, name, &stored).into_iter().filter(|batch| !batch.is_empty() || is_known(batch)).collect::<Vec<_>>();
+            Ok(Deployment { revision: release.revision, ended: release.ended, signals: stream::iter(&unstored).then(record).try_collect().await? })
+        });
+        imported.try_collect().await
+    }
 }
 
 fn releases(state: &Snapshot) -> Vec<Release<'_>> {

@@ -14,7 +14,8 @@ use tokio::{io::stderr, process::Command, task::spawn_blocking};
 use zirbana_build::{Application, Content, Ecosystem};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
-use zirbana_terminal::process::{self, CommandError, ExitStatus, Streams, line};
+use zirbana_terminal::console::Console;
+use zirbana_terminal::process::{self, CommandError, ExitStatus, line};
 
 use self::{csharp::CSharp, python::Python, rust::Rust, typescript::TypeScript};
 use super::starter::Starter;
@@ -57,14 +58,13 @@ impl Language {
         }
     }
 
-    #[must_use]
     pub fn file(self) -> &'static str { self.runtime().file() }
 
     pub(crate) fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable() }
 
     // --- [STARTERS]
 
-    pub(crate) const fn of(content: &Content) -> Self {
+    pub(super) const fn of(content: &Content) -> Self {
         match content {
             Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Self::Python,
             Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Self::CSharp,
@@ -73,9 +73,9 @@ impl Language {
         }
     }
 
-    pub(crate) fn starter(self, starter: &Starter, folder: &Path) -> String { self.runtime().starter(starter, folder) }
+    pub(super) fn starter(self, starter: &Starter, folder: &Path) -> String { self.runtime().starter(starter, folder) }
 
-    pub(crate) fn exclude(self, folder: &Path) -> io::Result<BTreeSet<PathBuf>> { self.runtime().exclude(folder) }
+    pub(super) fn exclude(self, folder: &Path) -> io::Result<BTreeSet<PathBuf>> { self.runtime().exclude(folder) }
 
     // --- [PROJECTS]
 
@@ -167,8 +167,7 @@ pub(crate) async fn install(host: Host, withheld: &[&str]) -> Result<Host, Deplo
         command.env_remove(variable);
     });
     command.current_dir(&host.root).env("PATH", &host.path);
-    let streams = Streams::Copied { input: None, stdout: &mut stderr(), stderr: &mut stderr() };
-    let ended = process::run(command, streams, Duration::ZERO, pending::<!>()).await.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source));
+    let ended = process::run(command, Some(Console::new(stderr(), stderr())), Duration::ZERO, pending::<!>()).await.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source));
     let installed = ended.and_then(|Ok(status)| match status {
         ExitStatus::Exited(0) => Ok(()),
         ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(DeploymentError::foreign(FailureClass::Refused, CommandError { command: words, status, diagnostic: String::new() })),

@@ -69,13 +69,10 @@ pub struct Site {
 }
 
 impl Site {
-    #[must_use]
     pub fn key(&self, key: &(impl AsRef<str> + ?Sized)) -> Self { self.within([Segment::Key(key.as_ref().to_owned())]) }
 
-    #[must_use]
     pub fn keys(&self, keys: &[&str]) -> Self { self.within(keys.iter().map(|&key| Segment::Key(key.to_owned()))) }
 
-    #[must_use]
     pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
     pub fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
@@ -84,7 +81,6 @@ impl Site {
         rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
     }
 
-    #[must_use]
     pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 
     pub(crate) fn faults<const N: usize>(&self, faults: [(&'static [&'static str], Option<String>); N]) -> impl Iterator<Item = Refusal> + use<N> {
@@ -136,7 +132,6 @@ where Address: From<T>
 pub struct Pointer(pub Vec<Segment>);
 
 impl Pointer {
-    #[must_use]
     pub fn join(&self, segments: impl IntoIterator<Item = Segment>) -> Self { Self(self.0.iter().cloned().chain(segments).collect()) }
 }
 
@@ -164,7 +159,6 @@ pub enum Segment {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn grouped<K, V, C>(pairs: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, C>
 where
     K: Ord,
@@ -201,7 +195,7 @@ pub(crate) fn circular(references: &[(Address, Address, Option<Site>)], relation
     refused.unique_by(|refusal| refusal.at.clone()).collect()
 }
 
-pub(crate) fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }
+pub fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }
 
 pub(crate) fn listed<K: Ord + fmt::Display>(list: &Site, keys: impl IntoIterator<Item = K>) -> Vec<Refusal> {
     contested(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key, first| format!("`{key}` is in this list already, at {}", first.field))

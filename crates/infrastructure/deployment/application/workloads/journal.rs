@@ -1,19 +1,17 @@
 use core::{fmt, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana::names::Name;
 use zirbana::reference::{Address, Renames};
 use zirbana_state::records::Draft;
 use zirbana_state::{Holder, Scope, Snapshot, StateFailure};
 
 use super::timeline::RETAINED_RUNS;
 use crate::DeploymentError;
+use crate::state::Claim;
 use crate::state::invocations::{Entry, Invocation, Key, Ledger, Receipt, Section, Timeline, WorkloadRun};
-use crate::state::work::workloads::Generation;
-use crate::state::{Claim, ClaimStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,7 +32,7 @@ impl<'root> Journal<'root> {
         Ok(self.claim.require_current().await?)
     }
 
-    pub(super) async fn close<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { DeploymentError::cleaned(result, self.claim.release().await.map_err(DeploymentError::from)) }
+    pub(super) async fn close<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.claim.during(async |_| result).await }
 }
 
 pub(super) struct Runs<'journal> {
@@ -139,9 +137,4 @@ pub(super) async fn history(ledger: &Ledger, moves: &[Renames], workload: &Addre
 pub(super) async fn find(ledger: &Ledger, workload: &Address, id: Uuid) -> Result<Option<WorkloadRun>, StateFailure> {
     let scope = Scope::default().reading([None, Some(id)].map(|run| Key { workload: workload.clone(), run }));
     Ok(recorded(&ledger.read(&scope, &[]).await?, workload, id))
-}
-
-pub(crate) async fn pending<T: Ord>(store: &ClaimStore, environment: &Name, select: impl Fn(&WorkloadRun, &BTreeSet<Generation>) -> Option<T>) -> Result<BTreeSet<T>, StateFailure> {
-    let timelines = timelines(&Ledger::of(&store.environment(environment)), &[]).await?;
-    Ok(timelines.values().flat_map(Timeline::pending).filter_map(|invocation| select(&invocation.run, &invocation.registration.credentials)).collect())
 }

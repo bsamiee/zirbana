@@ -11,11 +11,11 @@ use itertools::iproduct;
 use reqwest::StatusCode;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{Regional, made, owner_tags};
-use zirbana_accounts::aws::{Account, AvailabilityZone, write_error};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::aws::{Account, write_error};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission};
 
-use super::{Change, Disk, Image, Request, Snapshot, bytes, require_stopped_machine};
-use crate::attachments::{Attachment, GuestDevice, Placement};
+use super::{Change, Disk, Image, Request, Snapshot, bytes, check_stopped};
+use crate::attachments::{self, Attachment, GuestDevice, Placement};
 use crate::hardware::{DiskKind, architecture, aws::root_bytes};
 use crate::machines::Machine;
 use crate::machines::aws::{PROVIDER, TOKEN, performance};
@@ -29,7 +29,7 @@ impl Kind<Account> for Disk {
     const ENDPOINT: &'static str = "volume-id";
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: TOKEN };
 
-    async fn observe(account: &Account, native: Regional<types::Volume>) -> Result<Observation<Self>, ProviderError> {
+    fn observe(_: &Account, native: Regional<types::Volume>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let current = native.attachments().iter().filter(|attachment| attachment.state() != Some(&VolumeAttachmentState::Detached));
         let is_settled = current.clone().all(|attachment| attachment.state() == Some(&VolumeAttachmentState::Attached));
         let volume = native.volume_id().unwrap_or("an EBS attachment");
@@ -44,13 +44,12 @@ impl Kind<Account> for Disk {
             .collect::<Result<_, ProviderError>>()?;
         let count = |value: Option<i32>| value?.try_into().ok().and_then(NonZero::new);
         let kind = native.volume_type().map(|kind| DiskKind { name: kind.as_str().to_owned(), iops: count(native.iops()), throughput: count(native.throughput()) });
-        let ready = is_settled && matches!(native.state(), Some(VolumeState::Available | VolumeState::InUse));
-        let observed = native.observation(ready, Self { bytes: bytes(native.size()), kind, attached, .. })?;
-        Ok(Observation {
-            location: Location { zone: account.zone(AvailabilityZone { id: native.availability_zone_id(), name: native.availability_zone() }), ..observed.location },
-            failure: (native.state() == Some(&VolumeState::Error)).then(|| "the EBS volume failed".to_owned()),
-            ..observed
-        })
+        let condition = match native.state() {
+            Some(VolumeState::Available | VolumeState::InUse) => is_settled.into(),
+            Some(VolumeState::Error) => Condition::Failed("the EBS volume failed".to_owned()),
+            _ => Condition::Pending,
+        };
+        native.observation(condition, Self { bytes: bytes(native.size()), kind, attached, .. })
     }
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -69,30 +68,33 @@ impl Kind<Account> for Disk {
             .encrypted(true)
             .client_token(owner)
             .tag_specifications(owner_tags(ResourceType::Volume, owner));
-        made(call.send().await.map_err(write_error("create the EBS volume"))?.volume_id, owner)
+        made(call.send().await.map_err(write_error)?.volume_id, owner)
     }
 
-    async fn apply(account: &Account, disk: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(account: &Account, disk: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let (id, client) = (&disk.identity.id, account.writer(&disk.location));
         match change {
-            Change::Grow(bytes) => {
-                let size = PROVIDER.gibibytes(*bytes)?;
-                match client.modify_volume().volume_id(id).size(size).send().await.map(drop).map_err(write_error("grow the EBS volume")) {
-                    Err(refused) if refused.status() == Some(StatusCode::CONFLICT) => {
-                        let latest = client.describe_volumes_modifications().volume_ids(id).send().await;
-                        let reaches = |growth: &VolumeModification| {
-                            matches!(growth.modification_state(), Some(VolumeModificationState::Modifying | VolumeModificationState::Optimizing)) && growth.target_size() >= Some(size)
-                        };
-                        latest.is_ok_and(|latest| latest.volumes_modifications().iter().any(reaches)).ok_or(refused)
-                    }
-                    sent => sent,
-                }
+            Change::Grow(bytes) => grow(&client, id, PROVIDER.gibibytes(*bytes)?).await,
+            Change::Attachment(attachments::Change::Attach { to, .. }) => attach(&client, id, to).await,
+            Change::Attachment(change @ (attachments::Change::Detach(_) | attachments::Change::Release(_))) => {
+                let call = client.detach_volume().instance_id(change.place().machine).volume_id(id).force(matches!(change, attachments::Change::Release(_)));
+                call.send().await.map(drop).map_err(write_error)
             }
-            Change::Attach(place) | Change::ForceAttach(place) => attach(&client, id, place).await,
-            Change::Detach(place) => detach(&client, id, &place.machine.identity.id, false).await,
-            Change::ForceDetach(halted) => detach(&client, id, &halted.server().id, true).await,
         }
-        .map(|()| None)
+        .map(Operation::from)
+    }
+}
+
+async fn grow(client: &Client, id: &str, size: i32) -> Result<(), ProviderError> {
+    match client.modify_volume().volume_id(id).size(size).send().await.map(drop).map_err(write_error) {
+        Err(refused) if refused.status() == Some(StatusCode::CONFLICT) => {
+            let latest = client.describe_volumes_modifications().volume_ids(id).send().await;
+            let reaches = |growth: &VolumeModification| {
+                matches!(growth.modification_state(), Some(VolumeModificationState::Modifying | VolumeModificationState::Optimizing)) && growth.target_size() >= Some(size)
+            };
+            latest.is_ok_and(|latest| latest.volumes_modifications().iter().any(reaches)).ok_or(refused)
+        }
+        sent => sent,
     }
 }
 
@@ -107,11 +109,7 @@ async fn attach(client: &Client, id: &str, place: &Placement<'_>) -> Result<(), 
     let sends = stream::iter(devices).then(|device| client.attach_volume().instance_id(instance).volume_id(id).device(device).send());
     let sent = pin!(sends.skip_while(|sent| ready(sent.as_ref().is_err_and(is_taken)))).next().await;
     let sent = sent.ok_or_else(|| PROVIDER.refuse(instance, Refusal::State("every device name open to the disk is in use")))?;
-    sent.map(drop).map_err(write_error("attach the EBS volume"))
-}
-
-async fn detach(client: &Client, id: &str, instance: &str, is_forced: bool) -> Result<(), ProviderError> {
-    client.detach_volume().instance_id(instance).volume_id(id).force(is_forced).send().await.map(drop).map_err(write_error("detach the EBS volume"))
+    sent.map(drop).map_err(write_error)
 }
 
 // --- [SNAPSHOTS]
@@ -123,19 +121,20 @@ impl Kind<Account> for Snapshot {
     const ENDPOINT: &'static str = "snapshot-id";
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
-    async fn observe(_: &Account, native: Regional<types::Snapshot>) -> Result<Observation<Self>, ProviderError> {
+    fn observe(_: &Account, native: Regional<types::Snapshot>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let source = native.volume_id().filter(|_| native.transfer_type().is_none()).map(str::to_owned);
         let kind = native.storage_tier().map(|tier| tier.as_str().to_owned());
-        let observed = Self { bytes: bytes(native.volume_size()), kind, source, created_at: native.start_time().and_then(|at| at.to_jiff().ok()) };
-        Ok(Observation {
-            failure: (native.state() == Some(&SnapshotState::Error)).then(|| native.state_message().unwrap_or("the EBS snapshot failed").to_owned()),
-            ..native.observation(native.state() == Some(&SnapshotState::Completed), observed)?
-        })
+        let condition = match native.state() {
+            Some(SnapshotState::Completed) => Condition::Ready,
+            Some(SnapshotState::Error) => Condition::Failed(native.state_message().unwrap_or("the EBS snapshot failed").to_owned()),
+            _ => Condition::Pending,
+        };
+        native.observation(condition, Self { bytes: bytes(native.volume_size()), kind, source, created_at: native.start_time().and_then(|at| at.to_jiff().ok()) })
     }
 
     async fn create(account: &Account, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let call = account.writer(&disk.location).create_snapshot().volume_id(&disk.identity.id).tag_specifications(owner_tags(ResourceType::Snapshot, owner));
-        made(call.send().await.map_err(write_error("start the EBS snapshot"))?.snapshot_id, owner)
+        made(call.send().await.map_err(write_error)?.snapshot_id, owner)
     }
 }
 
@@ -148,24 +147,26 @@ impl Kind<Account> for Image {
     const ENDPOINT: &'static str = "image-id";
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    async fn observe(_: &Account, native: Regional<types::Image>) -> Result<Observation<Self>, ProviderError> {
-        let is_failed = matches!(native.state(), Some(ImageState::Error | ImageState::Failed | ImageState::Invalid));
+    fn observe(_: &Account, native: Regional<types::Image>, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let condition = match native.state() {
+            Some(ImageState::Available) => Condition::Ready,
+            Some(ImageState::Error | ImageState::Failed | ImageState::Invalid) =>
+                Condition::Failed(native.state_reason().and_then(StateReason::message).unwrap_or("capturing the EC2 image failed").to_owned()),
+            _ => Condition::Pending,
+        };
         let observed = Self {
             architecture: native.architecture().map(|arch| architecture(arch.as_str())),
             minimum_disk_bytes: root_bytes(&native),
             created_at: native.creation_date().and_then(|date| date.parse().ok()),
         };
-        Ok(Observation {
-            name: native.name().map(str::to_owned),
-            failure: is_failed.then(|| native.state_reason().and_then(StateReason::message).unwrap_or("capturing the EC2 image failed").to_owned()),
-            ..native.observation(native.state() == Some(&ImageState::Available), observed)?
-        })
+        Ok(Observation { name: native.name().map(str::to_owned), ..native.observation(condition, observed)? })
     }
 
+    fn check(_: &Account, machine: &&Observation<Machine>) -> Result<(), ProviderError> { check_stopped(machine, PROVIDER) }
+
     async fn create(account: &Account, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        require_stopped_machine(machine, PROVIDER)?;
         let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
         let call = account.writer(&machine.location).create_image().instance_id(&machine.identity.id).name(Owner::name("image", owner)).no_reboot(true).set_tag_specifications(Some(tags));
-        made(call.send().await.map_err(write_error("capture the EC2 image"))?.image_id, owner)
+        made(call.send().await.map_err(write_error)?.image_id, owner)
     }
 }

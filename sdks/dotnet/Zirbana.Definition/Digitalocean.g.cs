@@ -11,12 +11,9 @@ public sealed record DigitaloceanLaunch : IFields
 {
     /// <summary>An image slug or numeric ID in the region.</summary>
     public required string Image { get; init; }
-
     public bool? Ipv6 { get; init; }
-
     /// <summary>UUID of an existing subnet of <c>vpc</c>. Leave it out when a declared subnet lists this machine.</summary>
     public string? Subnet { get; init; }
-
     /// <summary>VPC UUID. Omit to use the regional default VPC.</summary>
     public string? Vpc { get; init; }
 
@@ -82,7 +79,7 @@ public static class Digitalocean
         new(new Call("Digitalocean.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "digitalocean.vpc", Fields = [("region", region), ("credential", credential)] });
 
     /// <summary>DigitalOcean DNS zone in the account selected by the credentials.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>

@@ -35,7 +35,6 @@ pub struct ResolvedImage {
 impl ResolvedImage {
     pub fn variant(&self, machine: &Platform) -> Result<&Variant, RegistryError> { Variant::best(&self.variants, machine) }
 
-    #[must_use]
     pub fn architectures(&self) -> Vec<Arch> {
         let linux = self.variants.iter().map(|variant| &variant.platform).filter(|platform| *platform.os() == Os::Linux);
         linux.map(|platform| platform.architecture().clone()).sorted_by_cached_key(Arch::to_string).dedup().collect()
@@ -52,33 +51,25 @@ pub struct Client {
 }
 
 impl Client {
-    #[must_use]
     pub fn new(credentials: impl Credentials + 'static) -> Self { Self { credentials: Arc::new(credentials), .. } }
 
-    #[must_use]
     pub fn with_connections(self, connections: BTreeMap<Host, Connection>) -> Self { Self { connections, registries: Mutex::default(), ..self } }
 
-    #[must_use]
     pub fn with_mirrors(self, mirrors: BTreeMap<Host, Host>) -> Self { Self { mirrors, ..self } }
 
-    #[must_use]
     pub fn with_copies(self, images: impl IntoIterator<Item = Digest>, repository: &Reference) -> Self {
         Self { copies: images.into_iter().map(|digest| (digest.to_string(), repository.clone_with_digest(digest.to_string()))).collect(), ..self }
     }
 
-    #[must_use]
     pub fn connection(&self, host: &Host) -> Option<&Connection> { self.connections.get(host).or_else(|| host.is_loopback().then_some(&Connection::Http)) }
 
-    #[must_use]
     pub const fn credentials(&self) -> &Arc<dyn Credentials> { &self.credentials }
 
-    #[must_use]
     pub fn mirror(&self, image: &PinnedImage) -> Option<PinnedImage> {
         let (_, copy) = self.mirrored(&image.reference)?;
         Some(PinnedImage::new(&copy.clone_with_digest(image.digest.to_string()), image.digest.clone()))
     }
 
-    #[must_use]
     pub fn copy_of(&self, image: &PinnedImage) -> Option<PinnedImage> { Some(PinnedImage::new(self.copied(&image.reference)?, image.digest.clone())) }
 
     fn copied(&self, reference: &Reference) -> Option<&Reference> {

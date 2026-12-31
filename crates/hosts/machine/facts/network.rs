@@ -3,9 +3,8 @@ use core::{num::NonZero, ops::Not};
 
 use ipnet::IpNet;
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "linux", feature = "ssh"))]
 use super::linux;
 #[cfg(target_os = "macos")]
 use super::macos;
@@ -61,9 +60,10 @@ pub enum Scope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Address {
-    #[serde(flatten, deserialize_with = "deserialize_prefix", serialize_with = "serialize_network")]
-    #[schemars(with = "Prefix<'static>")]
-    pub network: IpNet,
+    #[serde(rename(deserialize = "local"))]
+    pub ip: IpAddr,
+    #[serde(rename(deserialize = "prefixlen"))]
+    pub prefix: u8,
     pub scope: Option<Scope>,
     #[serde(default, skip_serializing_if = "Not::not")]
     pub temporary: bool,
@@ -71,6 +71,10 @@ pub struct Address {
     pub deprecated: bool,
     #[serde(flatten)]
     pub duplicate_detection: DuplicateDetection,
+}
+
+impl Address {
+    pub fn network(&self) -> IpNet { IpNet::new(self.ip, self.prefix).unwrap_or_else(|_| self.ip.into()) }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -86,7 +90,7 @@ impl Interface {
         let addresses = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
             matches!(self.state, LinkState::Up | LinkState::Unknown) && matches!(scope, Some(Scope::Global | Scope::Site)) && !(*temporary || *deprecated || *tentative || *failed)
         });
-        addresses.map(|address| address.network.addr()).filter(|address| !(address.is_multicast() || matches!(address, IpAddr::V4(ip) if ip.is_link_local())))
+        addresses.map(|address| address.ip).filter(|ip| !(ip.is_multicast() || matches!(ip, IpAddr::V4(ip) if ip.is_link_local())))
     }
 
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
@@ -96,9 +100,8 @@ impl Interface {
             #[serde(flatten)]
             interface: Interface,
         }
-        let reply = machine.exec(["ip", "-json", "-details", "address", "show"]).await?;
-        let devices = machine.decode::<Vec<Device>>("Linux network interfaces", &reply)?.into_iter();
-        Ok(devices.filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
+        let devices = machine.json::<Vec<Device>>("Linux network interfaces", ["ip", "-json", "-details", "address", "show"]).await?;
+        Ok(devices.into_iter().filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
     }
 }
 
@@ -127,8 +130,7 @@ impl Route {
             via: Option<Via>,
         }
         let target = destination.to_string();
-        let reply = machine.exec(["ip", "-json", "route", "get", &target]).await?;
-        let [Reply { route, via }] = machine.decode(&format!("kernel route to {target}"), &reply)?;
+        let [Reply { route, via }] = machine.json(&format!("kernel route to {target}"), ["ip", "-json", "route", "get", &target]).await?;
         Ok(Self { gateway: route.gateway.or(via.map(|via| via.host)), ..route })
     }
 }
@@ -148,32 +150,11 @@ pub struct Socket {
 
 impl Socket {
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
-        let sockets = match &machine.transport {
-            #[cfg(target_os = "macos")]
-            crate::machine::Transport::Local => macos::sockets(machine).await?,
-            #[cfg(any(target_os = "linux", feature = "ssh"))]
-            _ => linux::sockets(machine).await?,
-        };
+        #[cfg(target_os = "macos")]
+        let sockets = if machine.is_local() { macos::sockets(machine).await? } else { linux::sockets(machine).await? };
+        #[cfg(not(target_os = "macos"))]
+        let sockets = linux::sockets(machine).await?;
         let canonical = |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
         Ok(sockets.into_iter().map(|Self { address, peer, program }| Self { address: canonical(address), peer: peer.map(canonical), program }).collect())
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[derive(Serialize, JsonSchema)]
-struct Prefix<'network> {
-    network: &'network IpNet,
-}
-
-fn serialize_network<S: Serializer>(network: &IpNet, serializer: S) -> Result<S::Ok, S::Error> { Prefix { network }.serialize(serializer) }
-
-fn deserialize_prefix<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNet, D::Error> {
-    #[derive(Deserialize)]
-    struct AddressPrefix {
-        local: IpAddr,
-        prefixlen: u8,
-    }
-    let AddressPrefix { local, prefixlen } = AddressPrefix::deserialize(deserializer)?;
-    IpNet::new(local, prefixlen).map_err(de::Error::custom)
 }

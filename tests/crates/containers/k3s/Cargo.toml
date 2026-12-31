@@ -28,11 +28,11 @@ zirbana-registry.workspace = true
 zirbana-ssh.workspace = true
 
 [dev-dependencies]
-futures = { workspace = true, features = ["alloc"] }
-itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["std"] }
-k8s-openapi = { workspace = true, features = ["latest"] }
-kube = { workspace = true, features = ["client"] }
+futures.workspace = true
+itertools.workspace = true
+jiff.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

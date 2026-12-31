@@ -1,11 +1,13 @@
 use core::error::Error;
 use core::fmt::{Debug, Display};
 use core::iter;
-use std::error::Report;
 use std::io::{self, ErrorKind};
 
 use itertools::Itertools;
+use jiff::Timestamp;
 use uuid::Uuid;
+
+use crate::record::Waiting;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,8 +21,8 @@ pub enum Pending {
     Expired,
     #[error("nothing shows its result yet")]
     Unobserved,
-    #[error("it may still be under way")]
-    Underway,
+    #[error("it may still be under way{}", until.map_or_else(String::new, |until| format!(", as its supplier has until {until} to show it")))]
+    Underway { until: Option<Timestamp> },
     #[error("{0}")]
     Awaiting(String),
 }
@@ -40,11 +42,12 @@ pub struct AbandonedObject {
 // --- [FAILURES]
 
 pub trait StepError<Address>: Error + From<ChangeError<Address>> {
-    fn pending(&self) -> Option<&Pending> { iter::successors(self.source(), |&cause| cause.source()).find_map(<dyn Error>::downcast_ref) }
+    fn find_source<Cause: Error + 'static>(&self) -> Option<&Cause> { search_sources(self) }
 
-    fn is_unrecorded(&self) -> bool { iter::successors(self.source(), |&cause| cause.source()).any(<dyn Error>::is::<LedgerError>) }
+    fn pending(&self) -> Option<&Pending> { self.find_source() }
 
-    #[must_use]
+    fn is_unrecorded(&self) -> bool { self.find_source::<LedgerError>().is_some() }
+
     fn with_cleanup(self, cleanup: Self) -> Self;
 }
 
@@ -58,18 +61,12 @@ pub enum Fault {
     Unfinished(#[source] Pending),
     #[error("has an unknown outcome: {0}. Settle the request as absent, or name its object, before ordering again")]
     Unresolved(String),
-    #[error("was rejected: {0}")]
-    Rejected(String),
+    #[error("was rejected: {reason}")]
+    Rejected { reason: String, waiting: Option<Waiting> },
     #[error("still has {}. Remove what earlier orders left, or adopt one object by its ID, before ordering again", .0.iter().format("; "))]
     Abandoned(Vec<AbandonedObject>),
     #[error("is past the point of no return. Run it again to finish it")]
     Irreversible,
-    #[error("could not be undone after it failed: {}", Report::new(cleanup))]
-    Unrestored {
-        #[source]
-        failure: Box<Self>,
-        cleanup: Box<Self>,
-    },
     #[error("cannot be performed: {0}")]
     Invalid(String),
     #[error("could not record its progress")]
@@ -81,21 +78,13 @@ pub enum Fault {
 }
 
 impl Fault {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Stale | Self::Unfinished(_) => ErrorKind::ResourceBusy,
-            Self::Unrestored { failure, .. } => failure.kind(),
             Self::Unrecorded(source) => source.kind(),
             Self::Incomparable(_) => ErrorKind::InvalidData,
-            Self::Abandoned(_) | Self::Invalid(_) | Self::Irreversible | Self::Open | Self::Rejected(_) | Self::Unresolved(_) | Self::Unsupplied { .. } => ErrorKind::InvalidInput,
+            Self::Abandoned(_) | Self::Invalid(_) | Self::Irreversible | Self::Open | Self::Rejected { .. } | Self::Unresolved(_) | Self::Unsupplied { .. } => ErrorKind::InvalidInput,
         }
-    }
-
-    fn causes(&self) -> impl Iterator<Item = &(dyn Error + 'static)> {
-        let cleanup = if let Self::Unrestored { cleanup, .. } = self { cleanup.source() } else { None };
-        let chain = |first| iter::successors(first, |&cause: &&(dyn Error + 'static)| cause.source());
-        chain(self.source()).chain(chain(cleanup))
     }
 }
 
@@ -111,14 +100,6 @@ impl<Address: Debug + Display> Error for ChangeError<Address> {
     fn source(&self) -> Option<&(dyn Error + 'static)> { self.fault.source() }
 }
 
-impl<Address: Debug + Display> StepError<Address> for ChangeError<Address> {
-    fn pending(&self) -> Option<&Pending> { self.fault.causes().find_map(<dyn Error>::downcast_ref) }
-
-    fn is_unrecorded(&self) -> bool { self.fault.causes().any(<dyn Error>::is::<LedgerError>) }
-
-    fn with_cleanup(self, cleanup: Self) -> Self { Self { fault: Fault::Unrestored { failure: Box::new(self.fault), cleanup: Box::new(cleanup.fault) }, ..self } }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Failure<Address, E> {
     #[error(transparent)]
@@ -130,21 +111,17 @@ pub enum Failure<Address, E> {
 }
 
 impl<Address: Debug + Display + 'static, E: Error + 'static> StepError<Address> for Failure<Address, E> {
-    fn pending(&self) -> Option<&Pending> {
+    fn find_source<Cause: Error + 'static>(&self) -> Option<&Cause> {
         match self {
-            Self::Change(change) => change.pending(),
-            Self::Effect(_) => None,
-            Self::Unrestored { failure, cleanup } => failure.pending().or_else(|| cleanup.pending()),
-        }
-    }
-
-    fn is_unrecorded(&self) -> bool {
-        match self {
-            Self::Change(change) => change.is_unrecorded(),
-            Self::Effect(_) => false,
-            Self::Unrestored { failure, cleanup } => failure.is_unrecorded() || cleanup.is_unrecorded(),
+            Self::Change(change) => search_sources(change),
+            Self::Effect(effect) => search_sources(effect),
+            Self::Unrestored { failure, cleanup } => failure.find_source().or_else(|| cleanup.find_source()),
         }
     }
 
     fn with_cleanup(self, cleanup: Self) -> Self { Self::Unrestored { failure: Box::new(self), cleanup: Box::new(cleanup) } }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn search_sources<Cause: Error + 'static>(error: &impl Error) -> Option<&Cause> { iter::successors(error.source(), |&cause| cause.source()).find_map(<dyn Error>::downcast_ref) }

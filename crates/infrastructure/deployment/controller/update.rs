@@ -55,7 +55,6 @@ struct Next<'enrollment> {
 
 // --- [ORDER]
 
-#[must_use]
 pub fn is_next(own: &Id<{ Kind::Machine }>, members: &BTreeMap<Id<{ Kind::Machine }>, Member>) -> bool {
     let is_earlier = |machine: &Id<{ Kind::Machine }>, member: &Member| members.get(own).is_some_and(|this| (member.leads, machine) < (this.leads, own));
     members.iter().all(|(machine, member)| match member.standing {
@@ -67,11 +66,10 @@ pub fn is_next(own: &Id<{ Kind::Machine }>, members: &BTreeMap<Id<{ Kind::Machin
 
 impl Controller {
     async fn next_engine<'enrollment>(&self, enrollment: &'enrollment Enrollment) -> Result<Option<Next<'enrollment>>, DeploymentError> {
-        let fleet = self.connection.current();
         let Some(((own, member), update)) = self.member(enrollment).zip(enrollment.desired.as_ref()) else { return Ok(None) };
         let (bundle, version) = (Fingerprint::of(&update.bundle)?, update.version(member));
         let Some(version) = version.filter(|_| bundle != self.bundle) else { return Ok(None) };
-        let roster = fleet.roster(enrollment).await?;
+        let roster = self.fleet.roster(enrollment).await?;
         let others = roster.heartbeats().filter_map(|(machine, member, at, heartbeat)| {
             let standing = Standing::new(bundle, heartbeat.bundle, heartbeat.trial.as_ref());
             let is_active = roster.is_recent(at);
@@ -93,7 +91,7 @@ impl Controller {
                 return Ok(None);
             }
             let installing = async {
-                let latest = self.connection.current().read().await?;
+                let latest = self.fleet.read().await?;
                 let is_superseded = self.is_superseded().await?;
                 let next = self.next_engine(&latest).await?.filter(|_| !is_superseded);
                 Ok(OptionFuture::from(next.map(|next| self.install(run, next))).await.transpose()?.flatten())
@@ -108,9 +106,8 @@ impl Controller {
         let (local, installation) = (Machine::LOCAL, &self.installation);
         let configuration = Configuration { bundle: update.bundle.clone(), ..self.configuration.clone() };
         let place = async |file: &str, path: &Path| {
-            let fleet = self.connection.current();
-            let blob = update.blobs.get(file).ok_or_else(|| StateFailure::conflict(&fleet.enrollment, format_args!("has no engine asset `{file}`")))?;
-            let engine = Content::file(fleet.enrollment.open(blob).await?, 0o755);
+            let blob = update.blobs.get(file).ok_or_else(|| StateFailure::conflict(&self.fleet.enrollment, format_args!("has no engine asset `{file}`")))?;
+            let engine = Content::file(self.fleet.enrollment.open(blob).await?, 0o755);
             Ok(local.root().place([(path, engine)]).await.map(drop)?)
         };
         let revision = installation.stage(&local, &configuration, place).await?;
@@ -130,7 +127,7 @@ impl Controller {
     }
 
     async fn prove(&self, revision: &Path, asset: &str) -> Result<(), DeploymentError> {
-        let (lease, engine, document) = (self.leadership.lease, revision.join(asset), revision.join(CONFIGURATION));
+        let (lease, engine, document) = (self.fleet.main.lease, revision.join(asset), revision.join(CONFIGURATION));
         let command = [engine.as_os_str(), "internal".as_ref(), "controller".as_ref(), "--prove".as_ref(), document.as_os_str()];
         let ended = timeout(lease, Machine::LOCAL.exec(command)).await;
         let unanswered = |_| io::Error::new(ErrorKind::TimedOut, format!("`{}` gave no answer within {lease:?}", engine.display()));

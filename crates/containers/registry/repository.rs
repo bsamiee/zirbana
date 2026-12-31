@@ -22,7 +22,7 @@ use crate::credentials::{Credential, Host};
 use crate::errors::RegistryError;
 use crate::manifest::{Document, decode};
 use crate::platforms;
-use crate::reference::{PinnedImage, digest, referrers_tag, tagged};
+use crate::reference::{PinnedImage, attachment_tags, digest, referrers_tag, tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -168,24 +168,30 @@ impl Repository {
         }
         let root = source.manifest(image).await?;
         let walking = walk(HashSet::from([image.clone()]), async |id: Digest| {
-            let (document, referrers) = (source.manifest(&id).await?, source.referrers(&id).await?);
-            let next = document.manifest.children().iter().chain(&referrers).map(|entry| entry.digest().clone()).collect();
-            Ok(((document, referrers), next))
+            let (document, referrers, attachments) = (source.manifest(&id).await?, source.referrers(&id).await?, source.attachments(&id).await?);
+            let next = document.manifest.children().iter().chain(&referrers).map(Descriptor::digest).chain(attachments.iter().map(|(_, id)| id)).cloned().collect();
+            Ok(((document, referrers, attachments), next))
         });
         let (nodes, absent) = walking.await?;
         absent.into_values().next().map_or(Ok(()), Err)?;
 
         let held = all(nodes.keys().map(async |id| self.find(&self.at_digest(id)).await)).await?.into_iter().flatten().collect::<HashSet<_>>();
         let is_absent = |document: &&Document| !held.contains(&document.digest);
-        let blobs = nodes.values().map(|(document, _)| document).filter(is_absent).flat_map(|document| document.manifest.blobs()).unique_by(|blob| blob.digest());
+        let blobs = nodes.values().map(|(document, ..)| document).filter(is_absent).flat_map(|document| document.manifest.blobs()).unique_by(|blob| blob.digest());
         all(blobs.map(|blob| self.copy_blob(blob, source))).await?;
-        for wave in waves(&nodes, |(document, _)| document.manifest.named()).into_iter().rev() {
-            all(wave.into_iter().map(|(document, _)| document).filter(is_absent).map(|document| self.write(document.digest.as_ref(), document))).await?;
+        for wave in waves(&nodes, |(document, ..)| document.manifest.named()).into_iter().rev() {
+            all(wave.into_iter().map(|(document, ..)| document).filter(is_absent).map(|document| self.write(document.digest.as_ref(), document))).await?;
         }
 
-        let children = nodes.values().flat_map(|(document, _)| document.manifest.children()).map(Descriptor::digest).collect::<HashSet<_>>();
-        let attached = nodes.iter().map(|(id, (_, referrers))| (id, referrers.iter().filter(|artifact| !children.contains(artifact.digest())).cloned().collect()));
+        let children = nodes.values().flat_map(|(document, ..)| document.manifest.children()).map(Descriptor::digest).collect::<HashSet<_>>();
+        let attached = nodes.iter().map(|(id, (_, referrers, _))| (id, referrers.iter().filter(|artifact| !children.contains(artifact.digest())).cloned().collect()));
         all(attached.map(|(subject, artifacts)| self.index_referrers(subject, artifacts))).await?;
+        let named = nodes.values().flat_map(|(.., attachments)| attachments).filter_map(|(tag, id)| Some((tag, &nodes.get(id)?.0)));
+        let naming = named.map(async |(tag, document)| match self.find(&tagged(&self.reference, tag)).await? {
+            Some(_) => Ok(()),
+            None => self.write(tag, document).await,
+        });
+        all(naming).await?;
         self.write_name(&root).await
     }
 }
@@ -200,6 +206,11 @@ impl Content for Repository {
     }
 
     async fn referrers(&self, subject: &Digest) -> Result<Vec<Descriptor>, RegistryError> { self.referrers_of(subject, None).await }
+
+    async fn attachments(&self, subject: &Digest) -> Result<Vec<(String, Digest)>, RegistryError> {
+        let looking = attachment_tags(subject).map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|id| (tag, id))));
+        Ok(all(looking).await?.into_iter().flatten().collect())
+    }
 
     async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> {
         match (self.mirrored(|registry| registry.read_blob(id)).await, self.copy.as_deref()) {

@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::docker;
 use zirbana_faults::Fault;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Tls};
-use zirbana_reverse_proxy::traefik::{Check, Endpoint, Expected, Failure, HttpBackend, HttpRoute, LoadedConfiguration, Probe, Proxies, Revision, Route, RouteError, RouteState, Routes, SwitchError};
+use zirbana_reverse_proxy::traefik::{Backend, Check, Endpoint, Expected, Failure, Http, LoadedConfiguration, Probe, Proxies, Revision, Route, RouteError, RouteState, Routes, SwitchError};
 
 use super::fixtures::{
     DIRECTORY, HTTP, Interruptible, WITHIN, connect, create_network, get_backend, grouped, interrupted, read_backend, route_to, start_backends, start_proxy_with_backends, start_published_proxy,
@@ -24,11 +24,12 @@ const SEARCH: &str = "search";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn switch(
-    proxies: &Proxies<'_, String, Interruptible<'_>>,
+    proxies: &Proxies<'_, String, Interruptible>,
     file: &str,
-    routes: Vec<Route<'_>>,
+    routes: Vec<Route>,
     stored: &RefCell<BTreeMap<String, RouteState<String>>>,
 ) -> Result<BTreeMap<String, RouteState<String>>, SwitchError<String>> {
+    let routes = Routes::new(routes).map_err(|refused| SwitchError::Refused(Failure::Proxies(BTreeMap::from([(file.to_owned(), refused)]))))?;
     let earlier = stored.borrow().clone();
     let save = async |states: &BTreeMap<String, RouteState<String>>| -> io::Result<()> {
         let decoded = serde_path_to_error::deserialize::<_, BTreeMap<_, _>>(serde_json::to_value(states)?).map_err(io::Error::other)?;
@@ -36,13 +37,6 @@ async fn switch(
         Ok(())
     };
     proxies.switch(|_| BTreeMap::from([(file.to_owned(), routes.clone())]), &earlier, save).await
-}
-
-fn moved<'route>(route: Route<'route>, entry_point: EntryPoint<'static>) -> Result<Route<'route>, &'static str> {
-    match route {
-        Route::Http(route) => Ok(HttpRoute { entry_point, ..route }.into()),
-        Route::Tcp(_) => Err("connections have no host"),
-    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -82,10 +76,10 @@ async fn a_backend_that_is_gone_costs_no_visitor_an_answer_and_comes_back_withou
     let (proxy, address) = start_published_proxy(&engine, &network).await?;
     let (proxies, stored) = (grouped([("web", proxy)]), RefCell::default());
     let probe = Probe { check: Check::Http { path: "/".to_owned(), expected: Expected::Success }, interval: Duration::from_secs(2), timeout: Duration::from_secs(1) };
-    let backends = [gone, other].map(|backend| HttpBackend { endpoint: backend.into(), probe: Some(probe.clone()), .. }).to_vec();
+    let backends = BTreeSet::from([gone, other].map(|backend| Backend { endpoint: backend.into(), probe: Some(probe.clone()), .. }));
     let release = |response_timeout| {
-        let revisions = BTreeMap::from([("v1", Revision { backends: backends.clone(), .. })]);
-        vec![HttpRoute { entry_point: HTTP, host: Some(HOST), response_timeout, revisions, .. }.into()]
+        let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: backends.clone(), .. })]);
+        vec![Route { entry_point: HTTP.into(), http: Some(Http { host: Some(HOST.to_owned()), response_timeout, .. }), revisions }]
     };
     let answers = || iter::repeat_with(|| get_backend(&address, HOST, "/")).take(8).collect::<io::Result<Vec<_>>>();
     switch(&proxies, FILE, release(None), &stored).await?;
@@ -112,9 +106,10 @@ async fn routes_traefik_refuses_leave_the_former_backend_at_the_entry_points_it_
     let engine = connect()?;
     let (proxies, address, [old, new, ..]) = start_proxy_with_backends(&engine).await?;
     let proxies = Proxies { loads_within: Duration::from_secs(5), interchangeable: &[HTTP, SECURE], ..proxies };
-    let secured = Routes::new([moved(route_to(HOST, "/", old), SECURE)?])?;
-    let stored = RefCell::new(BTreeMap::from([(FILE.to_owned(), RouteState::Serving(BTreeMap::from([("web".to_owned(), secured)])))]));
-    let refused = switch(&proxies, FILE, vec![route_to(HOST, "/", new), moved(route_to(HOST, "/admin", new), SECURE)?], &stored).await;
+    let secured = |path, backend| Route { entry_point: SECURE.into(), ..route_to(HOST, path, backend) };
+    let serving = BTreeMap::from([("web".to_owned(), Routes::new([secured("/", old)])?)]);
+    let stored = RefCell::new(BTreeMap::from([(FILE.to_owned(), RouteState { serving, ..RouteState::default() })]));
+    let refused = switch(&proxies, FILE, vec![route_to(HOST, "/", new), secured("/admin", new)], &stored).await;
     assert_matches!(refused, Err(SwitchError::Returned { failure: Failure::Proxies(_), unsaved: None }), "the proxy has no {}", SECURE.name);
     assert_eq!(get_backend(&address, HOST, "/")?, Some(old), "visitors of {} come to the entry point that is left", SECURE.name);
 

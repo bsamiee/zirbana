@@ -1,103 +1,43 @@
-use core::fmt;
 use core::net::IpAddr;
-use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerStateStatusEnum, Network, NetworkSettings, PortSummaryTypeEnum};
-use futures::{StreamExt, stream};
+use bollard::models::{Network, NetworkSettings, PortSummaryTypeEnum};
+use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use validated::Validated;
 use zirbana::errors::grouped;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_accounts::Refusal;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, Label, Project};
+use zirbana_docker::{Label, Project, ProjectClient};
 use zirbana_provisioning::execution::Step;
 use zirbana_reverse_proxy::traefik::Endpoint;
 
-use super::report::{Effect, Outcome, Reason, Settlement, Target};
-use super::selection::Inputs;
-use super::{RemovalError, Removing, Selection, in_use};
+use super::report::{DockerRemoval, Outcome, Reason, Settlement, Stage, Target};
+use super::selection::Survey;
+use super::{Difference, RemovalError, Removing};
 use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
-use crate::changes::machine_address;
+use crate::host::each;
 use crate::host::ownership::{self, Component, ServiceRole, labelled};
+use crate::machines::daemons::UnitName;
 use crate::machines::removal::Inventory;
-use crate::machines::servers;
 use crate::network::ingress::{detach, edge, edge_network, finish, live_endpoints};
-use crate::services::members::machine_of;
-use crate::services::routers;
+use crate::state::Claim;
 use crate::state::retention::OpenJobs;
 use crate::state::volumes::VolumeEntry;
 use crate::state::work::Infrastructure;
-use crate::state::{Claim, Snapshot};
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REMOVALS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Stage {
-    Workload,
-    ServiceFrontend,
-    Service,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ContainerRemoval {
-    pub owner: Option<Address>,
-    pub stage: Stage,
-    #[schemars(with = "Option<String>")]
-    pub status: Option<ContainerStateStatusEnum>,
-    pub before: BTreeSet<String>,
-    pub volumes: BTreeSet<String>,
-}
-
-impl ContainerRemoval {
-    pub(super) fn step(&self, machine: &Name) -> Address {
-        let part = match self.stage {
-            Stage::Workload => Segment::Release,
-            Stage::ServiceFrontend | Stage::Service => Segment::Services,
-        };
-        machine_address(machine, Some(part))
-    }
-
-    pub(super) fn is_confirmed(&self, current: &Self) -> bool {
-        self.owner == current.owner
-            && self.stage == current.stage
-            && (self.status == current.status || current.status != Some(ContainerStateStatusEnum::RUNNING))
-            && current.before.is_subset(&self.before)
-            && current.volumes.is_subset(&self.volumes)
-    }
-}
-
-impl fmt::Display for ContainerRemoval {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let status = self.status.filter(|status| *status != ContainerStateStatusEnum::EMPTY);
-        out.write_str("remove it")?;
-        status.iter().try_for_each(|status| write!(out, " ({status})"))?;
-        out.write_str(" and discard its writable layer")?;
-        self.volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[display("remove it")]
-pub struct NetworkRemoval {
-    pub before: BTreeSet<String>,
-}
-
-// --- [OBSERVATIONS]
-
 pub(super) struct Runtime {
-    pub(super) docker: Docker,
+    pub(super) docker: ProjectClient,
     pub(super) engine: String,
     pub(super) view: Observation,
     pub(super) storage: OnceCell<Inventory>,
@@ -105,8 +45,8 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) async fn read(docker: Docker, project: &Project, live: impl Future<Output = Result<BTreeSet<Endpoint>, DeploymentError>>, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let (engine, view, live) = tokio::join!(docker.daemon_id(), Box::pin(docker.observe_project(project, bound)), live);
+    pub(super) async fn read(docker: ProjectClient, live: impl Future<Output = Result<BTreeSet<Endpoint>, DeploymentError>>) -> Result<Self, DeploymentError> {
+        let (engine, view, live) = tokio::join!(docker.daemon_id(), Box::pin(docker.observe()), live);
         let runtime = Validated::from(engine.map_err(DeploymentError::from)).map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| {
             let upstreams = live.into_iter().map(|endpoint| match endpoint {
                 Endpoint::Socket(socket) => Endpoint::Socket((socket.ip().to_canonical(), socket.port()).into()),
@@ -118,7 +58,7 @@ impl Runtime {
         runtime.ok().map_err(DeploymentError::from)
     }
 
-    pub(super) async fn current(&self) -> Result<&Docker, DeploymentError> {
+    pub(super) async fn current(&self) -> Result<&ProjectClient, DeploymentError> {
         (self.docker.daemon_id().await? == self.engine).then_some(&self.docker).ok_or_else(|| RemovalError::refused(format!("Docker engine {} changed during removal", self.engine)).into())
     }
 
@@ -137,14 +77,12 @@ struct Users<'run> {
 }
 
 struct Workloads<'run> {
-    inputs: &'run Inputs<'run>,
-    state: &'run Snapshot,
+    survey: Survey<'run>,
     machine: &'run Id<{ Kind::Machine }>,
     runtime: &'run Runtime,
     instances: &'run BTreeSet<Name>,
     backends: Option<&'run BTreeSet<String>>,
     users: Option<Users<'run>>,
-    ends_commands: bool,
 }
 
 struct Identity<'view> {
@@ -161,70 +99,60 @@ struct Container<'view> {
     verdict: Result<(Option<Address>, Stage), Reason>,
 }
 
-struct Member<'run> {
-    target: &'run Target,
-    effect: &'run Effect,
-    id: &'run str,
-    before: &'run BTreeSet<String>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATION]
 
-impl Inputs<'_> {
-    pub(super) async fn reach(&self, state: &Snapshot, selection: &Selection, bound: NonZero<usize>) -> (BTreeMap<Name, Runtime>, Vec<Outcome>) {
-        let (project, connections) = (&self.operator.project, self.operator.connections(self.named));
+impl Survey<'_> {
+    pub(super) async fn reach(&self) -> (BTreeMap<Name, Runtime>, Vec<Outcome>) {
+        let (operator, parallel) = (self.operator, self.operator.run.parallel);
         let observe = async |machine: &Machine| {
-            let access = servers::observe(&connections, machine, state).await?;
-            let docker = self.operator.engine(&access.connected(machine.id.name())?)?;
-            let live = async {
-                match selection {
-                    Selection::Obsolete { .. } => live_endpoints(&docker, project).await,
-                    Selection::Workloads => Ok(BTreeSet::new()),
-                }
-            };
-            Runtime::read(docker.clone(), project, live, bound).await
+            let access = operator.access(machine, self.state).await?;
+            let docker = operator.engine(&access.connected(machine.id.name())?)?;
+            let serving = (!self.selection.is_whole()).then(|| live_endpoints(&docker));
+            let live = async { OptionFuture::from(serving).await.transpose().map(Option::unwrap_or_default) };
+            Runtime::read(docker.clone(), live).await
         };
-        let reached = stream::iter(&self.named.machines).map(async |machine| (&machine.id, observe(machine).await)).buffer_unordered(bound.get()).collect::<BTreeMap<_, _>>().await;
+        let reached = each(&operator.environment.machines, parallel, async |machine| (&machine.id, observe(machine).await)).await.into_iter().collect::<BTreeMap<_, _>>();
         let engines = grouped::<_, _, BTreeSet<_>>(reached.iter().filter_map(|(machine, runtime)| Some((runtime.as_ref().ok()?.engine.clone(), [*machine]))));
-        reached.into_iter().partition_map(|(machine, runtime)| match runtime {
-            Ok(runtime) => match engines.get(&runtime.engine).filter(|machines| machines.len() > 1) {
-                None => Either::Left((machine.name().clone(), runtime)),
-                Some(same) => {
-                    let shared = RemovalError::refused(format!("{} are one Docker engine. Keep one of them in `machines`", same.iter().format(", ")));
-                    Either::Right(Outcome::unavailable(Address::from(machine), shared))
-                }
-            },
-            Err(DeploymentError::Provider(error)) if error.refusal() == Some(Refusal::Absent) => Either::Right(Outcome::kept(Address::from(machine), Reason::Vanished)),
-            Err(error) => Either::Right(Outcome::unavailable(Address::from(machine), error)),
+        reached.into_iter().partition_map(|(machine, runtime)| {
+            let settlement = match runtime {
+                Ok(runtime) => match engines.get(&runtime.engine).filter(|machines| machines.len() > 1) {
+                    None => return Either::Left((machine.name().clone(), runtime)),
+                    Some(same) => Settlement::unavailable(RemovalError::refused(format!("{} are one Docker engine. Keep one of them in `machines`", same.iter().format(", ")))),
+                },
+                Err(DeploymentError::Provider(error)) if error.refusal() == Some(Refusal::Absent) => Settlement::Kept(Reason::Vanished),
+                Err(error) => error.into(),
+            };
+            Either::Right(Outcome { target: Address::from(machine).into(), settlement })
         })
     }
 
-    pub(super) fn workloads(&self, state: &Snapshot, selection: &Selection, machines: &BTreeMap<Name, Runtime>, is_unread: bool) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
-        let is_whole = selection.is_whole();
+    pub(super) fn workloads(&self, machines: &BTreeMap<Name, Runtime>, is_unread: bool) -> (Vec<DockerRemoval>, Vec<Outcome>) {
+        let (state, is_whole) = (self.state, self.selection.is_whole());
         let retained = state.retained(&OpenJobs::Unread);
         let upstreams = machines.values().flat_map(|runtime| &runtime.upstreams).cloned().collect::<BTreeSet<_>>();
-        let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(state, address).is_some());
+        let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(address).is_some());
         let instances = self.placed.iter().flat_map(|placed| &placed.resources.instances).map(|instance| instance.name().clone()).chain(proxies).collect::<BTreeSet<_>>();
         let backends = if !is_whole || is_unread { state.backends() } else { BTreeMap::new() };
-        let reached = self.machines().filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
+        let known = self.operator.environment.machines.iter().chain(self.emptied_machines());
+        let reached = known.filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
         let reviewed = reached.map(|(machine, runtime)| {
-            let is_staying = !is_whole && !self.former.contains(machine.name());
+            let is_staying = !is_whole && !self.empties(machine.name());
             let users = is_staying.then(|| Users { recovery: retained.iter().flat_map(|release| release.containers(machine.name())).collect(), upstreams: &upstreams });
-            Workloads { inputs: self, state, machine, runtime, instances: &instances, backends: backends.get(&ComputeTarget::from(machine.clone())), users, ends_commands: is_whole }.review()
+            Workloads { survey: *self, machine, runtime, instances: &instances, backends: backends.get(&ComputeTarget::from(machine.clone())), users }.review()
         });
         let (removals, kept): (Vec<_>, Vec<_>) = reviewed.unzip();
-        (removals.into_iter().flatten().collect(), kept.into_iter().flatten().collect())
+        (removals.concat(), kept.concat())
     }
 }
 
 // --- [REVIEW]
 
 impl<'run> Workloads<'run> {
-    const fn project(&self) -> &'run Project { &self.inputs.operator.project }
+    fn project(&self) -> &'run Project { &self.survey.inputs.operator.project }
 
-    fn review(&self) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
+    fn review(&self) -> (Vec<DockerRemoval>, Vec<Outcome>) {
         let replacing = self.runtime.view.replacing();
         let ours = self.runtime.view.containers.iter().filter(|container| self.project().owns(container.labels()));
         let containers = ours.map(|inspected| {
@@ -234,12 +162,12 @@ impl<'run> Workloads<'run> {
         let containers = containers.sorted_by_key(|container| container.verdict.as_ref().ok().map(|(_, stage)| *stage)).collect::<Vec<_>>();
         let (removals, kept) = self.containers(&containers);
         let (networks, attached) = self.networks(&containers);
-        (removals.into_iter().chain(networks).collect(), kept.into_iter().chain(self.volumes(&containers)).chain(attached).collect())
+        ([removals, networks].concat(), [kept, self.volumes(&containers), attached].concat())
     }
 
     // --- [CONTAINERS]
 
-    fn containers(&self, containers: &[Container<'_>]) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
+    fn containers(&self, containers: &[Container<'_>]) -> (Vec<DockerRemoval>, Vec<Outcome>) {
         let frontends = containers.iter().filter_map(|container| match &container.verdict {
             Ok((Some(owner), Stage::ServiceFrontend)) => Some((owner, [container.id.to_owned()])),
             Ok(_) | Err(_) => None,
@@ -249,7 +177,7 @@ impl<'run> Workloads<'run> {
         let connectors = containers.iter().filter(|container| container.verdict.is_ok() && matches!(component(container), Some(Component::Tunnel(_))));
         let connectors = connectors.map(|container| container.id.to_owned()).collect::<BTreeSet<_>>();
         containers.iter().partition_map(|container @ Container { id, name, inspected, verdict }| {
-            let target = Target::Container { machine: self.machine.clone(), name: (*name).to_owned(), id: (*id).to_owned() };
+            let (machine, name, id) = (self.machine.clone(), (*name).to_owned(), (*id).to_owned());
             match verdict {
                 Ok((owner, stage)) => {
                     let before = match (stage, component(container)) {
@@ -259,9 +187,9 @@ impl<'run> Workloads<'run> {
                     };
                     let status = inspected.inspection.state.as_ref().and_then(|state| state.status);
                     let volumes = self.runtime.view.storage(inspected).removed.into_iter().map(str::to_owned).collect();
-                    Either::Left((target, Effect::Container(ContainerRemoval { owner: owner.clone(), stage: *stage, status, before, volumes })))
+                    Either::Left(DockerRemoval { machine, name, id, stage: *stage, before, owner: owner.clone(), status, volumes })
                 }
-                Err(reason) => Either::Right(Outcome::kept(target, reason.clone())),
+                Err(reason) => Either::Right(Outcome::kept(Target::Container { machine, name, id }, reason.clone())),
             }
         })
     }
@@ -272,7 +200,7 @@ impl<'run> Workloads<'run> {
         let is_settled = canonical == name || inspected.is_running() && is_copy();
         match (&self.users, &owner) {
             (Some(_), _) if is_declared && is_settled => Err(Reason::Declared),
-            (_, Some(owner)) if let Some(reason) = self.inputs.protection(self.state, owner) => Err(reason),
+            (_, Some(owner)) if let Some(reason) = self.survey.protection(owner) => Err(reason),
             (Some(users), _) if users.recovery.contains(id) => Err(Reason::Recovery),
             _ if self.is_routed(inspected, id) => Err(Reason::Ingress),
             (Some(_), _) if is_replacing || !is_settled => Err(Reason::Transition),
@@ -286,7 +214,7 @@ impl<'run> Workloads<'run> {
         labelled(labels, Label::Session).is_none().ok_or(Reason::Session)?;
         let (name, component) = labelled(labels, Label::Name).zip(Component::read(labels)).ok_or(Reason::Unidentified)?;
         let workload = |owner: Address| {
-            let is_declared = self.inputs.declares(&owner);
+            let is_declared = self.survey.declares(&owner);
             Ok(Identity { is_declared, owner: Some(owner), stage: Stage::Workload, name })
         };
         match component {
@@ -297,11 +225,11 @@ impl<'run> Workloads<'run> {
                     ServiceRole::Server => Stage::Service,
                     ServiceRole::Pooler | ServiceRole::Router => Stage::ServiceFrontend,
                 };
-                Ok(Identity { is_declared: self.instances.contains(&instance), owner: Some(self.state.services.address(&instance)), stage, name })
+                Ok(Identity { is_declared: self.instances.contains(&instance), owner: Some(self.survey.state.services.address(&instance)), stage, name })
             }
             Component::Ingress | Component::Tunnel(_) => {
                 let proxy = Identity { is_declared: false, owner: None, stage: Stage::Workload, name };
-                match (&self.users, self.inputs.serving()) {
+                match (&self.users, self.survey.serving()) {
                     (None, Some(reason)) => Err(reason),
                     (None, None) => Ok(proxy),
                     (Some(_), _) => Err(Reason::IngressOwner),
@@ -329,19 +257,20 @@ impl<'run> Workloads<'run> {
 
     // --- [NETWORKS]
 
-    fn networks(&self, containers: &[Container<'_>]) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
+    fn networks(&self, containers: &[Container<'_>]) -> (Vec<DockerRemoval>, Vec<Outcome>) {
         let Observation { networks, network_members, .. } = &self.runtime.view;
-        let stays = |id: &&String| !self.ends_commands || self.runtime.view.invocation(id).is_none() || self.command(id).is_some();
+        let stays = |id: &&String| !self.survey.selection.is_whole() || self.runtime.view.invocation(id).is_none() || self.command(id).is_some();
         let owned = networks.iter().filter(|network| self.project().owns(network.labels.as_ref()));
         let observed = owned.filter_map(|network| {
             let id = network.id.as_ref()?;
             Some((network, id, network_members.get(id)?.keys().filter(stays).cloned().collect::<BTreeSet<_>>()))
         });
         observed.partition_map(|(network, id, members)| {
-            let target = Target::Network { machine: self.machine.clone(), name: network.name.as_ref().unwrap_or(id).clone(), id: id.clone() };
-            match self.attachment(network, &members, containers) {
-                None => Either::Left((target, Effect::Network(NetworkRemoval { before: members }))),
-                Some(reason) => Either::Right(Outcome::kept(target, reason)),
+            let attachment = self.attachment(network, &members, containers);
+            let removal = DockerRemoval { machine: self.machine.clone(), name: network.name.as_ref().unwrap_or(id).clone(), id: id.clone(), stage: Stage::Network, before: members, .. };
+            match attachment {
+                None => Either::Left(removal),
+                Some(reason) => Either::Right(Outcome::kept(removal.target(), reason)),
             }
         })
     }
@@ -352,7 +281,7 @@ impl<'run> Workloads<'run> {
             Component::Container(container) => Address::from(&container),
             Component::Service { .. } | Component::Ingress | Component::Tunnel(_) => return None,
         };
-        self.inputs.protection(self.state, &workload)
+        self.survey.protection(&workload)
     }
 
     fn peer<'held>(&self, network: &'held Network) -> Option<&'held str> {
@@ -364,7 +293,7 @@ impl<'run> Workloads<'run> {
         let is_declared =
             |name: &String| [self.project().network().name, edge_network(self.project())].contains(name) || self.instances.iter().any(|instance| *name == self.project().container_name(instance));
         let peer = self.peer(network);
-        let is_lent = || self.state.leases().any(|(_, consumer, _)| peer == Some(ownership::project(&consumer.backend, consumer.environment.name()).name.as_str()));
+        let is_lent = || self.survey.state.leases().any(|(_, consumer, _)| peer == Some(ownership::project(&consumer.backend, consumer.environment.name()).name.as_str()));
         let is_foreign = |(id, container): &(&String, Option<&Container<'_>>)| container.is_none() && self.runtime.view.invocation(id).is_none();
         let members = members.iter().map(|id| (id, containers.iter().find(|container| container.id == id)));
         let staying = members.filter(|(_, container)| container.is_none_or(|container| container.verdict.is_err())).collect::<Vec<_>>();
@@ -393,12 +322,12 @@ impl<'run> Workloads<'run> {
         let staying = containers.iter().filter(|container| container.verdict.is_err());
         let staying = staying.flat_map(|container| self.runtime.view.storage(container.inspected).removed.into_iter().map(|volume| (volume, Some(container.name))));
         let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, label)| {
-            let stored = |owner: Address| match self.state.services.server(&owner) {
+            let stored = |owner: Address| match self.survey.state.services.server(&owner) {
                 Some((server, instance)) => Reason::Data(instance.data(server)),
                 None => Reason::Stored(owner),
             };
             let unrecorded = || Reason::Unrecorded(label.filter(|label| *label != name).map(str::to_owned));
-            let reason = self.state.volumes.find(name).map(VolumeEntry::owner).map_or_else(unrecorded, stored);
+            let reason = self.survey.state.volumes.find(name).map(VolumeEntry::owner).map_or_else(unrecorded, stored);
             Outcome::kept(Target::Volume { machine: self.machine.clone(), name: name.to_owned() }, reason)
         });
         kept.collect()
@@ -409,88 +338,70 @@ impl<'run> Workloads<'run> {
 
 impl Removing<'_> {
     pub(super) async fn close(&self, step: &Address) -> Result<(), DeploymentError> {
-        let runtime = self.runtime(step)?;
+        let (machine, runtime) = self.host(step)?;
         let is_serving = runtime.view.containers.iter().any(|container| Component::read(container.labels()) == Some(Component::Ingress) && container.is_running());
-        let is_declared = self.inputs.named.machines.iter().any(|machine| Address::from(&machine.id).contains(step));
-        if is_serving && is_declared && self.inputs.serving().is_none() { detach(&runtime.docker, self.connections.project).await } else { Ok(()) }
+        let is_declared = self.inputs.operator.find::<Machine>(machine).is_some();
+        if is_serving && is_declared && self.inputs.serving().is_none() { detach(&runtime.docker).await } else { Ok(()) }
     }
 
     pub(super) async fn discard(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
         let address = &step.change.address;
-        let runtime = self.runtime(address)?;
-        let members = self.members(address).collect::<Vec<_>>();
-        let ids = members.iter().map(|member| member.id).collect::<BTreeSet<_>>();
-        let (dependent, independent): (Vec<_>, Vec<_>) = members.iter().partition(|member| member.before.iter().any(|user| ids.contains(user.as_str())));
+        let (machine, runtime) = self.host(address)?;
+        let leaving = self.plan.removals.docker.iter().filter(|removal| removal.step() == *address).collect::<Vec<_>>();
+        let ids = leaving.iter().map(|removal| &removal.id).collect::<BTreeSet<_>>();
+        let (dependent, independent): (Vec<_>, Vec<_>) = leaving.iter().copied().partition(|removal| removal.before.iter().any(|user| ids.contains(user)));
         let mut failures = Vec::new();
         for wave in [independent, dependent] {
             let standing = self.standing();
-            let removing = stream::iter(wave).map(|member| self.remove(step, runtime, member, &standing)).buffer_unordered(self.bound.get());
-            failures.extend(removing.filter_map(async |removed| removed.err()).collect::<Vec<_>>().await);
+            let removed = each(wave, self.claimed.run.parallel, async |removal: &DockerRemoval| self.settle(removal.target(), self.remove(step, runtime, removal, &standing).await));
+            failures.extend(removed.await.into_iter().filter_map(Result::err));
         }
         DeploymentError::all(failures)?;
-        match address.segments() {
-            [Segment::Machine(name), Segment::Release] if self.plan.selection.is_whole() || self.inputs.former.contains(name) => step.bounded(Box::pin(self.discard_images(name, runtime))).await?,
-            _ => Ok(()),
-        }
+        let is_emptied = self.plan.selection.is_whole() || self.inputs.empties(machine);
+        if is_emptied && matches!(StepKind::of(address), Some(StepKind::MachineRelease(_))) { step.bounded(Box::pin(self.discard_images(machine, runtime))).await? } else { Ok(()) }
     }
 
     async fn discard_images(&self, machine: &Name, runtime: &Runtime) -> Result<(), DeploymentError> {
-        let state = self.claim.state();
+        let state = self.claimed.state();
         let known = state.images_on(machine).map(|(_, digest)| digest.clone()).collect::<Vec<_>>();
-        discard_unneeded(&runtime.docker, self.connections.project, &known, &[], true, self.bound).await
-    }
-
-    fn members(&self, step: &Address) -> impl Iterator<Item = Member<'_>> {
-        self.actions(step).filter_map(|(target, effect)| match (target, effect) {
-            (Target::Container { id, .. }, Effect::Container(ContainerRemoval { before, .. })) | (Target::Network { id, .. }, Effect::Network(NetworkRemoval { before })) =>
-                Some(Member { target, effect, id, before }),
-            _ => None,
-        })
+        discard_unneeded(&runtime.docker, &known, &[], true).await
     }
 
     fn standing(&self) -> BTreeSet<&str> {
         let settled = self.settled.lock();
-        let left = self.plan.actions.iter().filter(|(target, _)| !matches!(settled.get(target), Some(Settlement::Removed | Settlement::Absent)));
-        left.filter_map(|(target, _)| if let Target::Container { id, .. } = target { Some(id.as_str()) } else { None }).collect()
+        let left = self.plan.removals.docker.iter().filter(|removal| !matches!(settled.get(&removal.target()), Some(Settlement::Removed | Settlement::Absent)));
+        left.map(|removal| removal.id.as_str()).collect()
     }
 
-    async fn remove(&self, step: &Step<'_, Infrastructure, DeploymentError>, runtime: &Runtime, member: &Member<'_>, standing: &BTreeSet<&str>) -> Result<(), DeploymentError> {
-        let Member { target, effect, id, before } = *member;
-        let removing = async {
-            step.remaining()?;
-            if !self.found.contains_key(target) && !runtime.holds(id) {
-                return Ok(Settlement::Absent);
+    async fn remove(&self, step: &Step<'_, Infrastructure, DeploymentError>, runtime: &Runtime, removal: &DockerRemoval, standing: &BTreeSet<&str>) -> Result<Settlement, DeploymentError> {
+        let DockerRemoval { machine, id, stage, before, .. } = removal;
+        step.remaining()?;
+        if self.found.docker.iter().all(|found| found.target() != removal.target()) {
+            return (!runtime.holds(id)).then_some(Settlement::Absent).ok_or_else(|| self.plan.stale(Difference::Observed).into());
+        }
+        before.iter().all(|user| !standing.contains(user.as_str())).ok_or_else(|| RemovalError::refused("a container that uses it still stands"))?;
+        (!(self.is_blocked && matches!(stage, Stage::Service | Stage::ServiceFrontend))).ok_or_else(RemovalError::in_use)?;
+        let docker = &runtime.docker;
+        let component = runtime.view.containers.iter().find(|container| container.id == *id).and_then(|container| Component::read(container.labels()));
+        if let Some(Component::Service { instance, role: ServiceRole::Router }) = &component {
+            UnitName::Router(instance.to_string()).dismiss(docker.host().machine.clone(), &docker.project).await?;
+        }
+        match component {
+            _ if *stage == Stage::Network => docker.remove_owned_network(id).await?,
+            Some(Component::Tunnel(_)) => {
+                let within = self.claimed.state().drain_left(machine, Timestamp::now());
+                step.bounded(Box::pin(edge::end(docker, id, within))).await??;
             }
-            self.confirmed(target, effect)?;
-            before.iter().all(|user| !standing.contains(user.as_str())).ok_or_else(|| RemovalError::refused("a container that uses it still stands"))?;
-            let is_service = matches!(effect, Effect::Container(ContainerRemoval { stage: Stage::Service | Stage::ServiceFrontend, .. }));
-            (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
-            let (docker, project) = (&runtime.docker, self.connections.project);
-            let component = runtime.view.containers.iter().find(|container| container.id == id).and_then(|container| Component::read(container.labels()));
-            if let Some(Component::Service { instance, role: ServiceRole::Router }) = &component {
-                routers::dismiss(machine_of(docker), project, instance).await?;
+            Some(Component::Ingress) => {
+                let within = self.claimed.state().drain_left(machine, Timestamp::now());
+                step.bounded(Box::pin(finish(docker, id, within, async || false))).await??;
+                docker.remove_owned([id.as_str()]).await?;
             }
-            match (target, component) {
-                (Target::Network { .. }, _) => docker.remove_owned_network(project, id).await?,
-                (Target::Container { machine, .. }, Some(Component::Tunnel(_))) => {
-                    let within = self.claim.state().drain_left(machine, Timestamp::now());
-                    step.bounded(Box::pin(edge::end(docker, project, id, within))).await??;
-                }
-                (Target::Container { machine, .. }, Some(Component::Ingress)) => {
-                    let within = self.claim.state().drain_left(machine, Timestamp::now());
-                    step.bounded(Box::pin(finish(docker, id, within, async || false))).await??;
-                    docker.remove_owned(project, id).await?;
-                }
-                _ => {
-                    step.bounded(Box::pin(docker.drain_and_stop(project, id, Duration::MAX))).await??;
-                    docker.remove_owned(project, id).await?;
-                }
+            Some(Component::Process { .. } | Component::Container(_) | Component::Service { .. }) | None => {
+                step.bounded(Box::pin(docker.drain_and_stop(id, Duration::MAX))).await??;
+                docker.remove_owned([id.as_str()]).await?;
             }
-            Ok::<_, DeploymentError>(Settlement::Removed)
-        };
-        let removed = removing.await;
-        let settlement = removed.as_ref().map_or_else(Settlement::unavailable, Settlement::clone);
-        self.settled.lock().insert(target.clone(), settlement);
-        removed.map(drop).map_err(|error| error.during(format!("remove {target}")))
+        }
+        Ok(Settlement::Removed)
     }
 }

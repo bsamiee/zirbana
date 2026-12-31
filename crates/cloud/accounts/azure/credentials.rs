@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::{collections::BTreeMap, env, path::Path, sync::Arc};
+use std::{env, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use azure_core::cloud::CloudConfiguration;
@@ -11,12 +11,11 @@ use azure_identity::{
     ClientAssertion, ClientAssertionCredential, ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential,
     ManagedIdentityCredentialOptions, UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
-use tokio::sync::Mutex;
 
 use super::PROVIDER;
 use crate::errors::ProviderError;
 use crate::github::Identity;
-use crate::http::{Grant, Issuer};
+use crate::http::{Cache, Grant, Issuer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,44 +57,41 @@ impl Credential<'_> {
         }
     }
 
-    pub(super) fn connect(self, client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>, ProviderError> {
+    pub(super) fn connect(self, client_options: ClientOptions) -> azure_core::Result<Arc<dyn TokenCredential>> {
         Ok(match self {
-            Self::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
-            Self::ClientSecret { tenant, client, secret } => {
-                let options = ClientSecretCredentialOptions { client_options };
-                ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?
-            }
+            Self::AccessToken(token) => Arc::new(IssuedToken(token.to_owned().into())),
+            Self::ClientSecret { tenant, client, secret } => ClientSecretCredential::new(tenant, client.to_owned(), secret.to_owned().into(), Some(ClientSecretCredentialOptions { client_options }))?,
             Self::WorkloadIdentity { tenant, client, token_file } => {
-                let ([tenant_id, client_id], token_file_path) = ([tenant, client].map(|id| Some(id.to_owned())), Some(token_file.to_path_buf()));
+                let [tenant_id, client_id] = [tenant, client].map(|id| Some(id.to_owned()));
                 let credential_options = ClientAssertionCredentialOptions { client_options };
-                let options = WorkloadIdentityCredentialOptions { credential_options, tenant_id, client_id, token_file_path, ..Default::default() };
-                WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?
+                WorkloadIdentityCredential::new(Some(WorkloadIdentityCredentialOptions {
+                    credential_options,
+                    tenant_id,
+                    client_id,
+                    token_file_path: Some(token_file.to_owned()),
+                    ..Default::default()
+                }))?
             }
             Self::GitHub { tenant, client, audience, identity } => {
                 let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.trim().is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
-                let options = ClientAssertionCredentialOptions { client_options };
-                ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(options)).map_err(ProviderError::sdk(PROVIDER, "use GitHub workload identity"))?
+                ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(ClientAssertionCredentialOptions { client_options }))?
             }
             Self::ManagedIdentity { client } => {
-                let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(|client| UserAssignedId::ClientId(client.to_owned())), client_options };
-                ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
+                let user_assigned_id = client.map(|client| UserAssignedId::ClientId(client.to_owned()));
+                ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions { user_assigned_id, client_options }))?
             }
             Self::Environment => {
                 let selected = variable("AZURE_TOKEN_CREDENTIALS").unwrap_or_default();
-                let is_tried = |name: &str| selected.is_empty() || selected.eq_ignore_ascii_case("prod") || selected.eq_ignore_ascii_case(name);
-                let variables = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(variable);
-                match variables.each_ref().map(Option::as_deref) {
+                let is_tried = |name: &str| selected.is_empty() || ["prod", name].iter().any(|kind| selected.eq_ignore_ascii_case(kind));
+                match ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(variable).each_ref().map(Option::as_deref) {
                     [Some(tenant), Some(client), Some(secret), _] if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret }.connect(client_options)?,
-                    [tenant, client, _, Some(token_file)] if is_tried("workloadidentitycredential") => {
-                        let (tenant, client) = tenant.zip(client).ok_or_else(|| PROVIDER.refuse(token_file, "a workload identity needs AZURE_TENANT_ID and AZURE_CLIENT_ID beside its token file"))?;
-                        Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }.connect(client_options)?
+                    [.., Some(_)] if is_tried("workloadidentitycredential") => {
+                        let credential_options = ClientAssertionCredentialOptions { client_options };
+                        WorkloadIdentityCredential::new(Some(WorkloadIdentityCredentialOptions { credential_options, ..Default::default() }))?
                     }
                     [_, client, ..] if is_tried("managedidentitycredential") && (!selected.is_empty() || variable("IDENTITY_ENDPOINT").is_some()) =>
                         Credential::ManagedIdentity { client }.connect(client_options)?,
-                    _ => {
-                        let tools = DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?;
-                        Arc::new(DeveloperTools { tools, issued: Mutex::default() })
-                    }
+                    _ => Arc::new(DeveloperTools { tools: DeveloperToolsCredential::new(None)?, issued: Cache::default() }),
                 }
             }
         })
@@ -140,25 +136,15 @@ impl ClientAssertion for GitHubAssertion {
 #[derive(Debug)]
 struct DeveloperTools {
     tools: Arc<DeveloperToolsCredential>,
-    issued: Mutex<BTreeMap<Vec<String>, AccessToken>>,
+    issued: Cache,
 }
 
 #[async_trait]
 impl TokenCredential for DeveloperTools {
     async fn get_token(&self, scopes: &[&str], options: Option<TokenRequestOptions<'_>>) -> azure_core::Result<AccessToken> {
-        const MARGIN: Duration = Duration::from_mins(5);
-        let requested = scopes.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let mut issued = self.issued.lock().await;
-        let current = issued.get(&requested).filter(|token| token.expires_on > OffsetDateTime::now_utc() + MARGIN).cloned();
-        match current {
-            Some(token) => Ok(token),
-            None => {
-                let signed_out = |failure: Error| ProviderError::SignedOut { provider: PROVIDER, remedy: "Run `az login`", source: Arc::new(failure) };
-                let token = self.tools.get_token(scopes, options).await.map_err(|failure| Error::new(ErrorKind::Credential, signed_out(failure)))?;
-                issued.insert(requested, token.clone());
-                Ok(token)
-            }
-        }
+        let lasts = |token: &AccessToken| token.expires_on > OffsetDateTime::now_utc() + Duration::from_mins(5);
+        let signed_out = |failure: Error| Error::new(ErrorKind::Credential, ProviderError::SignedOut { provider: PROVIDER, remedy: "Run `az login`", source: Arc::new(failure) });
+        self.issued.renewed(&scopes.join(" "), lasts, async || self.tools.get_token(scopes, options).await.map_err(signed_out)).await
     }
 }
 

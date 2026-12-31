@@ -1,24 +1,25 @@
-use core::{error::Error, fmt, iter, str::FromStr, time::Duration};
+use core::{error::Error, iter, time::Duration};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 
 use percent_encoding::{percent_decode_str, percent_encode};
-use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, TE, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, TE, USER_AGENT};
 use reqwest::{Certificate, Client, ClientBuilder, Identity, Url, redirect::Policy};
+use strum::VariantArray;
 
 use super::requests::Route;
-use super::{DeliveryError, Destinations};
+use super::{DeliveryError, Destination, Destinations};
 use crate::signals::attributes::RESERVED;
 use crate::{Protocol, Signal, protocol::is_loopback};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PREFIX: &str = "OTEL_EXPORTER_OTLP_";
+pub const VARIABLE_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, strum::Display)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 enum Setting {
     Endpoint,
@@ -32,66 +33,88 @@ enum Setting {
     ClientKey,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Variable {
-    signal: Option<Signal>,
-    setting: Setting,
-}
-
-impl fmt::Display for Variable {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(PREFIX)?;
-        self.signal.iter().try_for_each(|signal| write!(out, "{}_", signal.to_string().to_ascii_uppercase()))?;
-        write!(out, "{}", self.setting)
+impl Setting {
+    fn variable(self, signal: Option<Signal>) -> String {
+        let scope = signal.map_or_default(|signal| format!("{signal}_").to_ascii_uppercase());
+        format!("{VARIABLE_PREFIX}{scope}{self}")
     }
 }
 
-impl FromStr for Variable {
-    type Err = strum::ParseError;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        let name = name.strip_prefix(PREFIX).ok_or(strum::ParseError::VariantNotFound)?;
-        let scoped = name.split_once('_').and_then(|(signal, setting)| Some((Some(signal.to_ascii_lowercase().parse().ok()?), setting)));
-        let (signal, setting) = scoped.unwrap_or((None, name));
-        Ok(Self { signal, setting: setting.parse()? })
-    }
-}
-
-pub(super) struct Settings(BTreeMap<Variable, OsString>);
+pub(super) struct Settings(BTreeMap<String, OsString>);
 
 impl Settings {
-    pub(super) fn new(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        Self(environment.into_iter().filter(|(_, value)| !value.is_empty()).filter_map(|(name, value)| Some((name.to_str()?.parse().ok()?, value))).collect())
+    pub(super) fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let is_replaced = |name: &str| destinations.base.is_some() && [Setting::Endpoint, Setting::Protocol].iter().any(|setting| name.ends_with(&setting.to_string()));
+        let stated = environment.into_iter().filter(|(_, value)| !value.is_empty()).filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
+        let inherited = stated.filter(|(name, _)| name.starts_with(VARIABLE_PREFIX) && !is_replaced(name));
+        Self(inherited.chain(destinations.addresses().map(|(name, value)| (name, value.into()))).collect())
     }
 
-    fn find(&self, signal: Signal, setting: Setting) -> Option<(&Variable, &OsString)> { [Some(signal), None].into_iter().find_map(|signal| self.0.get_key_value(&Variable { signal, setting })) }
+    fn find(&self, signal: Signal, setting: Setting) -> Option<(String, &OsString)> {
+        let mut names = [Some(signal), None].map(|signal| setting.variable(signal)).into_iter();
+        names.find_map(|name| self.0.get(&name).map(|value| (name, value)))
+    }
 
     fn read<T>(&self, signal: Signal, setting: Setting, parse: impl FnOnce(Option<&str>) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<T, DeliveryError> {
-        let (variable, value) = self.find(signal, setting).unzip();
+        let (name, value) = self.find(signal, setting).unzip();
         let text = value.map(|value| value.to_str().ok_or("the value is not Unicode")).transpose();
-        text.map_err(Into::into).and_then(parse).map_err(|source| DeliveryError::Setting { name: variable.unwrap_or(&Variable { signal: None, setting }).to_string(), source })
+        text.map_err(Into::into).and_then(parse).map_err(|source| DeliveryError::Setting { name: name.unwrap_or_else(|| setting.variable(None)), source })
+    }
+
+    fn endpoint(&self, signal: Signal, protocol: Protocol) -> Result<Url, DeliveryError> {
+        let is_insecure = self.read(signal, Setting::Insecure, |text| Ok(text.is_some_and(|text| text.eq_ignore_ascii_case("true"))))?;
+        let mut endpoint = self.read(signal, Setting::Endpoint, |text| {
+            let endpoint = match (text, protocol) {
+                (None, _) => format!("http://localhost:{}", protocol.port()).parse::<Url>()?,
+                (Some(text), Protocol::Grpc) if !text.contains("://") => format!("{}://{text}", if is_insecure { "http" } else { "https" }).parse()?,
+                (Some(text), _) => text.parse()?,
+            };
+            matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| unsupported(endpoint.scheme())).map(|()| endpoint)
+        })?;
+        if protocol == Protocol::Grpc || !self.0.contains_key(&Setting::Endpoint.variable(Some(signal))) {
+            endpoint.set_path(&format!("{}{}", endpoint.path().trim_end_matches('/'), protocol.path(signal)));
+        }
+        Ok(endpoint)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Destinations {
+    pub fn beside<'name>(receiver: Url, variables: impl IntoIterator<Item = &'name str>) -> Self {
+        let named = variables.into_iter().collect::<BTreeSet<_>>();
+        let is_unnamed = |signal| !named.contains(Setting::Endpoint.variable(signal).as_str());
+        let unnamed = Signal::VARIANTS.iter().copied().filter(|signal| is_unnamed(None) && is_unnamed(Some(*signal))).collect::<Vec<_>>();
+        if unnamed.len() == Signal::VARIANTS.len() {
+            return Destination { endpoint: receiver, protocol: None }.into();
+        }
+        let signals = unnamed.into_iter().map(|signal| {
+            let (mut endpoint, protocol) = (receiver.clone(), Protocol::default());
+            endpoint.set_path(&protocol.path(signal));
+            (signal, Destination { endpoint, protocol: Some(protocol) })
+        });
+        Self { signals: signals.collect(), ..Self::default() }
+    }
+
     pub fn variables(&self) -> impl Iterator<Item = (String, String)> {
+        let headers = self.headers.iter().map(|(name, value)| format!("{name}={}", percent_encode(value.as_bytes(), RESERVED))).collect::<Vec<_>>().join(",");
+        self.addresses().chain(Some((Setting::Headers.variable(None), headers)).filter(|(_, headers)| !headers.is_empty()))
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = (String, String)> {
         let base = self.base.iter().map(|base| (None, base.endpoint.as_str().trim_end_matches('/'), Some(base.protocol.unwrap_or_default())));
         let targets = base.chain(self.signals.iter().map(|(&signal, target)| (Some(signal), target.endpoint.as_str(), target.protocol)));
-        let addresses = targets.flat_map(|(signal, endpoint, protocol)| {
-            let protocol = protocol.map(|protocol| (Variable { signal, setting: Setting::Protocol }, protocol.to_string()));
-            iter::once((Variable { signal, setting: Setting::Endpoint }, endpoint.to_owned())).chain(protocol)
-        });
-        let headers = self.headers.iter().map(|(name, value)| format!("{name}={}", percent_encode(value.as_bytes(), RESERVED))).collect::<Vec<_>>().join(",");
-        let headers = Some((Variable { signal: None, setting: Setting::Headers }, headers)).filter(|(_, headers)| !headers.is_empty());
-        addresses.chain(headers).map(|(variable, value)| (variable.to_string(), value))
+        targets.flat_map(|(signal, endpoint, protocol)| {
+            let protocol = protocol.map(|protocol| (Setting::Protocol.variable(signal), protocol.to_string()));
+            iter::once((Setting::Endpoint.variable(signal), endpoint.to_owned())).chain(protocol)
+        })
     }
 }
 
 impl Route {
     pub(super) fn new(signal: Signal, destinations: &Destinations, settings: &Settings, clients: &mut HashMap<(bool, String, [Option<OsString>; 3]), Client>) -> Result<Self, DeliveryError> {
-        let (protocol, endpoint) = address(signal, destinations, settings)?;
+        let protocol = settings.read(signal, Setting::Protocol, |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| unsupported(text))))?;
+        let endpoint = settings.endpoint(signal, protocol)?;
         let files = [Setting::Certificate, Setting::ClientCertificate, Setting::ClientKey].map(|setting| settings.find(signal, setting).map(|(_, file)| file.clone()));
         let client = match clients.entry((protocol == Protocol::Grpc, endpoint.origin().ascii_serialization(), files)) {
             Entry::Occupied(entry) => entry.get().clone(),
@@ -109,14 +132,11 @@ impl Route {
         declared.values_mut().for_each(|value| value.set_sensitive(true));
         headers.extend(declared);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
-        let encoding = if protocol == Protocol::Grpc {
+        if protocol == Protocol::Grpc {
             headers.insert(TE, HeaderValue::from_static("trailers"));
             headers.insert("grpc-accept-encoding", HeaderValue::from_static("gzip"));
-            HeaderName::from_static("grpc-encoding")
-        } else {
-            CONTENT_ENCODING
-        };
-        headers.extend(is_compressed.then(|| (encoding, HeaderValue::from_static("gzip"))));
+        }
+        headers.extend(is_compressed.then(|| (protocol.encoding(), HeaderValue::from_static("gzip"))));
         Ok(Self {
             client,
             endpoint,
@@ -129,37 +149,6 @@ impl Route {
             identify_batches: destinations.identify_batches,
         })
     }
-}
-
-fn address(signal: Signal, Destinations { base, signals, .. }: &Destinations, settings: &Settings) -> Result<(Protocol, Url), DeliveryError> {
-    let own = signals.get(&signal);
-    let protocol = own.and_then(|target| target.protocol).or_else(|| base.as_ref().map(|base| base.protocol.unwrap_or_default()));
-    let from_variable = || settings.read(signal, Setting::Protocol, |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| unsupported(text))));
-    let protocol = protocol.map_or_else(from_variable, Ok)?;
-    let standard = format!("http://localhost:{}", protocol.port());
-    let is_insecure = settings.read(signal, Setting::Insecure, |text| Ok(text.is_some_and(|text| text.eq_ignore_ascii_case("true"))))?;
-    let variable = || {
-        settings.read(signal, Setting::Endpoint, |text| match (text.unwrap_or(&standard), protocol) {
-            (text, Protocol::Grpc) if !text.contains("://") => Ok(format!("{}://{text}", if is_insecure { "http" } else { "https" }).parse::<Url>()?),
-            (text, _) => Ok(text.parse()?),
-        })
-    };
-    let (scope, mut endpoint) = match (own, base) {
-        (Some(target), _) => (Some(signal), target.endpoint.clone()),
-        (None, Some(target)) => (None, target.endpoint.clone()),
-        (None, None) => (settings.find(signal, Setting::Endpoint).and_then(|(variable, _)| variable.signal), variable()?),
-    };
-    let error = || DeliveryError::Setting { name: Variable { signal: scope, setting: Setting::Endpoint }.to_string(), source: unsupported(endpoint.scheme()) };
-    matches!(endpoint.scheme(), "http" | "https").ok_or_else(error)?;
-    let path = match (protocol, scope) {
-        (Protocol::Grpc, _) => Some(signal.grpc_path().to_owned()),
-        (Protocol::HttpProtobuf | Protocol::HttpJson, None) => Some(format!("/v1/{signal}")),
-        (Protocol::HttpProtobuf | Protocol::HttpJson, Some(_)) => None,
-    };
-    if let Some(path) = path {
-        endpoint.set_path(&format!("{}{path}", endpoint.path().trim_end_matches('/')));
-    }
-    Ok((protocol, endpoint))
 }
 
 fn connect(signal: Signal, settings: &Settings, protocol: Protocol, endpoint: &Url) -> Result<Client, DeliveryError> {
@@ -179,12 +168,8 @@ fn connect(signal: Signal, settings: &Settings, protocol: Protocol, endpoint: &U
         let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
         if is_near { client.no_proxy() } else { client }
     };
-    let trusting = || client().tls_certs_merge(authority.iter().cloned()).build();
-    Ok(match (is_near, endpoint.scheme()) {
-        (true, "http") => client().tls_certs_only([]).build(),
-        (false, "http") => trusting().or_else(|_| client().tls_certs_only(authority.iter().cloned()).build()),
-        _ => trusting(),
-    }?)
+    let trusting = client().tls_certs_merge(authority.iter().cloned()).build();
+    Ok(if endpoint.scheme() == "http" { trusting.or_else(|_| client().tls_certs_only(authority).build()) } else { trusting }?)
 }
 
 fn unsupported(text: &str) -> Box<dyn Error + Send + Sync> { format!("unsupported value {text}").into() }

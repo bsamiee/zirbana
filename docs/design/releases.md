@@ -27,7 +27,7 @@ Saving a plan records it in the state of its environment, with who saved it and 
 
 Saved plans have no time limit. Before applying, the engine reads live resources again. It refuses a different graph, a change to a record in scope or a machine that can no longer take its assigned copies. An interrupted deployment, rollback or removal can continue from its own recorded progress. Reapplying a completed deployment or reviewed rollback changes nothing while relevant records and live resources match.
 
-Partial plans list everything that holds them back. They end with status 69 while a machine is lost or switched off or something did not answer, and with 65 when all of it is refused until somebody corrects it, as with a secret that is not set. A deployment with a partial plan cannot be saved. Direct `apply` can make independent changes and leaves obsolete resources for a complete run. When a supplier reports a recorded disk, snapshot, image, address or tunnel missing, remove its declaration and run `destroy` to settle the record before declaring a replacement.
+Partial plans list everything that holds them back. They end with status 69 while a machine is lost or switched off or something did not answer, and with 65 when all of it is refused until somebody corrects it, as with a secret that is not set. A deployment with a partial plan cannot be saved. Direct `apply` can make independent changes and leaves obsolete resources for a complete run. When a supplier reports a recorded disk, snapshot, image, address, shared filesystem or tunnel missing, remove its declaration and run `destroy` to settle the record before declaring a replacement.
 
 When a firewall excludes the runner, `apply` or `rollback --apply` can first open SSH for declared operators and repeat observations. A changed firewall record blocks that step. A runner without access cannot save a deployment plan, but can apply one saved elsewhere if it covers the opening and its records match. A rollback without a reviewed graph requires unchanged state.
 
@@ -85,13 +85,13 @@ In each step, both versions serve for the time in `bake` and are compared by its
 Commands whose release gave way to a newer one, or went back, fail with that reason. So does one whose release waits for what no time brings, such as a machine that does not answer or a place for a copy, unless an enrolled controller looks after it. The release stays open, and the next `apply` goes on with it. What an `apply` of the whole environment closes at its end, such as firewall openings that nothing needs any more, is left to the next one when an app was still rolling.
 
 Commands that steer a rollout under way:
-- `zirbana release status production` shows which release each app and host runs, how far a new version is and what it waits for
+- `zirbana release status production` shows which release each app runs, how far a new version is and what it waits for
 - `zirbana release continue production app:shop` passes the step a version waits at, without its comparison
 - `zirbana release abort production app:shop` returns the former version, with `--reason` for its record
 
-`status` also says when and why the last version went back. For a [cluster](clusters.md) it adds the copies that are ready, the node of each one and what is in the way of the others. `abort` refuses where a change of the schema keeps the former version from serving.
+`status` also lists every copy at its place, with its release and whether it starts, serves or finishes its work, and says when and why the last version went back. For a [cluster](clusters.md) it adds the pods, the node of each one and what is in the way of those that are not ready. `abort` refuses where a change of the schema keeps the former version from serving.
 
-Without a controller, `continue` and `abort` follow the app until it is through or waits for a person.
+Without a controller, `continue` and `abort` follow the app until it is through or waits for a person. `abort` also takes back a release that already waits for one.
 
 Plans hold an app back when they already know that its release would stop halfway: it has `steps`, and the version that runs cannot use the changed schema beside the new one. `limits` bring the [collection](observability.md#033-continuous_collection) they read with them.
 
@@ -178,9 +178,7 @@ Queued runs have one lease for their worker to start before this applies to them
 
 When `end` is a number, it gives the final sequence, or zero for a run without events. A run followed to its end reports a `cursor` equal to that number.
 
-Failed or cancelled runs can still have `end: null` if the worker could neither save progress nor read the final sequence. Use `status.state` to tell whether the run finished. Repeat `run follow` once the event pages are readable. If a page still has a claim and the final sequence is unknown, the follower tries to claim and release that page. This recovers an abandoned page after its lease expires. A live writer or insufficient write access leaves `end` unknown.
-
-Use `run resume` only when you intend to retry the work. It requires write access, can reclaim an abandoned event page and can start another attempt of the deployment.
+Use `run resume` only when you intend to retry the work. It requires write access and can start another attempt of the deployment.
 
 `--progress json` streams events to standard error. Following a completed run replays every event after the supplied sequence. If you consume the stream, use the last sequence you processed to avoid receiving events twice.
 
@@ -188,13 +186,11 @@ Local workers run in separate sessions. Interrupting the CLI or closing a separa
 
 Use `run cancel` or the MCP tool `run-cancel` to request cancellation. Queued work can become cancelled immediately. A run showing `cancelling` can still succeed if the worker finishes before cancellation takes effect.
 
-Workers claim the queue entry, run journal and event pages separately. Losing the queue claim alone leaves the worker in charge of the journal. After a worker stops, its last event page can remain claimed. Until that claim ends, takeover waits and `run resume` returns the recorded status without starting a new attempt.
-
-With no active worker, a busy queue entry or event page can prevent `run cancel` from recording the request. Retry cancellation after the claim ends. SDKs and MCP identify the run in `failure.run` and set `failure.class` to `retry`.
+Each worker holds one claim, on the record of its run, and writes events only while that claim stands. During that time, `run resume` returns the recorded status without starting a new attempt, and `run cancel` leaves a request that this worker or the next one follows. Without a worker, `run cancel` ends the run itself.
 
 On cancellation, timeout, `SIGINT` or `SIGTERM`, the worker starts no further change, and changes that already began send no further order to a supplier or host. Orders already sent have ten seconds to finish, less on a further signal. So does work that already runs on a machine, such as starting the containers of an app. One order can still follow in that time: if a supplier refused to resize a server, the engine starts the server again. Builds and pulls of app images end at once, and so do waits for a supplier to finish or a DNS record to expire. The next run resumes them. When a worker loses its claim on the environment, its steps stop without that grace, also during the grace of a cancelled run. A request already sent to a host or supplier can still take effect. The engine records each order before it sends it, so the next run asks the supplier for that order first. A cancelled run whose changes all finished within the grace reports success.
 
-`run resume` can requeue an interrupted, failed or cancelled run once its worker releases the claim. Use it also when submission recorded the run but could not start a worker. Resuming records the queue entry before replacing the previous outcome and clearing cancellation. It keeps the run ID and event sequence. A successful or actively held run returns its status. Resuming a handoff starts a local worker if no controller remains enrolled.
+`run resume` can requeue an interrupted, failed or cancelled run once its worker releases the claim. Use it also when submission recorded the run but could not start a worker. Resuming takes a request to cancel back and keeps the run ID and event sequence. A successful or actively held run returns its status. Resuming a handoff starts a local worker if no controller remains enrolled. The state keeps the definition, the saved plan and the captured sources of every run, also after it succeeded.
 
 Before resuming, inspect `state history production`. An `apply` without `--plan` plans again from its retained definition against current state. Resuming an older run can replace a newer release. A run submitted with `--plan` still has to satisfy the saved plan.
 
@@ -206,7 +202,7 @@ Controllers that take over a run without a worker go on with the release that ru
 
 SDK operations and MCP tools return `OperationResult` with status `completed` and a result or `failed` and a failure. Failures include a class, message, cancellation flag, diagnostics and any suggested call or partial result. Each entry in `failure.diagnostics` gives one message, its `position` when known and its `related` positions. A related file and line can appear even when the primary position is unknown. CLI `apply --json` writes the report's value directly to standard output.
 
-`ApplyReport` has `kind` and `value`. A detached or handed-off request returns `receipt` with `id` and `environment`. A deployment returns `applied` or can fail with a `partialPlan`. Saved removals and restores return `removed`, `archiveRemoved`, `restored`, `dataRestored` or `formerDataRemoved` according to the operation.
+`ApplyReport` has `kind` and `value`. A detached or handed-off request returns `receipt` with `id` and `environment`. A deployment returns `applied` or can fail with a `partialPlan`. Saved removals and restores return `removed`, `archiveRemoved`, `restored` or `formerDataRemoved` according to the operation. Within `restored`, a `kind` of `data`, `server` or `hosted` says what came back, and `withdrawn` that a server stays as it was. `rollback`, `repeat`, `destroy`, `promote` and `backup remove` return the plan itself. With `--apply --json`, the CLI prints the `ApplyReport` of what it applied. Every error inside a report, such as those in `failures` and `unfinished` of a deployment, has the form of a failure too. The plans of `rollback` and `promote` list under `apps` which release each app goes `from` and `to`, and say under `origin` where the versions come from.
 
 Read `failure.run` for the `id` and `environment` when `apply` fails after retaining the inputs. A failed submission can leave recording of the run unconfirmed. Look up that ID before submitting again. Read `failure.partial` for a partial report or receipt. Use `run follow` for a running worker and `run resume` if the worker failed to start. If it ended, `failure.next` has the call that goes on. If the client loses the reply before decoding the result, use the identity from the first `run` progress event when available.
 
@@ -258,7 +254,7 @@ Open [credential rotations](security.md#041-rotation) keep deployments, removals
 
 Local claims end with their process. Shared claims expire one minute after their last renewal. A former holder loses authority to start changes and record results. Releasing a claim leaves dispatched requests outstanding.
 
-[`state settle`](../../cli/README.md#043-order_without_answer) asks the supplier or machine of a request before it believes what you found. Where neither can be asked, it says so and records nothing. A request for an archive is the exception. Its store may be gone for good, and closing the request buys nothing twice.
+[`state settle`](../../cli/README.md#043-order_without_answer) asks the supplier or machine of a request before it believes what you found. Where neither can be asked, it says so and records nothing.
 
 Use [state unlock](../../cli/README.md#042-another_run_holds_an_address) only after the holder stops. The command targets conflicting claims from its first read and lists the holders whose claims it ended in `removed`. A later claim survives even when the same worker acquired it. Use `state inspect` to see who holds the address now.
 
@@ -425,7 +421,7 @@ If production has another branch than the default one, commit the workflow file 
 
 Plan, deployment and maintenance jobs need access to the same [state](definition.md#05-stores) and to systems they read or change. For the PostgreSQL example, supply `PGPASSWORD` and `ZIRBANA_ROOT_KEY` on each runner or as GitHub Actions secrets available to each job. Only the `delivery` step imports these secrets. An unset or empty secret leaves the runner's value in place. A separate S3 bucket can hold [backups](backup-and-movement.md).
 
-With shared state, jobs can run on different machines. The first plan keeps its key in the state of the environment, sealed to the state readers, until its release has taken place. Without `state`, every job and reporting retry needs the same persistent `~/.zirbana/store`. The workflow output alone cannot carry a local deployment to a fresh runner.
+With shared state, jobs can run on different machines. The first plan keeps its key in the state of the environment, sealed to the state readers. The key ends with the release of that plan. If the workflow run ends without a release, the key ends with the delivery record of the plan. Without `state`, every job and reporting retry needs the same persistent `~/.zirbana/store`. The workflow output alone cannot carry a local deployment to a fresh runner.
 
 Each job requests `id-token: write` for GitHub OIDC. Configure the supplier to trust the GitHub environments that need access, by the subject `repo:<owner>/<repo>:environment:<name>`. Repositories created, renamed or transferred after 15 July 2026 have their IDs in it: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<name>`. Set Actions variables for AWS (`AWS_ROLE_ARN`, `AWS_REGION`), Google Cloud (`GOOGLE_WORKLOAD_IDENTITY_PROVIDER`), Azure (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`), Doppler (`DOPPLER_SERVICE_IDENTITY_ID`) or OpenBao (`BAO_ADDR`, `BAO_JWT_ROLE`). Supply other [credentials](security.md) separately.
 

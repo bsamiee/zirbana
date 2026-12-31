@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** Image and network of a Droplet to create. */
 export type Launch = {
@@ -28,7 +29,7 @@ export type DropletOptions = {
 };
 
 /** A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing. */
-export interface Droplet extends Declared<"digitalocean.droplet"> {}
+export interface Droplet extends values.Declared<"digitalocean.droplet"> {}
 
 /** A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing. */
 function droplet(options: DropletOptions): Droplet;
@@ -47,7 +48,7 @@ export type PostgresOptions = {
 };
 
 /** DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-export interface Postgres extends Declared<"digitalocean.postgres"> {}
+export interface Postgres extends values.Declared<"digitalocean.postgres"> {}
 
 /** DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
 function postgres(options: PostgresOptions): Postgres;
@@ -63,7 +64,7 @@ export type SpacesOptions = {
 };
 
 /** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
-export interface Spaces extends Declared<"digitalocean.spaces"> {}
+export interface Spaces extends values.Declared<"digitalocean.spaces"> {}
 
 /** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
 function spaces(options: SpacesOptions): Spaces;
@@ -74,7 +75,7 @@ function spaces(...stated: unknown[]): unknown {
 export type VpcOptions = { readonly credential?: string };
 
 /** DigitalOcean VPC network in one region. */
-export interface Vpc extends Declared<"digitalocean.vpc"> {}
+export interface Vpc extends values.Declared<"digitalocean.vpc"> {}
 
 /** DigitalOcean VPC network in one region. */
 function vpc(region: string, options?: VpcOptions): Vpc;
@@ -97,7 +98,7 @@ export type ZoneOptions = {
 };
 
 /** DigitalOcean DNS zone in the account selected by the credentials. */
-export interface Zone extends Declared<"digitalocean.zone"> {}
+export interface Zone extends values.Declared<"digitalocean.zone"> {}
 
 /**
  * DigitalOcean DNS zone in the account selected by the credentials.

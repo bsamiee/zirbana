@@ -2,49 +2,39 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 
-use futures::future::join_all;
-use itertools::{Either, Itertools};
+use futures::future::OptionFuture;
+use itertools::{Either, Itertools, chain};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::app::App;
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
-use zirbana_accounts::{Lookup, Refusal};
-use zirbana_docker::{Docker, Label, Project};
-use zirbana_provisioning::errors::{ChangeError, Fault, Pending, StepError};
-use zirbana_provisioning::execution::{Execution, Step, Unfinished};
+use zirbana_docker::{Label, ProjectClient};
+use zirbana_provisioning::errors::{ChangeError, Fault};
+use zirbana_provisioning::execution::{Execution, Finding, Step, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph, waiting};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Outcome, Record, Request, Waiting};
 use zirbana_state::Scope;
 
 use crate::DeploymentError;
-use crate::application::runtime::Attempts;
-use crate::application::task;
+use crate::application::{Attempts, task};
 use crate::changes::execution::Executor;
-use crate::changes::{change, machine_address};
-use crate::continuity::{self, replacement};
-use crate::definition::target;
 use crate::errors::refused;
+use crate::host::each;
 use crate::host::ownership::{Component, labelled};
-use crate::host::{Host, Run};
-use crate::machines::connections::Connections;
-use crate::machines::servers;
-use crate::network::ingress::dns;
-use crate::operator::Operator;
-use crate::releases::machines::replacements;
-use crate::releases::steps::Steps;
+use crate::operator::{Claimed, Operator};
 use crate::state::release::Contents;
-use crate::state::work::lifecycle::ChangeStage;
+use crate::state::work::lifecycle::MachineStage;
 use crate::state::work::routes::Publication;
 use crate::state::work::servers::ReplacementStage;
-use crate::state::work::workloads::{Attempt, Process, TaskRun};
-use crate::state::work::{Infrastructure, Resource, Staged, Work};
-use crate::state::{Claim, Snapshot, claimed, environment_address};
+use crate::state::work::steps::StepKind;
+use crate::state::work::workloads::{Attempt, TaskRun};
+use crate::state::work::{Infrastructure, Receipt, Work};
+use crate::state::{DeploymentIdentity, Snapshot, claimed, environment_address};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,8 +44,8 @@ use crate::state::{Claim, Snapshot, claimed, environment_address};
 pub enum Settlement {
     #[display("settled{}", object.as_ref().map_or_default(|object| format!(" with {object}")))]
     Settled { object: Option<String> },
-    #[display("closed ({reason}){}", left.as_ref().map_or_default(|left| format!(". It left {left}, which `destroy` lists")))]
-    Closed { reason: String, left: Option<String> },
+    #[display("closed ({reason}){}{}", left.as_ref().map_or_default(|left| format!(". It left {left}, which `destroy` lists")), risk.as_ref().map_or_default(|risk| format!(". {risk}")))]
+    Closed { reason: String, left: Option<String>, risk: Option<String> },
     #[display("waiting since {since} ({reason})")]
     Waiting {
         #[schemars(with = "String")]
@@ -67,59 +57,88 @@ pub enum Settlement {
 }
 
 impl Settlement {
-    pub(super) fn of(record: Option<&Record<Infrastructure>>, id: Uuid, failure: Option<&DeploymentError>) -> Self {
-        let request = record.and_then(|record| record.requests().find(|request| request.id == id));
-        let is_told = |waiting: &&Waiting| matches!(failure.and_then(|failure| failure.pending()), Some(Pending::Awaiting(told)) if *told == waiting.reason);
+    fn of(request: Option<&Request<Infrastructure>>, failure: Option<&DeploymentError>) -> Self {
+        let rejection = failure.and_then(|failure| match &failure.find::<ChangeError<Address>>()?.fault {
+            Fault::Rejected { waiting, .. } => Some(waiting.as_ref()),
+            _ => None,
+        });
         match (request, failure) {
             (Some(Request { outcome: Some(Outcome { result: Ok(outputs), .. }), .. }), _) => Self::Settled { object: outputs.values.object().map(|object| object.identity.id.clone()) },
-            (Some(rejected @ Request { outcome: Some(Outcome { result: Err(reason), .. }), .. }), _) =>
-                Self::Closed { reason: reason.clone(), left: rejected.object().map(|object| object.identity.id.clone()) },
-            (Some(Request { waiting, .. }), Some(_)) if let Some(Waiting { since, reason, .. }) = waiting.as_ref().filter(is_told) => Self::Waiting { since: *since, reason: reason.clone() },
-            (Some(_), None) => Self::Closed { reason: "nothing of it is under way any more, and the next `apply` goes on with it".to_owned(), left: None },
-            (None, None) => Self::Settled { object: None },
-            (_, Some(failure)) => Self::unanswered(failure),
+            (Some(request), _) if request.is_rejected() || rejection.is_some() || failure.is_none() => {
+                let unpaid = |Waiting { reason, .. }: &Waiting| {
+                    let next = "A payment can settle hours later and bring a server that is billed and that no record names. Look at the account again before `apply` orders another";
+                    format!("Its supplier had not finished it: {reason}. {next}")
+                };
+                let (reason, left) = match &request.outcome {
+                    Some(Outcome { result: Err(reason), .. }) => (reason.clone(), request.object().map(|object| object.identity.id.clone())),
+                    Some(_) | None => ("nothing of it is under way any more, and the next `apply` goes on with it".to_owned(), None),
+                };
+                Self::Closed { reason, left, risk: rejection.flatten().map(unpaid) }
+            }
+            (Some(open), Some(failure))
+                if failure.is_awaited()
+                    && let Some(Waiting { since, reason, .. }) = open.waiting() =>
+                Self::Waiting { since, reason },
+            (_, Some(failure)) => {
+                let next = if failure.is_unfinished() { ". Run the command that ordered it again to continue" } else { "" };
+                Self::Open { reason: format!("{}{next}", Report::new(failure)) }
+            }
+            (_, None) => Self::Settled { object: None },
         }
     }
 
-    pub(super) fn unanswered(failure: &DeploymentError) -> Self {
-        let next = if failure.is_unfinished() { ". Run the command that ordered it again to continue" } else { "" };
-        Self::Open { reason: format!("{}{next}", Report::new(failure)) }
-    }
-
-    #[must_use]
     pub const fn is_open(&self) -> bool { matches!(self, Self::Waiting { .. } | Self::Open { .. }) }
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct Decision {
-    pub environment: Name,
-    pub address: Address,
-    pub request: Uuid,
-    pub settlement: Settlement,
-    pub risk: Option<String>,
+// --- [REPORTS]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Requests {
+    All,
+    Machine(Id<{ Kind::Machine }>),
+    One { request: Uuid, object: Option<String> },
 }
 
-impl fmt::Display for Decision {
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Recovery {
+    pub environment: Name,
+    pub machine: Option<Name> = None,
+    pub pending: Option<DeploymentIdentity> = None,
+    pub unrecorded: BTreeSet<Name> = BTreeSet::new(),
+    pub resources: BTreeMap<Address, Settlement>,
+}
+
+impl Recovery {
+    pub fn is_partial(&self) -> bool { self.machine.is_none() && self.pending.is_some() || self.resources.values().any(Settlement::is_open) }
+}
+
+impl fmt::Display for Recovery {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { address, request, settlement, risk, .. } = self;
-        writeln!(out, "Request {request} of {address} is {settlement}")?;
-        risk.iter().try_for_each(|risk| writeln!(out, "{risk}"))
+        writeln!(out, "Recovery of {}", self.environment)?;
+        self.pending.iter().try_for_each(|release| {
+            let command = release.restores.map_or("apply", |_| "rollback");
+            writeln!(out, "Release {} is pending. Run `{command}` to finish it", release.revision)
+        })?;
+        self.unrecorded.iter().try_for_each(|machine| writeln!(out, "{machine} has no recorded identity"))?;
+        self.resources.iter().try_for_each(|(address, settlement)| writeln!(out, "{address} is {settlement}"))
     }
 }
 
-pub(super) struct Engine {
-    docker: Docker,
-    pub(super) interrupted: BTreeMap<String, Address>,
+// --- [ENGINES]
+
+struct Engine {
+    docker: ProjectClient,
+    interrupted: BTreeMap<String, Address>,
 }
 
 impl Engine {
-    pub(super) async fn observe(connections: &Connections<'_>, machine: &Machine, project: &Project, state: &Snapshot) -> Result<Self, DeploymentError> {
-        let access = Box::pin(servers::observe(connections, machine, state)).await?;
-        let docker = connections.operator.engine(&access.connected(machine.id.name())?)?;
-        let replacements = docker.replacements(project).await?;
-        let containers = if replacements.is_empty() { Vec::new() } else { docker.project_containers(project).await? };
+    async fn observe(operator: &Operator<'_>, machine: &Machine, state: &Snapshot) -> Result<Self, DeploymentError> {
+        let access = Box::pin(operator.access(machine, state)).await?;
+        let docker = operator.engine(&access.connected(machine.id.name())?)?;
+        let replacements = docker.replacements().await?;
+        let containers = if replacements.is_empty() { Vec::new() } else { docker.summaries().await? };
         let owners = containers.iter().filter_map(|container| owner(state, &machine.id, container.labels.as_ref())).collect::<BTreeMap<_, _>>();
-        let unknown = machine_address(machine.id.name(), Some(Segment::Runtime));
+        let unknown = Address::from(StepKind::Runtime(machine.id.name()));
         let interrupted = replacements.into_iter().map(|name| {
             let owner = owners.get(&name).unwrap_or(&unknown).clone();
             (name, owner)
@@ -127,20 +146,21 @@ impl Engine {
         Ok(Self { docker, interrupted: interrupted.collect() })
     }
 
-    async fn recover(&self, operator: &Operator<'_>, state: &Snapshot, docker: &Docker, runtime: &Address) -> Result<(), DeploymentError> {
-        let waiting = replacement::waiting(operator, state)?;
+    async fn recover(&self, operator: &Operator<'_>, state: &Snapshot, docker: &ProjectClient, runtime: &Address) -> Result<(), DeploymentError> {
+        let waiting = operator.waiting_writers(state)?;
         let blocked = self.interrupted.values().filter(|owner| waiting.contains(*owner) || !waiting.is_empty() && *owner == runtime);
         DeploymentError::all(blocked.map(|owner| refused(owner, "finish restoring its data before resuming an interrupted replacement")))?;
-        Ok(docker.recover_replacements(&operator.project, |name| self.interrupted.contains_key(name)).await?)
+        Ok(docker.recover(|name| self.interrupted.contains_key(name)).await?)
     }
 }
+
+// --- [RECIPIENTS]
 
 #[derive(Clone, Copy)]
 enum Recipient {
     Supplier,
     Successor,
     Zone,
-    Archive,
     Task,
 }
 
@@ -152,174 +172,79 @@ impl Recipient {
         };
         let next = match work {
             Work::RestoredServer(_) if let Some(ReplacementStage::Moving(_)) = record.stage() => "has a restored server, to which apps still move. Run `apply` to finish it",
-            Work::Machine(_)
-            | Work::Retirement(_)
-            | Work::HostedServer(_)
-            | Work::RestoredServer(_)
-            | Work::Disk(_)
-            | Work::Attachment(_)
-            | Work::Detachment(_)
-            | Work::Snapshot(_)
-            | Work::Image(_)
-            | Work::Address(_)
-            | Work::HostedFilesystem(_)
-            | Work::MountTarget(_)
-            | Work::Network(_)
-            | Work::Zone(_)
-            | Work::Tunnel(_) => return Ok(Self::Supplier),
             Work::Route(_) => return Ok(Self::Zone),
-            Work::Archive(_) => return Ok(Self::Archive),
             Work::Process(_) => return Ok(Self::Task),
-            Work::Release(_) => return Err(between_releases(address, open)),
+            Work::Release(_) => {
+                let stage = open.receipt.as_ref().map_or("planned", Receipt::stage);
+                let next = "Repeat the `apply` or `rollback` that began it to finish it, or replace it with the definition as it is now by `apply`";
+                return Err(refused(address, format!("is between two releases, at the stage `{stage}`. {next}")));
+            }
             Work::Ingress(_) | Work::Routes(_) => "has routes that nothing confirmed. Run `apply` to finish them",
-            Work::MachineChange(_) if let Some(ChangeStage::Ordering { .. }) = record.stage() => return Ok(Self::Successor),
-            Work::MachineAddition(_) | Work::MachineLoss(_) | Work::MachineChange(_) => "is a change of the whole machine. `zirbana machine status` says what it waits for",
+            Work::MachineOperation(_) if let Some(MachineStage::Ordering { .. }) = record.stage() => return Ok(Self::Successor),
+            Work::MachineOperation(_) => "is a change of the whole machine. `zirbana machine status` says what it waits for",
             Work::Takeover(_) => "is a failover on its way. `zirbana database status` says what it waits for",
             Work::Restoration(_) | Work::ServerRecovery(_) => "has an unfinished restore. Repeat its `backup restore`, apply its saved plan, or give it up with `--withdraw`",
             Work::Rotation(_) => "is an unfinished rotation. `rotate` shows what is left, and finishes it with `--apply`",
             Work::ZoneMove(_) => "moves to another provider. Each `apply` and the controller go on with it",
             Work::ArchiveServer(_) => "is a server for copies that a sanitized backup left unfinished. The next `backup create --sanitized` or `backup prune --apply` settles it",
-            Work::CopiedServer(_) => "is a copy of a database server that a sanitized backup left. The next `backup create --sanitized`, `backup prune --apply` or `destroy` removes it",
+            Work::ServerCopy(_) => "is a copy of a database server that a sanitized backup left. The next `backup create --sanitized`, `backup prune --apply` or `destroy` removes it",
             Work::Load(_) => "is an interrupted copy. The next `apply` empties what it had begun to write",
+            work if work.is_supplied() || matches!(work, Work::Retirement(_) | Work::Attachment(_) | Work::Detachment(_)) => return Ok(Self::Supplier),
             _ if open.action == Action::Remove => "is an unfinished removal. Repeat the `destroy` or `apply` that began it",
-            Work::None
-            | Work::Artifacts(_)
-            | Work::Container(_)
-            | Work::Server(_)
-            | Work::Disposal(_)
-            | Work::Database(_)
-            | Work::Share(_)
-            | Work::Message(_)
-            | Work::Endpoint(_)
-            | Work::Login(_)
-            | Work::Runtime(_)
-            | Work::Daemon(_)
-            | Work::Duty(_)
-            | Work::Cluster(_)
-            | Work::Filesystem(_)
-            | Work::Volume(_)
-            | Work::Export(_)
-            | Work::Unexport(_)
-            | Work::Mount(_)
-            | Work::Unmount(_)
-            | Work::Membership(_)
-            | Work::Mesh(_)
-            | Work::Account(_)
-            | Work::Certificate(_)
-            | Work::Copying(_)
-            | Work::Parts(_)
-            | Work::Effects(_) => "is unfinished. Run `apply` to finish it",
+            _ => "is unfinished. Run `apply` to finish it",
         };
         Err(refused(address, next))
     }
 
-    async fn settle(self, steps: &Steps<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>, object: Option<&str>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let Steps { connections: Connections { environment, operator, .. }, claim, dockers, .. } = steps;
-        let address = &step.change.address;
-        match self {
-            Self::Supplier => {
-                object.into_iter().for_each(|object| step.identify(object));
-                Box::pin(steps.perform(step, None, object)).await?.ok_or_else(|| refused(address, "names nothing a supplier holds"))
-            }
-            Self::Successor => {
-                object.into_iter().for_each(|object| step.identify(object));
-                Box::pin(replacements::settle(steps.connections, steps.state, step, object)).await
-            }
-            Self::Zone => Box::pin(dns::confirm(operator.supplier_accounts().await?, step)).await,
-            Self::Archive => {
-                let archived = (&operator.document.backend, environment.id.name());
-                let settled = Box::pin(continuity::settle(archived, operator.supplier_accounts().await?, claim, address, &step.request)).await?;
-                settled.ok_or_else(|| refused(address, "stored no archive, so its request is closed. Run `backup create` to capture the database again"))
-            }
-            Self::Task => {
-                let Some(Attempt::Started(run)) = step.receipt().and_then(Process::receipt).cloned() else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
-                match run.target.as_ref().and_then(ComputeTarget::try_as_cluster_ref).cloned() {
-                    Some(cluster) => {
-                        let namespace = steps.connections.namespace_on(&cluster, &claim.state(), Some(claim)).await?;
-                        Box::pin(task::resume(Attempts::Cluster(&namespace), run, step)).await
-                    }
-                    None => {
-                        let docker = run.machine().and_then(|machine| dockers.get(machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
-                        Box::pin(task::resume(Attempts::Machine(docker), run, step)).await
-                    }
-                }
-            }
+    fn finding(self, object: Option<String>) -> Result<Finding, &'static str> {
+        match (self, object) {
+            (Self::Task, Some(_)) => Err("is a task, which makes no object. Settle it as absent to run it again"),
+            (Self::Zone, _) => Err("has DNS records that nothing confirmed. Run `apply` to finish them"),
+            (Self::Supplier | Self::Successor, Some(object)) => Ok(Finding::Object(object)),
+            (Self::Supplier | Self::Successor | Self::Task, None) => Ok(Finding::Nothing("an operator found that it made nothing".to_owned())),
         }
     }
 
-    async fn shows_nothing(self, operator: &Operator<'_>, (address, open): (&Address, &Request<Infrastructure>), failure: &DeploymentError) -> Result<bool, DeploymentError> {
-        let is_missing = |leaf: &DeploymentError| match leaf {
-            DeploymentError::Change(ChangeError { fault, .. }) => matches!(fault, Fault::Unresolved(_) | Fault::Unfinished(Pending::Unobserved)),
-            DeploymentError::Provider(error) => matches!(error.refusal(), Some(Refusal::Absent | Refusal::Replaced | Refusal::Foreign)),
-            _ => false,
-        };
-        Ok(match self {
-            Self::Supplier | Self::Successor => failure.leaves(None).all(|(_, leaf)| is_missing(leaf)) || awaits_payment(operator, (address, open), failure).await?,
-            Self::Task => matches!(failure, DeploymentError::Resource { .. }) || matches!(open.receipt.as_ref().and_then(Process::receipt), Some(Attempt::Started(TaskRun { exit: Some(_), .. }))),
-            Self::Archive => true,
-            Self::Zone => false,
-        })
-    }
-
-    fn risk(self, failure: &DeploymentError) -> Option<String> {
-        let (Self::Supplier | Self::Successor, Some(Pending::Awaiting(reason))) = (self, failure.pending()) else { return None };
-        let warning = "A payment can settle hours later and bring a server that is billed and that no record names. Look at the account again before `apply` orders another";
-        Some(format!("Its supplier had not finished it: {reason}. {warning}"))
-    }
-
-    async fn give_up(self, claim: &Claim, address: &Address, open: &Request<Infrastructure>, apps: &[App]) -> Result<(), DeploymentError> {
+    async fn settle(self, suppliers: &Suppliers<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let Suppliers { claimed, state, .. } = suppliers;
+        let address = &step.change.address;
         match self {
-            Self::Supplier | Self::Successor => {
-                let abandoned = claim.record(address, |stored| stored.abandon(open.id, "an operator found that it made nothing".to_owned())).await?;
-                abandoned.map_err(|fault| ChangeError { address: address.clone(), request: Some(open.id), fault }.into())
-            }
-            Self::Task => task::run_again(claim, address, open, open.receipt.as_ref().and_then(Process::receipt), Some(apps)).await,
-            Self::Archive => Ok(claim.record(address, |stored| stored.reject("an operator found that no store holds its archive".to_owned())).await?),
-            Self::Zone => Ok(()),
+            Self::Supplier => Box::pin(suppliers.perform(step, None)).await,
+            Self::Successor => Box::pin(claimed.settle_successor(state, step)).await,
+            Self::Zone => Box::pin(claimed.confirm_records(step)).await,
+            Self::Task => match (Box::pin(follow(suppliers, step)).await, step.finding()) {
+                (Err(failure), Some(Finding::Nothing(reason))) if is_over(&failure, &step.request) => {
+                    claimed.claim.run_again(address, &step.request, Some(&claimed.document.apps)).await?;
+                    Err(ChangeError { address: address.clone(), request: Some(step.request.id), fault: Fault::Rejected { reason: reason.clone(), waiting: None } }.into())
+                }
+                (followed, _) => followed,
+            },
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [REQUESTS]
+
 fn owner(state: &Snapshot, machine: &Id<{ Kind::Machine }>, labels: Option<&HashMap<String, String>>) -> Option<(String, Address)> {
     let owner = match Component::read(labels)? {
         Component::Process { process, .. } => Address::from(&process.app),
         Component::Container(id) => Address::from(&id),
         Component::Service { instance, .. } => state.services.address(&instance),
-        Component::Ingress | Component::Tunnel(_) => machine_address(machine.name(), Some(Segment::Ingress)),
+        Component::Ingress | Component::Tunnel(_) => StepKind::Proxy(machine.name()).into(),
     };
     Some((labelled(labels, Label::Name)?.to_owned(), owner))
 }
 
-async fn awaits_payment(operator: &Operator<'_>, (address, open): (&Address, &Request<Infrastructure>), failure: &DeploymentError) -> Result<bool, DeploymentError> {
-    let is_told = matches!(failure.pending(), Some(Pending::Awaiting(reason)) if open.waiting.as_ref().is_some_and(|waiting| waiting.reason == *reason));
-    let mut machines = operator.environment.into_iter().flat_map(|named| &named.machines);
-    let capacity = match &open.work {
-        Work::Machine(order) => Some(&order.capacity),
-        Work::MachineChange(_) => machines.find(|machine| Address::from(&machine.id) == address.subject()).map(|machine| &machine.capacity),
-        _ => None,
-    };
-    let (true, Some(capacity)) = (is_told, capacity) else { return Ok(false) };
-    let account = operator.supplier_accounts().await?.compute(capacity, None).await?;
-    let machines = account.machines();
-    let marked = join_all(open.owners().map(|owner| machines.read(Lookup::Owner(owner)))).await;
-    Ok(marked.into_iter().process_results(|mut marked| marked.all(|server| server.is_none()))?)
-}
-
-fn between_releases(address: &Address, open: &Request<Infrastructure>) -> DeploymentError {
-    let stage = open.receipt.as_ref().map_or("planned", Staged::stage);
-    refused(address, format!("is between two releases, at the stage `{stage}`. Repeat the `apply` or `rollback` that began it to finish it, or replace it with the definition as it is now by `apply`"))
-}
-
-pub(super) fn requests<'state>(state: &'state Snapshot, environment: &Environment, machine: Option<&Name>) -> Vec<(Address, &'state Record<Infrastructure>, &'state Request<Infrastructure>)> {
+fn requests_on<'state>(state: &'state Snapshot, environment: &Environment, machine: Option<&Name>) -> Vec<(Address, &'state Request<Infrastructure>)> {
     let requests = state.all_records().filter_map(|(address, record)| Some((address, record, record.last().filter(|last| last.outputs().is_none())?)));
-    let Some(machine) = machine else { return requests.collect() };
+    let Some(machine) = machine else { return requests.map(|(address, _, request)| (address, request)).collect() };
     let declared = state.declared.as_deref().unwrap_or(environment);
     let is_here = |place: &ComputeTarget| place.try_as_machine_ref().is_some_and(|id| id.name() == machine);
-    let serves = |publication: &Publication| publication.backends().any(|(_, place)| is_here(place)) || publication.routes.served().any(|(carrier, _)| is_here(&carrier.place()));
+    let serves = |publication: &Publication| publication.backends().any(|(_, place)| is_here(place)) || publication.routes.serving.keys().any(|carrier| is_here(&carrier.place()));
     let starts = |record: &Record<Infrastructure>| {
-        let stage = record.open().and_then(|open| Contents::receipt(open.receipt.as_ref()?));
+        let stage = record.open().and_then(|open| open.receipt_of::<Contents>());
         stage.is_some_and(|stage| stage.images.keys().any(is_here))
     };
     let holds = |address: &Address| {
@@ -334,101 +259,145 @@ pub(super) fn requests<'state>(state: &'state Snapshot, environment: &Environmen
         }
         [Segment::App(_), Segment::Process(_)] => TaskRun::latest(record).is_some_and(|run| run.machine().is_some_and(|id| id.name() == machine)),
         [Segment::Operation, Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel] => state.entrances.is_empty() || state.entered().any(|(on, _)| on.name() == machine),
-        [.., Segment::Backup] =>
-            address.parent().is_some_and(|owner| state.services.home(&owner).is_some_and(|(instance, _)| state.writer(instance).is_ok_and(|server| server.machine.map(Id::name) == Some(machine)))),
         _ => holds(address).is_some_and(|id| id.name() == machine),
     };
-    requests.filter(|(address, record, _)| is_on(address, record)).collect()
+    requests.filter(|(address, record, _)| is_on(address, record)).map(|(address, _, request)| (address, request)).collect()
 }
 
-pub(super) async fn settle(
-    run: &Run,
-    operator: &Operator<'_>,
-    named: &Environment,
-    claim: &Claim,
-    requests: &BTreeMap<Address, Option<&str>>,
-    engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
-) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
-    let state = claim.state();
-    let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| machine_address(machine.name(), Some(Segment::Runtime))).collect::<BTreeSet<_>>();
-    let recovering = interrupted.iter().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Work::None) });
-    let unfinished = requests.keys().filter_map(|address| {
-        let record = state.record(address)?;
-        Some((address, record, record.open()?))
-    });
-    let (resumed, undecided): (Vec<_>, BTreeMap<_, _>) = unfinished.partition_map(|(address, record, request)| match Recipient::of(address, record, request) {
-        Ok(recipient) => Either::Left(((address.clone(), recipient), Change { after: interrupted.clone(), ..request.resumed(address.clone()) })),
-        Err(refusal) => Either::Right((address.clone(), Err(refusal))),
-    });
-    let (recipients, resumed): (BTreeMap<_, _>, Vec<_>) = resumed.into_iter().unzip();
-    let graph = Graph::new(resumed.into_iter().chain(recovering), [])?;
-    let recorded = state.declared.as_deref().unwrap_or(named);
-    let added = named.machines.iter().filter(|machine| recorded.machines.iter().all(|known| known.id != machine.id));
-    let environment = Environment { machines: recorded.machines.iter().chain(added).cloned().collect(), ..recorded.clone() };
-    let connections = operator.connections(&environment);
-    let dockers = engines.iter().map(|(machine, engine)| (machine.clone(), claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
-    let ingress = named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route));
-    let steps = Steps { run, connections: &connections, claim, state: &state, ingress, dockers: &dockers, .. };
-    let settling = Executor { run, claim, settles: true, .. }.execute(graph, async |step| {
-        let address = &step.change.address;
-        match (address.segments(), recipients.get(address)) {
-            ([Segment::Machine(name), Segment::Runtime], _) if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) =>
-                engine.recover(operator, &state, docker, address).await.map(|()| Outputs::default()),
-            (_, Some(recipient)) => Box::pin(recipient.settle(&steps, step, requests.get(address).copied().flatten())).await,
-            (_, None) => Err(refused(address, "has no open request")),
-        }
-    });
-    let Execution { completed, unfinished } = settling.await.uninterrupted()?;
-    claim.require_current().await?;
-    let settled = completed.into_keys().map(|address| (address, Ok(())));
-    let open = unfinished.into_iter().map(|(address, unfinished)| match unfinished {
-        Unfinished::Pending(failure) | Unfinished::Failed(failure) => (address, Err(failure)),
-        Unfinished::Withheld(needs) => {
-            let reason = refused(&address, waiting(&needs).to_string());
-            (address, Err(reason))
-        }
-    });
-    Ok(undecided.into_iter().chain(settled).chain(open).collect())
+// --- [TASKS]
+
+async fn follow(Suppliers { claimed, dockers, .. }: &Suppliers<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    let address = &step.change.address;
+    let Some(Attempt::Started(run)) = Attempt::of(&step.request).cloned() else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
+    let cluster = run.target.as_ref().and_then(ComputeTarget::try_as_cluster_ref);
+    let namespace = OptionFuture::from(cluster.map(|cluster| claimed.namespace(cluster))).await.transpose()?;
+    let attempts: &dyn Attempts = match (&namespace, run.machine().and_then(|machine| dockers.get(machine.name()))) {
+        (Some(namespace), _) => namespace,
+        (None, Some(docker)) => &docker.docker,
+        (None, None) => return Err(refused(address, "ran on a machine that is unavailable")),
+    };
+    task::resume(attempts, run, step).await
 }
 
-pub async fn decide(run: &Run, document: &Document, host: &Host, environment: &Name, request: Uuid, object: Option<&str>) -> Result<Decision, DeploymentError> {
-    let named = target::environment(document, environment)?;
-    let operator = Operator::connecting(run, document, Some(named), host);
-    let state = run.bounded(async || operator.state().await).await?;
-    let open = state.all_records().find_map(|(address, record)| Some((address, record, record.open().filter(|open| open.id == request)?)));
-    let open = open.ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: format!("no open request has the ID {request}. `state inspect` lists them") })?;
-    let (address, record, sent) = open;
-    let (address, recipient) = (&address, Recipient::of(&address, record, sent)?);
-    let refusal = match (recipient, object) {
-        (Recipient::Task, Some(_)) => Some("is a task, which makes no object. Settle it as absent to run it again"),
-        (Recipient::Archive, Some(_)) => Some("is an archive, which its store finds by this request. Run `state repair` to ask that store, or settle it as absent"),
-        (Recipient::Zone, _) => Some("has DNS records that nothing confirmed. Run `apply` to finish them"),
-        (Recipient::Supplier | Recipient::Successor, _) | (Recipient::Task | Recipient::Archive, None) => None,
-    };
-    refusal.map_or(Ok(()), |reason| Err(refused(address, reason)))?;
-    let machine = TaskRun::latest(record).and_then(|run| run.machine().cloned()).filter(|machine| named.machines.iter().any(|declared| declared.id == *machine));
-    let engines = match machine {
-        Some(machine) => {
-            let connected = run.bounded(async || operator.docker(Some(machine.name()), &state).await).await;
-            let docker = connected.map_err(|error| error.during(format!("ask {machine} whether {address} still runs")))?;
-            BTreeMap::from([(machine, Engine { docker, interrupted: BTreeMap::new() })])
-        }
-        None => BTreeMap::new(),
-    };
-    let scope = Scope::write([claimed(address)]).reading([environment_address()]);
-    let deciding = operator.claimed(run, scope, format!("state settle {environment} {request}"), async |claim| {
-        let sent = || claim.state().record(address).and_then(Record::open).filter(|sent| sent.id == request).cloned();
-        sent().ok_or_else(|| ChangeError { address: address.clone(), request: Some(request), fault: Fault::Stale })?;
-        let settled = settle(run, &operator, named, claim, &BTreeMap::from([(address.clone(), object)]), &engines).await?.remove(address);
-        let (failure, risk) = match (settled.and_then(Result::err), sent()) {
-            (Some(failure), Some(open)) if object.is_none() && recipient.shows_nothing(&operator, (address, &open), &failure).await? => {
-                recipient.give_up(claim, address, &open, &document.apps).await?;
-                (None, recipient.risk(&failure))
+fn is_over(failure: &DeploymentError, request: &Request<Infrastructure>) -> bool {
+    matches!(failure, DeploymentError::Resource { .. }) || matches!(Attempt::of(request), Some(Attempt::Started(TaskRun { exit: Some(_), .. })))
+}
+
+// --- [SETTLEMENT]
+
+impl Claimed<'_> {
+    async fn settle_requests(&self, open: &BTreeMap<Address, Uuid>, finding: Finding, engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>) -> Result<BTreeMap<Address, Settlement>, DeploymentError> {
+        let state = self.state();
+        let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| Address::from(StepKind::Runtime(machine.name()))).collect::<BTreeSet<_>>();
+        let recovering = interrupted.iter().map(|runtime| Change { recorded: false, basis: None, ..state.change(runtime.clone(), Action::Run, Work::None) });
+        let resumed = open.iter().filter(|(address, _)| !interrupted.contains(*address)).filter_map(|(address, id)| {
+            let request = state.record(address)?.open().filter(|request| request.id == *id)?;
+            Some(Change { after: interrupted.clone(), ..request.resumed(address.clone()) })
+        });
+        let graph = Graph::new(resumed.chain(recovering), [])?;
+        let recorded = state.declared.as_deref().unwrap_or(self.environment);
+        let added = self.environment.machines.iter().filter(|machine| recorded.machines.iter().all(|known| known.id != machine.id));
+        let environment = Environment { machines: recorded.machines.iter().chain(added).cloned().collect(), ..recorded.clone() };
+        let operator = self.with_environment(&environment);
+        let dockers = engines.iter().map(|(machine, engine)| (machine.name().clone(), self.claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
+        let ingress = self.environment.public_ingress(self.addressed_routes().0.iter().map(|(_, route)| route));
+        let suppliers = Suppliers { claimed: Claimed::new(&operator, self.claim), state: &state, ingress, dockers: &dockers, .. };
+        let settling = Executor { claimed: self.context(), settles: Some(finding), .. }.execute(graph, async |step| {
+            let address = &step.change.address;
+            match StepKind::of(address) {
+                Some(StepKind::Runtime(name)) if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)).filter(|_| interrupted.contains(address)) =>
+                    engine.recover(self, &state, docker, address).await.map(|()| Outputs::default()),
+                _ => {
+                    let record = state.record(address).ok_or_else(|| refused(address, "has no open request"))?;
+                    Box::pin(Recipient::of(address, record, &step.request)?.settle(&suppliers, step)).await
+                }
             }
-            (failure, _) => (failure, None),
+        });
+        let Execution { completed, unfinished } = settling.await.uninterrupted()?;
+        self.claim.require_current().await?;
+        let state = self.state();
+        let judged = |address: Address, failure: Option<&DeploymentError>| {
+            let request = open.get(&address).and_then(|id| state.record(&address)?.requests().find(|request| request.id == *id));
+            let settlement = Settlement::of(request, failure);
+            (address, settlement)
         };
-        Ok((Settlement::of(claim.state().record(address), request, failure.as_ref()), risk))
-    });
-    let (settlement, risk) = deciding.await?;
-    Ok(Decision { environment: environment.clone(), address: address.clone(), request, settlement, risk })
+        let left = unfinished.into_iter().map(|(address, unfinished)| match unfinished {
+            Unfinished::Pending(failure) | Unfinished::Failed(failure) => judged(address, Some(&failure)),
+            Unfinished::Withheld(needs) => {
+                let failure = refused(&address, waiting(&needs).to_string());
+                judged(address, Some(&failure))
+            }
+        });
+        Ok(completed.into_keys().map(|address| judged(address, None)).chain(left).collect())
+    }
+}
+
+impl Operator<'_> {
+    pub async fn settle(&self, requests: Requests) -> Result<Recovery, DeploymentError> {
+        let state = &self.state().await?;
+        let selected = match &requests {
+            Requests::All => None,
+            Requests::Machine(machine) => Some(machine),
+            Requests::One { request, object } => return self.settle_one(state, *request, object.clone()).await,
+        };
+        let machines = match selected {
+            Some(id) if self.environment.retire_machines.iter().any(|retired| retired.machine == *id) => Vec::new(),
+            Some(id) => vec![self.require(id)?],
+            None => self.environment.hosts().collect(),
+        };
+        let is_recorded = |machine: &&Machine| state.hosts.contains_key(&machine.id) || state.record(&(&machine.id).into()).is_some_and(|record| record.current.is_some());
+        let (recorded, unrecorded): (Vec<_>, Vec<_>) = machines.into_iter().partition(is_recorded);
+        let observing = self.run.bounded(async || Ok::<_, DeploymentError>(each(recorded, self.run.parallel, async |machine| (&machine.id, Engine::observe(self, machine, state).await)).await));
+        let runtime = |machine: &Id<{ Kind::Machine }>| Address::from(StepKind::Runtime(machine.name()));
+        let (engines, unreached): (BTreeMap<_, _>, Vec<_>) = observing.await?.into_iter().partition_map(|(machine, engine)| match engine {
+            Ok(engine) => Either::Left((machine.clone(), engine)),
+            Err(failure) => Either::Right((runtime(machine), Settlement::of(None, Some(&failure)))),
+        });
+        let (open, rejected): (BTreeMap<_, _>, Vec<_>) = requests_on(state, self.environment, selected.map(Id::name)).into_iter().partition_map(|(address, request)| match request.outcome {
+            None => Either::Left((address, request.id)),
+            Some(_) => Either::Right((address, Settlement::of(Some(request), None))),
+        });
+        let settled = self.settle_with(&open, Finding::Unknown, &engines, format!("state repair {}", self.name())).await?;
+        let idle = engines.iter().filter(|(_, engine)| engine.interrupted.is_empty()).map(|(machine, _)| (runtime(machine), Settlement::of(None, None)));
+        Ok(Recovery {
+            environment: self.name().clone(),
+            machine: selected.map(|id| id.name().clone()),
+            pending: state.releases.pending().cloned(),
+            unrecorded: unrecorded.into_iter().map(|machine| machine.id.name().clone()).collect(),
+            resources: chain!(idle, rejected, settled, unreached).collect(),
+        })
+    }
+
+    async fn settle_one(&self, state: &Snapshot, request: Uuid, object: Option<String>) -> Result<Recovery, DeploymentError> {
+        let sent = state.all_records().find_map(|(address, record)| Some((address, record, record.open().filter(|open| open.id == request)?)));
+        let unknown = || DeploymentError::Unsupported { target: self.name().clone(), reason: format!("no open request has the ID {request}. `state inspect` lists them") };
+        let (address, record, open) = sent.ok_or_else(unknown)?;
+        let finding = Recipient::of(&address, record, open)?.finding(object).map_err(|reason| refused(&address, reason))?;
+        let machine = TaskRun::latest(record).and_then(|run| self.find::<Machine>(run.machine()?));
+        let connecting = machine.map(async |machine| {
+            let connected = self.run.bounded(async || self.docker(machine, state).await).await;
+            let docker = connected.map_err(|error| error.during(format!("ask {} whether {address} still runs", machine.id)))?;
+            Ok::<_, DeploymentError>((machine.id.clone(), Engine { docker, interrupted: BTreeMap::new() }))
+        });
+        let engines = OptionFuture::from(connecting).await.transpose()?.into_iter().collect();
+        let resources = self.settle_with(&BTreeMap::from([(address.clone(), request)]), finding, &engines, format!("state settle {} {request}", self.name())).await?;
+        (!resources.is_empty()).ok_or_else(|| ChangeError { address, request: Some(request), fault: Fault::Stale })?;
+        Ok(Recovery { environment: self.name().clone(), resources, .. })
+    }
+
+    async fn settle_with(
+        &self,
+        open: &BTreeMap<Address, Uuid>,
+        finding: Finding,
+        engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
+        command: String,
+    ) -> Result<BTreeMap<Address, Settlement>, DeploymentError> {
+        let interrupted = engines.values().flat_map(|engine| engine.interrupted.values().cloned());
+        let touched = open.keys().map(claimed).chain(interrupted).collect::<BTreeSet<_>>();
+        if touched.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let scope = Scope::write(&touched).reading([environment_address(), Segment::Backup.into()]);
+        self.claimed(scope, command, async |claimed| claimed.settle_requests(open, finding, engines).await).await
+    }
 }

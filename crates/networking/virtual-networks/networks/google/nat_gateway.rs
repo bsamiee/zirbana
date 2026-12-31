@@ -1,24 +1,27 @@
-use core::{future::ready, num::NonZero};
+use core::{future::ready, net::Ipv4Addr, num::NonZero};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::join_all, stream::BoxStream};
 use google_cloud_compute_v1::model::router_nat::{NatIpAllocateOption, SourceSubnetworkIpRangesToNat};
 use google_cloud_compute_v1::model::{self, Router, RouterNat, RouterNatSubnetworkToNat, Subnetwork};
 use google_cloud_compute_v1::{model::router_nat_subnetwork_to_nat::SourceIpRangesToNat, model::routers::PatchRequest};
+use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{Native, current, last};
+use zirbana_accounts::google::compute_engine::{Native, last};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, uncontended};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Submission};
 
-use super::{PROVIDER, is_stale, linked, regional_resource_path};
+use super::{PROVIDER, linked, regional_resource_path};
 use crate::networks::{NAME, named};
-use crate::resources::{NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, State, TimeoutSeconds};
+use crate::resources::{Integrity, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Kind<Project> for NatGateway {
     type Native = Router;
+    type Related = BTreeMap<String, Ipv4Addr>;
 
     const ENDPOINT: &'static str = NAME;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
@@ -29,24 +32,35 @@ impl Kind<Project> for NatGateway {
         Router::list(project, None).try_filter(|native| ready(!native.nats.is_empty())).boxed()
     }
 
+    fn check(_: &Project, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
+        let is_plain = wanted.size.is_none() && wanted.uplink.is_none();
+        is_plain.ok_or_else(|| PROVIDER.refuse("the NAT gateway", Refusal::Unsupported("Cloud NAT takes neither a size nor an uplink")))
+    }
+
     fn id(project: &Project, wanted: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         Ok(Some(regional_resource_path::<Router>(project, subnet_region(project, wanted)?, owner)))
     }
 
-    async fn observe(project: &Project, native: Router) -> Result<Observation<Self>, ProviderError> {
+    async fn related(project: &Project, natives: &[Router]) -> Result<BTreeMap<String, Ipv4Addr>, ProviderError> {
+        let links = natives.iter().flat_map(|native| &native.nats).flat_map(|nat| &nat.nat_ips).unique();
+        let addresses = links.map(async |link| {
+            let reserved = model::Address::read(project, model::Address::path(project, &project.location, link)?).await?;
+            let address = reserved.and_then(|reserved| reserved.address?.parse().ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, link))?;
+            Ok((link.clone(), address))
+        });
+        join_all(addresses).await.into_iter().collect()
+    }
+
+    fn observe(_: &Project, native: Router, addresses: &BTreeMap<String, Ipv4Addr>) -> Result<Observation<Self>, ProviderError> {
         let network = linked(native.network.as_deref());
         let place = |subnet: Option<String>| Placement { network: network.clone(), subnet, default_gateway: true };
         let placements = native.nats.iter().flat_map(|nat| match nat.subnetworks.as_slice() {
             [] => vec![place(None)],
             served => served.iter().map(|subnet| place(Some(linked(subnet.name.as_deref())))).collect(),
         });
-        let addresses = join_all(native.nats.iter().flat_map(|nat| &nat.nat_ips).map(async |link| {
-            let reserved = model::Address::read(project, model::Address::path(project, &project.location, link)?).await?;
-            reserved.and_then(|reserved| reserved.address?.parse().ok()).ok_or_else(|| ProviderError::incomplete(PROVIDER, link))
-        }));
-        let addresses = addresses.await.into_iter().collect::<Result<_, _>>()?;
-        let gateway = Self { state: State::Active, size: None, placements: placements.collect(), uplink: None, addresses, timeouts: native.nats.first().map_or_default(timeouts) };
-        native.observation(true, gateway)
+        let addresses = native.nats.iter().flat_map(|nat| &nat.nat_ips).filter_map(|link| addresses.get(link)).copied().collect();
+        let timeouts = native.nats.first().map_or_default(timeouts);
+        native.observation(Condition::Ready, Self { integrity: Integrity::Intact, size: None, placements: placements.collect(), uplink: None, addresses, timeouts })
     }
 
     async fn create(project: &Project, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -57,15 +71,11 @@ impl Kind<Project> for NatGateway {
         project.insert::<Self, _>(&wanted, owner, Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let addresses = reserved(project, wanted).await?;
+    async fn apply(project: &Project, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let (path, addresses) = (Router::at(project, found)?, reserved(project, wanted).await?);
         let serves = |nat: &RouterNat| nat.subnetworks.is_empty() || nat.subnetworks.iter().any(|subnet| linked(subnet.name.as_deref()) == wanted.subnet);
-        let send = async || {
-            let (path, native) = current::<Router, _>(project, found).await?;
-            let nats = native.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });
-            PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
-        };
-        uncontended(project.limits(), is_stale, send).await.map(Some)
+        let nats = Self::current(project, found).await?.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });
+        PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
     }
 }
 

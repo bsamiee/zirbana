@@ -1,14 +1,12 @@
 use core::{error::Error, fmt, iter, time::Duration};
 use std::io::{self, ErrorKind};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
 
-use http::StatusCode;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use tokio::time::error::Elapsed;
 use zirbana_machine::MachineError;
 
-use crate::health::HealthError;
+use crate::checks::CheckError;
 use crate::schedule::duration;
 use crate::service::ServiceId;
 use crate::status::{LoadState, ProcessState};
@@ -18,36 +16,11 @@ use crate::supervision::{Check, Field, Manager, Scope};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum CheckError {
-    #[error("the service's process ended")]
-    ProcessEnded,
-    #[error("it accepts no connection")]
-    Connect(#[from] io::Error),
-    #[error("HTTP cannot state its address")]
-    Request(#[from] http::Error),
-    #[error("it broke off before its answer ended")]
-    Exchange(#[from] hyper::Error),
-    #[error("it answered {status}: {body}")]
-    Answered { status: StatusCode, body: String },
-    #[error("it gave no answer")]
-    Stalled,
-    #[error(transparent)]
-    Health(#[from] HealthError),
-    #[error(transparent)]
-    Machine(#[from] MachineError),
-}
-
-impl From<Elapsed> for CheckError {
-    fn from(_: Elapsed) -> Self { Self::Stalled }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ServiceError {
     #[error("{manager} cannot run `{service}` with {field} `{}`", value.escape_debug())]
     Unsupported { service: String, field: Field, manager: Manager, value: String },
     #[error("`{service}` was not ready within {} at {check}", duration(*within))]
-    NotReady { service: String, check: Check, within: Duration, source: Box<CheckError> },
+    NotReady { service: String, check: Check, within: Duration, source: Box<CheckError<MachineError>> },
     #[error("{manager} has no {scope} instance that reads `{}`", .folder.display())]
     Offline { manager: Manager, scope: Scope, folder: PathBuf },
     #[error("systemd could not {operation}: {error}{}", causes(error))]
@@ -82,6 +55,8 @@ pub enum ServiceError {
     FailedDependencies { service: String, dependencies: NEVec<String> },
     #[error("the former version of {service} did not return")]
     NotRestored { service: ServiceId, source: Box<Self> },
+    #[error("the files of {service} changed since its supervisor read them. Reload the supervisor first")]
+    Outdated { service: ServiceId },
     #[error("another change of {service} is unfinished")]
     Unfinished { service: ServiceId },
     #[error(transparent)]
@@ -93,11 +68,10 @@ impl From<ServiceError> for NEVec<ServiceError> {
 }
 
 impl ServiceError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(source) => source.kind(),
-            Self::Unfinished { .. } => ErrorKind::ResourceBusy,
+            Self::Outdated { .. } | Self::Unfinished { .. } => ErrorKind::ResourceBusy,
             Self::Unsupported { .. } => ErrorKind::Unsupported,
             Self::ForeignFile { .. } => ErrorKind::AlreadyExists,
             Self::ContestedFile { .. } | Self::DependencyCycle { .. } | Self::Duplicate { .. } | Self::Overridden { .. } | Self::Unowned { .. } => ErrorKind::InvalidInput,
@@ -116,24 +90,27 @@ impl ServiceError {
                 _ => false,
             },
             Self::NotRestored { source, .. } => source.is_connection_lost(),
-            Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Machine(source) if source.is_connection_lost()),
-            _ => false,
+            Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Reach(source) if source.is_connection_lost()),
+            Self::Unsupported { .. }
+            | Self::Offline { .. }
+            | Self::Job { .. }
+            | Self::NotLoaded { .. }
+            | Self::Unowned { .. }
+            | Self::Overridden { .. }
+            | Self::ForeignFile { .. }
+            | Self::ContestedFile { .. }
+            | Self::ReloadEnded { .. }
+            | Self::DependencyCycle { .. }
+            | Self::Duplicate { .. }
+            | Self::FailedDependencies { .. }
+            | Self::Outdated { .. }
+            | Self::Unfinished { .. } => false,
         }
     }
 }
 
 impl From<io::Error> for ServiceError {
     fn from(value: io::Error) -> Self { Self::Machine(value.into()) }
-}
-
-#[derive(Debug)]
-pub(crate) struct Failure {
-    pub(crate) services: BTreeSet<String>,
-    pub(crate) error: ServiceError,
-}
-
-impl Failure {
-    pub(crate) fn new<'id>(ids: impl IntoIterator<Item = &'id ServiceId>, error: ServiceError) -> Self { Self { services: ids.into_iter().map(|id| id.name.clone()).collect(), error } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

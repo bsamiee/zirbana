@@ -1,13 +1,16 @@
+use core::borrow::Borrow;
 use core::iter::once;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Itertools, chain};
+use rangemap::RangeInclusiveSet;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
-use super::schema::Schema;
+use super::ask;
+use super::schema::{Installed, Schema};
 use crate::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,7 +30,7 @@ pub struct RelayProgress {
 pub struct Receipts {
     pub accepted: i64,
     pub pruned: i64,
-    pub positions: Vec<[i64; 2]>,
+    pub positions: RangeInclusiveSet<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -36,7 +39,7 @@ pub struct Outgoing {
     pub pruned: i64,
     pub pruned_accepted: i64,
     pub pending: Option<i64>,
-    pub positions: Vec<[i64; 2]>,
+    pub positions: RangeInclusiveSet<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -53,25 +56,17 @@ impl RelayProgress {
 }
 
 impl Outgoing {
-    fn last(&self) -> i64 { self.positions.last().map_or(self.pruned, |&[_, last]| last.max(self.pruned)) }
+    fn last(&self) -> i64 { self.positions.last().map_or(self.pruned, |positions| self.pruned.max(*positions.end())) }
 
     fn is_unused(&self) -> bool { self.last() == 0 }
 }
 
 impl Receipts {
     fn unsent_by(&self, sent: Option<&Outgoing>) -> Vec<RangeInclusive<i64>> {
-        let unused = Outgoing::default();
-        let sent = sent.unwrap_or(&unused);
-        let forgotten = Some(sent.last() + 1..=self.pruned).filter(|positions| !positions.is_empty());
-        let held = self.positions.iter().flat_map(|&[first, last]| {
-            let first = first.max(sent.pruned + 1);
-            let next = sent.positions.partition_point(|&[_, end]| end < first);
-            let covering = sent.positions.iter().skip(next).take_while(move |&&[start, _]| start <= last);
-            let starts = chain!(once(first), covering.clone().map(|&[_, end]| end + 1));
-            let ends = chain!(covering.map(|&[start, _]| start - 1), once(last));
-            starts.zip(ends).map(|(start, end)| start..=end).filter(|positions| !positions.is_empty())
-        });
-        chain!(forgotten, held).collect()
+        let (last, mut known) = sent.map_or_default(|sent| (sent.last(), sent.positions.clone()));
+        known.insert(0..=sent.map_or_default(|sent| sent.pruned));
+        let received = chain!(once(last + 1..=self.pruned).filter(|positions| !positions.is_empty()), self.positions.iter().cloned());
+        received.flat_map(|positions| known.gaps(&positions).collect::<Vec<_>>()).collect()
     }
 }
 
@@ -98,12 +93,7 @@ impl Participant<'_> {
         }
     }
 
-    const fn is_restored(&self) -> bool {
-        match self {
-            Self::Serving(_) => false,
-            Self::Restored { .. } => true,
-        }
-    }
+    const fn is_restored(&self) -> bool { matches!(self, Self::Restored { .. }) }
 
     fn origins(&self) -> impl Iterator<Item = Uuid> { chain!(self.live(), self.proposed()).map(|progress| progress.origin).dedup() }
 
@@ -137,12 +127,12 @@ struct Exchange<'databases, 'copy, Key> {
 }
 
 impl<'databases, 'copy, Key: Ord> Exchange<'databases, 'copy, Key> {
-    fn new(databases: &'databases BTreeMap<Key, Participant<'copy>>, declared: &'databases BTreeMap<String, Key>) -> Self {
+    fn new(databases: &'databases BTreeMap<Key, Participant<'copy>>, declared: &'databases BTreeMap<impl Borrow<str>, Key>) -> Self {
         let origins = databases.iter().flat_map(|(key, participant)| participant.origins().map(move |origin| (origin, (key, participant)))).collect();
         let live = databases.iter().filter_map(|(key, participant)| participant.live().map(|progress| (key, progress)));
         let frozen = live.clone().flat_map(|(key, progress)| progress.frozen.iter().map(move |queue| (queue.as_str(), key)));
         let stored = live.flat_map(|(key, progress)| progress.stored.keys().map(move |queue| (queue.as_str(), key)));
-        let homes = chain!(declared.iter().map(|(queue, key)| (queue.as_str(), key)), frozen, stored).collect();
+        let homes = chain!(declared.iter().map(|(queue, key)| (Borrow::<str>::borrow(queue), key)), frozen, stored).collect();
         Self { databases, origins, homes }
     }
 
@@ -209,17 +199,27 @@ impl<'databases, 'copy, Key: Ord> Exchange<'databases, 'copy, Key> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn conflicts<'databases, Key: Ord>(databases: &'databases BTreeMap<Key, Participant<'_>>, homes: &'databases BTreeMap<String, Key>) -> Vec<(&'databases Key, Conflict<'databases, Key>)> {
+pub fn conflicts<'databases, Key: Ord>(databases: &'databases BTreeMap<Key, Participant<'_>>, homes: &'databases BTreeMap<impl Borrow<str>, Key>) -> Vec<(&'databases Key, Conflict<'databases, Key>)> {
     let exchange = &Exchange::new(databases, homes);
     databases.iter().flat_map(|(key, participant)| chain!(exchange.moved(key, participant), exchange.sent(key, participant), exchange.received(key, participant))).collect()
 }
 
 impl Schema {
-    #[must_use]
-    pub fn relay_progress_statement(&self) -> String { self.sql(include_str!("restoration.sql")).as_str().to_owned() }
+    pub fn relay_progress_statement(&self) -> String {
+        const PROGRESS: &str = concat!(
+            "do $progress$ begin
+                perform set_config('relay.progress', 'null', false);
+                if to_regclass('jobs.installation') is not null then
+                    perform set_config('relay.progress', (",
+            include_str!("restoration.sql"),
+            ")::text, false);
+                end if;
+            end $progress$;
+            select current_setting('relay.progress')::json",
+        );
+        self.sql(PROGRESS).as_str().to_owned()
+    }
 
-    #[must_use]
     pub fn sent_since_statement(&self, transactions: &[u32]) -> String {
         const SENT: &str = "
             select json_build_object('id', o.id, 'queue', o.queue, 'position', o.position) from jobs.outbox o
@@ -228,11 +228,18 @@ impl Schema {
     }
 
     pub async fn known_messages(&self, connection: &mut PgConnection, owner: Option<&str>, origin: Uuid, messages: &[Uuid]) -> Result<Option<BTreeSet<Uuid>>, JobsError> {
-        const KNOWN: &str = "
-            select o.id from jobs.outbox o cross join jobs.installation i where o.id = any($1) and i.origin = $2
-            union select r.id from jobs.inbox r where r.id = any($1) and r.origin = $2";
-        let known = async |connection: &mut PgConnection| Ok(sqlx::query_scalar::<_, Uuid>(self.sql(KNOWN)).bind(messages).bind(origin).fetch_all(connection).await?.into_iter().collect());
-        Ok(self.read(connection, owner, known).await?.contents())
+        let known = async |connection: &mut PgConnection| -> Result<BTreeSet<Uuid>, JobsError> {
+            Ok(ask!(
+                self,
+                connection,
+                "array(SELECT o.id FROM jobs.outbox o CROSS JOIN jobs.installation i WHERE o.id = ANY($1) AND i.origin = $2
+                       UNION SELECT r.id FROM jobs.inbox r WHERE r.id = ANY($1) AND r.origin = $2)",
+                messages,
+                origin
+            ))
+        };
+        let (Installed::Behind(known) | Installed::Current(known)) = self.read(connection, owner, known).await? else { return Ok(None) };
+        Ok(Some(known))
     }
 
     pub async fn relay_progress(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<Option<RelayProgress>, JobsError> {
@@ -240,6 +247,7 @@ impl Schema {
             let Json(progress) = sqlx::query_scalar(self.sql(include_str!("restoration.sql"))).fetch_one(connection).await?;
             Ok(progress)
         };
-        Ok(self.read(connection, owner, progress).await?.contents())
+        let (Installed::Behind(progress) | Installed::Current(progress)) = self.read(connection, owner, progress).await? else { return Ok(None) };
+        Ok(Some(progress))
     }
 }

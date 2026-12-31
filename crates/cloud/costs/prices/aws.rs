@@ -2,14 +2,17 @@ use core::future::ready;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use aws_sdk_pricing::Client;
+use aws_sdk_pricing::config::{Builder, Region};
+use aws_sdk_pricing::types::{Filter, FilterType};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_accounts::aws::{Account, products};
-use zirbana_accounts::{Cache, ProviderError};
+use zirbana_accounts::aws::{Account, home_region, items};
+use zirbana_accounts::{Cache, Provider, ProviderError, Refusal, http::parse};
 
 use super::{Measure, Price, PriceList, Product, Query, Tier};
 
@@ -59,7 +62,15 @@ impl PriceList for Account {
 
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
         let terms = query.terms.iter().copied().chain(query.region.map(|region| ("regionCode", region)));
-        let listed = products::<Entry>(self.config(), query.service, terms).map_ok(Product::from);
+        let filters = terms.map(|(field, value)| Filter::builder().field(field).value(value).r#type(FilterType::TermMatch).build()).collect::<Result<Vec<_>, _>>();
+        let filters = filters.map_err(ProviderError::sdk(Provider::Aws, "build a price list query"))?;
+        let region = self.config().region().map_or("", AsRef::as_ref);
+        let home = home_region(region);
+        (home != "us-gov-west-1").ok_or_else(|| Provider::Aws.refuse(region, Refusal::Unsupported("AWS GovCloud has no price list endpoint")))?;
+        let client = Client::from_conf(Builder::from(self.config()).region(Region::new(home)).build());
+        let listed = items(client.get_products().service_code(query.service).set_filters(Some(filters)).into_paginator().items().send());
+        let decoded = |entry: String| ready(parse::<Entry>(entry.as_bytes()).map(Product::from).map_err(ProviderError::sdk(Provider::Aws, "decode a price list product")));
+        let listed = listed.and_then(decoded);
         listed.try_filter(|product| ready(product.attribute("marketoption").is_none_or(|market| market == "OnDemand"))).try_collect().await
     }
 }

@@ -15,11 +15,12 @@ use serde_json::json;
 use tokio::task::LocalSet;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zirbana::{project::Document, quantities::Duration};
-use zirbana_deployment::DeploymentError;
+use zirbana_deployment::definition::Definition;
 use zirbana_deployment::host::Host;
-use zirbana_deployment::requests::{Place, Project, defined};
+use zirbana_deployment::requests::{Request, development::Config};
+use zirbana_deployment::{DeploymentError, Failure, FailureClass};
 
-use crate::calls::{Call, failure, internal};
+use crate::calls::internal;
 use crate::sessions::Sessions;
 use crate::tools;
 
@@ -99,8 +100,17 @@ pub enum TransportError {
     Stopped,
 }
 
+impl From<TransportError> for DeploymentError {
+    fn from(error: TransportError) -> Self {
+        let class = match &error {
+            TransportError::Serve(task) if task.is_panic() => FailureClass::Defect,
+            TransportError::Initialize(_) | TransportError::Serve(_) | TransportError::Stopped => FailureClass::Unavailable,
+        };
+        Self::foreign(class, error)
+    }
+}
+
 impl Server {
-    #[must_use]
     pub const fn new(host: Host, within: Option<Duration>) -> Self { Self { host, within } }
 
     pub async fn serve<E, A>(self, transport: impl IntoTransport<RoleServer, E, A>, shutdown: impl Future<Output = ()>) -> Result<(), TransportError>
@@ -152,8 +162,9 @@ impl Server {
 
 impl Connection {
     async fn document(&self, stop: CancellationToken) -> Result<Vec<u8>, DeploymentError> {
-        let (run, host) = self.prepare("read document", Project::Required, Call { place: Place::default(), stop, follower: None }).await?;
-        defined(&run, &host, None, async |_, definition| Ok(definition.bytes().to_vec())).await
+        let (run, host) = self.begin("read document", stop);
+        let call = Request::from(Config { schema: false }).open(run, &host).await?;
+        Ok(Definition::load(&call.run, &call.host).await?.bytes().to_vec())
     }
 }
 
@@ -196,7 +207,7 @@ impl ServerHandler for Connection {
             DOCUMENT => {
                 let read = self.0.children.track_future(self.document(context.ct)).await;
                 let document = read.map_err(|error| {
-                    let failure = failure(&error, None, None);
+                    let failure = Failure::from_error(&error, None);
                     ErrorData::internal_error(failure.message.clone(), Some(json!(failure)))
                 })?;
                 (String::from_utf8(document).map_err(internal)?, "application/json")

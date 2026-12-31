@@ -23,7 +23,6 @@ pub struct NativeNames {
 }
 
 impl NativeNames {
-    #[must_use]
     pub fn resource(&self, owner: &Address, category: ServiceKind) -> String { self.resources.get(owner).cloned().unwrap_or_else(|| self.derived(owner, category)) }
 
     pub(super) fn reader(&self, owner: &Address, category: ServiceKind, object: &str) -> String {
@@ -63,7 +62,6 @@ enum Claim<'instance> {
 
 fn joined(owner: &Address, separator: &str) -> String { owner.segments().iter().filter_map(Segment::name).map(|name| name.to_string().replace('_', separator)).join(separator).to_ascii_lowercase() }
 
-#[must_use]
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String { joined(owner, &interface(category).separator.to_string()) }
 
 fn pooler(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
@@ -111,7 +109,7 @@ impl<H: ServicePlacement> Instance<H> {
 
 pub(crate) fn collisions<H: ServicePlacement>(instances: &[Instance<H>], within: &Subject) -> Vec<Refusal> {
     let shares = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-    let (servers, invalid): (Vec<_>, Vec<_>) = instances.iter().flat_map(|instance| instance.servers(within)).partition_result();
+    let (servers, invalid): (Vec<_>, Vec<_>) = instances.iter().sorted_by_key(|instance| instance.declared.is_some()).flat_map(|instance| instance.servers(within)).partition_result();
     let claims = servers.into_iter().chain(shares.clone().flat_map(|(instance, share)| instance.objects(share)));
     let clashes = repeated(claims, |claim| format!("{claim} also belongs to")).into_iter().unique_by(|Refusal { at, related, .. }| iter::chain([at], related).join(" "));
     let clashes = clashes.map(|refusal| Refusal { reason: format!("{} {}", refusal.reason, refusal.related.iter().format(", ")).into(), ..refusal });

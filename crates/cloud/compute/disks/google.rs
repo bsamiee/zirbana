@@ -1,17 +1,17 @@
-use core::{future::ready, num::NonZero};
+use core::num::NonZero;
 
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{self, NAME_PREFIX, Native, Path, current, identified, last, marks, resource_path, zone_of};
+use zirbana_accounts::google::compute_engine::{self, NAME_PREFIX, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Scope, Submission, observed_with};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Observation, Operation, Ownership, ProviderError, Refusal, Submission};
 
-use super::{Capabilities, Change, Disk, Image, Request, Snapshot, bytes, require_stopped_machine};
-use crate::attachments::{Attachment, GuestDevice, Placement};
+use super::{Capabilities, Change, Disk, Image, Request, Snapshot, bytes, check_stopped, slot};
+use crate::attachments::{self, Attachment, GuestDevice};
 use crate::hardware::{DiskKind, architecture};
 use crate::machines::Machine;
-use crate::machines::google::{AttachedInstance, Instances, PROVIDER, id_from_link, performance};
+use crate::machines::google::{Instances, PROVIDER, id_from_link, performance};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -20,24 +20,34 @@ use crate::machines::google::{AttachedInstance, Instances, PROVIDER, id_from_lin
 #[async_trait]
 impl Kind<Project> for Disk {
     type Native = model::Disk;
+    type Related = Instances;
 
     const ENDPOINT: &'static str = NAME_PREFIX;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn capabilities() -> Capabilities { Capabilities { takes_over_regional_disks: true, .. } }
 
-    async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> {
-        let instances = Instances::read(project, native.users.clone()).await?;
-        observed(project, &native, &instances)
-    }
+    async fn related(project: &Project, disks: &[model::Disk]) -> Result<Instances, ProviderError> { Instances::read(project, disks.iter().flat_map(|disk| &disk.users).cloned().collect()).await }
 
-    fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        observed_with(
-            project.limits(),
-            Self::rows(project, lookup),
-            |disks| Instances::read(project, disks.iter().flatten().flat_map(|disk| &disk.users).cloned().collect()),
-            |native, instances| ready(observed(project, &native, &instances.unwrap_or_default())),
-        )
+    fn observe(project: &Project, native: model::Disk, instances: &Instances) -> Result<Observation<Self>, ProviderError> {
+        let link = native.self_link.as_deref().map(resource_path);
+        let device = |instance: &model::Instance| instance.disks.iter().find(|disk| disk.source.as_deref().map(resource_path) == link)?.device_name.clone();
+        let guest = |name: &String| GuestDevice { links: vec![format!("/dev/disk/by-id/google-{name}").into()], .. };
+        let attached = instances.attachments(project, &native.users).map(|(attachment, instance)| {
+            let interface = instance.filter(|_| link.is_some()).and_then(device);
+            let device = interface.as_ref().map(guest);
+            Attachment { interface, device, ..attachment }
+        });
+        let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
+        let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
+        let condition = match native.status {
+            Some(disk::Status::Ready) => Condition::Ready,
+            Some(disk::Status::Failed) => Condition::Failed("creating the Compute Engine disk failed".to_owned()),
+            Some(disk::Status::Deleting) => Condition::Leaving,
+            _ => Condition::Pending,
+        };
+        let observation = native.observation(condition, Self { bytes: bytes(native.size_gb), kind, attached: attached.collect(), default_interface: native.name.clone() })?;
+        Ok(Observation { location: Location { region: observation.location.region.or_else(|| last(native.region.as_deref())), ..observation.location }, ..observation })
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -53,29 +63,32 @@ impl Kind<Project> for Disk {
         project.insert::<Self, _>(&request, owner, disk).await
     }
 
-    async fn apply(project: &Project, disk: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let path = model::Disk::at(project, disk)?;
+    async fn apply(project: &Project, disk: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let (id, path) = (&disk.identity.id, model::Disk::at(project, disk)?);
+        let change = match change {
+            Change::Grow(bytes) => return grow(project, path, PROVIDER.gibibytes(*bytes)?).await,
+            Change::Attachment(change) => change,
+        };
+        let Some(server) = change.server(project).await? else { return Ok(Operation::default()) };
+        let instance = model::Instance::at(project, &server)?;
         match change {
-            Change::Grow(bytes) => grow(project, path, PROVIDER.gibibytes(*bytes)?).await,
-            Change::Attach(place) => attach(project, disk, place, false).await,
-            Change::ForceAttach(place) => attach(project, disk, place, !disk.observed.attached.is_empty()).await,
-            Change::Detach(place) => {
-                let (holder, instance) = current::<model::Instance, _>(project, place.machine).await?;
-                detach(project, disk, holder, &instance, place.interface).await
+            attachments::Change::Attach { to, .. } => {
+                let (device, is_forced) = (to.interface.unwrap_or(path.name), !disk.observed.attached.is_empty());
+                let body = AttachedDisk::new().set_device_name(device).set_source(source(project, &disk.location, id)?).set_auto_delete(false).set_force_attach(is_forced);
+                let call = instances::AttachDiskRequest::new().set_zone(instance.place.name()).set_instance(instance.name).set_force_attach(is_forced);
+                call.set_body(body).submit(project).await
             }
-            Change::ForceDetach(halted) => {
-                let holder = model::Instance::path(project, halted.location(), &halted.server().id)?;
-                match halted.confirm(PROVIDER, identified::<model::Instance>(project, holder).await?)? {
-                    None => Ok(None),
-                    Some(instance) => detach(project, disk, holder, &instance.observed, None).await,
-                }
+            attachments::Change::Detach(_) | attachments::Change::Release(_) => {
+                let device = slot(&server, id).and_then(|held| held.interface.as_deref()).filter(|device| change.place().interface.is_none_or(|named| named == **device));
+                let device = device.ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
+                instances::DetachDiskRequest::new().set_zone(instance.place.name()).set_instance(instance.name).set_device_name(device).submit(project).await
             }
         }
     }
 }
 
-async fn grow(project: &Project, path: Path<'_>, gibibytes: i64) -> Result<Option<Operation>, ProviderError> {
-    let sent = match path.place {
+async fn grow(project: &Project, path: Path<'_>, gibibytes: i64) -> Result<Operation, ProviderError> {
+    match path.place {
         compute_engine::Location::Region(region) => {
             let body = RegionDisksResizeRequest::new().set_size_gb(gibibytes);
             region_disks::ResizeRequest::new().set_region(region).set_disk(path.name).set_body(body).submit(project).await
@@ -85,45 +98,7 @@ async fn grow(project: &Project, path: Path<'_>, gibibytes: i64) -> Result<Optio
             disks::ResizeRequest::new().set_zone(zone).set_disk(path.name).set_body(body).submit(project).await
         }
         compute_engine::Location::Global => Err(ProviderError::incomplete(PROVIDER, path.name)),
-    };
-    sent.map(Some)
-}
-
-async fn attach(project: &Project, disk: &Observation<Disk>, place: &Placement<'_>, is_forced: bool) -> Result<Option<Operation>, ProviderError> {
-    let (path, _) = current::<model::Instance, _>(project, place.machine).await?;
-    let device = place.interface.map_or_else(|| model::Disk::at(project, disk).map(|path| path.name), Ok)?;
-    let body = AttachedDisk::new().set_device_name(device).set_source(source(project, &disk.location, &disk.identity.id)?).set_auto_delete(false).set_force_attach(is_forced);
-    let call = instances::AttachDiskRequest::new().set_zone(path.place.name()).set_instance(path.name).set_force_attach(is_forced);
-    call.set_body(body).submit(project).await.map(Some)
-}
-
-async fn detach(project: &Project, disk: &Observation<Disk>, path: Path<'_>, instance: &model::Instance, interface: Option<&str>) -> Result<Option<Operation>, ProviderError> {
-    let link = source(project, &disk.location, &disk.identity.id)?;
-    let device = device(instance, &link).filter(|device| interface.is_none_or(|slot| slot == *device)).ok_or_else(|| PROVIDER.refuse(&disk.identity.id, Refusal::Replaced))?;
-    instances::DetachDiskRequest::new().set_zone(path.place.name()).set_instance(path.name).set_device_name(device).submit(project).await.map(Some)
-}
-
-fn device<'machine>(instance: &'machine model::Instance, link: &str) -> Option<&'machine str> {
-    instance.disks.iter().find(|disk| disk.source.as_deref().map(resource_path) == Some(link))?.device_name.as_deref()
-}
-
-fn observed(project: &Project, native: &model::Disk, instances: &Instances) -> Result<Observation<Disk>, ProviderError> {
-    let link = native.self_link.as_deref().map(resource_path);
-    let guest = |name: &String| GuestDevice { links: vec![format!("/dev/disk/by-id/google-{name}").into()], .. };
-    let attachment = |AttachedInstance { machine, location, instance }: AttachedInstance<'_>| {
-        let interface = instance.and_then(|instance| device(instance, link?)).map(str::to_owned);
-        let device = interface.as_ref().map(guest);
-        Attachment { machine, location, interface, device }
-    };
-    let attached = instances.attached(project, &native.users).map(attachment).collect();
-    let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
-    let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
-    let observation = native.observation(native.status == Some(disk::Status::Ready), Disk { bytes: bytes(native.size_gb), kind, attached, default_interface: native.name.clone() })?;
-    Ok(Observation {
-        location: Location { region: observation.location.region.or_else(|| last(native.region.as_deref())), ..observation.location },
-        failure: (native.status == Some(disk::Status::Failed)).then(|| "creating the Compute Engine disk failed".to_owned()),
-        ..observation
-    })
+    }
 }
 
 // --- [SNAPSHOTS]
@@ -140,14 +115,20 @@ impl Kind<Project> for Snapshot {
         project.insert::<Self, _>(&disk, owner, snapshot).await
     }
 
-    async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {
-        let kind = native.snapshot_type.as_ref().and_then(snapshot::SnapshotType::name).map(str::to_owned);
-        let observed =
-            Self { bytes: bytes(native.disk_size_gb), kind, source: id_from_link(native.source_disk.as_deref()), created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()) };
-        Ok(Observation {
-            failure: (native.status == Some(snapshot::Status::Failed)).then(|| "taking the Compute Engine snapshot failed".to_owned()),
-            ..native.observation(native.status == Some(snapshot::Status::Ready), observed)?
-        })
+    fn observe(_: &Project, native: model::Snapshot, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let condition = match native.status {
+            Some(snapshot::Status::Ready) => Condition::Ready,
+            Some(snapshot::Status::Failed) => Condition::Failed("taking the Compute Engine snapshot failed".to_owned()),
+            Some(snapshot::Status::Deleting) => Condition::Leaving,
+            _ => Condition::Pending,
+        };
+        let observed = Self {
+            bytes: bytes(native.disk_size_gb),
+            kind: native.snapshot_type.as_ref().and_then(snapshot::SnapshotType::name).map(str::to_owned),
+            source: id_from_link(native.source_disk.as_deref()),
+            created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()),
+        };
+        native.observation(condition, observed)
     }
 }
 
@@ -160,25 +141,29 @@ impl Kind<Project> for Image {
     const ENDPOINT: &'static str = NAME_PREFIX;
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
+    fn check(_: &Project, machine: &&Observation<Machine>) -> Result<(), ProviderError> { check_stopped(machine, PROVIDER) }
+
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        require_stopped_machine(machine, PROVIDER)?;
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
         let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
         project.insert::<Self, _>(&machine, owner, image).await
     }
 
-    async fn observe(_: &Project, native: model::Image) -> Result<Observation<Self>, ProviderError> {
+    fn observe(_: &Project, native: model::Image, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let condition = match native.status {
+            Some(image::Status::Ready) => Condition::Ready,
+            Some(image::Status::Failed) => Condition::Failed("capturing the Compute Engine image failed".to_owned()),
+            Some(image::Status::Deleting) => Condition::Leaving,
+            _ => Condition::Pending,
+        };
         let named = native.architecture.as_ref().filter(|arch| **arch != image::Architecture::Unspecified);
         let observed = Self {
             architecture: named.and_then(image::Architecture::name).map(architecture),
             minimum_disk_bytes: bytes(native.disk_size_gb),
             created_at: native.creation_timestamp.as_deref().and_then(|at| at.parse().ok()),
         };
-        Ok(Observation {
-            failure: (native.status == Some(image::Status::Failed)).then(|| "capturing the Compute Engine image failed".to_owned()),
-            ..native.observation(native.status == Some(image::Status::Ready), observed)?
-        })
+        native.observation(condition, observed)
     }
 }
 

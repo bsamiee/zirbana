@@ -1,7 +1,5 @@
-#[cfg(any(feature = "digitalocean", feature = "google", feature = "neon"))]
-use core::net::IpAddr;
-use core::net::Ipv4Addr;
-use core::{fmt, iter, num::NonZero};
+use core::net::{IpAddr, Ipv4Addr};
+use core::{fmt, num::NonZero};
 use std::{borrow::Cow, collections::BTreeSet};
 
 use bytesize::ByteSize;
@@ -9,18 +7,9 @@ use ipnet::{IpNet, Ipv4Net};
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::Refusal;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, Refusal};
 
 use super::Server;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const CAPACITY: &str = "capacity";
-pub(super) const EXPIRES_AT: &str = "expiresAt";
-pub(super) const MANAGED_ADMINISTRATOR: &str = "managedAdministrator";
-pub const SOURCES: &str = "sources";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,12 +35,13 @@ pub struct Capabilities {
     pub engines: &'static [Engine] = &[Engine::Postgres],
     pub administrator: AdministratorSource = AdministratorSource::Caller,
     pub firewall: Firewall = Firewall::ShutWithoutSources,
+    pub opens_alone: bool = false,
+    pub most_nodes: NonZero<u32> = NonZero::new(2).unwrap(),
     pub sizes_storage: bool = true,
     pub suspends: bool = false,
 }
 
 impl Capabilities {
-    #[must_use]
     pub fn admits_everyone(self, sources: &BTreeSet<Source>) -> bool { sources.contains(&Source::EVERYONE) || sources.is_empty() && self.firewall == Firewall::OpenWithoutSources }
 }
 
@@ -76,32 +66,11 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    #[must_use]
     pub fn satisfies(&self, desired: &Self) -> bool {
         self.size.eq_ignore_ascii_case(&desired.size)
             && (desired.nodes.is_none() || self.nodes == desired.nodes)
             && self.storage_bytes >= desired.storage_bytes
             && (desired.suspend_timeout.is_none() || self.suspend_timeout == desired.suspend_timeout)
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(super) fn increased_storage(&self, current: Option<&Self>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > current.and_then(|current| current.storage_bytes)) }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(super) fn resize_settings<Count>(&self, current: Option<&Self>, provider: Provider) -> Result<(Option<bool>, Option<Count>), ProviderError>
-    where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
-        let has_standby = match self.nodes.filter(|nodes| current.and_then(|current| current.nodes) != Some(*nodes)).map(NonZero::get) {
-            None => Ok(None),
-            Some(nodes @ 1..=2) => Ok(Some(nodes == 2)),
-            Some(_) => Err(provider.refuse(self, Refusal::Unsupported("the provider keeps one standby at most"))),
-        }?;
-        Ok((has_standby, self.increased_storage(current).map(|bytes| provider.gibibytes(bytes)).transpose()?))
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(super) fn from_gibibytes(size: String, has_standby: bool, gibibytes: Option<impl TryInto<u64>>) -> Self {
-        let storage_bytes = gibibytes.and_then(|gibibytes| NonZero::new(gibibytes.try_into().ok()?.checked_mul(bytesize::GIB)?));
-        Self { size, nodes: NonZero::new(1 + u32::from(has_standby)), storage_bytes, .. }
     }
 }
 
@@ -153,7 +122,6 @@ pub enum Source {
 impl Source {
     pub const EVERYONE: Self = Self::Network(IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)));
 
-    #[must_use]
     pub fn contains(&self, network: &IpNet) -> bool {
         match self {
             Self::Network(admitted) => admitted.contains(network),
@@ -161,8 +129,13 @@ impl Source {
         }
     }
 
-    #[cfg(any(feature = "digitalocean", feature = "google", feature = "neon"))]
-    pub(super) fn parse_network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
+    pub fn rules<Rule>(sources: &BTreeSet<Self>, provider: Provider, requirement: &'static str, encode: impl Fn(&Self) -> Option<Rule>) -> Result<Vec<Rule>, ProviderError> {
+        sources.iter().map(|source| encode(source).ok_or_else(|| provider.refuse(source, Refusal::Unsupported(requirement)))).collect()
+    }
+}
+
+impl From<String> for Source {
+    fn from(range: String) -> Self { range.parse::<IpNet>().or_else(|_| range.parse::<IpAddr>().map(IpNet::from)).map_or(Self::Other(range), Self::Network) }
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +165,7 @@ pub enum Point {
 
 impl Point {
     #[cfg(any(feature = "azure", feature = "digitalocean"))]
-    pub(super) fn timestamp_text(&self) -> Option<String> {
+    pub(crate) fn timestamp_text(&self) -> Option<String> {
         match self {
             Self::Latest => None,
             Self::Backup(at) => Some(at.clone()),
@@ -212,25 +185,25 @@ pub struct Request<'input> {
 }
 
 impl<'input> Request<'input> {
-    #[must_use]
     pub fn change(&self, capabilities: Capabilities) -> Change<'input> {
         let managed_administrator = matches!(self.origin, Origin::Restored { .. }) && capabilities.administrator == AdministratorSource::SecretStore;
         Change { capacity: Some(self.capacity), sources: self.sources.map(SourceChange::Replace), expires_at: self.expires_at, managed_administrator }
     }
 
-    pub(super) fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
-        match self.origin {
+    pub(crate) fn check(&self, provider: Provider, capabilities: Capabilities) -> Result<(), ProviderError> {
+        let refusal = match self.origin {
             Origin::Empty { engine, .. } if !capabilities.engines.contains(&engine) => Some(Refusal::Unsupported("the provider does not run this engine")),
             Origin::Empty { administrator: Some(_), .. } if capabilities.administrator == AdministratorSource::Supplier =>
                 Some(Refusal::Unsupported("the provider draws the login of the administrator")),
             Origin::Empty { .. } | Origin::Restored { .. } => self.change(capabilities).missing(None).refusal(capabilities),
-        }
+        };
+        refusal.map_or(Ok(()), |refusal| Err(provider.refuse(self.name, refusal)))
     }
 }
 
 // --- [CHANGES]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change<'input> {
     pub capacity: Option<&'input Capacity> = None,
@@ -240,14 +213,44 @@ pub struct Change<'input> {
 }
 
 impl<'input> Change<'input> {
-    pub(super) fn missing(&self, server: Option<&Server>) -> Missing<'input> {
-        let held = server.and_then(|server| server.administrator.as_ref()).map(|administrator| administrator.password);
+    pub(crate) fn missing(&self, server: Option<&Server>) -> Missing<'input> {
+        let (current, admitted) = (server.and_then(|server| server.capacity.as_ref()), server.and_then(|server| server.sources.as_ref()));
+        let holder = server.and_then(|server| server.administrator.as_ref()).map(|administrator| administrator.password);
+        let capacity = self.capacity.filter(|desired| !current.is_some_and(|current| current.satisfies(desired))).map(|desired| Capacity {
+            nodes: desired.nodes.filter(|nodes| current.and_then(|current| current.nodes) != Some(*nodes)),
+            storage_bytes: desired.storage_bytes.filter(|bytes| current.and_then(|current| current.storage_bytes) < Some(*bytes)),
+            ..desired.clone()
+        });
         Missing {
-            capacity: self.capacity.filter(|desired| !server.and_then(|server| server.capacity.as_ref()).is_some_and(|current| current.satisfies(desired))),
-            sources: self.sources.and_then(|change| change.missing(server.and_then(|server| server.sources.as_ref()))),
+            capacity,
+            sources: self.sources.and_then(|change| change.outcome(admitted)).filter(|desired| Some(&**desired) != admitted),
             expires_at: self.expires_at.filter(|desired| server.and_then(|server| server.expires_at).map(Timestamp::as_second) != Some(desired.as_second())),
-            managed_administrator: self.managed_administrator && held != Some(AdministratorSource::SecretStore),
+            managed_administrator: self.managed_administrator && holder != Some(AdministratorSource::SecretStore),
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Missing<'input> {
+    pub capacity: Option<Capacity>,
+    pub sources: Option<Cow<'input, BTreeSet<Source>>>,
+    pub expires_at: Option<Timestamp>,
+    pub managed_administrator: bool,
+}
+
+impl Missing<'_> {
+    pub(crate) fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
+        let (capacity, sources) = (self.capacity.as_ref(), self.sources.as_deref());
+        let is_opened_beside_others = sources.is_some_and(|sources| sources.len() > 1 && sources.contains(&Source::EVERYONE));
+        let unsupported = [
+            (self.managed_administrator && capabilities.administrator != AdministratorSource::SecretStore, "the provider keeps no password of an administrator in a secret store"),
+            (sources.is_some_and(BTreeSet::is_empty) && capabilities.firewall != Firewall::ShutWithoutSources, "the provider has no server that admits nobody. State who connects"),
+            (is_opened_beside_others && capabilities.opens_alone, "where every address is admitted, the provider has no other rule"),
+            (capacity.is_some_and(|capacity| capacity.nodes > Some(capabilities.most_nodes)), "the provider runs no server on that many nodes"),
+            (capacity.is_some_and(|capacity| capacity.suspend_timeout.is_some()) && !capabilities.suspends, "the compute of the provider always runs"),
+            (capacity.is_some_and(|capacity| capacity.storage_bytes.is_some()) && !capabilities.sizes_storage, "storage grows with the data"),
+        ];
+        unsupported.into_iter().find_map(|(is_stated, reason)| is_stated.then_some(Refusal::Unsupported(reason)))
     }
 }
 
@@ -260,40 +263,11 @@ pub enum SourceChange<'input> {
 }
 
 impl<'input> SourceChange<'input> {
-    fn missing(self, current: Option<&BTreeSet<Source>>) -> Option<Cow<'input, BTreeSet<Source>>> {
-        match (self, current) {
-            (Self::Replace(desired), _) => (current != Some(desired)).then_some(Cow::Borrowed(desired)),
-            (Self::Admit(source), Some(current)) => (!current.contains(source)).then(|| Cow::Owned(iter::chain(current, [source]).cloned().collect())),
-            (Self::Withdraw(source), Some(current)) => current.contains(source).then(|| Cow::Owned(current.iter().filter(|held| *held != source).cloned().collect())),
-            (Self::Admit(_) | Self::Withdraw(_), None) => None,
+    fn outcome(self, admitted: Option<&BTreeSet<Source>>) -> Option<Cow<'input, BTreeSet<Source>>> {
+        match self {
+            Self::Replace(desired) => Some(Cow::Borrowed(desired)),
+            Self::Admit(source) => admitted.map(|admitted| Cow::Owned(admitted | &[source.clone()].into())),
+            Self::Withdraw(source) => admitted.map(|admitted| Cow::Owned(admitted - &[source.clone()].into())),
         }
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Missing<'input> {
-    pub capacity: Option<&'input Capacity>,
-    pub sources: Option<Cow<'input, BTreeSet<Source>>>,
-    pub expires_at: Option<Timestamp>,
-    pub managed_administrator: bool,
-}
-
-impl Missing<'_> {
-    pub(super) fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
-        let unsupported = [
-            (self.managed_administrator && capabilities.administrator != AdministratorSource::SecretStore, "the provider keeps no password of an administrator in a secret store"),
-            (self.sources.as_deref().is_some_and(BTreeSet::is_empty) && capabilities.firewall != Firewall::ShutWithoutSources, "the provider has no server that admits nobody. State who connects"),
-            (self.capacity.is_some_and(|capacity| capacity.suspend_timeout.is_some()) && !capabilities.suspends, "the compute of the provider always runs"),
-            (self.capacity.is_some_and(|capacity| capacity.storage_bytes.is_some()) && !capabilities.sizes_storage, "storage grows with the data"),
-        ];
-        unsupported.into_iter().find_map(|(is_stated, reason)| is_stated.then_some(Refusal::Unsupported(reason)))
-    }
-}
-
-impl From<Change<'_>> for &'static str {
-    fn from(change: Change<'_>) -> Self {
-        let Change { capacity, sources, expires_at, managed_administrator } = change;
-        let parts = [(CAPACITY, capacity.is_some()), (SOURCES, sources.is_some()), (EXPIRES_AT, expires_at.is_some()), (MANAGED_ADMINISTRATOR, managed_administrator)];
-        parts.into_iter().find(|(_, is_part)| *is_part).map_or("server", |(name, _)| name)
     }
 }

@@ -10,7 +10,7 @@ use zirbana_bindings::{Builders, Language};
 use zirbana_deployment::Failure;
 use zirbana_deployment::host::progress::Progress;
 use zirbana_deployment::requests::queues::{DatabaseReport, QueueReport};
-use zirbana_deployment::requests::{Answer, Operation, OperationResult, PROGRESS_PREFIX, Visitor, each};
+use zirbana_deployment::requests::{Operation, OperationResult, PROGRESS_PREFIX, Visitor, each};
 use zirbana_filesystem::existing;
 use zirbana_jobs::bindings;
 
@@ -56,7 +56,7 @@ impl Changes {
 struct Contracts(Operations<'static>);
 
 impl Visitor for Contracts {
-    fn operation<O: Operation>(&mut self) { self.0.register::<O, <O::Answer<'static> as Answer>::Output>(O::ID); }
+    fn operation<O: Operation>(&mut self) { self.0.register::<O, O::Output>(O::ID); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -21,9 +21,9 @@ fn sending(receiver: Uuid, sent: Outgoing) -> RelayProgress { RelayProgress { ou
 
 fn receiving(origin: Uuid, receipts: Receipts) -> RelayProgress { RelayProgress { incoming: BTreeMap::from([(SHOP, BTreeMap::from([(MAIL.to_owned(), receipts)]))]), ..storing(origin) } }
 
-fn received(accepted: i64, positions: &[[i64; 2]]) -> Receipts { Receipts { accepted, pruned: 0, positions: positions.to_vec() } }
+fn received(accepted: i64, positions: &[[i64; 2]]) -> Receipts { Receipts { accepted, pruned: 0, positions: positions.iter().map(|&[first, last]| first..=last).collect() } }
 
-fn sent(positions: &[[i64; 2]]) -> Outgoing { Outgoing { positions: positions.to_vec(), ..Outgoing::default() } }
+fn sent(positions: &[[i64; 2]]) -> Outgoing { Outgoing { positions: positions.iter().map(|&[first, last]| first..=last).collect(), ..Outgoing::default() } }
 
 fn homes(home: &'static str) -> BTreeMap<String, &'static str> { BTreeMap::from([(MAIL.to_owned(), home)]) }
 
@@ -67,7 +67,7 @@ fn a_receiver_that_got_its_queue_back_answers_for_what_its_senders_sent_to_the_h
 #[test]
 fn a_sender_must_not_send_again_what_its_receiver_forgot() {
     let (former, copy) = (sending(POST, Outgoing { pruned: 4, ..Outgoing::default() }), sending(POST, Outgoing { pending: Some(3), ..sent(&[[1, 4]]) }));
-    let post = receiving(POST, Receipts { accepted: 40, pruned: 4, positions: Vec::new() });
+    let post = receiving(POST, Receipts { pruned: 4, ..received(40, &[]) });
     let databases = BTreeMap::from([("shop", restored(&former, &copy)), ("post", Participant::Serving(post))]);
     assert_eq!(conflicts(&databases, &homes("post")), [(&"shop", Conflict::Unrecognized { queue: MAIL, receiver: &"post" })]);
 }
@@ -124,7 +124,7 @@ fn a_restore_waits_for_every_database_it_exchanged_messages_with() {
     assert_eq!(conflicts(&receiver, &homes("post")), [(&"post", Conflict::UnreadSender { sender: SHOP })]);
     let shop = sending(POST, sent(&[[1, 1]]));
     let sender = BTreeMap::from([("shop", restored(&shop, &shop))]);
-    assert_eq!(conflicts(&sender, &BTreeMap::new()), [(&"shop", Conflict::UnreadReceiver { queue: MAIL })]);
+    assert_eq!(conflicts(&sender, &BTreeMap::<&str, _>::new()), [(&"shop", Conflict::UnreadReceiver { queue: MAIL })]);
     let beside = BTreeMap::from([("shop", restored(&shop, &shop)), ("former", Participant::Serving(progress(POST)))]);
     assert_eq!(conflicts(&beside, &homes("office")), [(&"shop", Conflict::UnreadReceiver { queue: MAIL })], "a former home answers for no receipt of the silent one");
 }

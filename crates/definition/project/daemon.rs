@@ -8,12 +8,12 @@ use schemars::JsonSchema;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::{FromInto, SetPreventDuplicates};
+use serde_with::FromInto;
 use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Restart, Scope, ServiceReload, Start, Stop};
 
 use crate::app::process::{Liveness, Ready};
 use crate::decoding::variables;
-use crate::errors::{InvalidValue, Refusal, Site, Subject, prefixed};
+use crate::errors::{InvalidValue, Refusal, Site, prefixed};
 use crate::file::{ContentOrFile, DaemonPath, ProgramFile};
 use crate::literal;
 use crate::names::{Name, UserName, text};
@@ -22,7 +22,7 @@ use crate::quantities::{Duration, Size};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use crate::schedule::Schedule;
 use crate::schema::{Annotation, builder, record, words};
-use crate::values::ProgramEnvironment;
+use crate::values::{ProgramEnvironment, View};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -36,8 +36,8 @@ pub const ROUTER: &str = "router";
 
 #[record]
 #[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
-#[schemars(rename = "Daemon", bound = "K: JsonSchema, S: JsonSchema, O: JsonSchema", transform = builder(&["id"]))]
-#[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema, S: JsonSchema", transform = builder(&["id"]))]
+#[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de>, O: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub id: Id<{ Kind::Daemon }>,
@@ -46,11 +46,10 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub command: CommandLine,
     #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
     pub binary: Binary = Binary::Present,
-    #[schemars(!default, description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
-    #[serde(default)]
+    #[schemars(description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
-    #[serde(deserialize_with = "variables")]
+    #[serde(deserialize_with = "variables", skip_serializing_if = "BTreeMap::is_empty")]
     pub env: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.")]
     #[schemars(with = "BTreeMap<DaemonPath, ContentOrFile>")]
@@ -65,7 +64,6 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub limits: Limits<Size> = Limits { .. },
     #[schemars(description = "Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and `apply` waits for the rest.")]
     #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
-    #[serde_as(as = "SetPreventDuplicates<_>")]
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub after: BTreeSet<Address> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
@@ -81,18 +79,15 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
-    #[schemars(default = "<()>::default", description = "Assigned machine, populated by the placement plan.")]
-    #[serde(skip_deserializing, skip_serializing_if = "crate::decoding::is_undeclared")]
+    #[serde(skip)]
     pub on: O,
 }
 
 impl Daemon {
-    #[must_use]
     pub fn new(id: Id<{ Kind::Daemon }>, command: CommandLine) -> Self { Self { id, command, scope: None, keep: Supervision::default(), on: (), .. } }
 
     pub(crate) fn assignments(&self, at: &Site) -> impl Iterator<Item = Assignment<'_>> + use<'_> { Assignment::all(at, &self.env, &self.files) }
 
-    #[must_use]
     pub fn supervision(&self, scope: Scope) -> Supervision<Start, Restart, NonZero<u16>> {
         let (start, restart) = match self.schedule {
             Some(_) => (Start::Manual, Restart::Never),
@@ -112,17 +107,12 @@ impl Daemon {
         Supervision { start, restart, ready, live: keep.live.and_then(|live| live.at(None)), ..keep }
     }
 
-    pub(crate) fn scope_at(&self, at: &Site) -> Scope {
-        self.scope.unwrap_or(match at.subject {
-            Subject::Local => Scope::User,
-            Subject::Backend | Subject::Declared(_) => Scope::System,
-        })
-    }
+    pub(crate) fn scope_in(&self, view: View<'_>) -> Scope { self.scope.unwrap_or(view.environment.map_or(Scope::User, |_| Scope::System)) }
 
-    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+    pub(crate) fn check(&self, at: &Site, view: View<'_>) -> impl Iterator<Item = Refusal> + use<> {
         const REREAD: &str = "reads its files at each scheduled time and has nothing to reload";
         let refuse = |field: Site, reason: &str| field.refuse(format!("`{}` {reason}", self.id));
-        let scope = self.scope_at(at);
+        let (scope, is_local) = (self.scope_in(view), view.environment.is_none());
         let scheduled = self.schedule.is_some();
         let started = match (self.keep.start, scheduled, scope) {
             (Some(Start::Boot | Start::Login), true, _) => Some("starts at each scheduled time"),
@@ -136,13 +126,13 @@ impl Daemon {
             (None, Some(Readiness::Probe(ready))) => ready.probe.fault(None),
             (_, None) | (None, Some(Readiness::Notify)) => None,
         };
-        let liveness = match (&self.keep.live, self.keep.restart, &at.subject) {
-            (Some(_), ..) if scheduled => Some("runs on a schedule and takes no liveness probe"),
-            (Some(_), Some(Restart::Never), _) => Some("stays down after a hang. State `restart` as `on-failure` or `always`, or omit `live`"),
-            (Some(Liveness::Probe(_)), _, Subject::Backend | Subject::Declared(_)) if scope == Scope::User =>
+        let liveness = match (&self.keep.live, self.keep.restart) {
+            (Some(_), _) if scheduled => Some("runs on a schedule and takes no liveness probe"),
+            (Some(_), Some(Restart::Never)) => Some("stays down after a hang. State `restart` as `on-failure` or `always`, or omit `live`"),
+            (Some(Liveness::Probe(_)), _) if !is_local && scope == Scope::User =>
                 Some("needs system scope, as its machine probes and restarts services of the system alone. State `notify` in place of a probe to stay in user scope"),
-            (Some(Liveness::Probe(live)), ..) => live.probe.fault(None),
-            (None | Some(Liveness::Notify(_)), ..) => None,
+            (Some(Liveness::Probe(live)), _) => live.probe.fault(None),
+            (None | Some(Liveness::Notify(_)), _) => None,
         };
         let reload = match (&self.keep.reload, &self.keep.ready) {
             (Some(_), _) if scheduled => Some(REREAD),
@@ -154,7 +144,7 @@ impl Daemon {
             Binary::Present => (false, false),
             Binary::File(file) => (self.command.program.bare().is_none(), file.file_name().is_none()),
         };
-        let duty = HostDuty::try_from(self.id.name()).ok().filter(|duty| at.subject != Subject::Local || *duty == HostDuty::Workloads);
+        let duty = HostDuty::try_from(self.id.name()).ok().filter(|duty| !is_local || *duty == HostDuty::Workloads);
         let faults = [
             duty.map(|duty| at.key("id").refuse(format!("the engine installs a `{}` of its own to {}. Choose another name", self.id, duty.purpose()))),
             rooted.then(|| refuse(at.key("command").index(0), "uploads its `binary` under the name its command starts with. State a name in place of a path, or omit `binary`")),
@@ -208,7 +198,8 @@ where Ready<P>: Deserialize<'de>
     }
 }
 
-#[record(Default)]
+#[record]
+#[serde(default)]
 #[schemars(description = "Startup, restart, readiness, liveness and shutdown settings for a daemon.", rename = "Supervision")]
 #[schemars(!default, bound = "S: JsonSchema, R: JsonSchema, Ready<P>: JsonSchema, Liveness<P>: JsonSchema")]
 #[serde(bound(
@@ -232,6 +223,10 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     pub reload: Option<ServiceReload> = None,
     #[schemars(default, description = "Shutdown signal and grace period.")]
     pub stop: Stop<Duration>,
+}
+
+impl<S: Default, R: Default, P> Default for Supervision<S, R, P> {
+    fn default() -> Self { Self { start: S::default(), restart: R::default(), stop: Stop::default(), .. } }
 }
 
 impl<P> fmt::Display for Supervision<Start, Restart, P>
@@ -332,7 +327,6 @@ text! {
 crate::Rewrite! { Program, WorkingDirectory }
 
 impl Program {
-    #[must_use]
     pub fn bare(&self) -> Option<&str> { (!self.as_ref().starts_with('/')).then_some(self.as_ref()) }
 }
 

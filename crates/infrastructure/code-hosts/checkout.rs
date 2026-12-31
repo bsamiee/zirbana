@@ -32,7 +32,6 @@ pub enum CheckoutError {
 }
 
 impl CheckoutError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Git { .. } | Self::Start(_) => ErrorKind::Other,
@@ -55,9 +54,10 @@ impl Remote<'_> {
         let clone = ["clone", "--quiet", "--no-tags", "--depth=1", &revision, "--", self.url.as_str(), "."];
         let submodules = ["submodule", "update", "--init", "--recursive", "--checkout", "--depth=1", "--quiet"];
         for arguments in [&clone[..], &submodules] {
-            let process = Process::spawn(self.git(folder.path()).args(arguments)).map_err(CheckoutError::Start)?;
-            let output = process.output(empty()).await?;
-            output.success(|| line(iter::once("git").chain(arguments.iter().copied()))).map_err(|source| CheckoutError::Git { commit, source })?;
+            let mut git = self.git(folder.path());
+            git.args(arguments);
+            let output = Process::<io::Error>::spawn(git).map_err(CheckoutError::Start)?.output(empty()).await?;
+            output.success(line(iter::once("git").chain(arguments.iter().copied()))).map_err(|source| CheckoutError::Git { commit, source })?;
         }
         Ok(folder)
     }

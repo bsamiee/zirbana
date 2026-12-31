@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 /** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
 export type Cron = string;
@@ -49,7 +50,7 @@ export type DeliveryOptions = {
 };
 
 /** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
-export interface Delivery extends Declared<"github.delivery"> {}
+export interface Delivery extends values.Declared<"github.delivery"> {}
 
 /**
  * GitHub delivery settings. By default, use the Git repository's origin and default branch.

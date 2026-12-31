@@ -2,10 +2,9 @@ use core::num::NonZero;
 
 use zirbana_service_manager::supervision::Period;
 
-use crate::errors::{Refusal, Site};
 use crate::hosting::HostedService;
 use crate::names::VariableName;
-use crate::provider::{CompatibleBucket, Store};
+use crate::provider::Store;
 use crate::quantities::{Days, Duration, Interval};
 use crate::reference::{Id, Kind};
 use crate::schema::{builder, record};
@@ -37,34 +36,6 @@ pub struct Backups {
     pub deletion: Option<ArchiveDeletion> = None,
 }
 
-impl Backups {
-    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
-        let Self { store, schedule, continuous, sanitized, branches, lock, deletion } = self;
-        let endpoint = if let Store::Compatible(CompatibleBucket { endpoint, .. }) = store { Some(endpoint) } else { None };
-        let nested = endpoint.filter(|endpoint| continuous.is_some() && endpoint.as_ref().path() != "/").map(|endpoint| {
-            let reason = format!("pgBackRest writes these archives, and it reaches an S3 server without a path alone. `{endpoint}` has one");
-            at.key("continuous").refuse(reason).beside(at.keys(&["store", "s3Compatible", "endpoint"]))
-        });
-        let is_lockable = matches!(store, Store::Aws(_) | Store::Azure(_) | Store::Backblaze(_) | Store::Compatible(_) | Store::Google(_));
-        let is_shared = deletion.as_ref().is_some_and(|deletion| store.credential_scope() == Some(&deletion.credential));
-        let is_expiring = schedule.or(*sanitized).is_some() || continuous.is_some();
-        let pruning = deletion.as_ref().and_then(|deletion| deletion.on.as_ref()).filter(|_| !is_expiring);
-        let unshared = branches.as_ref().filter(|offering| !matches!(offering, HostedService::NeonPostgres(_)));
-        let base = continuous.map(|continuous| continuous.base_backups).filter(|BaseBackups { every, full }| *full < (*every).into());
-        let faults = at.faults([
-            (&["store"], matches!(store, Store::Postgres(_)).then(|| "a PostgreSQL store holds state alone. Backups need object storage".to_owned())),
-            (&["schedule", "within"], schedule.and_then(|schedule| schedule.overlong())),
-            (&["continuous", "baseBackups", "full"], base.map(|BaseBackups { every, .. }| format!("is shorter than the {every} between two base backups"))),
-            (&["sanitized", "within"], sanitized.and_then(|schedule| schedule.overlong())),
-            (&["branches"], unshared.map(|offering| format!("{offering} copies a whole server for each preview, and `neon.postgres` alone shares storage with a copy"))),
-            (&["lock"], lock.filter(|_| !is_lockable).map(|_| "the selected store does not support an object lock on an individual archive".to_owned())),
-            (&["deletion", "credential"], is_shared.then(|| "must name a different credential from the archive writer".to_owned())),
-            (&["deletion", "on"], pruning.map(|machine| format!("nothing here expires that {machine} could remove. State `schedule`, `sanitized` or `continuous`"))),
-        ]);
-        faults.chain(nested).chain(branches.as_ref().map_or_default(|offering| offering.check(&at.key("branches"))))
-    }
-}
-
 #[record]
 pub struct ArchiveDeletion {
     #[schemars(description = "Credential variable prefix for deletion. The writer uses a different credential.")]
@@ -85,10 +56,9 @@ pub struct BackupSchedule {
 }
 
 impl BackupSchedule {
-    #[must_use]
     pub fn limit(&self) -> Duration { self.within.unwrap_or(self.every.into()) }
 
-    fn overlong(&self) -> Option<String> { (self.limit() > self.every.into()).then(|| format!("is longer than the {} between two runs", self.every)) }
+    pub(crate) fn overlong(&self) -> Option<String> { (self.limit() > self.every.into()).then(|| format!("is longer than the {} between two runs", self.every)) }
 }
 
 #[record(Copy)]

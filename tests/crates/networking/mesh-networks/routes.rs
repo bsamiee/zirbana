@@ -7,7 +7,7 @@ use reqwest::Method;
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, ObjectReference, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Condition, Lookup, ObjectReference, Observation, ProviderError, Refusal, Resource, Supplier};
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, converges, online};
 use zirbana_mesh_networks::peers::{Change, Peer, Routes};
 
@@ -68,13 +68,15 @@ fn with_management_api(test: impl AsyncFnOnce(&Internet, &ManagementApi) -> Outc
 
 #[rstest]
 #[case::withdrawn_and_enabled(&[("10.0.0.0/16", false), ("10.0.0.1/16", true)], Err(Refusal::Invalid("one prefix cannot be enabled and withdrawn together")))]
-#[case::host_bits_of_an_enabled_range(&[("10.9.0.7/16", false)], Ok(vec!["0.0.0.0/0"]))]
-#[case::range_that_was_not_enabled(&[("10.1.0.0/16", false)], Ok(vec!["0.0.0.0/0", "10.9.0.0/16"]))]
-fn edits_apply_to_whole_prefixes(#[case] edits: &[(&str, bool)], #[case] want: Result<Vec<&str>, Refusal>) -> Outcome {
+#[case::host_bits_of_an_enabled_range(&[("10.9.0.7/16", false)], Ok(Some(&["0.0.0.0/0"][..])))]
+#[case::range_that_was_not_enabled(&[("10.1.0.0/16", false)], Ok(None))]
+fn edits_apply_to_whole_prefixes(#[case] edits: &[(&str, bool)], #[case] want: Result<Option<&[&str]>, Refusal>) -> Outcome {
     let routes = Routes { advertised: BTreeSet::new(), enabled: BTreeSet::from(["0.0.0.0/0".parse()?, "10.9.0.0/16".parse()?]) };
     let edits = edits.iter().map(|(range, enabled)| Ok((range.parse()?, *enabled))).collect::<Result<BTreeMap<IpNet, bool>, ipnet::AddrParseError>>()?;
-    let after = routes.after(&edits).map(|enabled| enabled.iter().map(ToString::to_string).collect::<Vec<_>>());
-    assert_eq!(after, want.map(|ranges| ranges.into_iter().map(str::to_owned).collect()), "{edits:?}");
+    let peer = Peer { addresses: BTreeSet::new(), groups: BTreeSet::new(), connected: None, approved: true, expires: None, routes: Some(routes) };
+    let comparison = Peer::compare(&Observation::new(ROUTER, ROUTER, None, Condition::Ready, peer), &Change::Routes(edits), ());
+    let changed = comparison.differences.into_iter().map(|difference| difference.desired).collect::<Vec<_>>();
+    assert_eq!(comparison.refusal.map_or(Ok(changed), Err), want.map(|ranges| ranges.into_iter().map(|ranges| json!(ranges)).collect()));
     Ok(())
 }
 
@@ -123,11 +125,11 @@ fn a_network_deleted_during_discovery_leaves_other_netbird_routes_visible() -> O
     let listed = Answers(|request| match request.uri().path() {
         "/api/networks" => Some(json!([
             { "id": "gone", "name": "gone", "routers": ["missing"] },
-            { "id": "leaving", "name": "leaving", "routers": ["old"] },
-            { "id": "office", "name": "office", "routers": ["current"] }
+            { "id": "leaving", "name": "leaving", "routers": ["old"], "resources": ["taken"] },
+            { "id": "office", "name": "office", "routers": ["current"], "resources": ["printers"] }
         ])),
         "/api/networks/routers" => Some(json!([{ "id": "old", "peer": ROUTER, "enabled": true }, { "id": "current", "peer": ROUTER, "enabled": true }])),
-        "/api/networks/office/resources" => Some(json!([{ "id": "printers", "name": "printers", "address": "10.9.0.0/16", "enabled": true }])),
+        "/api/networks/resources" => Some(json!([{ "id": "printers", "name": "printers", "address": "10.9.0.0/16", "enabled": true }])),
         _ => discovery(request),
     });
     online(listed, async |_| {
@@ -152,7 +154,7 @@ fn approval_changes_preserve_peer_settings_and_resume_without_another_write() ->
             internet.written();
             let first = supplier.settle(&reference, &change, request, within).await?;
             let second = supplier.settle(&reference, &change, request, within).await?;
-            assert_eq!((first.ready, second.ready, internet.written()), (approved, approved, 1), "only an approved peer can route traffic");
+            assert_eq!((first.is_ready(), second.is_ready(), internet.written()), (approved, approved, 1), "only an approved peer can route traffic");
         }
         Ok(())
     })

@@ -23,8 +23,9 @@ use zirbana::route::Ingress;
 use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, reply};
 use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_deployment::inspection::Certificates;
 use zirbana_docker_tests::{Network, SystemContainer, docker};
-use zirbana_provisioning::graph::Interruption;
+use zirbana_provisioning::graph::{Interruption, Reason};
 
 use crate::support::checkout::with;
 use crate::support::deployment::{Deployment, Plan, answering, app, eventually, handover, undisturbed, unrouted};
@@ -193,7 +194,7 @@ impl Office<'_> {
         let tags = networks.iter().filter_map(|network| network.get("id")?.as_str()).map(network_tag).collect::<Vec<_>>();
         let theirs = json!({ "name": "theirs", "tags": tags, "inbound_rules": [{ "protocol": "tcp", "ports": "22", "sources": { "addresses": [source] } }] });
         let created = self.console.write::<Value>(Method::POST, ["firewalls"], &theirs).await?;
-        Ok(created.pointer("/firewall/id").and_then(Value::as_str).ok_or("the provider names no firewall")?.to_owned())
+        Ok(created.get("id").and_then(Value::as_str).ok_or("the provider names no firewall")?.to_owned())
     }
 
     async fn access(&self) -> Outcome<(BTreeSet<String>, bool)> {
@@ -238,7 +239,7 @@ fn with_office(purpose: &str, run: impl AsyncFnOnce(&Office<'_>) -> Outcome) -> 
         let addresses = json!({ "v4": [{ "ip_address": web.address(), "type": "public" }], "v6": [] });
         let ordered = console.write::<Value>(Method::POST, ["droplets"], &json!({ "networks": addresses })).await?;
         let droplet = json!({
-            "existing": ordered.pointer("/droplet/id").ok_or("the provider names no droplet")?.to_string(),
+            "existing": ordered.get("id").ok_or("the provider names no droplet")?.to_string(),
             "capacity": { "digitalocean.droplet": { "region": "nyc3", "size": "s-1vcpu-1gb" } },
             "connection": { "host": { "hostKey": web.host_key }, "timeout": "5s" },
         });
@@ -273,9 +274,8 @@ async fn a_private_route_is_refused_while_nobody_reaches_it_and_answers_over_a_m
     let (exposed, _) = planned(&mesh).await?;
     let [address] = exposed.as_slice() else { return Err(format!("expected one private address of the route: {exposed:?}").into()) };
     let place = format!("example.org:{}:{address}", Ingress::PRIVATE_HTTPS_PORT);
-    let authority = shop.answer::<Value>(&["state", "authority", "production"]).await?;
-    let certificates = authority.get("certificates").and_then(Value::as_str).ok_or_else(|| format!("the environment prints no authority: {authority}"))?;
-    desk.place("/root/authority.pem", certificates.to_owned()).await?;
+    let Certificates { certificates } = shop.answer(&["state", "authority", "production"]).await?;
+    desk.place("/root/authority.pem", certificates).await?;
     let visit = ["curl", "--silent", "--show-error", "--fail", "--cacert", "/root/authority.pem", "--max-time", "5", "--resolve", &place, &private_url("example.org", "/")];
     assert_eq!(desk.exec(&visit)?, "page", "a member of the mesh");
     for (name, machine) in callers {
@@ -414,6 +414,7 @@ fn a_saved_plan_opens_ssh_for_an_operator_who_moved_and_goes_on_once_they_get_in
 
 #[tokio::test]
 async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_or_a_login() -> Outcome {
+    const SAVED: [&str; 2] = ["/etc/nftables.d/host-firewall.nft", "/root/host-firewall.nft"];
     const PROBE: &str = r#"for port in 22 8081 8443 9100; do (nc -z -w 2 "$0" "$port" && echo "$port") & done; wait"#;
     let shop = Deployment::start("firewall").await?;
     let ([web], operator) = (&shop.machines, format!("{}/32", shop.network.gateway()));
@@ -442,11 +443,10 @@ async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_o
     assert_eq!(stranger()?, unguarded, "a machine without `upkeep.firewall` closes the ports of its private routes to other networks, and nothing else");
     define(&guarded(ELSEWHERE))?;
     web.exec(&["sh", "-ec", "mkdir -p /etc/ufw; echo ENABLED=yes > /etc/ufw/ufw.conf; install -m 755 /dev/null /usr/sbin/ufw"])?;
-    let (plan, caller) = (shop.plan().await?, shop.network.gateway().to_string());
+    let (plan, caller) = (Plan::deserialize(shop.plan().await?)?, shop.network.gateway().to_string());
     web.exec(&["rm", "/etc/ufw/ufw.conf", "/usr/sbin/ufw"])?;
-    let failures = plan.pointer("/failures").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|failure| failure.contains("machine:web")).collect::<Vec<_>>();
-    let is_named = [caller.as_str(), "ufw disable"].map(|reason| failures.iter().any(|failure| failure.contains(reason)));
-    assert_eq!(is_named, [true, true], "the plan names who the machine would shut out, and the firewall that already manages it: {plan}");
+    let is_named = [caller.as_str(), "ufw disable"].map(|reason| plan.failures.iter().any(|failure| failure.contains("machine:web") && failure.contains(reason)));
+    assert_eq!(is_named, [true, true], "the plan names who the machine would shut out, and the firewall that already manages it: {plan:?}");
     let refused = shop.apply().await?;
     assert!(refused.failures.iter().any(|failure| failure.contains(&caller)), "nothing names the computer that its own rules would shut out: {refused:?}");
     assert_eq!(reached().await, (Some("stray".to_owned()), true), "rules that shut out who applies them change nothing: {refused:?}");
@@ -458,6 +458,25 @@ async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_o
     eventually(&visit).await?;
     assert_eq!(reached().await, (None, true), "the rules hold from the start of the machine on");
     assert_eq!(stranger()?, BTreeSet::new(), "the rules hold from the start of the machine on");
+
+    let runtime = "machine:web/runtime".parse::<Address>()?;
+    for (removal, changed) in
+        [("nft delete table inet host-firewall", ["missingRules"].as_slice()), ("nft delete table inet host-firewall; rm /etc/nftables.d/host-firewall.nft", &["enabled", "policy"])]
+    {
+        web.exec(&["sh", "-ec", removal])?;
+        assert_eq!(reached().await, (Some("stray".to_owned()), true), "after `{removal}`");
+        let (plan, reason) = (Plan::deserialize(shop.plan().await?)?, Reason::Drifted(changed.iter().map(|field| format!("upkeep.firewall.{field}")).collect()));
+        assert_eq!(plan.reasons(), BTreeMap::from([(&runtime, &reason)]), "after `{removal}`");
+        undisturbed(&visit, shop.converge()).await?;
+        assert_eq!(reached().await, (None, true), "`apply` puts the rules back after `{removal}`");
+    }
+    let [saved, moved] = SAVED;
+    web.exec(&["mv", saved, moved])?;
+    let plan = Plan::deserialize(shop.plan().await?)?;
+    let is_unread = plan.drift.unread.iter().any(|unread| unread.address.as_ref() == Some(&runtime));
+    assert_eq!((plan.reasons().get(&runtime), is_unread), (None, true), "rules whose owners nobody can read are no change: {plan:?}");
+    web.exec(&["mv", moved, saved])?;
+
     define(&open)?;
     undisturbed(&visit, shop.converge()).await?;
     assert_eq!(reached().await, (Some("stray".to_owned()), true), "the machine has its former ports again");

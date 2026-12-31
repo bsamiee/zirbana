@@ -21,18 +21,17 @@ Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.t
 #![feature(default_field_values)]
 
 use core::error::Error;
-use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::{env, io};
 
-use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{Docker, Host, Namespace};
+use zirbana_docker::hosts::SYSTEM_SOCKET;
+use zirbana_docker::{Docker, Host, Namespace, Project};
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Tls};
-use zirbana_reverse_proxy::traefik::{Administration, Check, Expected, HttpBackend, HttpRoute, Probe, Proxies, Proxy, Revision, RouteState};
+use zirbana_reverse_proxy::traefik::{Administration, Backend, Check, Expected, Http, Probe, Proxies, Proxy, Revision, Route, RouteState, Routes};
 
 const STATE: &str = "routes.json";
 const HTTPS: EntryPoint<'static> = EntryPoint { name: "websecure", port: 443, tls: Tls::Terminated, .. };
@@ -47,20 +46,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         saved => serde_json::from_slice(&saved?)?,
     };
-    let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
+    let project = Project::new(Namespace::new("orders"), "production");
+    let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?.project(&project, NonZero::<usize>::MIN);
     let proxies = ["traefik-east", "traefik-west"].map(|id| {
-        let host = Container { docker: &docker, namespace: Namespace::new("orders"), id: id.to_owned(), concurrency: NonZero::<usize>::MIN };
+        let host = Container { docker: docker.clone(), id: id.to_owned() };
         (id.to_owned(), Proxy { host, administration: Administration { .. }, directory: "/routes".to_owned() })
     });
     let proxies = Proxies { members: proxies.into(), loads_within: Duration::from_secs(30), .. };
 
     let check = Check::Http { path: "/ready".to_owned(), expected: Expected::Success };
     let probe = Probe { check, interval: Duration::from_secs(5), timeout: Duration::from_secs(2) };
-    let backend = HttpBackend { endpoint: address.parse::<SocketAddr>()?.into(), probe: Some(probe), .. };
-    let revisions = BTreeMap::from([(version.as_str(), Revision { backends: vec![backend], .. })]);
-    let route = HttpRoute { entry_point: HTTPS, host: Some("orders.example.com"), revisions, .. };
+    let backend = Backend { endpoint: address.parse()?, probe: Some(probe), .. };
+    let revisions = BTreeMap::from([(version.clone(), Revision { backends: [backend].into(), .. })]);
+    let http = Http { host: Some("orders.example.com".to_owned()), .. };
+    let routes = Routes::new([Route { entry_point: HTTPS.into(), http: Some(http), revisions }])?;
 
-    proxies.switch(|_| BTreeMap::from([("orders".to_owned(), vec![route.clone().into()])]), &earlier, save).await?;
+    proxies.switch(|_| BTreeMap::from([("orders".to_owned(), routes.clone())]), &earlier, save).await?;
     println!("{version} serves");
     Ok(())
 }
@@ -69,30 +70,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
 Tell `switch` for each proxy which routes stand in which of its files. Here both get the same. Where proxies reach a backend under different addresses, or have different routes, decide by the name you get. One proxy is a group of one.
 
 `switch` works in this order, which `save` can rely on to move something else together with the proxies:
-1. Every proxy asks the backends that have a `Probe`, from its own network. A new backend that does not answer stops the switch
-2. `save` gets the state of each file as `RouteState::Switching`, with the former and the next routes of every proxy. If it fails, no proxy is touched
+1. Every proxy asks the next backends that have a `Probe`, from its own network. A new backend that does not answer stops the switch
+2. `save` gets the state of each file that changes, with `serving` and `next` for every proxy. If it fails, no proxy is touched
 3. All proxies get their files, and it waits until each Traefik has loaded them, here for up to 30 seconds
-4. `save` gets the state again, as `Switched`
+4. `save` gets the state again, with the next routes in `serving` and those before them in `former`
 
-If one proxy fails in step 3, all of them return to the former routes, and `save` gets `Serving` once they have. Waiting for a proxy ends early once its host was out of reach for 10 seconds, such as one whose Docker stopped. Routes that serve already cost one request to each proxy, and nothing is asked, written or saved. Put what `Proxies::answering` read into `Proxies::loaded` to spare that request too.
+If one proxy fails in step 3, all of them return to the former routes, and `save` gets those alone once they have. Waiting for a proxy ends early once its host was out of reach for 10 seconds, such as one whose Docker stopped. Routes that serve already cost one request to each proxy, and nothing is asked, written or saved. Put what `Proxies::answering` read into `Proxies::loaded` to spare that request too.
 
 ## [02]-[STATE]
 
-Store what `save` receives, and pass it to the next call. It says what may stop:
+Store what `save` receives, and pass it to the next call. A `RouteState` holds the routes of each proxy by what they are at this moment:
 
-| [INDEX] | [STATE]     | [HOLDS]                | [BACKENDS_THAT_HAVE_TO_RUN] |
-| :-----: | :---------- | :--------------------- | :-------------------------- |
-|  [01]   | `Serving`   | Current routes         | Those of the current routes |
-|  [02]   | `Switching` | Former and next routes | All of both                 |
-|  [03]   | `Switched`  | Former and next routes | Those of the next routes    |
+| [INDEX] | [FIELD]   | [ROUTES]                                             | [BACKENDS]  |
+| :-----: | :-------- | :--------------------------------------------------- | :---------- |
+|  [01]   | `serving` | Those that visitors reach, or return to              | Have to run |
+|  [02]   | `next`    | Those of an open switch, which may serve already     | Have to run |
+|  [03]   | `former`  | Those before the last switch, which `restore` brings | Can stop    |
 
-- After an interruption, the state is still `Switching`. The next `switch` first returns to the former routes, saves that as `Serving`, then begins
-- `restore` returns to the former routes, also after a switch that succeeded. States that are `Serving` stay as they are
+- After an interruption `next` still holds routes, which `RouteState::is_switching` tells. The next `switch` first returns to `serving` and saves that
+- `restore` returns to `former`, also after a switch that succeeded. States without it stay as they are, which `RouteState::is_returnable` tells
 - Once the former backends are gone, store what `RouteState::settled` returns, as nothing is left to go back to
-- Files without routes are removed. To take routes out of service, switch to an empty list
+- Files without routes are removed. To take routes out of service, switch to `Routes::default()`
 - Proxies that had routes in a file, and get none in it from your next call, lose the file in the same step
 - After a restart of a host, `Proxy::resume` puts the recorded routes of a proxy back and waits until its backends are healthy
-- Proxies you leave out of the group keep their part of the state, as visitors can still reach them. `RouteState::without` takes one out
+- Proxies you leave out of the group keep their part of the state, as visitors can still reach them. `RouteState::filter` takes one out
 
 Open requests, downloads and WebSockets stay at the backend they began with, for as long as it runs. Count the connections at the backend before you stop it, for example with `Docker::connections`. `LoadedConfiguration::endpoints` lists the backends that the routes of a proxy still lead to, in all files together.
 
@@ -100,7 +101,7 @@ Use distinct files and hostnames for concurrent previews, and serialize changes 
 
 ## [03]-[FAILURES]
 
-`SwitchError` says where traffic goes. `kind` sorts it for a caller that decides about a retry.
+`SwitchError` says where traffic goes. The `kind` of its `failure` sorts it for a caller that decides about a retry.
 
 | [INDEX] | [ERROR]      | [TRAFFIC]                       | [NEXT]                                                                |
 | :-----: | :----------- | :------------------------------ | :-------------------------------------------------------------------- |
@@ -109,7 +110,7 @@ Use distinct files and hostnames for concurrent previews, and serialize changes 
 |  [03]   | `Unrestored` | Either, at the proxies it names | Stop no backend. Repair them, or take them out of the state           |
 |  [04]   | `Unsaved`    | Next routes at every proxy      | Repair the storage and call `switch` again                            |
 
-`Failure::Proxies` holds the error of each proxy by its name. Those that `Unrestored::restoring` leaves out serve the former routes again. Proxies that give no answer may serve either, and the stored state keeps both. A group without such a proxy gets `RouteError::LeftOut` for it, until `RouteState::without` takes it out.
+`Failure::Proxies` holds the error of each proxy by its name. Those that `Unrestored::restoring` leaves out serve the former routes again. Proxies that give no answer may serve either, and the stored state keeps both. A group without such a proxy gets `RouteError::LeftOut` for it, until `RouteState::filter` takes it out.
 
 One invalid file in the folder keeps Traefik from loading any change, in other files too. The error quotes what Traefik logged about it.
 
@@ -121,10 +122,10 @@ When a hostname changes its entry point, or a new Traefik has other entry points
 - Routes can move from one file to another within one `switch`. The file that takes them is written first, so they are served all along
 - `/api` matches `/api` and `/api/users` and not `/apis`. Longer paths win, and the backend receives the path unchanged
 - `*.example.com` covers one label. A route that names the full host wins over it, and one without a host matches every host
-- `methods` narrows a route to some HTTP methods. It wins over the same route without them and loses to a longer path
-- `request_headers` sets headers on what the backend receives, and takes off those with the value `None`
-- Without `response_timeout`, visitors wait forever for a backend that accepts and never answers. With it they get 504
-- `TcpRoute` passes every connection of an entry point on as it is, so give it an entry point of its own
+- `Http::methods` narrows a route to some HTTP methods. It wins over the same route without them and loses to a longer path
+- `Http::request_headers` sets headers on what the backend receives, and takes off those with the value `None`
+- Without `Http::response_timeout`, visitors wait forever for a backend that accepts and never answers. With it they get 504
+- Routes without `http` pass every connection of an entry point on as it is, so give each an entry point of its own
 
 ### [04.1]-[REVISIONS]
 
@@ -136,23 +137,26 @@ Routes divide their requests between revisions by `weight`, and each revision di
 
 Name a backend by socket or, with `Endpoint::Name`, by any name the proxy can resolve. Set `protocol` to `Http2` for one that speaks HTTP/2 without TLS, as gRPC servers do.
 
-| [INDEX] | [CHECK]       | [A_BACKEND_IS_UP_WITH]                                                        |
-| :-----: | :------------ | :---------------------------------------------------------------------------- |
-|  [01]   | `Check::Http` | Status that `expected` accepts, on `path`                                     |
-|  [02]   | `Check::Grpc` | `SERVING` for the whole server and for `service`, by the gRPC health protocol |
-|  [03]   | `Connection`  | Connection that opens, for `TcpRoute`                                         |
+| [INDEX] | [CHECK]             | [A_BACKEND_IS_UP_WITH]                                                        |
+| :-----: | :------------------ | :---------------------------------------------------------------------------- |
+|  [01]   | `Check::Http`       | Status that `expected` accepts, on `path`                                     |
+|  [02]   | `Check::Grpc`       | `SERVING` for the whole server and for `service`, by the gRPC health protocol |
+|  [03]   | `Check::Connection` | Connection that opens                                                         |
 
+- After the switch, Traefik repeats the checks of an HTTP route, except `Check::Connection`. A backend with that one counts as up from then on
+- For a route without `http` it repeats a connection, whichever check you name
 - `Expected::Answer` also accepts a 4xx, except 408 and 429, and holds the backend to that status from then on
 - Traefik repeats each check every `interval` and skips a backend that fails until it recovers
 - By gRPC, Traefik asks for the whole server alone. `service` counts at the switch and not afterwards
 - When a revision has no backend up, its part goes to the others, provided every backend of the route has a probe
 
-When a route has more than one backend, Traefik passes a request it could not deliver to the next one. It waits for a connection as long as the longest `timeout` of its probes. So a backend that is gone costs no visitor an answer, and none gets a request twice. TCP connections have no second try, and informational answers such as 103 stop at these routes.
+Traefik waits for a connection to a backend as long as the longest `timeout` among the probes of its route, and 30 seconds without one. When an HTTP route has more than one backend, a request that Traefik could not deliver goes to the next one. So a backend that is gone costs no visitor an answer, and none gets a request twice. TCP connections have no second try, and informational answers such as 103 stop at these routes.
 
 `switch` treats a backend that does not answer by what it was before:
 - New ones stop the switch
 - One that serves already keeps its part, so a copy that restarts at that moment gets requests again by itself
 - Backends of an app that is down can leave. The last one that still answers cannot, unless you give the route no backend at all
+- Those that leave are asked only where no other one answers, so a switch away from a copy that is gone waits for nobody
 
 After each change of a file, Traefik takes every backend of every file for up until the first check, one `interval` later. Until then, a backend that accepts connections and fails gets its part. For those that `switch` found silent, the first check comes ten times sooner, and the others keep their interval.
 
@@ -174,9 +178,9 @@ Start Traefik with [`Startup::metrics`](#05-traefik) and build with the feature 
 - `Traffic::revisions` names the revisions that answered for a route since Traefik started, former ones included
 - `Traffic::connections` holds the open connections of each entry point, idle ones included
 
-Traefik misses how most gRPC calls end. Servers send the status in a trailer after the answer, and Traefik counts it only when they send it with the headers, as they do for a call they refuse at once. All other calls have `rpc.system.name` without `rpc.status_code`, whether they succeeded, failed on the way or found no backend. Take their errors from the traces of the app.
+Traefik misses how most gRPC calls end. Servers send the status in a trailer after the answer, and Traefik counts it only when they send it with the headers, as they do for a call they refuse at once. All other calls have `rpc.system.name` without `rpc.response.status_code`, whether they succeeded, failed on the way or found no backend. Take their errors from the traces of the app.
 
-`Proxy::install` writes files without a way back, for routes that need none. `Routes::render` gives the content of a file that Traefik reads at its start, and the next `switch` finds what it serves from there. Neither asks a backend, so `Expected::Answer` accepts no 4xx in them. `Routes::with_backends_of` compares declared routes with those that serve, whichever backends these have.
+`Proxy::install` writes files without a way back, for routes that need none, and leaves alone what serves already. `Routes::render` gives the content of a file that Traefik reads at its start, and the next `switch` finds what it serves from there. Neither asks a backend, so `Expected::Answer` accepts no 4xx in them. `Routes::with_backends_of` compares declared routes with those that serve, whichever backends these have.
 
 ## [05]-[TRAEFIK]
 
@@ -201,7 +205,7 @@ pub fn command() -> (Vec<String>, Duration) {
 
 Declare each entry point once and use the same value in its routes. Mount a volume at `directory` and keep it, as it holds the routes and certificates. `Proxy::directory` names the same folder.
 
-- `Tls::Optional` answers on one port with and without TLS, by the first bytes of a connection. Plain clients of a `TcpRoute` then have to speak first
+- `Tls::Optional` answers on one port with and without TLS, by the first bytes. On a raw TCP route, clients without TLS then have to speak first
 - `Tls::Redirect` sends every request on to HTTPS, at the port visitors use (443 for `-p 443:8443`). Leave it out behind a proxy that ends TLS
 - `Metrics` counts requests per route and revision. `bounds` sets the edges of the histograms, by default 19% apart from 1 ms to 64 s
 - `ping` opens a port that answers `/ping` to every network, for the health check of a load balancer. `healthcheck` is the command for Docker's own
@@ -256,8 +260,8 @@ Implement `Host` for a Traefik that runs elsewhere. A mistake in it can cut visi
 - `get` must ask from inside the network of the proxy, as the administration listens on `127.0.0.1` there. It has no password, so do not publish it
 - `check` sends each request from that network and returns the answers in the same order, without following redirects
 - In `check`, a body that ends early or a passed timeout is a failed answer
-- `check` asks as each `Question` says: over HTTP/1.1 or HTTP/2, by the gRPC health protocol, or with a connection alone
-- `SERVING` and a connection that opens count as an answer of 200
+- `check` asks as the `probe` of each request says: over HTTP/1.1 or HTTP/2, by the gRPC health protocol, or with a connection alone
+- `Check::Grpc` asks for the whole server, then for `service`. `SERVING` for both and a connection that opens count as an answer of 200
 
 ## [06]-[CERTIFICATES]
 
@@ -324,7 +328,7 @@ pub fn command() -> Vec<String> {
 
 `http` is the entry point behind port 80, where the authority asks for its proof. It starts with the others, so `entry_points` can leave it out.
 
-- `authority` names another ACME `directory`, with the `external_account` that Google or ZeroSSL gave you
+- `authority` names another ACME `directory`, with the `ExternalAccountKey` that Google or ZeroSSL gave you
 - `profile` asks for a kind of certificate, such as `shortlived` at Let's Encrypt, and says how long those last
 - If the time ends, `RouteError::Uncertified` holds what the certificate authority said
 - That error also tells of an order for the hostname that a killed `certify` left and Traefik had not finished

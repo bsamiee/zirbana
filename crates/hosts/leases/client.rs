@@ -20,7 +20,6 @@ pub struct Client<T> {
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
-    #[must_use]
     pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, LinesCodec::new()), calls: 0, acquiring: BTreeSet::new() } }
 
     pub async fn lease<V: DeserializeOwned>(mut self, request: &impl Serialize) -> Result<(Held<T>, V), LeaseError> {

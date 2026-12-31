@@ -2,12 +2,20 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod engine;
+mod images;
+mod machines;
+mod preparation;
 mod reaper;
 mod services;
 mod systems;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub use engine::{Engine, Proxy, serve};
+pub use images::{BUSYBOX, Catalog, build_image, image, pull};
+pub use machines::{Volume, machine_image};
+pub use preparation::{prepare, run_id};
 pub use reaper::{Object, docker, engine_socket, own, unique_name};
-pub use services::{AZURITE_ACCOUNT, AZURITE_KEY, Service, azurite, build_image, buildkit, image};
+pub use services::{AZURITE_ACCOUNT, AZURITE_KEY, Service, azurite, buildkit};
 pub use systems::{Endpoint, Interruption, Launch, Network, Outage, SystemContainer, mount_disk};

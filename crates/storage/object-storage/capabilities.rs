@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::Refusal;
+use zirbana_accounts::{Provider, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -60,12 +60,7 @@ pub enum Enforcement {
 }
 
 impl Enforcement {
-    pub(crate) const fn is_requested(self) -> bool {
-        match self {
-            Self::Supported | Self::Requested => true,
-            Self::Recoverable | Self::Unsupported => false,
-        }
-    }
+    pub(crate) const fn is_requested(self) -> bool { matches!(self, Self::Supported | Self::Requested) }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -80,27 +75,36 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    #[must_use]
+    pub const fn of(provider: Provider) -> Self {
+        match provider {
+            Provider::Aws => Self { conditional_writes: Enforcement::Supported, conditional_deletes: Enforcement::Supported, batched_deletes: true, checksums: true, .. },
+            Provider::Seaweedfs | Provider::Rustfs => Self { missing_properties: &[ObjectProperty::EventHold], ..Self::of(Provider::Aws) },
+            Provider::Cloudflare => Self {
+                versioning: Versioning::Never,
+                longest_retention_days: None,
+                conditional_deletes: Enforcement::Unsupported,
+                missing_properties: &[ObjectProperty::Tags, ObjectProperty::WebsiteRedirect, ObjectProperty::EventHold],
+                ..Self::of(Provider::Aws)
+            },
+            Provider::Backblaze => Self {
+                versioning: Versioning::Always,
+                longest_retention_days: Some(3_000),
+                conditional_writes: Enforcement::Recoverable,
+                conditional_deletes: Enforcement::Recoverable,
+                missing_properties: &[ObjectProperty::Tags, ObjectProperty::WebsiteRedirect, ObjectProperty::EventHold],
+                ..
+            },
+            Provider::Digitalocean => Self { longest_retention_days: None, missing_properties: &[ObjectProperty::EventHold], .. },
+            _ => Self { .. },
+        }
+    }
+
     pub const fn keeps_versions(self) -> bool { !matches!(self.versioning, Versioning::Never) }
 
-    #[must_use]
     pub fn keeps(self, property: ObjectProperty) -> bool {
-        let has_history = match property {
-            ObjectProperty::VersionId => self.keeps_versions(),
-            ObjectProperty::Retention | ObjectProperty::LegalHold => self.longest_retention_days.is_some(),
-            ObjectProperty::ContentType
-            | ObjectProperty::ContentEncoding
-            | ObjectProperty::ContentDisposition
-            | ObjectProperty::ContentLanguage
-            | ObjectProperty::CacheControl
-            | ObjectProperty::Expires
-            | ObjectProperty::WebsiteRedirect
-            | ObjectProperty::UserMetadata
-            | ObjectProperty::Tags
-            | ObjectProperty::LastModified
-            | ObjectProperty::EventHold => true,
-        };
-        has_history && !self.missing_properties.contains(&property)
+        let has_versions = property != ObjectProperty::VersionId || self.keeps_versions();
+        let has_holds = !matches!(property, ObjectProperty::Retention | ObjectProperty::LegalHold) || self.longest_retention_days.is_some();
+        has_versions && has_holds && !self.missing_properties.contains(&property)
     }
 
     pub(crate) fn require_versions(self) -> Result<(), Refusal> { self.keeps_versions().ok_or(Refusal::Unsupported("it keeps one version of each object")) }

@@ -99,11 +99,11 @@ async fn pagerduty_took_no_event_unless_it_names_its_incident(#[case] status: St
 }
 
 #[rstest]
-#[case::taken("250 queued", 1, |state: &DeliveryState| matches!(state, DeliveryState::Accepted { .. }))]
-#[case::refused_for_good("550 no such mailbox", 0, |state: &DeliveryState| matches!(state, DeliveryState::Refused { .. }))]
-#[case::refused_for_now("451 try later", 0, |state: &DeliveryState| matches!(state, DeliveryState::Pending { .. }))]
+#[case::taken("250 queued", 1, DeliveryState::Accepted)]
+#[case::refused_for_good("550 no such mailbox", 0, DeliveryState::Refused)]
+#[case::refused_for_now("451 try later", 0, DeliveryState::Pending)]
 #[tokio::test]
-async fn mail_goes_out_once_the_relay_takes_it(#[case] answer: &'static str, #[case] accepted: u64, #[case] is_expected: fn(&DeliveryState) -> bool) -> Result<(), Failure> {
+async fn mail_goes_out_once_the_relay_takes_it(#[case] answer: &'static str, #[case] accepted: u64, #[case] state: DeliveryState) -> Result<(), Failure> {
     let ((_folder, store), (url, received, _serving)) = (open_store()?, relay(answer).await?);
     let receivers = [Receiver::mail("oncall", &url.into(), "Shop <alerts@example.com>", "ann@example.com", Duration::from_secs(5))?];
     store.observe(SHOP, &evaluation("disk", [alert("disk", "web\r\nBcc: eve@example.com", AlertState::Firing)]), at(1), &receivers).await?;
@@ -111,7 +111,7 @@ async fn mail_goes_out_once_the_relay_takes_it(#[case] answer: &'static str, #[c
     let sent = deliveries(&store).await?;
     assert_eq!(report.accepted, accepted, "{:?}", report.failures);
     let [delivery] = &*sent else { return Err("expected one delivery".into()) };
-    assert!(is_expected(&delivery.state), "{delivery:?}");
+    assert_eq!(delivery.state, state, "{delivery:?}");
     let received = received.lock();
     let header = received.iter().take_while(|line| !line.is_empty()).collect::<Vec<_>>();
     assert!(header.iter().any(|line| line.contains(&delivery.id.to_string())), "the key by which a repeat is recognized: {header:?}");

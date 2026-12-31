@@ -1,98 +1,20 @@
-use core::{cmp::Reverse, fmt, iter, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::{cmp::Reverse, time::Duration};
+use std::collections::BTreeSet;
 
 use futures::{FutureExt, Stream, StreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::{Either, Itertools, chain};
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 
-use crate::archives::{Archive, ArchiveId, Expiry, Listing, Subject, Unread};
-use crate::journal::{Entry, Extent, Journal};
-use crate::repository::{Problem, Repository, RepositoryError};
-use crate::stores::{Hold, Removal, UnfinishedUploads};
+use crate::archives::{Archive, ArchiveId, Expiry, Listing, Subject};
+use crate::errors::{Need, Problem, RepositoryError};
+use crate::journal::{Entry, Event, Extent, Journal};
+use crate::repository::Repository;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [RESULTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct RestorePoint {
-    pub name: String,
-    #[schemars(with = "String")]
-    pub instant: Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<u64>,
-}
-
-impl From<&Archive> for RestorePoint {
-    fn from(archive: &Archive) -> Self { Self { name: ArchiveId::from(archive).to_string(), instant: archive.captured, bytes: Some(archive.bytes) } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct RemainingPoint<Need> {
-    #[serde(flatten)]
-    pub point: RestorePoint,
-    pub need: Need,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use = "`findings` names what a run could not read, delete or reach"]
-pub struct Pruned<Need, Finding> {
-    pub expired: Vec<RestorePoint>,
-    pub restorable_since: Option<Timestamp>,
-    pub remaining: Vec<RemainingPoint<Need>>,
-    pub findings: Vec<Finding>,
-}
-
-// --- [NEEDS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Need {
-    Recent,
-    Until(#[schemars(with = "String")] Timestamp),
-    Requested,
-    Held(Hold),
-    Reserved { request: Uuid },
-    Released { request: Uuid },
-    Proven,
-}
-
-impl fmt::Display for Need {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Recent => formatter.write_str("the schedule still keeps it"),
-            Self::Until(end) => write!(formatter, "its own end is {end}"),
-            Self::Requested => formatter.write_str("it was made on request"),
-            Self::Held(hold) => write!(formatter, "the store holds it {hold}"),
-            Self::Reserved { request } => write!(formatter, "request {request} needs it"),
-            Self::Released { request } => write!(formatter, "request {request} needed it, which has ended. The next run can delete it"),
-            Self::Proven => formatter.write_str("no newer one was rehearsed"),
-        }
-    }
-}
-
-enum Unexpired {
-    Needed(Need),
-    Gone,
-    Failed(RepositoryError),
-}
-
-impl From<RepositoryError> for Unexpired {
-    fn from(error: RepositoryError) -> Self {
-        match error {
-            RepositoryError::Archive { problem: Problem::Held { hold }, .. } => Self::Needed(Need::Held(hold)),
-            RepositoryError::Archive { problem: Problem::Reserved { request }, .. } => Self::Needed(Need::Reserved { request }),
-            RepositoryError::Archive { problem: Problem::Deleting { .. }, .. } => Self::Needed(Need::Proven),
-            RepositoryError::Archive { problem: Problem::Missing | Problem::Conflict, .. } => Self::Gone,
-            error => Self::Failed(error),
-        }
-    }
-}
-
-// --- [RUNS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
@@ -100,65 +22,36 @@ pub struct Policy {
     pub idle: Duration,
 }
 
+// --- [REPORTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RetainedArchive {
+    #[serde(flatten)]
+    pub archive: Archive,
+    pub need: Need,
+}
+
+#[derive(Debug, Default)]
+#[must_use = "`findings` names what a run could not read, delete or reach"]
+pub struct Pruned {
+    pub expired: Vec<Archive>,
+    pub restorable_since: Option<Timestamp>,
+    pub remaining: Vec<RetainedArchive>,
+    pub findings: Vec<RepositoryError>,
+}
+
 struct Review {
     journal: Journal,
-    remaining: BTreeMap<Uuid, RemainingPoint<Need>>,
-    hidden: BTreeMap<Uuid, RemainingPoint<Need>>,
-    expiring: Vec<(Archive, Option<Uuid>)>,
-    unread: Vec<Unread>,
-    settled: BTreeSet<Uuid>,
+    expiring: Vec<(Archive, Event)>,
+    remaining: Vec<RetainedArchive>,
+    obsolete: Vec<Entry>,
+    findings: Vec<RepositoryError>,
 }
 
-impl Review {
-    fn new(journal: Journal, current: Listing, hidden: Listing, keep: Duration, now: Timestamp) -> Self {
-        let is_present = |archive: &Archive| journal.deletion(&archive.into()).is_none();
-        let scheduled = current.archives.iter().filter(|archive| archive.expiry == Expiry::Scheduled && is_present(archive));
-        let newest = scheduled.filter_map(|archive| journal.archives.get(&archive.id).map(|received| archive.captured.min(*received))).max();
-        let is_past = |archive: &Archive| newest.is_some_and(|newest| Duration::try_from(newest.duration_since(archive.captured)).is_ok_and(|age| age > keep));
-        let proven = current.archives.iter().find(|archive| journal.is_rehearsed(archive) && is_present(archive)).map(Archive::capture_order);
-        let obstacle = |archive: &Archive| {
-            let hold = archive.hold.filter(|hold| hold.is_active(now)).map(Need::Held);
-            hold.or_else(|| journal.reservation(&archive.into()).map(|request| Need::Reserved { request }))
-        };
-        let successor = |archive: &Archive| match (archive.expiry, obstacle(archive)) {
-            (Expiry::Scheduled, _) if !is_past(archive) => Err(Need::Recent),
-            (Expiry::At(end), _) if end > now => Err(Need::Until(end)),
-            (Expiry::Never, _) => Err(Need::Requested),
-            (_, Some(need)) => Err(need),
-            (_, None) if !journal.is_rehearsed(archive) => Ok(None),
-            (_, None) => proven.filter(|order| *order > archive.capture_order()).map(|(_, successor)| Some(successor)).ok_or(Need::Proven),
-        };
-        let divide = |archive: Archive, successor: Result<Option<Uuid>, Need>| match successor {
-            Err(need) => Either::Left((archive.id, RemainingPoint { point: RestorePoint::from(&archive), need })),
-            Ok(successor) => Either::Right((archive, successor)),
-        };
-
-        let described = hidden.archives.iter().map(ArchiveId::from).chain(hidden.unread.iter().map(|unread| ArchiveId { id: unread.id, version: unread.version.clone() })).collect::<BTreeSet<_>>();
-        let gone = journal.interrupted_deletions().into_iter().filter(|archive| !described.contains(archive));
-        let settled = gone.flat_map(|archive| journal.settled_by_deletion(archive)).collect();
-        let (remaining, mut expiring): (_, Vec<_>) = current.archives.into_iter().partition_map(|archive| {
-            let successor = successor(&archive);
-            divide(archive, successor)
-        });
-        let (needed, interrupted): (_, Vec<_>) = hidden.archives.into_iter().partition_map(|archive| {
-            let obstacle = obstacle(&archive);
-            divide(archive, obstacle.map_or(Ok(None), Err))
-        });
-        expiring.extend(interrupted);
-        Self { journal, remaining, hidden: needed, expiring, unread: current.unread.into_iter().chain(hidden.unread).collect(), settled }
-    }
-}
-
-impl From<Review> for Pruned<Need, RepositoryError> {
-    fn from(Review { mut remaining, hidden, expiring, unread, .. }: Review) -> Self {
-        remaining.extend(hidden);
-        let restorable_since = remaining.values().map(|remaining| remaining.point.instant).min();
-        Self {
-            expired: expiring.iter().map(|(archive, _)| archive.into()).collect(),
-            restorable_since,
-            remaining: newest_first(remaining),
-            findings: unread.into_iter().map(RepositoryError::from).collect(),
-        }
+impl From<Review> for Pruned {
+    fn from(Review { expiring, remaining, findings, .. }: Review) -> Self {
+        let restorable_since = remaining.iter().map(|remaining| remaining.archive.captured).min();
+        Self { expired: expiring.into_iter().map(|(archive, _)| archive).collect(), restorable_since, remaining, findings }
     }
 }
 
@@ -168,51 +61,47 @@ impl Repository {
     // --- [RESERVATIONS]
 
     pub async fn reserve(&self, archive: &Archive, request: Uuid, extent: Extent) -> Result<(), RepositoryError> {
-        self.announce(&archive.subject, &Entry::Reservation { ticket: request, extent, revision: ArchiveId::from(archive).into() }).await?;
+        self.announce(&archive.subject, &Entry { request, event: Event::Reservation { extent, archive: archive.into() } }).await?;
         self.refresh(archive).await.map(drop)
     }
 
-    pub async fn release(&self, subject: &Subject, request: Uuid) -> Result<(), RepositoryError> { Ok(self.write(subject, &Entry::Closing { ticket: request }).await?) }
+    pub async fn release(&self, subject: &Subject, request: Uuid) -> Result<(), RepositoryError> { Ok(self.write(subject, &Entry { request, event: Event::Closing }).await?) }
 
     pub async fn is_reserved(&self, subject: &Subject, archive: &ArchiveId) -> Result<bool, RepositoryError> { Ok(self.journal(subject).await?.reservation(archive).is_some()) }
 
     // --- [DELETION]
 
-    pub async fn remove(&self, subject: &Subject, archive: &ArchiveId) -> Result<(), RepositoryError> { self.delete(subject, archive, None, async |_| Ok(())).await }
+    pub async fn remove(&self, subject: &Subject, archive: &ArchiveId) -> Result<(), RepositoryError> { self.delete(subject, archive, Event::Deletion { archive: archive.clone() }, None).await }
 
-    async fn delete<E: From<RepositoryError>>(&self, subject: &Subject, archive: &ArchiveId, successor: Option<Uuid>, review: impl AsyncFnOnce(&Journal) -> Result<(), E>) -> Result<(), E> {
-        let ticket = Uuid::new_v4();
+    async fn delete(&self, subject: &Subject, archive: &ArchiveId, event: Event, reviewed: Option<&Archive>) -> Result<(), RepositoryError> {
+        let (entry, key) = (Entry { request: Uuid::new_v4(), event }, self.key(subject, archive.id));
         let admission = async {
-            let journal = self.announce(subject, &Entry::deletion(ticket, archive, successor)).await?;
-            review(&journal).await?;
-            Ok::<_, E>(journal)
+            let journal = self.announce(subject, &entry).await?;
+            if let Some(reviewed) = reviewed {
+                let newer = if let Event::Succession { successor, .. } = entry.event { self.find(subject, &successor.into()).await? } else { None };
+                let deletion = journal.deletion(&self.refresh(reviewed).await?, newer.as_ref(), Timestamp::now());
+                deletion.map_err(|need| Problem::Needed(need).of(subject, archive.id))?;
+            }
+            Ok::<_, RepositoryError>(archive.version.is_some() || journal.archives.contains_key(&archive.id))
         }
         .await;
-        let outcome = match admission {
-            Ok(journal) if archive.version.is_none() && !journal.archives.contains_key(&archive.id) => Ok(BTreeSet::new()),
-            Ok(journal) => match self.store.backend.remove(&self.key(subject, archive.id), archive.version.as_deref()).await {
-                Err(unanswered) if !unanswered.is_rejected() => return Err(RepositoryError::from(unanswered).into()),
-                #[cfg(feature = "azure")]
-                Ok(Removal::Hidden { refusal }) => return Err(self.refusal(subject, archive, refusal).await.into()),
-                Err(refused) => Err(self.refusal(subject, archive, refused).await.into()),
-                Ok(Removal::Deleted) => Ok(journal.settled_by_deletion(archive).collect()),
-            },
-            Err(refused) => Err(refused),
+        let deleted = match &admission {
+            Ok(true) => self.store.remove(&key, archive.version.as_deref()).await,
+            Ok(false) | Err(_) => Ok(()),
         };
-        let settled = outcome.as_ref().into_iter().flatten().copied().chain(iter::once(ticket)).collect::<BTreeSet<_>>();
-        stream::iter(settled).for_each(async |closed| drop(self.write(subject, &Entry::Closing { ticket: closed }).await)).await;
-        outcome.map(drop)
-    }
-
-    async fn refusal(&self, subject: &Subject, archive: &ArchiveId, refused: ProviderError) -> RepositoryError {
-        let object = self.store.backend.find(&self.key(subject, archive.id), archive.version.as_deref()).await.ok().flatten();
+        if deleted.as_ref().map_or_else(ProviderError::is_rejected, |()| true) {
+            drop(self.release(subject, entry.request).await);
+        }
+        admission?;
+        let Err(refused) = deleted else { return Ok(()) };
+        let object = self.store.find(&key, archive.version.as_deref()).await.ok().flatten();
         let hold = object.and_then(|object| object.hold).filter(|hold| hold.is_active(Timestamp::now()));
-        hold.map_or_else(|| refused.into(), |hold| Problem::Held { hold }.of(subject, archive.id))
+        Err(hold.map_or_else(|| refused.into(), |hold| Problem::Needed(Need::Held(hold)).of(subject, archive.id)))
     }
 
     // --- [EXPIRY]
 
-    pub fn preview<'run>(&'run self, subjects: impl IntoIterator<Item = &'run Subject>, keep: Duration) -> impl Stream<Item = (&'run Subject, Result<Pruned<Need, RepositoryError>, RepositoryError>)> {
+    pub fn preview<'run>(&'run self, subjects: impl IntoIterator<Item = &'run Subject>, keep: Duration) -> impl Stream<Item = (&'run Subject, Result<Pruned, RepositoryError>)> {
         let reviewing = stream::iter(subjects).map(move |subject| self.review(subject, keep, Timestamp::now()).map(move |review| (subject, review.map(Pruned::from))));
         reviewing.buffered(self.concurrency.get())
     }
@@ -223,7 +112,7 @@ impl Repository {
         policy: Policy,
         admit: &'run impl Fn() -> Admission,
         has_ended: &'run impl Fn(Uuid) -> Answer,
-    ) -> impl Stream<Item = (&'run Subject, Result<Pruned<Need, RepositoryError>, RepositoryError>)>
+    ) -> impl Stream<Item = (&'run Subject, Result<Pruned, RepositoryError>)>
     where
         Admission: Future<Output = bool>,
         Answer: Future<Output = bool>,
@@ -234,105 +123,88 @@ impl Repository {
     async fn review(&self, subject: &Subject, keep: Duration, now: Timestamp) -> Result<Review, RepositoryError> {
         let journal = self.journal(subject).await?;
         let current = self.describe(journal.archives.keys().map(|&id| (subject.clone(), id.into()))).await?;
-        let hidden = self.describe(journal.interrupted_deletions().into_iter().map(|archive| (subject.clone(), archive.clone()))).await?;
-        Ok(Review::new(journal, current, hidden, keep, now))
+        let described = |listing: &Listing| chain!(listing.archives.iter().map(ArchiveId::from), listing.unread.iter().map(ArchiveId::from)).collect::<BTreeSet<_>>();
+        let listed = described(&current);
+        let interrupted = journal.deletions().map(|(_, deleted)| deleted).filter(|deleted| deleted.version.is_some() && !listed.iter().any(|archive| archive.overlaps(deleted)));
+        let interrupted = interrupted.cloned().collect::<BTreeSet<_>>();
+        let hidden = self.describe(interrupted.iter().map(|deleted| (subject.clone(), deleted.clone()))).await?;
+        let gone = &interrupted - &described(&hidden);
+        let obsolete = journal.entries.keys().filter(|entry| journal.is_obsolete(entry) || entry.deleted().is_some_and(|deleted| gone.contains(deleted))).cloned().collect();
+
+        let scheduled = current.archives.iter().filter(|archive| archive.expiry == Expiry::Scheduled && journal.is_present(&ArchiveId::from(*archive)));
+        let newest = scheduled.filter_map(|archive| journal.archives.get(&archive.id).map(|received| archive.captured.min(*received))).max();
+        let is_past = |archive: &Archive| newest.is_some_and(|newest| Duration::try_from(newest.duration_since(archive.captured)).is_ok_and(|age| age > keep));
+        let proven = current.archives.iter().find(|archive| journal.proves(archive)).cloned();
+        let unexpired = |archive: &Archive| match archive.expiry {
+            Expiry::Scheduled => (!is_past(archive)).then_some(Need::Recent),
+            Expiry::At(end) => (end > now).then_some(Need::Until(end)),
+            Expiry::Never => Some(Need::Requested),
+        };
+        let archives = chain!(current.archives.into_iter().map(|archive| (unexpired(&archive), archive)), hidden.archives.into_iter().map(|archive| (None, archive)));
+        let archives = archives.sorted_by_key(|(_, archive)| Reverse(archive.capture_order()));
+        let (expiring, remaining) = archives.partition_map(|(need, archive)| match need.map_or_else(|| journal.deletion(&archive, proven.as_ref(), now), Err) {
+            Ok(deletion) => Either::Left((archive, deletion)),
+            Err(need) => Either::Right(RetainedArchive { archive, need }),
+        });
+        Ok(Review { journal, expiring, remaining, obsolete, findings: chain!(current.unread, hidden.unread).map(RepositoryError::from).collect() })
     }
 
-    async fn expire<Admission, Answer>(
-        &self,
-        subject: &Subject,
-        Policy { keep, idle }: Policy,
-        admit: &impl Fn() -> Admission,
-        has_ended: &impl Fn(Uuid) -> Answer,
-    ) -> Result<Pruned<Need, RepositoryError>, RepositoryError>
+    async fn expire<Admission, Answer>(&self, subject: &Subject, Policy { keep, idle }: Policy, admit: &impl Fn() -> Admission, has_ended: &impl Fn(Uuid) -> Answer) -> Result<Pruned, RepositoryError>
     where
         Admission: Future<Output = bool>,
         Answer: Future<Output = bool>,
     {
+        let is_refused = AtomicBool::new(false);
+        let admitted = async || {
+            let is_admitted = !is_refused.load(Ordering::Relaxed) && admit().await;
+            is_refused.store(!is_admitted, Ordering::Relaxed);
+            is_admitted
+        };
         let unreached = |archives| RepositoryError::Unreached { subject: subject.clone(), archives };
-        admit().await.ok_or_else(|| unreached(Vec::new()))?;
+        if !admitted().await {
+            return Ok(Pruned { findings: vec![unreached(Vec::new())], ..Pruned::default() });
+        }
         let now = Timestamp::now();
-        let Review { journal, mut remaining, hidden, mut expiring, unread, settled } = self.review(subject, keep, now).await?;
-        stream::iter(journal.obsolete()).for_each(async |entries| drop(self.erase(subject, entries).await)).await;
-        stream::iter(settled).for_each(async |request| drop(self.release(subject, request).await)).await;
+        let Review { journal, expiring, remaining, obsolete, findings } = self.review(subject, keep, now).await?;
+        drop(self.erase(subject, &obsolete).await);
 
-        let mut findings = unread.into_iter().map(RepositoryError::from).collect::<Vec<_>>();
-        let (mut outcomes, mut released) = (Vec::with_capacity(expiring.len()), BTreeSet::new());
-        let working = async {
-            for (archive, successor) in &expiring {
-                admit().await.then_some(())?;
-                outcomes.push(self.expire_archive(archive, *successor).await);
-            }
-            if let Some(uploads) = self.store.backend.unfinished_uploads() {
-                admit().await.then_some(())?;
-                findings.extend(self.discard_unfinished(uploads, subject, now.checked_sub(idle).unwrap_or(Timestamp::MIN)).await.err());
-            }
-            for request in journal.reservations() {
-                if has_ended(request).await {
-                    admit().await.then_some(())?;
-                    match self.release(subject, request).await {
-                        Ok(()) => drop(released.insert(request)),
-                        Err(failure) => findings.push(failure),
-                    }
-                }
-            }
-            Some(())
-        };
-        let is_done = working.await.is_some();
-        match self.arrivals(subject).await {
-            Ok(arrivals) => remaining.retain(|id, _| arrivals.contains_key(id)),
-            Err(unlisted) => findings.push(unlisted.into()),
-        }
-        remaining.extend(hidden);
-
-        let left = expiring.split_off(outcomes.len());
-        let mut overdue = left.iter().map(|(archive, _)| archive.captured).collect::<Vec<_>>();
-        let mut expired = Vec::with_capacity(outcomes.len());
-        for ((archive, _), outcome) in iter::zip(&expiring, outcomes) {
+        let (mut expired, mut refused, mut overdue, mut left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (archive, deletion) in expiring {
+            let outcome = if admitted().await { Some(self.delete(subject, &ArchiveId::from(&archive), deletion, Some(&archive)).await) } else { None };
             match outcome {
-                Ok(()) => expired.push(archive.into()),
-                Err(Unexpired::Gone) => {}
-                Err(Unexpired::Needed(need)) => drop(remaining.insert(archive.id, RemainingPoint { point: archive.into(), need })),
-                Err(Unexpired::Failed(source)) => {
-                    overdue.push(archive.captured);
-                    findings.push(RepositoryError::Overdue { subject: subject.clone(), archive: archive.into(), source: source.into() });
-                }
+                None => left.push(archive),
+                Some(Ok(())) => expired.push(archive),
+                Some(Err(RepositoryError::Archive { problem: Problem::Needed(need), .. })) => refused.push(RetainedArchive { archive, need }),
+                Some(Err(RepositoryError::Archive { problem: Problem::Missing | Problem::Conflict, .. })) => {}
+                Some(Err(source)) => overdue.push((archive, source)),
             }
         }
-        for RemainingPoint { need, .. } in remaining.values_mut() {
-            if let Need::Reserved { request } = *need
-                && released.contains(&request)
-            {
-                *need = Need::Released { request };
-            }
-        }
-        findings.extend((!is_done).then(|| unreached(left.iter().map(|(archive, _)| archive.into()).collect())));
-        let restorable_since = remaining.values().map(|remaining| remaining.point.instant).chain(overdue).min();
-        Ok(Pruned { expired, restorable_since, remaining: newest_first(remaining), findings })
-    }
-
-    async fn expire_archive(&self, archive: &Archive, successor: Option<Uuid>) -> Result<(), Unexpired> {
-        let subject = &archive.subject;
-        let review = async |journal: &Journal| {
-            let newer = match successor {
-                Some(successor) => self.find(subject, &successor.into()).await?,
-                None => None,
-            };
-            let is_replaceable = !journal.is_rehearsed(archive) || newer.is_some_and(|newer| newer.capture_order() > archive.capture_order() && journal.is_rehearsed(&newer));
-            is_replaceable.ok_or(Unexpired::Needed(Need::Proven))?;
-            let hold = self.refresh(archive).await?.hold.filter(|hold| hold.is_active(Timestamp::now()));
-            hold.map_or(Ok(()), |hold| Err(Unexpired::Needed(Need::Held(hold))))
+        let after = self.journal(subject).await;
+        let unfinished = match &after {
+            Ok(after) if admitted().await => self.discard_unfinished(after, now.checked_sub(idle).unwrap_or(Timestamp::MIN)).await.err(),
+            Ok(_) | Err(_) => None,
         };
-        self.delete(subject, &archive.into(), successor, review).await
+        let releasing = stream::iter(journal.reservations()).filter(|request| has_ended(*request)).take_while(|_| admitted());
+        let releases = releasing.then(async |request| self.release(subject, request).await.map(|()| request)).collect::<Vec<_>>().await;
+        let (released, unreleased): (BTreeSet<_>, Vec<_>) = releases.into_iter().partition_result();
+
+        let has_vanished = |id: &Uuid| after.as_ref().is_ok_and(|after| journal.archives.contains_key(id) && !after.archives.contains_key(id));
+        let remaining = remaining.into_iter().filter(|remaining| !has_vanished(&remaining.archive.id)).map(|remaining| match remaining.need {
+            Need::Reserved { request } if released.contains(&request) => RetainedArchive { need: Need::Released { request }, ..remaining },
+            need => RetainedArchive { need, ..remaining },
+        });
+        let remaining = remaining.chain(refused).sorted_by_key(|remaining| Reverse(remaining.archive.capture_order())).collect::<Vec<_>>();
+        let restorable_since = chain!(remaining.iter().map(|remaining| &remaining.archive), overdue.iter().map(|(archive, _)| archive), &left).map(|archive| archive.captured).min();
+        let stopped = is_refused.into_inner().then(|| unreached(left.iter().map(ArchiveId::from).collect()));
+        let overdue = overdue.into_iter().map(|(archive, source)| RepositoryError::Overdue { archive: ArchiveId::from(&archive), subject: archive.subject, source: source.into() });
+        let findings = chain!(findings, unfinished, unreleased, after.err().map(RepositoryError::from), overdue, stopped).collect();
+        Ok(Pruned { expired, restorable_since, remaining, findings })
     }
 
-    async fn discard_unfinished(&self, uploads: &dyn UnfinishedUploads, subject: &Subject, before: Timestamp) -> Result<(), RepositoryError> {
-        let journal = self.journal(subject).await?;
+    pub(crate) async fn discard_unfinished(&self, journal: &Journal, before: Timestamp) -> Result<(), RepositoryError> {
         let is_abandoned = |key: &str, received| received < before && self.parse_key(key).is_some_and(|(_, id)| journal.reservation(&id.into()).is_none());
-        let failures = uploads.discard(&self.archive_prefix(subject), &is_abandoned, self.concurrency).await?;
+        let failures = self.store.discard(&self.archive_prefix(&journal.subject), &is_abandoned, self.concurrency).await?;
         let failures = failures.into_iter().filter_map(|(key, failure)| self.parse_key(&key).map(|(_, id)| (id, failure))).collect::<Vec<_>>();
-        failures.is_empty().ok_or_else(|| RepositoryError::Unfinished { subject: subject.clone(), failures })
+        failures.is_empty().ok_or_else(|| RepositoryError::Unfinished { subject: journal.subject.clone(), failures })
     }
 }
-
-fn newest_first(remaining: BTreeMap<Uuid, RemainingPoint<Need>>) -> Vec<RemainingPoint<Need>> { remaining.into_values().sorted_by_key(|remaining| Reverse(remaining.point.instant)).collect() }

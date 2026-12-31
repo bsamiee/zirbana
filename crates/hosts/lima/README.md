@@ -45,7 +45,7 @@ let lima = Lima::new(&root.join("release").join(Lima::PROGRAM))?.with_home(&root
 |  [02]   | Folder given to `with_home`     | Machines with their disks and SSH key                                        |
 |  [03]   | Cache folder of the user        | Downloaded images. `remove` leaves them                                      |
 
-Keep the second path short, as sockets of a machine have to fit into the limit of the system. `directory` returns the folder of a machine, also before Lima or the machine exists, and `LimaError::PathTooLong` when Lima could not create it there. `is_installed` tells whether `install` would download anything. `capabilities` returns the version of Lima, its home, its drivers, and the processors and memory a machine gets when you state none.
+Keep the second path short, as sockets of a machine have to fit into the limit of the system. `directory` returns the folder of a machine, also before Lima or the machine exists, and `LimaError::PathTooLong` when Lima could not create it there. `is_installed` tells whether `install` would download anything. `capabilities` returns the version of Lima, its home, its SSH key, its drivers, and the processors and memory a machine gets when you state none.
 
 | [INDEX] | [DRIVER]  | [HOST]                                         | [USE]                                                              |
 | :-----: | :-------- | :--------------------------------------------- | :----------------------------------------------------------------- |

@@ -90,11 +90,15 @@ async fn two_machines_go_forward_and_back_between_versions_and_a_restore_brings_
     let mut archive = Vec::new();
     read.capture(first).await?.read().await?.read_to_end(&mut archive).await?;
     reader.sh(&format!("mkdir /program && mount --bind {} /program", read.tree(first).await?.path().display()))?;
-    let retained = read.retain(&[second].into(), SignedDuration::ZERO, now).await?;
+    let retained = read.retain(|id, _| *id == second, SignedDuration::ZERO, now).await?;
     assert_eq!(retained.expired, BTreeSet::new(), "a program of this machine reads the first version, whatever the caller knows");
     reader.sh("umount /program")?;
     let before = folders(server)?;
-    assert_eq!(read.retain(&[second].into(), SignedDuration::ZERO, now).await?.expired, [first].into());
+    let (day, later) = (SignedDuration::from_hours(24), now + SignedDuration::from_hours(24));
+    read.retain(|id, _| *id == second, day, now).await?;
+    read.renew(first).await?;
+    assert_eq!(read.retain(|id, _| *id == second, day, later).await?.expired, BTreeSet::new(), "somebody took the first version right before its time ended");
+    assert_eq!(read.retain(|id, _| *id == second, SignedDuration::ZERO, later).await?.expired, [first].into());
     assert_eq!((before.as_str(), folders(server)?.as_str()), ("2", "1"), "the files of the expired version are gone, those of the second one stay");
 
     let restoration = published.restoration(Uuid::from_u128(1));

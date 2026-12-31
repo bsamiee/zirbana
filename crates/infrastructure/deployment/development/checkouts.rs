@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsStr;
@@ -6,38 +6,30 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, stream};
-use itertools::{Either, Itertools};
-use jiff::Timestamp;
-use object_store::memory::InMemory;
-use serde::Serialize;
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
 use tokio::task;
-use tokio_util::sync::CancellationToken;
 use zirbana::literal;
-use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL};
-use zirbana_docker::projects::plan::{Plan, Policy};
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
-use zirbana_filesystem::replacement::{Content, place};
 use zirbana_state::{Holder, Scope, StateFailure};
 use zirbana_terminal::process::line;
 
-use super::cleanup::{discard_builds, remembered};
-use super::sessions;
-use crate::host::Host;
+use super::cleanup::reach;
+use super::sessions::SessionKey;
 use crate::host::docker::LocalEngine;
-use crate::host::ownership::{NAMESPACE, checkout};
+use crate::host::ownership::NAMESPACE;
 use crate::host::paths::{EngineHome, Location};
-use crate::machines::daemons::service_prefix;
+use crate::host::{Host, Run};
+use crate::operator::{Claimed, Context};
 use crate::state::checkouts::{Checkout, CheckoutDocker, Records, locked, mounted_at, recorded};
-use crate::state::copies::DataCopy;
 use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("checkout {} uses Docker engine {} at {} in place of {former}\n", folder.display(), docker.daemon, docker.socket.display())]
 pub struct Rebound {
     pub folder: PathBuf,
@@ -57,8 +49,6 @@ pub enum CheckoutError {
     Held { root: PathBuf, docker: CheckoutDocker, objects: String },
     #[error("no readable record binds checkout `{}` to Docker engine `{engine}`", .root.display())]
     Unbound { root: PathBuf, engine: String },
-    #[error("the Docker engine for checkout `{}` did not report its native ID. Select a socket reporting an ID before changing Docker workloads", .root.display())]
-    Identity { root: PathBuf },
     #[error("checkout `{}` holds no data that this backend can copy. Run `zirbana up` there first", .root.display())]
     Empty { root: PathBuf },
     #[error("checkout `{}` stores nothing but {}, and a copy leaves volumes out until `--resource` names each", .root.display(), .volumes.iter().format(", "))]
@@ -81,7 +71,6 @@ impl From<CheckoutError> for DeploymentError {
             CheckoutError::Daemon { .. }
             | CheckoutError::Empty { .. }
             | CheckoutError::Held { .. }
-            | CheckoutError::Identity { .. }
             | CheckoutError::Mixed { .. }
             | CheckoutError::Occupied { .. }
             | CheckoutError::Unbound { .. }
@@ -92,105 +81,31 @@ impl From<CheckoutError> for DeploymentError {
 }
 
 impl CheckoutDocker {
-    fn reached(docker: &Docker, id: Option<&str>, root: &Path) -> Result<Self, CheckoutError> {
-        docker
-            .host()
-            .local_socket()
-            .zip(id.filter(|text| !text.is_empty()))
-            .map(|(socket, daemon)| Self { daemon: daemon.to_owned(), socket: socket.to_owned() })
-            .ok_or_else(|| CheckoutError::Identity { root: root.to_owned() })
+    pub(super) fn reached(docker: &Docker, daemon: String) -> Result<Self, DockerError> {
+        let socket = docker.host().local_socket().ok_or_else(|| DockerError::Missing { subject: "local Docker socket".to_owned() })?;
+        Ok(Self { daemon, socket: std::path::absolute(socket)? })
     }
 }
 
 impl Checkout {
-    pub(crate) fn require(&self, id: Option<&str>) -> Result<(), CheckoutError> {
-        let id = id.filter(|text| !text.is_empty());
-        let foreign = self.docker.as_ref().filter(|held| id != Some(held.daemon.as_str()));
-        foreign.map_or(Ok(()), |CheckoutDocker { daemon, socket }| {
-            Err(CheckoutError::Daemon { root: PathBuf::from(&self.folder), expected: daemon.clone(), socket: socket.clone(), observed: id.unwrap_or("no engine that states its ID").to_owned() })
+    pub(crate) fn require(&self, daemon: Option<&str>) -> Result<(), CheckoutError> {
+        let foreign = self.docker.as_ref().filter(|docker| daemon != Some(docker.daemon.as_str()));
+        foreign.map_or(Ok(()), |CheckoutDocker { daemon: expected, socket }| {
+            Err(CheckoutError::Daemon { root: PathBuf::from(&self.folder), expected: expected.clone(), socket: socket.clone(), observed: daemon.unwrap_or("no engine that answers").to_owned() })
         })
     }
 
-    pub(crate) fn bound(self, docker: &Docker, id: Option<&str>) -> Result<Self, CheckoutError> {
-        self.require(id)?;
-        let binding = CheckoutDocker::reached(docker, id, self.folder.as_ref())?;
-        Ok(Self { docker: Some(binding), ..self })
-    }
-
-    async fn retirement(&self, expiry: Option<Timestamp>, now: Timestamp) -> io::Result<Option<Retirement>> {
-        match expiry {
-            Some(expiry) if expiry <= now => Ok(Some(Retirement::Expired)),
-            Some(_) | None => Ok(self.is_gone().await?.then_some(Retirement::Gone)),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Retirement {
-    Gone,
-    Expired,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Stack {
-    pub(crate) project: Project,
-    pub(crate) store: ClaimStore,
-    lock: Option<PathBuf>,
-}
-
-impl Stack {
-    pub(crate) fn checkout(document: &Document, host: &Host) -> Self {
-        let project = checkout(&document.backend, &host.root);
-        let lock = EngineHome::User(&host.home).path(Location::CheckoutLock { project: &project.name });
-        Self { project, store: ClaimStore::local(document, host), lock: Some(lock) }
-    }
-
-    pub(crate) fn temporary(document: &Document, project: Project) -> Self { Self { project, store: ClaimStore::new(InMemory::new(), &document.backend, None), lock: None } }
-
-    pub(crate) async fn claim(&self, host: &Host, guest: Option<zirbana::local::Docker>) -> Result<(Option<Lock>, Claim), DeploymentError> {
-        let holding = OptionFuture::from(self.lock.clone().map(|lock| LockFile::new(lock).lock_async(Access::Exclusive))).await.transpose()?;
-        let claim = entered(host, holding.as_ref(), self.store.clone(), guest).await?;
-        Ok((holding, claim))
-    }
-}
-
-impl Records {
-    pub(super) async fn engines(&self, home: EngineHome<'_>, selected: Option<(String, Docker)>) -> (BTreeMap<String, Docker>, Vec<DeploymentError>) {
-        let held = self.projects.iter().filter_map(|(_, held)| held.docker.as_ref().map(|binding| binding.socket.as_path()));
-        let (sockets, unread) = remembered(home).await.unwrap_or_else(|failure| (Vec::new(), vec![failure]));
-        let current = selected.as_ref().and_then(|(_, docker)| docker.host().local_socket());
-        let elsewhere = held.chain(sockets.iter().map(PathBuf::as_path)).filter(|socket| Some(*socket) != current).collect::<BTreeSet<_>>();
-        let reaching = elsewhere.into_iter().map(async |socket| {
-            let reached = at_socket(socket).await;
-            reached.inspect_err(|failure| tracing::debug!(error = %Report::new(failure), socket = %socket.display(), "the engine of a checkout does not answer")).ok()
-        });
-        (join_all(reaching).await.into_iter().flatten().chain(selected).collect(), unread)
-    }
-
-    pub(super) async fn collect(
-        self,
-        engines: &BTreeMap<String, Docker>,
-        home: EngineHome<'_>,
-        now: Timestamp,
-        bound: NonZero<usize>,
-        stop: &CancellationToken,
-    ) -> (Vec<PathBuf>, Vec<DeploymentError>) {
-        let unfinished = self.unfinished.into_iter().map(Either::Left);
-        let projects = self.projects.into_iter().map(|(name, _)| Either::Right(name));
-        let removing = stream::iter(unfinished.chain(projects)).map(async |entry| match entry {
-            Either::Left(path) => fs_err::tokio::remove_dir_all(path).await.map(|()| None).map_err(DeploymentError::from),
-            Either::Right(name) => retire(engines, home, &Project::new(NAMESPACE, name), now, bound).await,
-        });
-        let removed = removing.buffer_unordered(bound.get()).take_until(stop.cancelled()).collect::<Vec<_>>().await;
-        removed.into_iter().filter_map(Result::transpose).partition_result()
+    pub(crate) fn bound(self, docker: &Docker, daemon: &Daemon) -> Result<Self, DeploymentError> {
+        self.require(Some(&daemon.id))?;
+        Ok(Self { docker: Some(CheckoutDocker::reached(docker, daemon.id.clone())?), ..self })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [OWNERSHIP]
+// --- [ENTERING]
 
-async fn opened(store: &ClaimStore, holding: Option<&Lock>, holder: &Holder) -> Result<Claim, StateFailure> {
+async fn open(store: &ClaimStore, holding: Option<&Lock>, holder: &Holder) -> Result<Claim, StateFailure> {
     let (local, scope) = (literal!(Name, LOCAL), Scope::everything());
     match (store.open(&local, scope.clone(), holder).await, holding) {
         (Err(StateFailure::Held { .. }), Some(_)) => {
@@ -201,65 +116,84 @@ async fn opened(store: &ClaimStore, holding: Option<&Lock>, holder: &Holder) -> 
     }
 }
 
-async fn entered(host: &Host, holding: Option<&Lock>, store: ClaimStore, guest: Option<zirbana::local::Docker>) -> Result<Claim, DeploymentError> {
-    let root = host.root.clone();
-    let disk = task::spawn_blocking(move || mounted_at(&root)).await.map_err(io::Error::from)??;
-    let claim = opened(&store, holding, &host.claimant("run the local environment")).await?;
-    let registering = claim.update(|state| {
-        let folder = host.root.clone().into_os_string();
-        state.checkout = Some(match state.checkout.take() {
-            Some(earlier) => Checkout { folder, disk, guest: guest.or(earlier.guest), ..earlier },
-            None => Checkout { folder, disk, docker: None, guest, ports: BTreeMap::new(), .. },
-        });
-        state.keep_key(&Snapshot::fresh_key());
-        Ok::<_, DeploymentError>(())
-    });
-    match registering.await {
-        Ok(()) => Ok(claim),
-        Err(failure) => claim.finish(Err(failure)).await,
-    }
-}
-
-pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
-    let (home, project) = (EngineHome::User(&host.home), project.name.as_str());
-    let None = recorded(home, project).await?.checkout else { return Ok(()) };
-    let Some(holding) = LockFile::new(home.path(Location::CheckoutLock { project })).try_lock(Access::Exclusive)? else { return Ok(()) };
-    let claim = entered(host, Some(&holding), ClaimStore::checkout(home, project), None).await?;
-    claim.finish(Ok(())).await
-}
-
-pub(super) async fn reclaimed(home: EngineHome<'_>, project: &str, holder: &Holder) -> Result<Option<(Lock, Claim)>, DeploymentError> {
-    let Some(_) = recorded(home, project).await?.checkout else { return Ok(None) };
+pub(super) async fn enter(store: &ClaimStore, home: EngineHome<'_>, project: &str, holder: &Holder) -> Result<Option<(Lock, Claim)>, DeploymentError> {
     let holding = locked(home, project).await?;
     let Some(_) = recorded(home, project).await?.checkout else { return Ok(None) };
-    let claim = opened(&ClaimStore::checkout(home, project), Some(&holding), holder).await?;
+    let claim = open(store, Some(&holding), holder).await?;
     Ok(Some((holding, claim)))
+}
+
+impl Context<'_> {
+    pub(super) async fn occupied<T>(&self, guest: Option<zirbana::local::Docker>, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let entering = async || {
+            let shared = matches!(SessionKey::of(&self.project), SessionKey::Checkout(_)).then(|| locked(self.home(), &self.project.name));
+            let holding = OptionFuture::from(shared).await.transpose()?;
+            let root = self.host.root.clone();
+            let disk = task::spawn_blocking(move || mounted_at(&root)).await.map_err(io::Error::from)??;
+            let claim = open(self.store().await?, holding.as_ref(), &self.host.claimant("run the local environment")).await?;
+            Ok::<_, DeploymentError>((holding, disk, claim))
+        };
+        let (_holding, disk, claim) = self.run.bounded(entering).await?;
+        let working = async {
+            let registering = claim.update(|state| {
+                let folder = self.host.root.clone().into_os_string();
+                state.checkout = Some(match state.checkout.take() {
+                    Some(earlier) => Checkout { folder, disk, guest: guest.or(earlier.guest), ..earlier },
+                    None => Checkout { folder, disk, docker: None, guest, ports: BTreeMap::new(), .. },
+                });
+                state.keep_key(&Snapshot::fresh_key());
+                Ok::<_, DeploymentError>(())
+            });
+            registering.await?;
+            work(&Claimed::new(self, &claim)).await
+        };
+        let worked = Box::pin(working).await;
+        claim.finish(worked).await
+    }
+
+    pub(super) async fn register(&self) -> Result<(), DeploymentError> {
+        let None = recorded(self.home(), &self.project.name).await?.checkout else { return Ok(()) };
+        let Some(_) = LockFile::new(self.home().path(Location::CheckoutLock { project: &self.project.name })).try_lock(Access::Exclusive)? else { return Ok(()) };
+        self.occupied(None, async |_| Ok(())).await
+    }
+
+    pub(super) async fn registered<T>(&self, command: impl fmt::Display, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<Option<T>, DeploymentError> {
+        let entering = async || enter(self.store().await?, self.home(), &self.project.name, &self.host.claimant(command)).await;
+        let Some((_holding, claim)) = self.run.bounded(entering).await? else { return Ok(None) };
+        let worked = self.run.bounded(async || work(&Claimed::new(self, &claim)).await).await;
+        claim.finish(worked).await.map(Some)
+    }
 }
 
 // --- [ENGINES]
 
-pub(super) async fn identified(docker: Docker) -> Result<(String, Docker), DockerError> { Ok((sessions::native(&docker).await?, docker)) }
-
-async fn at_socket(socket: &Path) -> Result<(String, Docker), DockerError> { identified(Docker::connect(zirbana_docker::Host::socket(socket))?).await }
-
-pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZero<usize>) -> Result<Rebound, DeploymentError> {
+pub(crate) async fn rebind(run: &Run, host: &Host, folder: &Path, former: &str) -> Result<Rebound, DeploymentError> {
     let home = EngineHome::User(&host.home);
-    let (id, docker) = identified(LocalEngine::find(home)?.connect().await?).await?;
-    let current = CheckoutDocker::reached(&docker, Some(&id), folder)?;
+    let docker = LocalEngine::find(home)?.connect().await?;
+    let current = CheckoutDocker::reached(&docker, docker.daemon_id().await?)?;
     let (records, unread) = Records::read(home).await?;
     unread.into_iter().for_each(|failure| tracing::warn!(error = %Report::new(failure), "the record of a checkout cannot be read"));
-    let (engines, unreachable) = records.engines(home, Some((id, docker.clone()))).await;
-    DeploymentError::all(unreachable)?;
-    let answering = engines.get(former);
-    let projects = records.projects.into_iter().filter(|(_, held)| held.folder == *folder).map(|(project, _)| project);
-    let rebinding = projects.map(async |project| {
-        let Some((_holding, claim)) = reclaimed(home, &project, &host.claimant("rebind")).await? else { return Ok(false) };
+    let (engines, silent) = reach(home, &records, Some((current.daemon.clone(), docker))).await?;
+    let projects = records.projects.into_iter().filter(|(_, checkout)| checkout.folder == *folder && checkout.docker.as_ref().is_some_and(|docker| docker.daemon == former));
+    let rebinding = projects.map(async |(project, _)| {
+        let Some((_holding, claim)) = enter(&ClaimStore::checkout(home, &project), home, &project, &host.claimant("rebind")).await? else { return Ok(false) };
         let binding = async {
             let state = claim.state();
-            let held = state.checkout.as_ref().filter(|checkout| checkout.folder == *folder).and_then(|held| held.docker.as_ref());
-            let Some(held) = held.filter(|held| held.daemon == former) else { return Ok(false) };
-            let directory = home.path(Location::Checkout { project: &project });
-            give_up(answering.cloned(), held, &Project::new(NAMESPACE, project), folder, directory, bound).await?;
+            let Some(bound) = state.checkout.as_ref().and_then(|checkout| checkout.docker.as_ref()).filter(|docker| docker.daemon == former) else { return Ok(false) };
+            match (engines.get(former), silent.get(&bound.socket)) {
+                (Some(engine), _) => {
+                    let observed = engine.project(&Project::new(NAMESPACE, &project), run.parallel).observe().await?;
+                    let objects = observed.containers.iter().map(|container| container.name.as_str()).chain(observed.volumes.iter().map(|volume| volume.name.as_str())).join(", ");
+                    let docker = CheckoutDocker::reached(engine, former.to_owned())?;
+                    objects.is_empty().ok_or_else(|| CheckoutError::Held { root: folder.to_owned(), docker, objects })?;
+                    observed.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: folder.to_owned(), records: home.path(Location::Checkout { project: &project }) })?;
+                }
+                (None, Some(silence)) if !silence.is_stopped() => {
+                    let reason = format!("could not learn whether Docker engine `{former}` still answers at `{}`: {}", bound.socket.display(), Report::new(silence));
+                    return Err(DeploymentError::reported(FailureClass::from(silence), reason));
+                }
+                (None, _) => (),
+            }
             let recording = claim.update(|next| {
                 next.checkout = next.checkout.take().map(|checkout| Checkout { docker: Some(current.clone()), ..checkout });
                 Ok::<_, DeploymentError>(())
@@ -272,85 +206,4 @@ pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZ
     let rebound = join_all(rebinding).await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
     rebound.contains(&true).ok_or_else(|| CheckoutError::Unbound { root: folder.to_owned(), engine: former.to_owned() })?;
     Ok(Rebound { folder: folder.to_owned(), former: former.to_owned(), docker: current })
-}
-
-async fn give_up(answering: Option<Docker>, former: &CheckoutDocker, project: &Project, root: &Path, records: PathBuf, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let answering = match answering {
-        Some(engine) => Ok(Some(engine)),
-        None => match at_socket(&former.socket).await {
-            Err(unread) if !unread.is_stopped() => Err(DeploymentError::from(unread).during(format!("learn whether Docker engine `{}` still answers at `{}`", former.daemon, former.socket.display()))),
-            Ok((daemon, docker)) if daemon == former.daemon => Ok(Some(docker)),
-            Ok(_) | Err(_) => Ok(None),
-        },
-    }?;
-    match answering.as_ref() {
-        None => Ok(()),
-        Some(engine) => {
-            let observed = engine.observe_project(project, bound).await?;
-            let objects = observed.containers.iter().map(|held| held.name.as_str()).chain(observed.volumes.iter().map(|volume| volume.name.as_str())).join(", ");
-            objects.is_empty().ok_or_else(|| CheckoutError::Held {
-                root: root.to_owned(),
-                docker: CheckoutDocker::reached(engine, Some(&former.daemon), root).unwrap_or_else(|_| former.clone()),
-                objects,
-            })?;
-            Ok(observed.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records })?)
-        }
-    }
-}
-
-// --- [REMOVAL]
-
-async fn retire(engines: &BTreeMap<String, Docker>, home: EngineHome<'_>, project: &Project, now: Timestamp, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
-    let Some(holding) = LockFile::new(home.path(Location::CheckoutLock { project: &project.name })).try_lock(Access::Exclusive)? else { return Ok(None) };
-    let state = recorded(home, &project.name).await?;
-    let expiry = state.copy.as_ref().and_then(DataCopy::published).and_then(|copy| copy.expires);
-    let Some(checkout) = state.checkout else { return Ok(None) };
-    let engine = checkout.docker.as_ref().and_then(|held| engines.get(&held.daemon));
-    let root = Path::new(&checkout.folder);
-    let incomplete = |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune`", root.display()));
-    let Some(retirement) = checkout.retirement(expiry, now).await? else {
-        return OptionFuture::from(engine.map(|docker| discard_builds(docker, home, project, bound))).await.transpose().map(|_| None);
-    };
-    if sessions::members(home, &project.name).await?.is_some() {
-        return Ok(None);
-    }
-    let observed = match engine {
-        None => checkout.require(None).map(|()| None)?,
-        Some(docker) => Some((docker, docker.observe_project(project, bound).await.map_err(|failures| incomplete(failures.into()))?)),
-    };
-    home.services().reconcile(&service_prefix(project), &[], |_| true, bound).await?;
-    let records = home.path(Location::Checkout { project: &project.name });
-    let cleanup = observed.map(async |(docker, inventory)| {
-        let expired = inventory.volumes.iter().filter(|volume| matches!(retirement, Retirement::Expired) && project.owns(Some(&volume.labels)));
-        let policy = Policy { removed_volumes: expired.map(|volume| volume.name.clone()).collect(), .. };
-        let removing = async {
-            docker.apply_plan(Plan::new(&[], &[], &inventory, &policy)?, bound).await?;
-            discard_builds(docker, home, project, bound).await
-        };
-        removing.await.map_err(incomplete)?;
-        inventory.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records: records.clone() })?;
-        match retirement {
-            Retirement::Gone => Ok::<_, DeploymentError>(inventory.volumes),
-            Retirement::Expired => {
-                tracing::warn!(folder = %root.display(), "the copy in this checkout reached its expiry, so its data is removed");
-                Ok(Vec::new())
-            }
-        }
-    });
-    match OptionFuture::from(cleanup).await.transpose()? {
-        Some(volumes) if !volumes.is_empty() => {
-            let volumes = volumes.iter().map(|volume| &volume.name).join(" ");
-            tracing::warn!(folder = %root.display(), volumes, "the checkout is gone and its volumes remain until `docker volume rm` removes them");
-            return Ok(None);
-        }
-        _ => (),
-    }
-    let receipts = state.volumes.named.into_values().map(|recorded| home.path(Location::Volumes).join(recorded.volume));
-    let forgotten = receipts.chain([records]).map(|path| (path, Content::Absent)).collect::<Vec<_>>();
-    let forgetting = task::spawn_blocking(move || {
-        let _holding = holding;
-        place(forgotten)
-    });
-    forgetting.await.map_err(io::Error::from)??;
-    Ok(Some(PathBuf::from(checkout.folder)))
 }

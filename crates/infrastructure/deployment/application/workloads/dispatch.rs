@@ -1,6 +1,5 @@
 use core::fmt::Display;
 use core::future::ready;
-use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,37 +15,34 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use zirbana::environment::Environment;
+use zirbana::daemon::HostDuty;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana::{daemon::HostDuty, literal};
+use zirbana::reference::{Address, Segment};
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_service_manager::supervision::{Restart, Scope};
-use zirbana_service_manager::{Service, ServiceId, Trigger};
+use zirbana_service_manager::{Service, Trigger};
 use zirbana_state::StateFailure;
 
 use super::execution::{Execution, Hosts, Presence};
 use super::journal::{self, Journal, Runs};
+use super::registrations;
 use super::timeline::Next;
-use super::{Withdrawal, registrations};
 use crate::DeploymentError;
-use crate::continuity::replacement;
-use crate::definition::target;
+use crate::continuity::writers;
 use crate::errors::refused;
 use crate::host::duty::{Duty, Output};
 use crate::host::engine::Engine;
-use crate::host::ownership::checkout;
 use crate::host::paths::{EngineHome, Location};
 use crate::host::progress::{Phase, Progress};
 use crate::host::{Host, Run};
 use crate::machines::bootstrap::engine_path;
-use crate::machines::daemons::service_prefix;
-use crate::operator::Operator;
-use crate::state::invocations::{Ledger, Status, Timeline, WorkloadRun};
+use crate::machines::daemons::UnitName;
+use crate::operator::Context;
+use crate::state::Snapshot;
+use crate::state::invocations::{Ledger, Status, Timeline, Withdrawal, WorkloadRun};
 use crate::state::work::registration::Registration;
-use crate::state::{ClaimStore, Snapshot};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,45 +52,33 @@ pub(super) const POLL: Duration = Duration::from_secs(1);
 
 // --- [DISPATCHER]
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Dispatcher<'run> {
-    hosts: Hosts<'run>,
-    store: &'run ClaimStore,
-    environment: &'run Name,
-    ledger: &'run Ledger,
-    bound: NonZero<usize>,
-    schedules: fn(&Address) -> bool,
+    pub(super) hosts: Hosts<'run>,
+    pub(super) ledger: Ledger,
+    pub(super) schedules: fn(&Address) -> bool,
 }
 
-impl<'run> Dispatcher<'run> {
-    pub(super) fn new(run: &Run, operator: &'run Operator<'run>, (store, environment): (&'run ClaimStore, &'run Name), ledger: &'run Ledger, state: &'run Snapshot) -> Self {
-        Self { hosts: Hosts::new(operator, state), store, environment, ledger, bound: run.parallel, schedules: |_| true }
-    }
-
-    const fn at<'state>(&self, state: &'state Snapshot) -> Dispatcher<'state>
-    where 'run: 'state {
-        Dispatcher { hosts: Hosts { state, ..self.hosts }, ..*self }
-    }
-
-    fn named(&self) -> Option<&'run Environment> { self.hosts.operator.and_then(|operator| operator.environment) }
+impl Dispatcher<'_> {
+    fn at<'state>(&'state self, state: &'state Snapshot) -> Dispatcher<'state> { Dispatcher { hosts: Hosts { state, ..self.hosts }, ..self.clone() } }
 
     fn is_paused(&self, workload: &Address) -> Result<bool, DeploymentError> {
-        let Some((operator, writer)) = self.hosts.operator.zip(replacement::writer(workload)) else { return Ok(false) };
-        Ok(replacement::waiting(operator, self.hosts.state)?.contains(&writer))
+        let Some((operator, writer)) = self.hosts.context.to_operator().zip(writers::of(workload)) else { return Ok(false) };
+        Ok(operator.waiting_writers(self.hosts.state)?.contains(&writer))
     }
 
     async fn claimed<T>(
         &self,
-        run: &Run,
         workload: &Address,
         command: impl Display,
         work: impl AsyncFnOnce(&Dispatcher<'_>, &Runs<'_>, Option<&Registration>) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
-        let (holder, scope) = (self.hosts.host.claimant(command), zirbana_state::Scope::default().reading([workload.root().clone(), Segment::Backup]));
-        let working = self.store.claimed(run, self.environment, scope, &holder, async |root| {
-            let state = root.state();
-            let current = registrations(&state, self.named()).remove(workload);
-            let journal = Journal::open(self.ledger, journal::scope([workload]), &holder, Some(root)).await?;
+        let context = self.hosts.context;
+        let (holder, scope) = (context.host.claimant(&command), zirbana_state::Scope::default().reading([workload.root().clone(), Segment::Backup]));
+        let working = context.claimed(scope, &command, async |claimed| {
+            let state = claimed.state();
+            let current = registrations(&state, context.environment).remove(workload);
+            let journal = Journal::open(&self.ledger, journal::scope([workload]), &holder, Some(claimed.claim)).await?;
             let worked = work(&self.at(&state), &journal.runs(workload.clone()), current.as_ref()).await;
             journal.close(worked).await
         });
@@ -103,16 +87,16 @@ impl<'run> Dispatcher<'run> {
 
     // --- [RUNS]
 
-    async fn each<'runs>(&self, run: &Run, work: impl IntoIterator<Item = (&'runs Runs<'runs>, Uuid)>, pause: Option<Duration>) -> Result<(), DeploymentError> {
-        let advancing = stream::iter(work).map(async |(runs, id)| self.advance(run, runs, id, pause).await.err());
-        DeploymentError::all(advancing.buffer_unordered(self.bound.get()).filter_map(ready).collect::<Vec<_>>().await)
+    async fn each<'runs>(&self, work: impl IntoIterator<Item = (&'runs Runs<'runs>, Uuid)>, pause: Option<Duration>) -> Result<(), DeploymentError> {
+        let advancing = stream::iter(work).map(async |(runs, id)| self.advance(runs, id, pause).await.err());
+        DeploymentError::all(advancing.buffer_unordered(self.hosts.context.run.parallel.get()).filter_map(ready).collect::<Vec<_>>().await)
     }
 
-    async fn advance(&self, run: &Run, runs: &Runs<'_>, id: Uuid, pause: Option<Duration>) -> Result<(), DeploymentError> {
+    async fn advance(&self, runs: &Runs<'_>, id: Uuid, pause: Option<Duration>) -> Result<(), DeploymentError> {
         while let Some(invocation) = runs.timeline().runs.remove(&id) {
             let execution = self.hosts.execution(&invocation);
             let observed = match invocation.run.status {
-                Status::Queued => return self.launch(run, runs, id, &*execution).await,
+                Status::Queued => return self.launch(runs, id, &*execution).await,
                 Status::Starting { .. } | Status::Running { .. } => execution.observe().await?,
                 Status::Stopping { .. } => execution.stop(runs).await?,
                 Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => {
@@ -139,9 +123,9 @@ impl<'run> Dispatcher<'run> {
         Ok(())
     }
 
-    async fn launch(&self, run: &Run, runs: &Runs<'_>, id: Uuid, execution: &dyn Execution) -> Result<(), DeploymentError> {
+    async fn launch(&self, runs: &Runs<'_>, id: Uuid, execution: &dyn Execution) -> Result<(), DeploymentError> {
         let decided = match execution.retain(runs).await? {
-            ControlFlow::Continue(()) if runs.timeline().dispatchable().any(|next| next.run.id == id) => execution.start(run, runs).await?,
+            ControlFlow::Continue(()) if runs.timeline().dispatchable().any(|next| next.run.id == id) => execution.start(runs).await?,
             retained => retained,
         };
         match decided {
@@ -161,7 +145,7 @@ impl<'run> Dispatcher<'run> {
 
     // --- [WORKLOADS]
 
-    async fn converge(&self, run: &Run, runs: &Runs<'_>, current: Option<&Registration>, through: Option<Timestamp>) -> Result<(), DeploymentError> {
+    async fn converge(&self, runs: &Runs<'_>, current: Option<&Registration>, through: Option<Timestamp>) -> Result<(), DeploymentError> {
         let is_available = |registration: &Registration| self.hosts.presence(registration) == Presence::Available;
         let is_reachable = |registration: &Registration| matches!(self.hosts.presence(registration), Presence::Available | Presence::Cordoned);
         let reconciling = runs.revise(|timeline| {
@@ -170,7 +154,7 @@ impl<'run> Dispatcher<'run> {
         });
         reconciling.await?;
         let on_hosts = runs.timeline().on_hosts().filter(|invocation| is_reachable(&invocation.registration)).map(|invocation| (runs, invocation.run.id)).collect::<Vec<_>>();
-        let settled = DeploymentError::contained(self.each(run, on_hosts, None).await)?;
+        let settled = DeploymentError::contained(self.each(on_hosts, None).await)?;
         if let Some((registration, now)) = current.filter(|registration| is_available(registration)).zip(through)
             && runs.timeline().is_due(registration, now)
         {
@@ -178,12 +162,12 @@ impl<'run> Dispatcher<'run> {
             runs.revise(|timeline| timeline.schedule(&runs.workload, &registration, now)).await?;
         }
         let queued = runs.timeline().queued().filter(|invocation| is_available(&invocation.registration)).map(|invocation| (runs, invocation.run.id)).collect::<Vec<_>>();
-        let launched = DeploymentError::contained(self.each(run, queued, None).await)?;
+        let launched = DeploymentError::contained(self.each(queued, None).await)?;
         DeploymentError::all([settled, launched].into_iter().filter_map(Result::err))
     }
 
-    pub(super) async fn drain(&self, run: &Run, workloads: &[Runs<'_>], withdrawal: Withdrawal) -> Result<(), DeploymentError> {
-        let reported = |workload: &Address, phase| run.progressed(Progress::Change { address: workload.clone(), phase });
+    pub(super) async fn drain(&self, workloads: &[Runs<'_>], withdrawal: Withdrawal) -> Result<(), DeploymentError> {
+        let reported = |workload: &Address, phase| self.hosts.context.run.progressed(Progress::Change { address: workload.clone(), phase });
         let mut stopping = Vec::new();
         for runs in workloads {
             let withdrawing = runs.revise(|timeline| {
@@ -200,7 +184,7 @@ impl<'run> Dispatcher<'run> {
             }
         }
         let withdrawn = workloads.iter().flat_map(|runs| runs.timeline().runs.into_keys().map(move |id| (runs, id)));
-        self.each(run, withdrawn, Some(POLL)).await?;
+        self.each(withdrawn, Some(POLL)).await?;
         stopping.into_iter().for_each(|workload| reported(workload, Phase::Completed));
         Ok(())
     }
@@ -208,8 +192,8 @@ impl<'run> Dispatcher<'run> {
     // --- [TURNS]
 
     async fn waiting(&self, now: Timestamp) -> Result<(Arc<Snapshot>, Vec<(Address, Option<Timeline>)>), DeploymentError> {
-        let state = Arc::new(self.store.read(self.environment).await?);
-        let (registered, timelines) = (registrations(&state, self.named()), journal::timelines(self.ledger, &state.journal).await?);
+        let state = Arc::new(self.hosts.context.state().await?);
+        let (registered, timelines) = (registrations(&state, self.hosts.context.environment), journal::timelines(&self.ledger, &state.journal).await?);
         let (has_calendars, hosts) = (state.schedules_from().is_some(), Hosts { state: &state, ..self.hosts });
         let waiting = registered.into_iter().merge_join_by(timelines, |(address, _), (other, _)| address.cmp(other)).filter_map(|pair| {
             let (address, registration, timeline) = match pair {
@@ -228,31 +212,28 @@ impl<'run> Dispatcher<'run> {
         Ok((state, waiting))
     }
 
-    async fn turn(&self, run: &Run, workload: Address, watched: Option<Timeline>, now: Timestamp) -> (Address, Result<(), DeploymentError>) {
+    async fn turn(&self, workload: &Address, watched: Option<Timeline>, through: Option<Timestamp>) -> Result<bool, DeploymentError> {
         if let Some(timeline) = &watched
             && self.is_unchanged(timeline).await
         {
-            return (workload, Ok(()));
+            return Ok(true);
         }
-        let through = self.hosts.state.schedules_from().filter(|_| (self.schedules)(&workload)).map(|_| now);
-        let advancing =
-            self.claimed(
-                run,
-                &workload,
-                format!("dispatch {workload}"),
-                async |dispatcher, runs, current| {
-                    if dispatcher.is_paused(&runs.workload)? { Ok(()) } else { Box::pin(dispatcher.converge(run, runs, current, through)).await }
-                },
-            );
-        let advanced = match advancing.await {
-            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
+        let advancing = self.claimed(workload, format!("dispatch {workload}"), async |dispatcher, runs, current| {
+            if dispatcher.is_paused(workload)? {
+                return Ok(false);
+            }
+            Box::pin(dispatcher.converge(runs, current, through)).await?;
+            Ok(current.is_none_or(|registration| dispatcher.hosts.presence(registration) != Presence::Unreachable))
+        });
+        match advancing.await {
+            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(true),
             advanced => advanced,
-        };
-        (workload, advanced)
+        }
     }
 
-    async fn turns(&self, run: &Run) -> Result<(), DeploymentError> {
-        let slots = Semaphore::new(self.bound.get());
+    pub(super) async fn turns(&self) -> Result<(), DeploymentError> {
+        let run = self.hosts.context.run;
+        let slots = Semaphore::new(run.parallel.get());
         let (mut working, mut busy, mut failures) = (FuturesUnordered::new(), BTreeSet::new(), BTreeMap::new());
         loop {
             let now = Timestamp::now();
@@ -261,7 +242,9 @@ impl<'run> Dispatcher<'run> {
                     let (state, slots) = (Arc::clone(&state), &slots);
                     async move {
                         let _slot = slots.acquire().await;
-                        self.at(&state).turn(run, workload, watched, now).await
+                        let through = state.schedules_from().filter(|_| (self.schedules)(&workload)).map(|_| now);
+                        let advanced = self.at(&state).turn(&workload, watched, through).await;
+                        (workload, advanced)
                     }
                 })),
                 Err(error) => drop(failures.insert(None, error)),
@@ -269,7 +252,7 @@ impl<'run> Dispatcher<'run> {
             let finishing = async {
                 while let Some((workload, advanced)) = working.next().await {
                     match advanced {
-                        Ok(()) => drop(busy.remove(&workload)),
+                        Ok(_) => drop(busy.remove(&workload)),
                         Err(error) => drop(failures.insert(Some(workload.clone()), error.at(workload))),
                     }
                 }
@@ -282,11 +265,11 @@ impl<'run> Dispatcher<'run> {
 
     // --- [REQUESTS]
 
-    pub(super) async fn request(&self, run: &Run, workload: &Address, id: Uuid) -> Result<WorkloadRun, DeploymentError> {
-        let requesting = self.claimed(run, workload, format!("request {workload} {id}"), async |dispatcher, runs, current| {
+    pub(super) async fn request(&self, workload: &Address, id: Uuid) -> Result<WorkloadRun, DeploymentError> {
+        let requesting = self.claimed(workload, format!("request {workload} {id}"), async |dispatcher, runs, current| {
             if let Some(recorded) = runs.find(id) {
                 if !recorded.status.is_pending() && runs.timeline().runs.contains_key(&id) {
-                    let cleaned = dispatcher.advance(run, runs, id, None).await;
+                    let cleaned = dispatcher.advance(runs, id, None).await;
                     cleaned.unwrap_or_else(|error| tracing::warn!(%workload, run = %id, error = %Report::new(error), "could not remove what a finished command left on its host"));
                 }
                 return Ok(recorded);
@@ -298,28 +281,13 @@ impl<'run> Dispatcher<'run> {
         requesting.await
     }
 
-    pub(super) async fn follow(&self, run: &Run, workload: &Address, id: Uuid) -> Result<Option<WorkloadRun>, DeploymentError> {
-        let state = self.store.read(self.environment).await?;
-        let (current, watching) = (registrations(&state, self.named()).remove(workload), self.at(&state));
-        let waits = |registration: &Registration| watching.hosts.presence(registration).keeps_waiting();
-        let watched = journal::timelines(self.ledger, &state.journal).await?.remove(workload).filter(|timeline| !timeline.needs_claim(current.as_ref(), waits));
-        if let Some(timeline) = watched
-            && watching.is_unchanged(&timeline).await
-        {
-            return Ok(journal::find(self.ledger, workload, id).await?);
-        }
-        let advancing = self.claimed(run, workload, format!("dispatch {workload}"), async |dispatcher, runs, current| {
-            let is_away = current.is_some_and(|registration| dispatcher.hosts.presence(registration) == Presence::Unreachable);
-            if is_away || dispatcher.is_paused(workload)? {
-                return Ok(None);
-            }
-            Box::pin(dispatcher.converge(run, runs, current, None)).await?;
-            Ok(runs.find(id))
-        });
-        match advancing.await {
-            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(journal::find(self.ledger, workload, id).await?),
-            advanced => advanced,
-        }
+    pub(super) async fn follow(&self, workload: &Address, id: Uuid) -> Result<Option<WorkloadRun>, DeploymentError> {
+        let state = self.hosts.context.state().await?;
+        let (current, dispatcher) = (registrations(&state, self.hosts.context.environment).remove(workload), self.at(&state));
+        let waits = |registration: &Registration| dispatcher.hosts.presence(registration).keeps_waiting();
+        let watched = journal::timelines(&self.ledger, &state.journal).await?.remove(workload).filter(|timeline| !timeline.needs_claim(current.as_ref(), waits));
+        let can_advance = dispatcher.turn(workload, watched, None).await?;
+        Ok(journal::find(&self.ledger, workload, id).await?.filter(|_| can_advance))
     }
 }
 
@@ -335,7 +303,7 @@ pub(crate) struct Local {
 impl Local {
     pub(crate) fn service(host: &Host, document: &Document, project: &Project) -> Result<Service, DeploymentError> {
         let driver = Self { backend: document.backend.clone(), root: host.root.clone(), home: host.home.clone() };
-        let (id, home) = (ServiceId::new(service_name(project), Scope::User), EngineHome::User(&host.home));
+        let (id, home) = (UnitName::from(HostDuty::Workloads).id(project, Scope::User), EngineHome::User(&host.home));
         let settings = home.path(Location::Workloads).join(format!("{project}.json"));
         Ok(Service { trigger: Trigger::Continuous { restart: Restart::Always, .. }, ..driver.unit((id, settings), &engine_path(home))? })
     }
@@ -354,27 +322,16 @@ impl Duty for Local {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn service_name(project: &Project) -> String { format!("{}{}", service_prefix(project), HostDuty::Workloads) }
-
-pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<(), DeploymentError> {
-    let operator = Operator::connecting(run, document, Some(target::environment(document, environment)?), host);
-    let store = operator.store().await?;
-    Dispatcher::new(run, &operator, (store, environment), &Ledger::of(&store.environment(environment)), &Snapshot::default()).turns(run).await
-}
-
 pub(crate) async fn drive_local(run: &Run, backend: &Name, host: &Host) { drive(run, backend, host, |_| true).await; }
 
 async fn drive(run: &Run, backend: &Name, host: &Host, schedules: fn(&Address) -> bool) {
-    let (home, project, environment, state) = (EngineHome::User(&host.home), checkout(backend, &host.root), literal!(Name, LOCAL), Snapshot::default());
-    let store = ClaimStore::checkout(home, &project.name);
-    let ledger = Ledger::of(&store.environment(&environment));
-    let hosts = Hosts { operator: None, host, project: &project, state: &state };
-    let dispatcher = Dispatcher { hosts, store: &store, environment: &environment, ledger: &ledger, bound: run.parallel, schedules };
+    let (document, state) = (Document::new(backend.clone()), Snapshot::default());
+    let context = Context::new(run, host, &document);
     let driving = async {
         loop {
             let turning = async {
-                match LockFile::new(home.path(Location::CheckoutLock { project: &project.name })).try_lock(Access::Shared)? {
-                    Some(_checkout) => dispatcher.turns(run).await,
+                match LockFile::new(context.home().path(Location::CheckoutLock { project: &context.project.name })).try_lock(Access::Shared)? {
+                    Some(_checkout) => Dispatcher { schedules, ..context.dispatcher(&state).await? }.turns().await,
                     None => Ok(()),
                 }
             };

@@ -33,7 +33,6 @@ pub struct Archives {
 }
 
 impl Archives {
-    #[must_use]
     pub const fn new(folder: PathBuf) -> Self { Self { folder } }
 
     pub(super) fn revision(&self, digest: &Digest) -> Revision { Revision::new(&self.folder, digest.clone()) }

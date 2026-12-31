@@ -13,6 +13,7 @@ use zirbana::resource::{Request, connection::Property};
 use zirbana::values::{Field, Supplier, View};
 use zirbana::volume::Volume;
 
+use crate::candidates::Stage;
 use crate::catalog::interface;
 use crate::inventory::Evidence;
 use crate::links::Effect;
@@ -98,7 +99,7 @@ pub struct Dependencies {
 }
 
 impl Dependencies {
-    pub(crate) fn new<M, H>(view: View<'_>, Resources { instances, volumes, .. }: &Resources<M, H>) -> Self {
+    pub(crate) fn new<On: Stage>(view: View<'_>, Resources { instances, volumes, .. }: &Resources<On>) -> Self {
         let programs = view.programs();
         let (commands, running): (Vec<_>, Vec<_>) =
             programs.iter().filter(|program| !matches!(program.kind, ProgramKind::Build(_))).partition(|program| matches!(program.kind, ProgramKind::Command(_)));
@@ -107,7 +108,7 @@ impl Dependencies {
         let requested = view.apps().flat_map(|app| Link::requests(view, app));
         let links = requested.chain(running.iter().flat_map(|program| Link::program(view, program))).chain(ordered).chain(Link::servers(instances)).chain(Link::storage(volumes, view.environment));
 
-        let persistent = |instance: &Instance<H>| {
+        let persistent = |instance: &Instance<On::Server>| {
             let is_kept = instance.declared.is_some() || instance.shares.is_empty() && instance.category != ServiceKind::ReverseProxy;
             is_kept.then(|| instance.address())
         };
@@ -128,7 +129,6 @@ impl Dependencies {
 
     // --- [ADDRESSES]
 
-    #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
 
     pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> LinkIndex<'_> { LinkIndex(grouped(self.links.iter().map(|link| (end(link), [link])))) }
@@ -137,7 +137,6 @@ impl Dependencies {
 
     pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
-    #[must_use]
     pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
 
     pub(crate) fn within(&self, includes: impl Fn(&Address) -> bool) -> Self {
@@ -158,14 +157,20 @@ impl Dependencies {
         connected.filter(|link| matches!(link.from.kind(), Kind::App | Kind::Process | Kind::Container | Kind::Daemon)).map(|link| (&link.from, &link.to))
     }
 
-    pub fn calls(&self) -> impl Iterator<Item = (&Address, &Address)> {
-        let runs = grouped::<_, _, Vec<_>>(self.links.iter().filter(|link| link.relation == Relation::Runs).map(|link| (&link.from, [&link.to])));
-        let calls = self.connections().filter(|(_, called)| called.kind() == Kind::Process).collect_vec();
-        calls.into_iter().flat_map(move |(caller, called)| {
-            let processes = runs.get(caller).cloned().unwrap_or_else(|| vec![caller]);
-            processes.into_iter().filter(move |caller| *caller != called).map(move |caller| (called, caller))
-        })
+    pub(crate) fn runs(&self) -> BTreeMap<&Address, Vec<&Address>> { grouped(self.links.iter().filter(|link| link.relation == Relation::Runs).map(|link| (&link.from, [&link.to]))) }
+
+    pub(crate) fn consumers(&self) -> impl Iterator<Item = (&Address, &Address)> {
+        let runs = self.runs();
+        self.connections().flat_map(move |(program, resource)| runs.get(program).cloned().unwrap_or_else(|| vec![program]).into_iter().map(move |program| (program, resource)))
     }
+
+    pub fn calls(&self) -> impl Iterator<Item = (&Address, &Address)> {
+        self.consumers().filter(|(caller, called)| called.kind() == Kind::Process && caller != called).map(|(caller, called)| (called, caller))
+    }
+
+    pub fn callers(&self, called: &Address) -> BTreeSet<&Address> { self.calls().filter(|(process, _)| *process == called).map(|(_, caller)| caller).collect() }
+
+    pub fn called_by(&self, caller: &Address) -> BTreeSet<&Address> { self.calls().filter(|(_, program)| *program == caller).map(|(called, _)| called).collect() }
 
     fn of_program(&self, program: &Address) -> impl Iterator<Item = &Link> {
         let app = program.parent().filter(|_| program.kind() == Kind::Process);
@@ -182,7 +187,6 @@ impl Dependencies {
         self.of_program(program).filter(|link| matches!(link.relation, Relation::Calls | Relation::References)).map(|link| &link.to)
     }
 
-    #[must_use]
     pub fn command_resources(&self, app: &App) -> BTreeSet<&Address> {
         let (owner, links) = (Address::from(&app.id), self.indexed(|link| &link.from));
         let read = self.commands.iter().filter(|link| link.from == owner).chain(links.of(&owner)).filter(|link| link.relation.has(Effect::Brings));

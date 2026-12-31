@@ -4,14 +4,14 @@ use std::io::Cursor;
 
 use itertools::{Itertools, chain};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 use zirbana_docker::DockerError;
 use zirbana_terminal::process::CommandError;
 
 use self::volume::DataVolume;
 use super::containers::server;
-use super::programs::{ISOLATION, Postmaster, Session};
+use super::programs::{ISOLATION, OfflineServer, Postmaster, Session};
 use super::{Container, Instance, archiving::Program, capture::Dump, loading::JOBS, manifest::DIRECTORY};
 use super::{preparation::Preparation, restoration::Restoration, restoration::Staged};
 use crate::backup::Snapshot;
@@ -27,7 +27,9 @@ mod volume;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const RECOVERY: [(&str, &str); 7] = [
+const RECOVERY: [(&str, &str); 9] = [
+    ("archive_command", ""),
+    ("archive_mode", "on"),
     ("hot_standby", "off"),
     ("lc_messages", "C"),
     ("log_destination", "stderr"),
@@ -66,17 +68,16 @@ pub enum Reached {
 
 // --- [ISOLATED_SERVER]
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, derive_more::Deref)]
 pub struct IsolatedServer<'run> {
-    session: Session<'run>,
+    #[deref]
+    server: OfflineServer<'run>,
     backup: &'run BaseBackup,
     captured: Timestamp,
     end: Option<RecoveryEnd>,
 }
 
 impl IsolatedServer<'_> {
-    pub async fn read<T: DeserializeOwned>(&self, database: &str, sql: &str) -> Result<Vec<T>, PostgresError> { Session { database, ..self.session }.read_lines(sql.as_bytes(), &[]).await }
-
     pub async fn verify(&self, database: &str) -> Result<(), PostgresError> {
         const REMOVAL: &str = "SELECT to_jsonb('DROP EXTENSION amcheck'::text) WHERE NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'amcheck')";
         let removal = self.read::<String>(database, REMOVAL).await?.concat();
@@ -88,7 +89,7 @@ impl IsolatedServer<'_> {
     pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> { self.capture(database, &[]).await?.write(archive).await }
 
     async fn capture<'database>(&'database self, database: &'database str, sections: &'database [&'database str]) -> Result<Dump<'database>, PostgresError> {
-        let Self { session, backup: BaseBackup { image, settings, position, .. }, captured, .. } = *self;
+        let Self { server: OfflineServer { session }, backup: BaseBackup { image, settings, position, .. }, captured, .. } = *self;
         let image = match image {
             Some(image) => image.clone(),
             None => session.docker.image_of(session.container).await?.portable(),
@@ -202,7 +203,7 @@ impl Recovery {
             (Target::Instant { at, .. }, _) | (Target::Newest | Target::Position(_), Some(at)) => at,
             (Target::Newest | Target::Position(_), None) => self.backup().completed,
         };
-        IsolatedServer { session, backup: self.backup(), captured, end: Some(end) }
+        IsolatedServer { server: OfflineServer { session }, backup: self.backup(), captured, end: Some(end) }
     }
 }
 
@@ -259,7 +260,7 @@ until [ $(($(available))) -lt "$reserve" ]; do sleep 0.5; done
         }
     }
 
-    async fn recorded_limits(self) -> Result<Vec<String>, PostgresError> {
+    pub(super) async fn recorded_limits(self) -> Result<Vec<String>, PostgresError> {
         const LIMITS: &str = r#"LC_ALL=C pg_controldata "$PGDATA" | awk -F ' setting: +' '$1 ~ /^max_/ { sub(/xact/, "transaction", $1); print $1 "=" $2 }'"#;
         let limits = self.run("sh", &["-ec", LIMITS], None).await?;
         Ok(String::from_utf8_lossy(&limits).lines().map(str::to_owned).collect())

@@ -68,7 +68,6 @@ impl<const SERVERS: usize> Hierarchy<SERVERS> {
         self.parent.iter().try_for_each(|server| server.serve("test", &zone))
     }
 
-    #[must_use]
     pub const fn resolver_address(&self) -> Ipv4Addr { self.resolver.address }
 
     pub fn resolver(&self) -> Result<TokioResolver, NetError> {

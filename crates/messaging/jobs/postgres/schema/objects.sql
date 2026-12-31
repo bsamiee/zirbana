@@ -4,6 +4,8 @@ create type jobs.operation_kind as enum ('step', 'effect', 'sleep', 'wait');
 create type jobs.conflict_resolution as enum ('requeue', 'discard');
 create type jobs.history as enum ('keep', 'discard');
 create type jobs.lease_grant as (id uuid, delivery uuid, attempt int, enqueued timestamptz, deadline timestamptz, remaining bigint, headers jsonb, payload json, "position" bigint);
+create type jobs.route_answer as enum ('served', 'moved', 'missing', 'foreign');
+create type jobs.route as (queue text, route uuid, receiver uuid, is_stream boolean, answer jobs.route_answer, destination text, retention interval, recoverable_since timestamptz, accepted bigint, pruned bigint);
 create type jobs.consumer as (version text, living_versions text[], staying_versions text[], is_leaving boolean);
 create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');
 
@@ -163,11 +165,13 @@ create table jobs.outbox (
 );
 
 create table jobs.inbox_position (
-    origin      uuid primary key,
-    position    bigint not null default 0,
-    accepted    jsonb not null default '{}',
-    pruned      jsonb not null default '{}',
-    reported_at jsonb not null default '{}'
+    origin      uuid not null,
+    queue       text not null,
+    seen        bigint not null default 0,
+    accepted    bigint not null default 0,
+    pruned      bigint not null default 0,
+    reported_at timestamptz,
+    primary key (origin, queue)
 );
 
 create table jobs.inbox (

@@ -83,7 +83,6 @@ impl FileMode {
     pub const PRIVATE: Self = Self(0o600);
     pub const PUBLIC: Self = Self(0o644);
 
-    #[must_use]
     pub fn bits(self) -> u32 { self.0.into() }
 }
 

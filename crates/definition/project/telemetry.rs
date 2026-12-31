@@ -47,7 +47,6 @@ pub struct SignalRetention {
 }
 
 impl SignalRetention {
-    #[must_use]
     pub fn deletes_beyond(&self, held: &Self) -> bool {
         [(held.metrics, self.metrics), (held.logs, self.logs), (held.traces, self.traces)]
             .into_iter()
@@ -111,10 +110,8 @@ pub struct Scrape {
 }
 
 impl Scrape {
-    #[must_use]
     pub fn target(&self) -> &str { self.instance.as_ref().map_or_else(|| &self.endpoint.as_ref()[Position::BeforeHost..Position::AfterPath], AsRef::as_ref) }
 
-    #[must_use]
     pub fn identity(&self) -> String { format!("{}/{}", self.service, self.target()) }
 }
 

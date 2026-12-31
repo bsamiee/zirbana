@@ -17,7 +17,8 @@ import type * as neon from "#providers/neon";
 import type * as netbird from "#providers/netbird";
 import type * as tailscale from "#providers/tailscale";
 import type * as wireguard from "#providers/wireguard";
-import { build, type Carrying, type Compatible, type Declared, type Derived, type Encoding, type EncodingOf, type EncodingsAt, type Entry, type Literals, type Output, type Public, type RowsOf, type Setting, type Substitute, type Undeclared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 export { type Encoding, type Entry, join, type Output, type Public, type Setting, setting } from "#values";
 export { granted } from "#granted";
 
@@ -105,7 +106,7 @@ export type BuildContext = { readonly app: App } | { readonly folder: string } |
 export type BuildImages = { readonly builder: string; readonly runtime: string };
 
 /** Builder of container images, chosen independently of the machines that run them. */
-export type Builder = "local" | { readonly machine: Machine | MachinePool } | { readonly buildkit: Buildkit };
+export type Builder = { readonly machine: Machine | MachinePool } | { readonly buildkit: Buildkit } | "local";
 
 /** Address and TLS settings of a BuildKit server. */
 export type Buildkit = {
@@ -193,8 +194,6 @@ export type Days = string;
 
 export type DefaultAlert = "route-unreachable" | "backup-late" | "recovery-point-late" | "certificate-expiring" | "machine-silent" | "collection-late" | "disk-full" | "dead-job" | "relay-stuck" | "restart-loop" | "database-unreachable" | "rehearsal-late" | "drift" | "duty-failing" | "controller-silent" | "demand-unmet";
 
-export type Delivery = github.Delivery;
-
 export type DiskFilesystem = "ext4" | "xfs";
 
 /** Azure resource group or Incus storage pool that holds the disk. */
@@ -227,8 +226,6 @@ export type DockerfileDevelopment = {
 /** Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours. */
 export type Duration = string;
 
-export type Edge = cloudflare.Tunnel;
-
 /** Environment of a backend, such as `shop/production`. */
 export type EnvironmentAddress = string;
 
@@ -236,10 +233,10 @@ export type EnvironmentAddress = string;
 export type ExportLocation = string;
 
 /** Value a program, setting or build receives: a literal, a field of a declared object, a secret, a join of values, or structured data. */
-export type Expression<Type extends Encoding = Encoding> = Literals[Type] | Output<Type>;
+export type Expression<Type extends values.Encoding = values.Encoding> = values.Literals[Type] | values.Output<Type>;
 
 /** An extension name from the server catalog, optionally pinned to one of its versions. */
-export type Extension = string | { readonly name: string; readonly version: string };
+export type Extension = { readonly name: string; readonly version: string } | string;
 
 /** Account at the authority to which it binds the ACME account (external account binding). */
 export type ExternalAccount = {
@@ -294,7 +291,7 @@ export type ExternalEndpoint = {
 };
 
 /** How a standby takes the place of a lost writer. None does before the former writer is certain to write no more. */
-export type Failover = "manual" | "lossless" | { readonly maxLag: Size };
+export type Failover = { readonly maxLag: Size } | "manual" | "lossless";
 
 /** POSIX permission bits in octal, such as `0640`. */
 export type FileMode = string;
@@ -531,7 +528,7 @@ export type Process = {
     /** Environment values for this process. These replace app environment values under the same variable names. */
     readonly env?: { readonly [key: string]: Expression };
     /** Files for this process, by absolute path in its container. These replace app files at the same path. */
-    readonly files?: { readonly [key: string]: Expression | ProgramFile };
+    readonly files?: { readonly [key: string]: ProgramFile | Expression };
     /** Number of GPUs required per replica. Omit to request none. */
     readonly gpus?: number;
     /** Files and folders whose changes run a release task again during development, relative to the repository root. By default every source file of the app counts. */
@@ -545,7 +542,7 @@ export type Process = {
     /** Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number;
     /** Run continuously, once per release, as a seed for a new database, on a schedule, or on request. */
-    readonly run?: "continuous" | "release" | "manual" | { readonly seed: string | Postgres } | { readonly schedule: Schedule };
+    readonly run?: { readonly seed: string | Postgres } | { readonly schedule: Schedule } | "continuous" | "release" | "manual";
     /** Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none. */
     readonly timeout?: Duration;
 };
@@ -582,7 +579,7 @@ export type Rate = {
 /** Period of an amount. A month has 730 hours, and a year has twelve months. */
 export type RatePeriod = "second" | "hour" | "day" | "week" | "month" | "year";
 
-export type Readiness = "notify" | Ready;
+export type Readiness = Ready | "notify";
 
 /** The workload is ready once the probe answers. */
 export type Ready = {
@@ -607,10 +604,10 @@ export type Ready = {
 export type RecordedAddress = string;
 
 /** What controllers do when a machine is lost. By default they recover it as far as its supplier, its data and its price allow. */
-export type Recovery = "manual" | AutomaticRecovery;
+export type Recovery = AutomaticRecovery | "manual";
 
 /** How the engine, its builders and the Docker of each machine connect to an image registry. */
-export type RegistryConnection = "http" | { readonly authority: string };
+export type RegistryConnection = { readonly authority: string } | "http";
 
 export type Rehearsals = {
     /** Time between rehearsal attempts for each archive subject. */
@@ -640,7 +637,7 @@ export type ReleaseLimits = {
 /** How a program takes up a changed file while it runs. */
 export type Reload = { readonly signal: Signal } | { readonly command: readonly [string, ...ReadonlyArray<string>] };
 
-export type Renamed = string | { readonly to: string; readonly up: string; readonly down: string };
+export type Renamed = { readonly to: string; readonly up: string; readonly down: string } | string;
 
 export type Renames = { readonly [key: string]: Renamed };
 
@@ -648,7 +645,7 @@ export type Renames = { readonly [key: string]: Renamed };
 export type Replicas = "each" | Autoscale | number;
 
 /** Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend. */
-export type Request = Postgres | Bucket | Cache | Kv | Stream | Queue | Receive | Identity | { readonly process: ProcessReference };
+export type Request = { readonly process: ProcessReference } | Postgres | Bucket | Cache | Kv | Stream | Queue | Receive | Identity;
 
 /** Requests per second above zero, such as `50` or `0.2`. */
 export type RequestRate = number;
@@ -690,10 +687,10 @@ export type SchemaAuthority = "read" | "reconcile";
 export type Scope = "user" | "system";
 
 /** Location of the age post-quantum identity that opens the sealed file. */
-export type SealedFileIdentity = string | {
+export type SealedFileIdentity = {
     /** Identity file relative to the engine user's home directory. */
     readonly file: string;
-};
+} | string;
 
 /** Existing source of named secret values. The definition holds locations and credential variable names. */
 export type SecretSource = EnvironmentSecrets | SealedFile | doppler.Project | aws.SecretsManager | google.SecretManager | azure.KeyVault | OpenBao;
@@ -714,7 +711,7 @@ export type SecretSources = {
 export type SelfHostedService = "redis" | "rustfs";
 
 /** How a daemon takes up a changed file while it runs. */
-export type ServiceReload = "notify" | Reload;
+export type ServiceReload = Reload | "notify";
 
 /** Text, a whole number or a boolean. */
 export type SettingValue = string | number | boolean;
@@ -829,7 +826,7 @@ export type Supervision = {
 export type SystemPackages = { readonly builder?: ReadonlyArray<string>; readonly runtime?: ReadonlyArray<string> };
 
 /** Structured data: an object, a list, a number, `null`, or a value that keeps its type. */
-export type Tree<Type extends Encoding = Encoding> = Expression<Type> | bigint | null | ReadonlyArray<Tree<Type>> | { readonly [key: string]: Tree<Type> };
+export type Tree<Type extends values.Encoding = values.Encoding> = Expression<Type> | bigint | null | ReadonlyArray<Tree<Type>> | { readonly [key: string]: Tree<Type> };
 
 /** Packages, files, kernel settings and inbound traffic the engine maintains on this Linux host. */
 export type Upkeep = {
@@ -846,7 +843,7 @@ export type Upkeep = {
 export type Visibility = "public" | "private";
 
 /** Machines that can mount a volume at one time. */
-export type VolumeAccess = "single-machine" | "shared" | { readonly versions: VolumeVersions };
+export type VolumeAccess = { readonly versions: VolumeVersions } | "single-machine" | "shared";
 
 /** Disk or shared filesystem that holds a volume. */
 export type VolumeStorage = Disk | SharedFilesystem;
@@ -864,11 +861,11 @@ export type Weight = number;
 export type Zone = cloudflare.Zone | digitalocean.Zone | aws.Route53 | google.Dns | azure.Dns | ExternalZone;
 
 /** One of the processes of `app()`, for builders that take one. */
-export interface ProcessHandle extends Declared<"Process"> {
-    readonly host: Output<"text">;
-    readonly port: Output<"port">;
-    readonly publicUrl: Output<"text">;
-    readonly url: Output<"text">;
+export interface ProcessHandle extends values.Declared<"Process"> {
+    readonly host: values.Output<"text">;
+    readonly port: values.Output<"port">;
+    readonly publicUrl: values.Output<"text">;
+    readonly url: values.Output<"text">;
 }
 
 export type AcmeOptions = {
@@ -881,7 +878,7 @@ export type AcmeOptions = {
 };
 
 /** Account at a certificate authority that orders TLS certificates. */
-export interface Acme extends Declared<"acme"> {}
+export interface Acme extends values.Declared<"acme"> {}
 
 /**
  * Account at a certificate authority that orders TLS certificates.
@@ -903,7 +900,7 @@ export type AlertOptions = {
 };
 
 /** Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric. */
-export interface Alert extends Declared<"alert"> {}
+export interface Alert extends values.Declared<"alert"> {}
 
 /**
  * Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
@@ -924,7 +921,7 @@ export type AlertReceiverOptions = {
 };
 
 /** Named destination for firing alerts and their recoveries. */
-export interface AlertReceiver extends Declared<"alertReceiver"> {}
+export interface AlertReceiver extends values.Declared<"alertReceiver"> {}
 
 /** Named destination for firing alerts and their recoveries. */
 export function alertReceiver(name: string, transport: AlertTransport, options?: AlertReceiverOptions): AlertReceiver;
@@ -938,7 +935,7 @@ export type AlertWebhookOptions = {
 };
 
 /** POST a JSON notification to an HTTP or HTTPS receiver. */
-export interface AlertWebhook extends Declared<"alertWebhook"> {}
+export interface AlertWebhook extends values.Declared<"alertWebhook"> {}
 
 /** POST a JSON notification to an HTTP or HTTPS receiver. */
 export function alertWebhook(endpoint: string, options?: AlertWebhookOptions): AlertWebhook;
@@ -947,7 +944,7 @@ export function alertWebhook(...stated: unknown[]): unknown {
 }
 
 /** Post firing and recovery messages through a Slack incoming webhook. */
-export interface AlertSlack extends Declared<"alertSlack"> {}
+export interface AlertSlack extends values.Declared<"alertSlack"> {}
 
 /**
  * Post firing and recovery messages through a Slack incoming webhook.
@@ -965,7 +962,7 @@ export type AlertPagerDutyOptions = {
 };
 
 /** Trigger and resolve through the PagerDuty Events API v2 integration. */
-export interface AlertPagerDuty extends Declared<"alertPagerDuty"> {}
+export interface AlertPagerDuty extends values.Declared<"alertPagerDuty"> {}
 
 /**
  * Trigger and resolve through the PagerDuty Events API v2 integration.
@@ -978,7 +975,7 @@ export function alertPagerDuty(...stated: unknown[]): unknown {
 }
 
 /** Send a message through an SMTP relay for each firing alert and its recovery. */
-export interface AlertMail extends Declared<"alertMail"> {}
+export interface AlertMail extends values.Declared<"alertMail"> {}
 
 /**
  * Send a message through an SMTP relay for each firing alert and its recovery.
@@ -996,7 +993,7 @@ export type OpenapiOptions = {
 };
 
 /** HTTP operations of an OpenAPI document, version 3.0 to 3.2. */
-export interface Openapi extends Declared<"openapi"> {}
+export interface Openapi extends values.Declared<"openapi"> {}
 
 /**
  * HTTP operations of an OpenAPI document, version 3.0 to 3.2.
@@ -1009,7 +1006,7 @@ export function openapi(...stated: unknown[]): unknown {
 }
 
 /** gRPC services of `.proto` files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then. */
-export interface Grpc extends Declared<"grpc"> {}
+export interface Grpc extends values.Declared<"grpc"> {}
 
 /**
  * gRPC services of `.proto` files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then.
@@ -1021,13 +1018,13 @@ export function grpc(...stated: unknown[]): unknown {
     return build({"arguments":["protos"],"builder":"grpc","kind":"Api","tag":"grpc"}, stated);
 }
 
-export type AppOptions<Processes extends string = string, Resources extends { readonly [key: string]: Request | App | ProcessHandle } = { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Expression | Entry<Encoding> } = { readonly [key: string]: Expression | Entry<Encoding> }> = {
+export type AppOptions<Processes extends string = string, Resources extends { readonly [key: string]: Request | App | ProcessHandle } = { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Expression | values.Entry<values.Encoding> } = { readonly [key: string]: Expression | values.Entry<values.Encoding> }> = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
     /** Environment variables for every process of this app. */
     readonly env?: { readonly [key: string]: Expression };
     /** Files for every process of this app, by absolute path in its container. State the contents alone, or beside an owner and a mode. */
-    readonly files?: { readonly [key: string]: Expression | ProgramFile };
+    readonly files?: { readonly [key: string]: ProgramFile | Expression };
     /** Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process. */
     readonly processes?: { readonly [Key in Processes]: Process };
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -1039,16 +1036,16 @@ export type AppOptions<Processes extends string = string, Resources extends { re
 };
 
 /** Deployable application with a source, processes, resource requests, and settings. */
-export interface App extends Declared<"app"> {
+export interface App extends values.Declared<"app"> {
     readonly processes: { readonly [key: string]: ProcessHandle };
     /** Select a resource by its declaration, to read its outputs elsewhere. */
     resource<Row extends Request>(row: Row): Row;
     /** Select a setting by its declaration, to read its outputs elsewhere. */
-    setting<Row extends Setting>(row: Row): Row;
+    setting<Row extends values.Setting>(row: Row): Row;
 }
 
 /** Deployable application with a source, processes, resource requests, and settings. */
-export interface AppWith<Processes extends string, Resources extends { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Expression | Entry<Encoding> }> extends App, Carrying<{ readonly resources: Resources; readonly settings: Settings }> {
+export interface AppWith<Processes extends string, Resources extends { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Expression | values.Entry<values.Encoding> }> extends App, values.Carrying<{ readonly resources: Resources; readonly settings: Settings }> {
     readonly processes: { readonly [Key in Processes]: ProcessHandle };
 }
 
@@ -1058,7 +1055,7 @@ export interface AppWith<Processes extends string, Resources extends { readonly 
  * @param name Unique app name within the backend. The document writes it as `app:<name>`.
  * @param source Application build input, static files, or prebuilt image.
  */
-export function app<Processes extends string = "web", Resources extends { readonly [key: string]: Request | App | ProcessHandle } = Record<never, never>, Settings extends { readonly [key: string]: Expression | Entry<Encoding> } = Record<never, never>>(name: string, source: Source, options?: AppOptions<Processes, Resources, Settings>): AppWith<Processes, Resources, Settings>;
+export function app<Processes extends string = "web", Resources extends { readonly [key: string]: Request | App | ProcessHandle } = Record<never, never>, Settings extends { readonly [key: string]: Expression | values.Entry<values.Encoding> } = Record<never, never>>(name: string, source: Source, options?: AppOptions<Processes, Resources, Settings>): AppWith<Processes, Resources, Settings>;
 export function app(...stated: unknown[]): unknown {
     return build({"arguments":["id","source"],"builder":"app","converted":{"processes":{"children":{"builder":"app","field":"processes","implied":"web","kind":"process","outputs":{"fields":{"host":"text","port":"port","publicUrl":"text","url":"text"},"segment":"process"},"row":"Process"}},"resources":{"linked":{"child":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"},"shape":"Request","tag":"process"}}},"identity":["id","app"],"kind":"app","rows":{"resource":{"field":"resources","kind":"Request"},"setting":{"field":"settings","kind":"setting"}}}, stated);
 }
@@ -1067,7 +1064,7 @@ export type BackendOptions = {
     /** Builders of images and the steps they share. An environment can state its own. By default, images are built on the machines that run them. */
     readonly builds?: Builds;
     /** How a code host promotes revisions and manages previews for this backend. */
-    readonly delivery?: Delivery;
+    readonly delivery?: github.Delivery;
     /** Store through which environments of other backends read what this one grants. Defaults to `state`. State the same one in each backend that grants or uses. */
     readonly exchange?: Store;
     /** Default hosted services by resource category. Named environments can override individual categories. */
@@ -1084,10 +1081,10 @@ export type BackendOptions = {
     readonly state?: Store;
     /** Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation. */
     readonly timeout?: Duration;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Backend definition containing apps, environments, and defaults shared across deployments. */
-export interface Backend extends Declared<"backend"> {}
+export interface Backend extends values.Declared<"backend"> {}
 
 /**
  * Backend definition containing apps, environments, and defaults shared across deployments.
@@ -1122,7 +1119,7 @@ export type BackupsOptions = {
 };
 
 /** Store and policy for recovery copies of durable data. */
-export interface Backups extends Declared<"backups"> {}
+export interface Backups extends values.Declared<"backups"> {}
 
 /**
  * Store and policy for recovery copies of durable data.
@@ -1140,7 +1137,7 @@ export type NodeOptions = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`. */
-    readonly env?: { readonly [key: string]: Expression<Public> };
+    readonly env?: { readonly [key: string]: Expression<values.Public> };
     /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
     readonly images?: BuildImages;
     /** Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them. */
@@ -1150,11 +1147,11 @@ export type NodeOptions = {
     /** Debian packages installed in the builder or runtime image. */
     readonly packages?: SystemPackages;
     /** Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable. */
-    readonly secrets?: { readonly [key: string]: Expression | Entry<Encoding> };
+    readonly secrets?: { readonly [key: string]: Expression | values.Entry<values.Encoding> };
 };
 
 /** A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`. */
-export interface Node extends Declared<"node"> {}
+export interface Node extends values.Declared<"node"> {}
 
 /**
  * A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
@@ -1172,7 +1169,7 @@ export type PythonOptions = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`. */
-    readonly env?: { readonly [key: string]: Expression<Public> };
+    readonly env?: { readonly [key: string]: Expression<values.Public> };
     /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
     readonly images?: BuildImages;
     /** Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again. */
@@ -1180,11 +1177,11 @@ export type PythonOptions = {
     /** Debian packages installed in the builder or runtime image. */
     readonly packages?: SystemPackages;
     /** Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable. */
-    readonly secrets?: { readonly [key: string]: Expression | Entry<Encoding> };
+    readonly secrets?: { readonly [key: string]: Expression | values.Entry<values.Encoding> };
 };
 
 /** A Python project folder locked by uv, Poetry or pip. Each process states its `entry`. */
-export interface Python extends Declared<"python"> {}
+export interface Python extends values.Declared<"python"> {}
 
 /**
  * A Python project folder locked by uv, Poetry or pip. Each process states its `entry`.
@@ -1202,7 +1199,7 @@ export type DotnetOptions = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`. */
-    readonly env?: { readonly [key: string]: Expression<Public> };
+    readonly env?: { readonly [key: string]: Expression<values.Public> };
     /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
     readonly images?: BuildImages;
     /** Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again. */
@@ -1210,11 +1207,11 @@ export type DotnetOptions = {
     /** Debian packages installed in the builder or runtime image. */
     readonly packages?: SystemPackages;
     /** Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable. */
-    readonly secrets?: { readonly [key: string]: Expression | Entry<Encoding> };
+    readonly secrets?: { readonly [key: string]: Expression | values.Entry<values.Encoding> };
 };
 
 /** A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build. */
-export interface Dotnet extends Declared<"dotnet"> {}
+export interface Dotnet extends values.Declared<"dotnet"> {}
 
 /**
  * A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
@@ -1234,7 +1231,7 @@ export type RustOptions = {
     /** Cache directories relative to the repository root, preserved between builds. */
     readonly cache?: ReadonlyArray<string>;
     /** Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`. */
-    readonly env?: { readonly [key: string]: Expression<Public> };
+    readonly env?: { readonly [key: string]: Expression<values.Public> };
     /** Builder and runtime base images pinned by digest. The builder provides the project's tools. */
     readonly images?: BuildImages;
     /** Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again. */
@@ -1242,11 +1239,11 @@ export type RustOptions = {
     /** Debian packages installed in the builder or runtime image. */
     readonly packages?: SystemPackages;
     /** Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable. */
-    readonly secrets?: { readonly [key: string]: Expression | Entry<Encoding> };
+    readonly secrets?: { readonly [key: string]: Expression | values.Entry<values.Encoding> };
 };
 
 /** A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build. */
-export interface Rust extends Declared<"rust"> {}
+export interface Rust extends values.Declared<"rust"> {}
 
 /**
  * A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
@@ -1259,7 +1256,7 @@ export function rust(...stated: unknown[]): unknown {
 }
 
 /** Upload an executable from a path relative to the project. It gets the name the daemon's command starts with. */
-export interface BinaryFile extends Declared<"binary"> {}
+export interface BinaryFile extends values.Declared<"binary"> {}
 
 /** Upload an executable from a path relative to the project. It gets the name the daemon's command starts with. */
 export function binary(file: string): BinaryFile;
@@ -1277,7 +1274,7 @@ export type SshOptions = {
 };
 
 /** Existing machine reached over SSH. */
-export interface Ssh extends Declared<"ssh"> {}
+export interface Ssh extends values.Declared<"ssh"> {}
 
 /** Existing machine reached over SSH. */
 export function ssh(options: SshOptions): Ssh;
@@ -1295,7 +1292,7 @@ export type ClusterOptions = {
 };
 
 /** Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule. */
-export interface Cluster extends Declared<"cluster"> {}
+export interface Cluster extends values.Declared<"cluster"> {}
 
 /**
  * Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule.
@@ -1316,7 +1313,7 @@ export type KubernetesOptions = {
 };
 
 /** Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as `ZIRBANA_CLUSTER_<NAME>_KUBECONFIG`. */
-export interface Kubernetes extends Declared<"kubernetes"> {}
+export interface Kubernetes extends values.Declared<"kubernetes"> {}
 
 /** Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as `ZIRBANA_CLUSTER_<NAME>_KUBECONFIG`. */
 export function kubernetes(options?: KubernetesOptions): Kubernetes;
@@ -1336,7 +1333,7 @@ export type K3sOptions = {
 };
 
 /** K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane. */
-export interface K3s extends Declared<"k3s"> {}
+export interface K3s extends values.Declared<"k3s"> {}
 
 /**
  * K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane.
@@ -1354,10 +1351,10 @@ export type CollectionOptions = {
     readonly every?: Duration;
     /** How long each collecting machine and the team's stores keep observations, and how many bytes of them. */
     readonly keep?: SignalRetention;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Continuous collection on the machines of an environment. */
-export interface Collection extends Declared<"collection"> {}
+export interface Collection extends values.Declared<"collection"> {}
 
 /**
  * Continuous collection on the machines of an environment.
@@ -1387,7 +1384,7 @@ export type ContainerOptions = {
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
     /** Files for the container, by absolute path. State the contents alone, or beside an owner and a mode. */
-    readonly files?: { readonly [key: string]: Expression | ProgramFile };
+    readonly files?: { readonly [key: string]: ProgramFile | Expression };
     /** Readiness and shutdown settings. */
     readonly keep?: Lifecycle;
     /** Refuse a routed replacement that would have to stop the running container before its successor is ready. */
@@ -1413,11 +1410,11 @@ export type ContainerOptions = {
 };
 
 /** Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request. */
-export interface Container extends Declared<"container"> {
-    readonly host: Output<"text">;
-    readonly port: Output<"port">;
-    readonly publicUrl: Output<"text">;
-    readonly url: Output<"text">;
+export interface Container extends values.Declared<"container"> {
+    readonly host: values.Output<"text">;
+    readonly port: values.Output<"port">;
+    readonly publicUrl: values.Output<"text">;
+    readonly url: values.Output<"text">;
 }
 
 /**
@@ -1448,7 +1445,7 @@ export type DaemonOptions = {
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
     /** Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change. */
-    readonly files?: { readonly [key: string]: Expression | ProgramFile };
+    readonly files?: { readonly [key: string]: ProgramFile | Expression };
     /** Startup, restart, readiness, liveness and shutdown settings. */
     readonly keep?: Supervision;
     /** Resource limits for the daemon. */
@@ -1470,7 +1467,7 @@ export type DaemonOptions = {
 };
 
 /** Native service managed by launchd on macOS or systemd on Linux. */
-export interface Daemon extends Declared<"daemon"> {}
+export interface Daemon extends values.Declared<"daemon"> {}
 
 /**
  * Native service managed by launchd on macOS or systemd on Linux.
@@ -1507,10 +1504,10 @@ export type DiskOptions = {
     readonly slot?: DiskSlot;
     /** Snapshot whose contents a new disk starts with. */
     readonly snapshot?: DiskSnapshot;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Block storage that outlives its machine. */
-export interface Disk extends Declared<"disk"> {}
+export interface Disk extends values.Declared<"disk"> {}
 
 /**
  * Block storage that outlives its machine.
@@ -1531,7 +1528,7 @@ export type DiskKindOptions = {
 };
 
 /** Type and speed of a disk at AWS, Azure or Google Cloud. */
-export interface DiskKind extends Declared<"diskKind"> {}
+export interface DiskKind extends values.Declared<"diskKind"> {}
 
 /**
  * Type and speed of a disk at AWS, Azure or Google Cloud.
@@ -1559,7 +1556,7 @@ export type DiskSnapshotOptions = {
 };
 
 /** Point-in-time copy of a disk. */
-export interface DiskSnapshot extends Declared<"diskSnapshot"> {}
+export interface DiskSnapshot extends values.Declared<"diskSnapshot"> {}
 
 /**
  * Point-in-time copy of a disk.
@@ -1572,7 +1569,7 @@ export function diskSnapshot(...stated: unknown[]): unknown {
 }
 
 /** Machine that receives requests at addresses other than its own, as behind address translation or a load balancer. */
-export interface Entrance extends Declared<"entrance"> {}
+export interface Entrance extends values.Declared<"entrance"> {}
 
 /**
  * Machine that receives requests at addresses other than its own, as behind address translation or a load balancer.
@@ -1613,10 +1610,10 @@ export type EnvironmentOptions = {
     readonly selfHosted?: ReadonlyArray<SelfHostedService>;
     /** Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it. */
     readonly zone?: Zone;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Deployment environment with its own machines, services, application settings, and routes. */
-export interface Environment extends Declared<"environment"> {}
+export interface Environment extends values.Declared<"environment"> {}
 
 /**
  * Deployment environment with its own machines, services, application settings, and routes.
@@ -1691,7 +1688,7 @@ export interface FieldEncodings {
         readonly callback: "text";
         readonly scopes: "text";
         readonly publicUrl: "text";
-        readonly value: Encoding;
+        readonly value: values.Encoding;
     };
     readonly kinds: {
         readonly bucket: {
@@ -1791,7 +1788,7 @@ export interface FieldEncodings {
  * @param from Object that supplies the value, such as `app:shop/database:db`, `app:shop/process:web` or `machine:web`.
  * @param field Field of that object, such as `poolUrl`.
  */
-export function output<const From extends Producer, const Field extends keyof EncodingsAt<FieldEncodings, From>>(from: From, field: Field): Output<Extract<EncodingsAt<FieldEncodings, From>[Field], Encoding>>;
+export function output<const From extends Producer, const Field extends keyof values.EncodingsAt<FieldEncodings, From>>(from: From, field: Field): values.Output<Extract<values.EncodingsAt<FieldEncodings, From>[Field], values.Encoding>>;
 export function output(...stated: unknown[]): unknown {
     return build({"arguments":["from","field"],"builder":"output","isValue":true,"kind":"Expression","tag":"output"}, stated);
 }
@@ -1801,9 +1798,9 @@ export function output(...stated: unknown[]): unknown {
  *
  * @param name Name of the entry. Omit it in an app setting to read the variable scoped to the app and its key, or in a build secret to read the entry with the name of that secret.
  */
-export function secret(name: string): Output<"secret">;
+export function secret(name: string): values.Output<"secret">;
 /** Entry of the application secret source. */
-export function secret(): Entry<"secret">;
+export function secret(): values.Entry<"secret">;
 export function secret(...stated: unknown[]): unknown {
     return build({"builder":"secret","isValue":true,"kind":"Expression","leading":"name","tag":"secret"}, stated);
 }
@@ -1814,7 +1811,7 @@ export function secret(...stated: unknown[]): unknown {
  * @param value Value in named environments.
  * @param local Value on the development computer.
  */
-export function localValue<const Value extends Expression | Entry<Encoding>, const Local extends Expression<Compatible<EncodingOf<Value>>> | Entry<Compatible<EncodingOf<Value>>>>(value: Value, local: Local): Derived<Value | Local>;
+export function localValue<const Value extends Expression | values.Entry<values.Encoding>, const Local extends Expression<values.Compatible<values.EncodingOf<Value>>> | values.Entry<values.Compatible<values.EncodingOf<Value>>>>(value: Value, local: Local): values.Derived<Value | Local>;
 export function localValue(...stated: unknown[]): unknown {
     return build({"arguments":["value","local"],"builder":"localValue","isValue":true,"kind":"Expression","tag":"localValue"}, stated);
 }
@@ -1824,13 +1821,13 @@ export function localValue(...stated: unknown[]): unknown {
  *
  * @param value Data to write.
  */
-export function json(value: Tree<Public>): Output<"text">;
+export function json(value: Tree<values.Public>): values.Output<"text">;
 /**
  * Structured data as JSON text, each value with its type. Readers of YAML take it too.
  *
  * @param value Data to write.
  */
-export function json(value: Tree): Output<"secret">;
+export function json(value: Tree): values.Output<"secret">;
 export function json(...stated: unknown[]): unknown {
     return build({"arguments":["value"],"builder":"json","converted":{"value":{"tree":"Tree"}},"isValue":true,"kind":"Expression","tag":"json"}, stated);
 }
@@ -1840,13 +1837,13 @@ export function json(...stated: unknown[]): unknown {
  *
  * @param value Object to write. TOML has no `null`.
  */
-export function toml(value: Tree<Public>): Output<"text">;
+export function toml(value: Tree<values.Public>): values.Output<"text">;
 /**
  * Structured data as a TOML document, each value with its type.
  *
  * @param value Object to write. TOML has no `null`.
  */
-export function toml(value: Tree): Output<"secret">;
+export function toml(value: Tree): values.Output<"secret">;
 export function toml(...stated: unknown[]): unknown {
     return build({"arguments":["value"],"builder":"toml","converted":{"value":{"tree":"Tree"}},"isValue":true,"kind":"Expression","tag":"toml"}, stated);
 }
@@ -1856,13 +1853,13 @@ export function toml(...stated: unknown[]): unknown {
  *
  * @param value Base64 text. It can have line breaks and leave out its padding.
  */
-export function base64<const Value extends Expression | Entry<Encoding>>(value: Value): Derived<Value>;
+export function base64<const Value extends Expression | values.Entry<values.Encoding>>(value: Value): values.Derived<Value>;
 export function base64(...stated: unknown[]): unknown {
     return build({"arguments":["value"],"builder":"base64","isValue":true,"kind":"Expression","tag":"base64"}, stated);
 }
 
 /** Disk whose files the engine serves over NFS from the machine it is attached to. */
-export interface Nfs extends Declared<"nfs"> {}
+export interface Nfs extends values.Declared<"nfs"> {}
 
 /**
  * Disk whose files the engine serves over NFS from the machine it is attached to.
@@ -1875,7 +1872,7 @@ export function nfs(...stated: unknown[]): unknown {
 }
 
 /** Directory that an NFS server outside this environment exports. */
-export interface NfsExport extends Declared<"nfsExport"> {}
+export interface NfsExport extends values.Declared<"nfsExport"> {}
 
 /** Directory that an NFS server outside this environment exports. */
 export function nfsExport(location: ExportLocation): NfsExport;
@@ -1889,7 +1886,7 @@ export type GatewayOptions = {
 };
 
 /** Gateway of a Kubernetes cluster that answers public routes, as the Gateway API declares it. Your team runs it with its addresses, certificates and trusted proxies. DNS records lead to the addresses it reports. */
-export interface Gateway extends Declared<"gateway"> {}
+export interface Gateway extends values.Declared<"gateway"> {}
 
 /**
  * Gateway of a Kubernetes cluster that answers public routes, as the Gateway API declares it. Your team runs it with its addresses, certificates and trusted proxies. DNS records lead to the addresses it reports.
@@ -1912,7 +1909,7 @@ export type GrantOptions = {
 };
 
 /** Object of this environment that environments of other backends can use. Each gets a login of its own. */
-export interface Grant extends Declared<"grant"> {}
+export interface Grant extends values.Declared<"grant"> {}
 
 /**
  * Object of this environment that environments of other backends can use. Each gets a login of its own.
@@ -1932,7 +1929,7 @@ export type ProbeOptions = {
 };
 
 /** Checks of an endpoint, one in each interval. Any failure in an interval counts once. */
-export interface Probe extends Declared<"probe"> {}
+export interface Probe extends values.Declared<"probe"> {}
 
 /**
  * Checks of an endpoint, one in each interval. Any failure in an interval counts once.
@@ -1950,7 +1947,7 @@ export type RequestsOptions = {
 };
 
 /** Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad. */
-export interface Requests extends Declared<"requests"> {}
+export interface Requests extends values.Declared<"requests"> {}
 
 /** Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad. */
 export function requests(to: App | ProcessHandle | Container, options?: RequestsOptions): Requests;
@@ -1963,10 +1960,10 @@ export type IngressOptions = {
     readonly trustedProxies?: ReadonlyArray<IpNet>;
     /** Time to live for managed DNS records, in seconds. Amazon Route 53, Cloud DNS, Azure DNS and DigitalOcean need one. */
     readonly ttl?: number;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Entrances that receive the requests for every route, and what holds for all of them. */
-export interface Ingress extends Declared<"ingress"> {}
+export interface Ingress extends values.Declared<"ingress"> {}
 
 /**
  * Entrances that receive the requests for every route, and what holds for all of them.
@@ -2009,7 +2006,7 @@ export type InstanceOptions = {
 };
 
 /** Named service instance. Assign resources to it with `serves` and select its machine with a placement rule. */
-export interface Instance extends Declared<"instance"> {}
+export interface Instance extends values.Declared<"instance"> {}
 
 /**
  * Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.
@@ -2028,7 +2025,7 @@ export type ExpiringOptions = {
 };
 
 /** Remove once the time has passed. */
-export interface Expiring extends Declared<"expiring"> {}
+export interface Expiring extends values.Declared<"expiring"> {}
 
 /**
  * Remove once the time has passed.
@@ -2049,10 +2046,10 @@ export type LocalOptions = {
     readonly secrets?: SecretSource;
     /** Overrides for default self-hosted service implementations on the development computer. */
     readonly selfHosted?: ReadonlyArray<SelfHostedService>;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Development configuration for the computer running the engine. */
-export interface Local extends Declared<"local"> {}
+export interface Local extends values.Declared<"local"> {}
 
 /**
  * Development configuration for the computer running the engine.
@@ -2092,8 +2089,8 @@ export type MachineOptions = {
 };
 
 /** Machine available for deployment in an environment. */
-export interface Machine extends Declared<"machine"> {
-    readonly host: Output<"text">;
+export interface Machine extends values.Declared<"machine"> {
+    readonly host: values.Output<"text">;
 }
 
 /**
@@ -2121,7 +2118,7 @@ export type MachineImageOptions = {
 };
 
 /** Machine image captured from a boot disk. */
-export interface MachineImage extends Declared<"machineImage"> {}
+export interface MachineImage extends values.Declared<"machineImage"> {}
 
 /**
  * Machine image captured from a boot disk.
@@ -2155,7 +2152,7 @@ export type MachinePoolOptions = {
 };
 
 /** Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as `machine:burst-1`. */
-export interface MachinePool extends Declared<"machinePool"> {}
+export interface MachinePool extends values.Declared<"machinePool"> {}
 
 /**
  * Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as `machine:burst-1`.
@@ -2183,7 +2180,7 @@ export type MonitoringOptions = {
 };
 
 /** Unattended alert policy and placement. */
-export interface Monitoring extends Declared<"monitoring"> {}
+export interface Monitoring extends values.Declared<"monitoring"> {}
 
 /** Unattended alert policy and placement. */
 export function monitoring(options?: MonitoringOptions): Monitoring;
@@ -2211,7 +2208,7 @@ export type NatOptions = {
 };
 
 /** Gateway through which machines without a public address reach the internet. */
-export interface Nat extends Declared<"nat"> {}
+export interface Nat extends values.Declared<"nat"> {}
 
 /** Gateway through which machines without a public address reach the internet. */
 export function nat(options?: NatOptions): Nat;
@@ -2222,7 +2219,7 @@ export function nat(...stated: unknown[]): unknown {
 export type ObjectiveOptions = { readonly alerts?: ReadonlyArray<BurnRate> };
 
 /** Share of answers that has to be good, with error budget thresholds. */
-export interface Objective extends Declared<"objective"> {}
+export interface Objective extends values.Declared<"objective"> {}
 
 /**
  * Share of answers that has to be good, with error budget thresholds.
@@ -2236,7 +2233,7 @@ export function objective(...stated: unknown[]): unknown {
 }
 
 /** An OTLP receiver and observation history that the team can query. */
-export interface ObservationStore extends Declared<"observationStore"> {}
+export interface ObservationStore extends values.Declared<"observationStore"> {}
 
 /**
  * An OTLP receiver and observation history that the team can query.
@@ -2256,7 +2253,7 @@ export type OtlpOptions = {
 };
 
 /** OTLP endpoint that receives one signal in place of the collector. */
-export interface Otlp extends Declared<"otlp"> {}
+export interface Otlp extends values.Declared<"otlp"> {}
 
 /**
  * OTLP endpoint that receives one signal in place of the collector.
@@ -2270,20 +2267,20 @@ export function otlp(...stated: unknown[]): unknown {
 
 export type OverrideOptions<Given extends App = App> = {
     /** Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere. */
-    readonly resources?: { readonly [Key in keyof RowsOf<Given, "resources">]?: Binding | Substitute<{
+    readonly resources?: { readonly [Key in keyof values.RowsOf<Given, "resources">]?: Binding | values.Substitute<{
         readonly postgres: granted.Database;
         readonly bucket: granted.Bucket;
         readonly cache: granted.Cache;
         readonly kv: granted.Kv;
-    }, RowsOf<Given, "resources">[Key]> };
+    }, values.RowsOf<Given, "resources">[Key]> };
     /** How a new release takes over from the one that runs. By default all its copies start, get every visitor once they are ready, and the former ones stop. */
     readonly rollout?: Rollout;
     /** Values that replace those of the app's settings under the same keys, each of the same type. */
-    readonly settings?: { readonly [Key in keyof RowsOf<Given, "settings">]?: Expression<EncodingOf<RowsOf<Given, "settings">[Key]>> | Entry<EncodingOf<RowsOf<Given, "settings">[Key]>> };
+    readonly settings?: { readonly [Key in keyof values.RowsOf<Given, "settings">]?: Expression<values.EncodingOf<values.RowsOf<Given, "settings">[Key]>> | values.Entry<values.EncodingOf<values.RowsOf<Given, "settings">[Key]>> };
 };
 
 /** What differs for one app where it runs. */
-export interface Override extends Declared<"override"> {}
+export interface Override extends values.Declared<"override"> {}
 
 /**
  * What differs for one app where it runs.
@@ -2311,7 +2308,7 @@ export type PlaceOptions = {
 };
 
 /** Placement rule for a workload or service instance, including where it can run, its replica count and process size. */
-export interface Place extends Declared<"place"> {}
+export interface Place extends values.Declared<"place"> {}
 
 /**
  * Placement rule for a workload or service instance, including where it can run, its replica count and process size.
@@ -2329,7 +2326,7 @@ export type AutoscaleOptions = {
 };
 
 /** Range of copies whose count follows the use of a program. */
-export interface Autoscale extends Declared<"autoscale"> {}
+export interface Autoscale extends values.Declared<"autoscale"> {}
 
 /**
  * Range of copies whose count follows the use of a program.
@@ -2361,21 +2358,21 @@ export type PostgresOptions = {
     /** Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration. */
     readonly settings?: { readonly [key: string]: SettingValue };
     /** Desired schema, specified by a SQL folder path or a schema configuration with renames, allowed changes and partitions. */
-    readonly structure?: string | Structure;
+    readonly structure?: Structure | string;
 };
 
 /** A PostgreSQL database. */
-export interface Postgres extends Declared<"postgres"> {
-    readonly authority: Output<"text">;
-    readonly database: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly poolUrl: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly readUrl: Output<"secret">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Postgres extends values.Declared<"postgres"> {
+    readonly authority: values.Output<"text">;
+    readonly database: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly poolUrl: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly readUrl: values.Output<"secret">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** A PostgreSQL database. */
@@ -2402,16 +2399,16 @@ export type BucketOptions = {
 };
 
 /** Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app. */
-export interface Bucket<Named extends boolean = boolean> extends Declared<"bucket", Named> {
-    readonly accessKeyId: Output<"text">;
-    readonly authority: Output<"text">;
-    readonly bucket: Output<"text">;
-    readonly endpoint: Output<"text">;
-    readonly forcePathStyle: Output<"flag">;
-    readonly region: Output<"text">;
-    readonly requestChecksumCalculation: Output<"text">;
-    readonly secretAccessKey: Output<"secret">;
-    readonly tls: Output<"flag">;
+export interface Bucket<Named extends boolean = boolean> extends values.Declared<"bucket", Named> {
+    readonly accessKeyId: values.Output<"text">;
+    readonly authority: values.Output<"text">;
+    readonly bucket: values.Output<"text">;
+    readonly endpoint: values.Output<"text">;
+    readonly forcePathStyle: values.Output<"flag">;
+    readonly region: values.Output<"text">;
+    readonly requestChecksumCalculation: values.Output<"text">;
+    readonly secretAccessKey: values.Output<"secret">;
+    readonly tls: values.Output<"flag">;
 }
 
 /**
@@ -2434,15 +2431,15 @@ export type CacheOptions = {
 };
 
 /** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
-export interface Cache extends Declared<"cache"> {
-    readonly authority: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly prefix: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Cache extends values.Declared<"cache"> {
+    readonly authority: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly prefix: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
@@ -2461,15 +2458,15 @@ export type KvOptions = {
 };
 
 /** Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired. */
-export interface Kv extends Declared<"kv"> {
-    readonly authority: Output<"text">;
-    readonly host: Output<"text">;
-    readonly password: Output<"secret">;
-    readonly port: Output<"port">;
-    readonly prefix: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
-    readonly user: Output<"text">;
+export interface Kv extends values.Declared<"kv"> {
+    readonly authority: values.Output<"text">;
+    readonly host: values.Output<"text">;
+    readonly password: values.Output<"secret">;
+    readonly port: values.Output<"port">;
+    readonly prefix: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
+    readonly user: values.Output<"text">;
 }
 
 /** Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired. */
@@ -2496,13 +2493,13 @@ export type StreamOptions = {
 };
 
 /** Append-only event stream that keeps its entries for a declared time. */
-export interface Stream extends Declared<"stream"> {
-    readonly app: Output<"text">;
-    readonly name: Output<"text">;
-    readonly poolUrl: Output<"secret">;
-    readonly store: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
+export interface Stream extends values.Declared<"stream"> {
+    readonly app: values.Output<"text">;
+    readonly name: values.Output<"text">;
+    readonly poolUrl: values.Output<"secret">;
+    readonly store: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
 }
 
 /** Append-only event stream that keeps its entries for a declared time. */
@@ -2525,12 +2522,12 @@ export type QueueOptions = {
 };
 
 /** Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs. */
-export interface Queue<Named extends boolean = boolean> extends Declared<"queue", Named> {
-    readonly name: Output<"text">;
-    readonly poolUrl: Output<"secret">;
-    readonly store: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
+export interface Queue<Named extends boolean = boolean> extends values.Declared<"queue", Named> {
+    readonly name: values.Output<"text">;
+    readonly poolUrl: values.Output<"secret">;
+    readonly store: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
 }
 
 /**
@@ -2551,12 +2548,12 @@ export type ReceiveOptions = {
 };
 
 /** Receive and process jobs from a named queue. Exactly one app can receive from each named queue. */
-export interface Receive extends Declared<"receive"> {
-    readonly name: Output<"text">;
-    readonly poolUrl: Output<"secret">;
-    readonly store: Output<"text">;
-    readonly tls: Output<"flag">;
-    readonly url: Output<"secret">;
+export interface Receive extends values.Declared<"receive"> {
+    readonly name: values.Output<"text">;
+    readonly poolUrl: values.Output<"secret">;
+    readonly store: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
+    readonly url: values.Output<"secret">;
 }
 
 /**
@@ -2575,16 +2572,16 @@ export type IdentityOptions = {
 };
 
 /** Request sign-in for an app. Identity provider deployment is unavailable. */
-export interface Identity extends Declared<"identity"> {
-    readonly audience: Output<"text">;
-    readonly callback: Output<"text">;
-    readonly clientId: Output<"text">;
-    readonly clientSecret: Output<"secret">;
-    readonly discoveryUrl: Output<"text">;
-    readonly issuer: Output<"text">;
-    readonly jwksUrl: Output<"text">;
-    readonly scopes: Output<"text">;
-    readonly tls: Output<"flag">;
+export interface Identity extends values.Declared<"identity"> {
+    readonly audience: values.Output<"text">;
+    readonly callback: values.Output<"text">;
+    readonly clientId: values.Output<"text">;
+    readonly clientSecret: values.Output<"secret">;
+    readonly discoveryUrl: values.Output<"text">;
+    readonly issuer: values.Output<"text">;
+    readonly jwksUrl: values.Output<"text">;
+    readonly scopes: values.Output<"text">;
+    readonly tls: values.Output<"flag">;
 }
 
 /** Request sign-in for an app. Identity provider deployment is unavailable. */
@@ -2619,7 +2616,7 @@ export type ReservedAddressOptions = {
 };
 
 /** Public address that outlives its machine. */
-export interface ReservedAddress extends Declared<"reservedAddress"> {}
+export interface ReservedAddress extends values.Declared<"reservedAddress"> {}
 
 /**
  * Public address that outlives its machine.
@@ -2637,7 +2634,7 @@ export type RetireMachineOptions = {
 };
 
 /** Server to remove from its provider account, declared where its machine was. */
-export interface RetireMachine extends Declared<"retireMachine"> {}
+export interface RetireMachine extends values.Declared<"retireMachine"> {}
 
 /**
  * Server to remove from its provider account, declared where its machine was.
@@ -2654,7 +2651,7 @@ export type RouteOptions = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
     /** Edge network that publishes the route without opening a port of an entrance. Every public route of one hostname states the same edge. */
-    readonly edge?: Edge;
+    readonly edge?: cloudflare.Tunnel;
     /** URL path prefix that matches the path and its descendants. Defaults to `/`. */
     readonly path?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -2670,7 +2667,7 @@ export type RouteOptions = {
 };
 
 /** Map a hostname and path to an app process, container, or identity endpoint. */
-export interface Route extends Declared<"route"> {}
+export interface Route extends values.Declared<"route"> {}
 
 /**
  * Map a hostname and path to an app process, container, or identity endpoint.
@@ -2692,7 +2689,7 @@ export type ScrapeOptions = {
 };
 
 /** An application or service endpoint that publishes Prometheus metrics in this environment. */
-export interface Scrape extends Declared<"scrape"> {}
+export interface Scrape extends values.Declared<"scrape"> {}
 
 /**
  * An application or service endpoint that publishes Prometheus metrics in this environment.
@@ -2706,7 +2703,7 @@ export function scrape(...stated: unknown[]): unknown {
 }
 
 /** Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity. */
-export interface EnvironmentSecrets extends Declared<"environmentSecrets"> {}
+export interface EnvironmentSecrets extends values.Declared<"environmentSecrets"> {}
 
 /** Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity. */
 export function environmentSecrets(): EnvironmentSecrets;
@@ -2715,7 +2712,7 @@ export function environmentSecrets(...stated: unknown[]): unknown {
 }
 
 /** An age file relative to the project folder, holding a JSON object of string values. */
-export interface SealedFile extends Declared<"sealedFile"> {}
+export interface SealedFile extends values.Declared<"sealedFile"> {}
 
 /** An age file relative to the project folder, holding a JSON object of string values. */
 export function sealedFile(file: string, identity: SealedFileIdentity): SealedFile;
@@ -2733,7 +2730,7 @@ export type OpenBaoOptions = {
 };
 
 /** An OpenBao KV v2 entry holding string values. */
-export interface OpenBao extends Declared<"openBao"> {}
+export interface OpenBao extends values.Declared<"openBao"> {}
 
 /** An OpenBao KV v2 entry holding string values. */
 export function openBao(endpoint: string, mount: string, path: string, options?: OpenBaoOptions): OpenBao;
@@ -2749,7 +2746,7 @@ export type SharedFilesystemOptions = {
 };
 
 /** Filesystem that several machines mount over NFS. State it as `storage` of a volume. */
-export interface SharedFilesystem extends Declared<"sharedFilesystem"> {}
+export interface SharedFilesystem extends values.Declared<"sharedFilesystem"> {}
 
 /**
  * Filesystem that several machines mount over NFS. State it as `storage` of a volume.
@@ -2763,7 +2760,7 @@ export function sharedFilesystem(...stated: unknown[]): unknown {
 }
 
 /** Static files served directly or produced by an app build. */
-export interface Files extends Declared<"files"> {}
+export interface Files extends values.Declared<"files"> {}
 
 /**
  * Static files served directly or produced by an app build.
@@ -2784,15 +2781,15 @@ export type DockerfileOptions = {
     /** What `up` builds and which source it keeps outside the image. By default each edit builds the image. */
     readonly develop?: DockerfileDevelopment;
     /** Build arguments read by `ARG` instructions. They take what is known before anything starts, such as settings and public URLs. Everyone who can read the image can read them, so mount a private value in `secrets`. */
-    readonly env?: { readonly [key: string]: Expression<Public> };
+    readonly env?: { readonly [key: string]: Expression<values.Public> };
     /** Private values by the ID that `RUN --mount=type=secret` reads. The image keeps none of them. A `secret` without a name reads the entry with the name of the ID. */
-    readonly secrets?: { readonly [key: string]: Expression | Entry<Encoding> };
+    readonly secrets?: { readonly [key: string]: Expression | values.Entry<values.Encoding> };
     /** Dockerfile stage to export. Defaults to the final stage. */
     readonly target?: string;
 };
 
 /** Build an existing Dockerfile. A process without an `entry` runs the image command. */
-export interface Dockerfile extends Declared<"dockerfile"> {}
+export interface Dockerfile extends values.Declared<"dockerfile"> {}
 
 /**
  * Build an existing Dockerfile. A process without an `entry` runs the image command.
@@ -2805,7 +2802,7 @@ export function dockerfile(...stated: unknown[]): unknown {
 }
 
 /** Existing container image pinned by digest. */
-export interface Image extends Declared<"image"> {}
+export interface Image extends values.Declared<"image"> {}
 
 /**
  * Existing container image pinned by digest.
@@ -2825,7 +2822,7 @@ export type SshAgentOptions = {
 };
 
 /** Authenticate through a local SSH agent. */
-export interface SshAgent extends Declared<"sshAgent"> {}
+export interface SshAgent extends values.Declared<"sshAgent"> {}
 
 /** Authenticate through a local SSH agent. */
 export function sshAgent(options?: SshAgentOptions): SshAgent;
@@ -2834,7 +2831,7 @@ export function sshAgent(...stated: unknown[]): unknown {
 }
 
 /** OpenSSH user certificate for the private key stored under the machine name. */
-export interface SshCertificate extends Declared<"sshCertificate"> {}
+export interface SshCertificate extends values.Declared<"sshCertificate"> {}
 
 /**
  * OpenSSH user certificate for the private key stored under the machine name.
@@ -2847,7 +2844,7 @@ export function sshCertificate(...stated: unknown[]): unknown {
 }
 
 /** Range of addresses that a subnet reaches through a machine of its network. */
-export interface StaticRoute extends Declared<"staticRoute"> {}
+export interface StaticRoute extends values.Declared<"staticRoute"> {}
 
 /**
  * Range of addresses that a subnet reaches through a machine of its network.
@@ -2869,7 +2866,7 @@ export type S3CompatibleOptions = {
 };
 
 /** Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`. */
-export interface S3Compatible extends Declared<"s3Compatible"> {}
+export interface S3Compatible extends values.Declared<"s3Compatible"> {}
 
 /** Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`. */
 export function s3Compatible(bucket: string, options: S3CompatibleOptions): S3Compatible;
@@ -2883,7 +2880,7 @@ export type PostgresStoreOptions = {
 };
 
 /** Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`. */
-export interface PostgresStore extends Declared<"postgresStore"> {}
+export interface PostgresStore extends values.Declared<"postgresStore"> {}
 
 /** Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`. */
 export function postgresStore(url: DatabaseUrl, options?: PostgresStoreOptions): PostgresStore;
@@ -2908,10 +2905,10 @@ export type SubnetOptions = {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Address range of a network, with the machines and routes in it. */
-export interface Subnet extends Declared<"subnet"> {}
+export interface Subnet extends values.Declared<"subnet"> {}
 
 /**
  * Address range of a network, with the machines and routes in it.
@@ -2942,7 +2939,7 @@ export type TelemetryOptions = {
 };
 
 /** OpenTelemetry collector that receives the metrics, logs and traces of every app. */
-export interface Telemetry extends Declared<"telemetry"> {}
+export interface Telemetry extends values.Declared<"telemetry"> {}
 
 /**
  * OpenTelemetry collector that receives the metrics, logs and traces of every app.
@@ -2972,7 +2969,7 @@ export type VolumeOptions = {
 };
 
 /** Named storage that outlives the workloads mounting it. */
-export interface Volume extends Declared<"volume"> {}
+export interface Volume extends values.Declared<"volume"> {}
 
 /**
  * Named storage that outlives the workloads mounting it.
@@ -3003,10 +3000,10 @@ export type VpcOptions = {
     readonly protect?: boolean;
     /** Provider, account and location of the network. Omit it for a private network that already connects the machines. */
     readonly provider?: NetworkProvider;
-} & Undeclared;
+} & values.Undeclared;
 
 /** Private address space with its subnets and routes. */
-export interface Vpc extends Declared<"vpc"> {}
+export interface Vpc extends values.Declared<"vpc"> {}
 
 /**
  * Private address space with its subnets and routes.
@@ -3021,7 +3018,7 @@ export function vpc(...stated: unknown[]): unknown {
 }
 
 /** Domain managed outside the engine. DNS records are observed through DNS queries. */
-export interface ExternalZone extends Declared<"externalZone"> {}
+export interface ExternalZone extends values.Declared<"externalZone"> {}
 
 /**
  * Domain managed outside the engine. DNS records are observed through DNS queries.

@@ -7,10 +7,10 @@ use itertools::{Itertools, chain};
 use sha2::{Digest, Sha256};
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::{Upload, UploadChange};
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_terminal::process::ExitStatus;
 
-use super::{Origin, ReplicatedServer, SETTINGS};
+use super::{LIMITS, Origin, ReplicatedServer, SETTINGS};
 use crate::configuration;
 use crate::docker::archiving::Program;
 use crate::docker::containers::{CONFIG, upload};
@@ -48,6 +48,14 @@ pg_controldata --pgdata="$PGDATA"
 const HISTORY: &str = r#"[ ! -e "$PGDATA/pg_wal/$1.history" ] || cat "$PGDATA/pg_wal/$1.history""#;
 
 const END: &str = r#"pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --stats 2>/dev/null | head --lines=1"#;
+
+const FLOOR: &str = r#"
+configuration=$1; shift
+for limit; do
+    stated=$(gosu postgres postgres -C "${limit%=*}" --config-file="$configuration")
+    [ "$stated" -ge "${limit#*=}" ] || echo "$limit"
+done
+"#;
 
 const MARK: &str = r#"
 signal=$PGDATA/standby.signal
@@ -145,6 +153,7 @@ pub(super) enum Contents {
 #[derive(Clone, Copy)]
 pub(super) struct Directory<'run> {
     server: &'run ReplicatedServer,
+    docker: &'run ProjectClient,
     session: Session<'run>,
 }
 
@@ -178,12 +187,25 @@ impl Directory<'_> {
 
     pub(super) async fn mark(self, mode: Mode) -> Result<(), PostgresError> { self.run(MARK, &[&mode.to_string()]).await.map(drop) }
 
+    pub(super) async fn limits(self, mode: Mode) -> Result<Upload, PostgresError> {
+        let Self { server, docker, session } = self;
+        let floor = match mode {
+            Mode::Writing => String::new(),
+            Mode::Waiting | Mode::Following | Mode::Diverged => {
+                let configuration = docker.read_file(&server.container(docker).primary_name(), CONFIG, Limits { .. }).await?;
+                let configuration = configuration.ok_or_else(|| DockerError::missing(format!("{CONFIG} of member {}", server.membership.name)))?;
+                docker.upload(session.container, &[upload(CONFIG, configuration)]).await?;
+                let recorded = session.recorded_limits().await?;
+                self.run(FLOOR, &chain!([CONFIG], recorded.iter().map(String::as_str)).collect_vec()).await?
+            }
+        };
+        Ok(upload(LIMITS, floor))
+    }
+
     pub(super) async fn with_isolated<T>(self, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let Self { server, session: session @ Session { docker, container, .. } } = self;
-        let configuration = docker.read_file(&server.project.namespace, &server.container(docker).primary_name(), CONFIG, Limits { .. }).await?;
-        let configuration = configuration.ok_or_else(|| DockerError::missing(format!("{CONFIG} of member {}", server.membership.name)))?;
+        let Self { server, docker, session } = self;
         let Files { uploads, .. } = Files::new(&server.membership, &server.membership.settings(Mode::Diverged));
-        docker.upload(container, &chain!(uploads, [upload(CONFIG, configuration)]).collect_vec()).await?;
+        docker.upload(session.container, &chain!(uploads, [self.limits(Mode::Diverged).await?]).collect_vec()).await?;
         let options = chain!([("config_file", CONFIG)], ISOLATION).flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]);
         let mut postmaster = Postmaster::start(session, &chain!(["postgres".to_owned()], options).collect_vec(), Duration::MAX).await?;
         let outcome = postmaster.during(run).await;
@@ -252,20 +274,20 @@ impl Directory<'_> {
     }
 
     async fn prepare(self, source: &MemberName) -> Result<(), PostgresError> {
-        let Self { server: server @ ReplicatedServer { project, membership, .. }, session: Session { docker, container, .. } } = self;
+        let Self { server: server @ ReplicatedServer { membership, .. }, docker, session } = self;
         membership.reserve_wal(source).await?;
         let Files { uploads, .. } = Files::new(membership, &membership.settings(Mode::Following));
         let (primary, paths) = (server.container(docker).primary_name(), membership.stanza.iter().flat_map(|_| Archiving::FILES));
-        let reading = paths.map(async |path| Ok::<_, DockerError>(docker.read_file(&project.namespace, &primary, path, Limits { .. }).await?.map(|contents| upload(path, contents))));
+        let reading = paths.map(async |path| Ok::<_, DockerError>(docker.read_file(&primary, path, Limits { .. }).await?.map(|contents| upload(path, contents))));
         let archive = join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(docker.upload(container, &chain!(uploads, archive.into_iter().flatten()).collect_vec()).await?)
+        Ok(docker.upload(session.container, &chain!(uploads, archive.into_iter().flatten()).collect_vec()).await?)
     }
 
     // --- [PROGRAMS]
 
     pub(super) async fn control_data(self) -> Result<String, PostgresError> { self.run(r#"pg_controldata --pgdata="$PGDATA""#, &[]).await }
 
-    pub(super) async fn stop(self) -> Result<(), PostgresError> { Ok(self.session.docker.stop(&self.server.container(self.session.docker).primary_name()).await?) }
+    pub(super) async fn stop(self) -> Result<(), PostgresError> { Ok(self.docker.stop(&self.server.container(self.docker).primary_name()).await?) }
 
     async fn run(self, script: &str, arguments: &[&str]) -> Result<String, PostgresError> {
         let session = Session { settings: &[], ..self.session };
@@ -276,10 +298,10 @@ impl Directory<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ReplicatedServer {
-    pub(super) async fn exclusively<T>(&self, docker: &Docker, patience: Duration, run: impl AsyncFnOnce(Directory<'_>) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
-        let (project, name) = (&self.project, self.container(docker).primary_name());
+    pub(super) async fn exclusively<T>(&self, docker: &ProjectClient, patience: Duration, run: impl AsyncFnOnce(Directory<'_>) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
+        let name = self.container(docker).primary_name();
         let environment = [format!("PGDATA={}", self.data_directory), "LC_ALL=C".to_owned(), "TZ=UTC".to_owned()];
-        let host = HostConfig { volumes_from: Some(vec![name.clone()]), network_mode: Some(project.network().name), ..HostConfig::default() };
+        let host = HostConfig { volumes_from: Some(vec![name.clone()]), network_mode: Some(docker.project.network().name), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(docker.image_of(&name).await?.id.to_string()), env: Some(environment.into()), host_config: Some(host), ..ContainerCreateBody::default() };
         let locked = async |session: Session<'_>| {
             let locking = session.command("sh", &["-ec", LOCK, "sh", &patience.as_secs().to_string(), &BUSY.to_string()]);
@@ -287,11 +309,11 @@ impl ReplicatedServer {
             match lock.status {
                 ExitStatus::Exited(BUSY) => Ok(None),
                 ExitStatus::Exited(_) | ExitStatus::Signalled(_) => {
-                    lock.success(|| "flock".to_owned()).map_err(DockerError::exited(session.container))?;
-                    run(Directory { server: self, session }).await.map(Some)
+                    lock.success("flock").map_err(DockerError::exited(session.container))?;
+                    run(Directory { server: self, docker, session }).await.map(Some)
                 }
             }
         };
-        with_container(docker, &project.namespace, body, (ADMINISTRATOR, None), locked).await
+        with_container(docker, body, (ADMINISTRATOR, None), locked).await
     }
 }

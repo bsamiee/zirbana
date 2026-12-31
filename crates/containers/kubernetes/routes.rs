@@ -96,7 +96,6 @@ pub struct Share {
 }
 
 impl Split {
-    #[must_use]
     pub fn leading(&self, former: Option<&Backend>) -> Option<&Backend> {
         let leads = |share: &Share| former.is_some_and(|former| former.meets(&share.backend));
         self.0.iter().max_by_key(|(version, share)| (share.weight, leads(share), Reverse(*version))).map(|(_, share)| &share.backend)

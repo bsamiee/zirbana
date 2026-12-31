@@ -64,6 +64,12 @@ impl Serialize for PrivateKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(self.expose_secret()) }
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalAccountKey {
+    pub id: String,
+    pub key: SecretString,
+}
+
 // --- [CERTIFICATES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,19 +82,15 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    #[must_use]
     pub fn answers_for(&self, name: &SubjectName) -> bool { self.names.iter().any(|own| own.covers(name)) }
 
-    #[must_use]
     pub fn fingerprint(&self) -> String { hex::encode(Sha256::digest(&self.leaf)) }
 
-    #[must_use]
     pub fn renew_at(&self) -> Timestamp {
         let (issued, expires) = (*self.validity.start(), *self.validity.end());
         issued + expires.duration_since(issued) / 3 * 2
     }
 
-    #[must_use]
     pub fn to_pem(&self) -> SecretString { [&self.chain, self.key.expose_secret()].concat().into() }
 }
 
@@ -146,7 +148,6 @@ pub enum CertificateError {
 }
 
 impl CertificateError {
-    #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::NoAuthority => ErrorKind::Unsupported,

@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use zirbana::errors::Subject;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::{Addressed, Ingress, Visibility};
-use zirbana::{environment::Environment, errors::Subject};
 use zirbana_docker::ports::PublishedPort;
 use zirbana_reachability::networks::Host;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Shutdown, Tls};
@@ -16,6 +16,7 @@ use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Shutdown, Tls};
 use super::LedRoute;
 use crate::DeploymentError;
 use crate::errors::refused;
+use crate::operator::Operator;
 use crate::state::claimed;
 use crate::state::work::routes::{Exposure, Proxy, Routes};
 
@@ -75,15 +76,9 @@ impl Entry {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Exposure {
-    pub(crate) fn new(
-        (environment, routes): (&Environment, &[Addressed]),
-        host: &Host<Address>,
-        machine: &Id<{ Kind::Machine }>,
-        own: BTreeSet<IpAddr>,
-        reserved: Option<BTreeSet<IpAddr>>,
-    ) -> Option<Self> {
-        let public = match environment.public_ingress(routes).map(|ingress| Proxy::new(ingress, machine).addresses) {
+impl Operator<'_> {
+    pub(crate) fn exposure(&self, routes: &[Addressed], host: &Host<Address>, machine: &Id<{ Kind::Machine }>, own: BTreeSet<IpAddr>, reserved: Option<BTreeSet<IpAddr>>) -> Option<Exposure> {
+        let public = match self.environment.public_ingress(routes).map(|ingress| Proxy::new(ingress, machine).addresses) {
             None => BTreeSet::new(),
             Some(translated) if !translated.is_empty() => translated.into_iter().collect(),
             Some(_) => {
@@ -92,9 +87,11 @@ impl Exposure {
             }
         };
         let has_private = routes.iter().any(|routed| routed.route.visibility == Visibility::Private);
-        Some(Self { public, private: host.interfaces.iter().filter(|_| has_private).filter_map(|interface| interface.attachment.address).collect() })
+        Some(Exposure { public, private: host.interfaces.iter().filter(|_| has_private).filter_map(|interface| interface.attachment.address).collect() })
     }
+}
 
+impl Exposure {
     pub(super) fn ports(&self, open: &[Entry]) -> impl Iterator<Item = PublishedPort> {
         let families = [Some(Ipv4Addr::UNSPECIFIED.into()), self.public.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
         let public = open.iter().copied().cartesian_product(families.into_iter().flatten());

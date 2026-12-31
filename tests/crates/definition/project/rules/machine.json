@@ -101,7 +101,8 @@
                     "capacity": { "refused": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false } } } },
                     "connection": { "user": "ubuntu" }
                 },
-                { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "zone": "us-west-2a", "instanceType": "t3.small" } } }
+                { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "zone": "us-west-2a", "instanceType": "t3.small" } } },
+                { "id": "machine:beside", "capacity": { "aws.ec2": { "region": "us-east-1", "zone": "us-east-1b", "instanceType": "t3.small" } } }
             ],
             "retireMachines": [
                 { "machine": "machine:stopped", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
@@ -110,7 +111,7 @@
             ],
             "networks": [
                 { "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine:member"] }] },
-                { "id": "network:hosted", "existing": "vpc-1", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.2.0.0/16"], "subnets": [{ "cidr": "10.2.0.0/24", "existing": "subnet-1", "machines": [{ "refused": "machine:joined" }] }] },
+                { "id": "network:hosted", "existing": "vpc-1", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.2.0.0/16"], "subnets": [{ "cidr": "10.2.0.0/24", "existing": "subnet-1", "machines": { "refused": ["machine:joined"] } }] },
                 { "id": "network:own", "blocks": ["10.1.0.0/16"], "subnets": [{ "cidr": "10.1.0.0/24", "machines": ["machine:guest", "machine:east"] }] }
             ],
             "disks": [
@@ -124,6 +125,7 @@
                 { "id": "disk:second", "on": "machine:azure", "size": "10 GB", "slot": { "refused": { "lun": 1 } } },
                 { "id": "disk:aside", "on": "machine:azure", "size": "10 GB", "slot": { "lun": 1 }, "detached": true },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },
+                { "id": "disk:beside", "on": "machine:beside", "size": "10 GB", "snapshot": "snapshot:before" },
                 { "id": "disk:afar", "on": "machine:west", "size": "10 GB", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "detached": true, "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:stray", "on": "machine:east", "size": "10 GB", "credential": { "refused": "OTHER" } },
@@ -176,6 +178,14 @@
                     "spend": { "refused": { "amount": 1, "currency": "USD", "per": "hour" } },
                     "connection": { "user": "ubuntu", "host": { "refused": { "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== ops@example.com" } } }
                 },
+                {
+                    "id": "machine-pool:capped",
+                    "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false, "subnet": "subnet-1" } } },
+                    "max": 1,
+                    "boot": { "size": "20GiB" },
+                    "spend": { "refused": { "amount": 1, "currency": "USD", "per": "hour", "monthly": 500 } },
+                    "connection": { "user": "ubuntu" }
+                },
                 { "id": "machine-pool:quoted", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }, "max": 1 }
             ],
             "builds": {
@@ -193,7 +203,7 @@
                 ]
             },
             "networks": [
-                { "id": "network:builds", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine-pool:arm", { "refused": "machine-pool:ghost" }] }] }
+                { "id": "network:builds", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": { "refused": ["machine-pool:arm", "machine-pool:ghost"] } }] }
             ]
         }
     ]

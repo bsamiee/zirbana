@@ -52,12 +52,10 @@ pub enum InvalidRenames {
 }
 
 impl Renames {
-    #[must_use]
     pub const fn new() -> Self { Self(BTreeMap::new()) }
 
     pub fn pairs(&self) -> impl Iterator<Item = (&str, &Renamed)> { self.0.iter().map(|(former, renamed)| (former.as_str(), renamed)) }
 
-    #[must_use]
     pub fn target(&self, former: &str) -> Option<String> { self.0.get(former)?.path(former) }
 }
 
@@ -74,7 +72,6 @@ impl TryFrom<BTreeMap<String, Renamed>> for Renames {
 }
 
 impl Renamed {
-    #[must_use]
     pub fn path(&self, former: &str) -> Option<String> {
         let (Self::Same(to) | Self::Converted { to, .. }) = self;
         let [parent, _, arguments] = split_path(former)?;

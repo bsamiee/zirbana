@@ -5,7 +5,7 @@ use itertools::Itertools;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Call, Objects, array, at, json_reply, merged, text};
+use super::{Call, Objects, array, at, json_reply, merged, page, text};
 use crate::proxy::{Reply, reply};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -13,6 +13,15 @@ use crate::proxy::{Reply, reply};
 const UNIQUE: [(&str, &str); 7] = [("databases", "name"), ("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Objects {
+    pub fn publish_rate(&mut self, group: &str, name: &str, attributes: &[(&str, &str)], unit: &str, rate: &str, cap: &str) {
+        let attributes = attributes.iter().map(|(attribute, value)| json!({ "name": attribute, "value": value })).collect_vec();
+        let price = json!({ "currency": "USD", "unit": unit, "rate": rate, "monthly_cap": cap });
+        let number = self.next_id();
+        self.insert(format!("catalog/{group}/{number:08}"), json!({ "sku": name, "display_name": name, "attributes": attributes, "prices": [price] }));
+    }
+}
 
 pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let (method, path) = call.route();
@@ -23,6 +32,14 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     match (method, path) {
         ("GET", ["account"]) => json_reply(StatusCode::OK, &json!({ "account": { "status": "active", "team": { "uuid": team } } })),
         _ if team != "token" => missing(),
+        ("GET", ["databases", kind @ "options"] | ["account", kind @ "resource_limits"]) if let Some(limits) = objects.template(kind) => json_reply(StatusCode::OK, limits),
+        ("GET", ["catalog", "product-groups", group, "skus"]) => {
+            let listed = objects.values(&format!("catalog/{group}")).chain(objects.template(group)).collect_vec();
+            let (shown, next) = page(call.parameter("page_token"), objects.page_size(100), listed.iter());
+            let following = next.map_or_else(|| json!({}), |next| json!({ "next_page_token": next.to_string() }));
+            let answer = merged(following, &json!({ "skus": shown }));
+            if listed.is_empty() { missing() } else { json_reply(StatusCode::OK, &answer) }
+        }
         ("POST", ["tags"]) => json_reply(StatusCode::CREATED, &json!({ "tag": call.body })),
         ("POST", ["tags", tag, "resources"]) => {
             array(&call.body, "/resources").iter().for_each(|named| tags_of(objects, named).into_iter().for_each(|tags| tags.push((*tag).into())));
@@ -53,7 +70,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         }
         ("POST", ["volumes", id, "actions"]) if text(&call.body, "/type") == "resize" => {
             let is_grown = objects.edit(&format!("volumes/{id}"), &json!({ "size_gigabytes": at(&call.body, "/size_gigabytes") })).is_some();
-            is_grown.then(|| complete_action(objects)).map_or_else(missing, |action| json_reply(StatusCode::CREATED, &json!({ "action": action })))
+            is_grown.then(|| complete_action(objects)).map_or_else(missing, |action| json_reply(StatusCode::ACCEPTED, &json!({ "action": action })))
         }
         ("POST", ["volumes", id, "snapshots"]) => {
             let taken = merged(json!({ "resource_id": id, "resource_type": "volume" }), &call.body);
@@ -69,15 +86,47 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let authority = objects.resources.get(&format!("databases/{id}")).and_then(|_| objects.template("ca"));
             authority.map_or_else(missing, |authority| json_reply(StatusCode::OK, &json!({ "ca": authority })))
         }
-        ("PUT", ["databases", id, "resize" | "firewall"]) => objects.edit(&format!("databases/{id}"), &call.body).map_or_else(missing, |_| reply(StatusCode::NO_CONTENT, "")),
+        ("PUT", ["databases", id, change @ ("resize" | "firewall")]) => {
+            let status = if *change == "resize" { StatusCode::ACCEPTED } else { StatusCode::NO_CONTENT };
+            objects.edit(&format!("databases/{id}"), &call.body).map_or_else(missing, |_| reply(status, ""))
+        }
         ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.values("databases").all(|held| held["name"] != copy["database_name"])) => missing(),
+        ("GET", ["databases", cluster, "pools"]) => {
+            let pools = objects.values(&place).map(|pool| connected(objects, cluster, pool)).collect_vec();
+            json_reply(StatusCode::OK, &json!({ "pools": pools }))
+        }
+        ("GET", ["databases", cluster, "pools", _]) => objects.get(&place).map_or_else(missing, |pool| json_reply(StatusCode::OK, &json!({ "pool": connected(objects, cluster, pool) }))),
+        ("POST" | "PUT", ["databases", cluster, "pools", named @ ..]) => {
+            let pool = format!("databases/{cluster}/pools/{}", named.first().copied().unwrap_or_else(|| text(&call.body, "/name")));
+            let size = |pool: &Value| at(pool, "/size").as_u64().unwrap_or_default();
+            let others = objects.rows(&format!("databases/{cluster}/pools")).filter(|(other, _)| **other != pool).map(|(_, other)| size(other)).sum::<u64>();
+            let connections = objects.template("pooledConnections").and_then(Value::as_u64).unwrap_or_default();
+            match (named.is_empty(), objects.get(&pool).is_some()) {
+                _ if others + size(&call.body) > connections => failed(StatusCode::UNPROCESSABLE_ENTITY, "the pools of a cluster share its connections"),
+                (true, true) => failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use"),
+                (false, false) => missing(),
+                (true, false) => {
+                    objects.stock("pools", &pool, &call.body);
+                    let created = objects.get(&pool).map(|pool| connected(objects, cluster, pool));
+                    json_reply(StatusCode::CREATED, &json!({ "pool": created }))
+                }
+                (false, true) => {
+                    objects.edit(&pool, &call.body);
+                    reply(StatusCode::NO_CONTENT, "")
+                }
+            }
+        }
         ("POST", [.., collection]) => {
             let is_taken = |(kind, field): &(&str, &str)| kind == collection && objects.values(&place).any(|held| Some(&held[*field]) == call.body.get(*field));
             if UNIQUE.iter().any(is_taken) {
                 return failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use");
             }
             let copied = objects.resources.get(&format!("snapshots/{}", text(&call.body, "/snapshot_id"))).map(|snapshot| json!({ "size_gigabytes": snapshot["min_disk_size"] }));
-            let made = create(objects, &place, &merged(normalize_dns_target(path, &call.body), &copied.unwrap_or_else(|| json!({}))));
+            let inherited = match path {
+                ["vpcs", vpc, "subnets"] => json!({ "region": objects.get(&format!("vpcs/{vpc}")).map(|vpc| &vpc["region"]) }),
+                _ => json!({}),
+            };
+            let made = create(objects, &place, &merged(merged(inherited, &normalize_dns_target(path, &call.body)), &copied.unwrap_or_else(|| json!({}))));
             let started = (*collection == "droplets").then(|| complete_action(objects));
             json_reply(StatusCode::CREATED, &json!({ (singular(collection)): made, "links": { "actions": started.as_slice() } }))
         }
@@ -106,6 +155,12 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
         _ => missing(),
     }
+}
+
+fn connected(objects: &Objects, cluster: &str, pool: &Value) -> Value {
+    let server = objects.get(&format!("databases/{cluster}")).or_else(|| objects.template("databases")).unwrap_or(&Value::Null);
+    let connection = merged(at(server, "/connection").clone(), &json!({ "port": 25_061, "user": pool["user"], "database": pool["name"] }));
+    merged(pool.clone(), &json!({ "connection": connection }))
 }
 
 fn power(action: &str) -> Option<&'static str> {

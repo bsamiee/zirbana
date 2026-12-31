@@ -1,7 +1,7 @@
-use core::{num::NonZero, ops::ControlFlow};
+use core::{future::ready, num::NonZero};
 
 use backon::{ExponentialBuilder, Retryable};
-use futures::FutureExt;
+use futures::TryStreamExt;
 use http::Method;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -9,7 +9,6 @@ use serde_with::{As, DefaultOnError, DefaultOnNull, NoneAsEmptyString};
 use url::Url;
 use zirbana_accounts::ProviderError;
 
-use super::api::Listing;
 use super::{GitHub, GitHubError};
 use crate::checkout::Commit;
 
@@ -23,14 +22,6 @@ pub enum Attempt {
 }
 
 impl Attempt {
-    pub async fn begin<Saving, E>(self, save: impl FnOnce(Self) -> Saving) -> Result<Self, E>
-    where Saving: Future<Output = Result<(), E>> {
-        match self {
-            Self::First => save(Self::Repeated).await.map(|()| self),
-            Self::Repeated => Ok(self),
-        }
-    }
-
     const fn lookups(self) -> ExponentialBuilder {
         let repeats = match self {
             Self::First => 0,
@@ -39,9 +30,29 @@ impl Attempt {
         ExponentialBuilder::new().with_max_times(repeats)
     }
 
-    pub(super) async fn look_up<T, E, Lookup>(self, lookup: impl Fn() -> Lookup) -> Result<Option<T>, E>
-    where Lookup: Future<Output = Result<Option<T>, E>> {
-        (|| lookup().map(|found| found.transpose().ok_or(()))).retry(self.lookups()).await.ok().transpose()
+    pub(super) async fn look_up<T, E>(self, lookup: impl AsyncFn() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+        (async || lookup().await.transpose().ok_or(())).retry(self.lookups()).await.ok().transpose()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Publication<T = ()> {
+    Pending(Attempt),
+    Published(T),
+}
+
+impl<T: Clone> Publication<T> {
+    pub async fn publish<E: From<GitHubError>>(&self, save: impl AsyncFn(Self) -> Result<(), E>, post: impl AsyncFnOnce(Attempt) -> Result<T, GitHubError>) -> Result<T, E> {
+        let attempt = match self {
+            Self::Published(published) => return Ok(published.clone()),
+            Self::Pending(attempt) => *attempt,
+        };
+        if attempt == Attempt::First {
+            save(Self::Pending(Attempt::Repeated)).await?;
+        }
+        let published = post(attempt).await?;
+        save(Self::Published(published.clone())).await.map(|()| published)
     }
 }
 
@@ -131,7 +142,7 @@ struct CheckRun {
     external_id: Option<String>,
 }
 
-#[derive(Deserialize, derive_more::IntoIterator)]
+#[derive(Deserialize)]
 struct CheckRuns {
     check_runs: Vec<CheckRun>,
 }
@@ -145,13 +156,9 @@ impl GitHub {
     // --- [COMMENTS]
 
     pub async fn comment(&self, attempt: Attempt, pull: NonZero<u64>, body: &str) -> Result<Comment, GitHubError> {
-        let number = pull.to_string();
-        let path = ["issues", &number, "comments"];
-        let same_text = |comment: Comment| match comment {
-            comment if comment.body.lines().eq(body.lines()) => ControlFlow::Break(Some(comment)),
-            _ => ControlFlow::Continue(()),
-        };
-        self.publish::<Vec<_>>(attempt, Listing { path: &path, .. }, same_text, &path, &json!({ "body": body })).await
+        let path = ["issues", &pull.to_string(), "comments"];
+        let same_text = async || self.api.rows::<Comment>(path, []).try_filter(|comment| ready(comment.body.lines().eq(body.lines()))).try_next().await;
+        self.publish(attempt, same_text, &path, &json!({ "body": body })).await
     }
 
     pub async fn edit_comment(&self, comment: NonZero<u64>, body: &str) -> Result<Comment, GitHubError> { self.revise(&["issues", "comments", &comment.to_string()], &json!({ "body": body })).await }
@@ -159,65 +166,53 @@ impl GitHub {
     // --- [COMMIT_STATUSES]
 
     pub async fn commit_status(&self, attempt: Attempt, commit: Commit, status: &CommitStatus) -> Result<(), GitHubError> {
-        let sha = self.sha(commit)?;
-        let same_status = |latest: CommitStatus| match latest {
-            other if !other.context.eq_ignore_ascii_case(&status.context) => ControlFlow::Continue(()),
-            latest => ControlFlow::Break(((latest.state, &latest.description, &latest.log) == (status.state, &status.description, &status.log)).then_some(latest)),
+        let sha = self.own(commit)?.to_string();
+        let same_status = async || {
+            let latest = self.api.rows::<CommitStatus>(["commits", &sha, "statuses"], []).try_filter(|other| ready(other.context.eq_ignore_ascii_case(&status.context))).try_next().await?;
+            Ok::<_, ProviderError>(latest.filter(|latest| (latest.state, &latest.description, &latest.log) == (status.state, &status.description, &status.log)))
         };
-        let listing = Listing { path: &["commits", &sha, "statuses"], .. };
-        self.publish::<Vec<_>>(attempt, listing, same_status, &["statuses", &sha], status).await.map(drop)
+        self.publish(attempt, same_status, &["statuses", &sha], status).await.map(drop)
     }
 
     // --- [CHECKS]
 
     pub async fn check(&self, attempt: Attempt, commit: Commit, check: &Check) -> Result<NonZero<u64>, GitHubError> {
-        let sha = self.sha(commit)?;
-        let same_id = |run: CheckRun| match run {
-            run if run.external_id.as_ref() == Some(&check.external_id) => ControlFlow::Break(Some(run)),
-            _ => ControlFlow::Continue(()),
+        let sha = self.own(commit)?.to_string();
+        let same_id = async || {
+            let runs = self.api.pages(["commits", &sha, "check-runs"], [("check_name", check.name.as_str()), ("filter", "all")], |page: CheckRuns| page.check_runs);
+            runs.try_filter(|run| ready(run.external_id.as_ref() == Some(&check.external_id))).try_next().await
         };
-        let listing = Listing { path: &["commits", &sha, "check-runs"], filters: &[("check_name", check.name.as_str()), ("filter", "all")] };
-        let CheckRun { id, .. } = match self.recorded::<CheckRuns>(attempt, listing, &same_id).await? {
+        let CheckRun { id, .. } = match attempt.look_up(&same_id).await? {
             Some(CheckRun { id, .. }) => self.revise(&["check-runs", &id.to_string()], check).await?,
-            None => self.create::<CheckRuns>(listing, &same_id, &["check-runs"], &NewCheck { head_sha: &sha, check }).await?,
+            None => self.create(same_id, &["check-runs"], &NewCheck { head_sha: &sha, check }).await?,
         };
         Ok(id)
     }
 
     // --- [RECOVERY]
 
-    pub(super) async fn publish<Page>(
+    pub(super) async fn publish<T: DeserializeOwned>(
         &self,
         attempt: Attempt,
-        listing: Listing<'_>,
-        select: impl Fn(Page::Item) -> ControlFlow<Option<Page::Item>>,
+        recorded: impl AsyncFn() -> Result<Option<T>, ProviderError>,
         path: &[&str],
         body: &impl Serialize,
-    ) -> Result<Page::Item, GitHubError>
-    where
-        Page: DeserializeOwned + IntoIterator<Item: DeserializeOwned>,
-    {
-        match self.recorded::<Page>(attempt, listing, &select).await? {
+    ) -> Result<T, GitHubError> {
+        match attempt.look_up(&recorded).await? {
             Some(record) => Ok(record),
-            None => self.create::<Page>(listing, &select, path, body).await,
+            None => self.create(recorded, path, body).await,
         }
     }
 
-    async fn recorded<Page>(&self, attempt: Attempt, listing: Listing<'_>, select: &impl Fn(Page::Item) -> ControlFlow<Option<Page::Item>>) -> Result<Option<Page::Item>, ProviderError>
-    where Page: DeserializeOwned + IntoIterator {
-        attempt.look_up(|| self.api.find::<Page>(listing, select)).await
-    }
-
-    async fn create<Page>(&self, listing: Listing<'_>, select: &impl Fn(Page::Item) -> ControlFlow<Option<Page::Item>>, path: &[&str], body: &impl Serialize) -> Result<Page::Item, GitHubError>
-    where Page: DeserializeOwned + IntoIterator<Item: DeserializeOwned> {
-        match self.api.write(Method::POST, path, body).await {
-            Err(error @ ProviderError::Unconfirmed(_)) => self.recorded::<Page>(Attempt::Repeated, listing, select).await.ok().flatten().ok_or_else(|| error.into()),
+    async fn create<T: DeserializeOwned>(&self, recorded: impl AsyncFn() -> Result<Option<T>, ProviderError>, path: &[&str], body: &impl Serialize) -> Result<T, GitHubError> {
+        match self.api.write(Method::POST, path.iter().copied(), body).await {
+            Err(error @ ProviderError::Unconfirmed(_)) => Attempt::Repeated.look_up(recorded).await.ok().flatten().ok_or_else(|| error.into()),
             answer => Ok(answer?),
         }
     }
 
     async fn revise<T: DeserializeOwned>(&self, path: &[&str], body: &impl Serialize) -> Result<T, GitHubError> {
-        let write = || self.api.write(Method::PATCH, path, body);
+        let write = || self.api.write(Method::PATCH, path.iter().copied(), body);
         Ok(write.retry(Attempt::Repeated.lookups()).when(|error| matches!(error, ProviderError::Unconfirmed(_))).await?)
     }
 }

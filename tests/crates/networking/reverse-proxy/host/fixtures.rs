@@ -8,12 +8,12 @@ use std::{net::TcpStream, sync::Arc};
 use async_trait::async_trait;
 use http::StatusCode;
 use secrecy::SecretSlice;
-use zirbana_docker::{Docker, DockerError, Namespace};
+use zirbana_docker::{Docker, DockerError, Namespace, Project, ProjectClient};
 use zirbana_docker_tests::{docker, engine_socket, image, unique_name};
 use zirbana_faults::Failpoint;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, HealthRequest, Host, HttpBackend, HttpRoute, Proxies, Proxy, Revision, Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Administration, Backend, HealthRequest, Host, Http, Proxies, Proxy, Revision, Route, RouteError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,13 +27,13 @@ pub(crate) const CALLS: EntryPoint<'static> = EntryPoint { name: "calls", port: 
 // --- [HOST]
 
 #[derive(Debug, Clone)]
-pub(crate) struct Interruptible<'docker> {
-    pub container: Container<'docker>,
+pub(crate) struct Interruptible {
+    pub container: Container,
     pub address: String,
     pub point: Option<Arc<Failpoint>>,
 }
 
-impl Interruptible<'_> {
+impl Interruptible {
     pub(crate) fn exec(&self, script: &str) -> io::Result<String> { docker(&["exec", &self.container.id, "sh", "-c", script], "") }
 
     async fn call<T>(&self, effect: impl Future<Output = Result<T, RouteError>> + Send) -> Result<T, RouteError> {
@@ -45,7 +45,7 @@ impl Interruptible<'_> {
 }
 
 #[async_trait]
-impl Host for Interruptible<'_> {
+impl Host for Interruptible {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(self.container.read(path)).await }
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
@@ -57,13 +57,16 @@ impl Host for Interruptible<'_> {
     async fn log(&self) -> Result<Vec<u8>, RouteError> { self.call(self.container.log()).await }
 }
 
-pub(crate) fn interrupted<'docker>(proxy: &Proxy<Interruptible<'docker>>, point: &Arc<Failpoint>) -> Proxy<Interruptible<'docker>> {
+pub(crate) fn interrupted(proxy: &Proxy<Interruptible>, point: &Arc<Failpoint>) -> Proxy<Interruptible> {
     Proxy { host: Interruptible { point: Some(Arc::clone(point)), ..proxy.host.clone() }, ..proxy.clone() }
 }
 
 // --- [CONTAINERS]
 
-pub(crate) fn connect() -> Result<Docker, DockerError> { Docker::connect(zirbana_docker::Host::socket(engine_socket()?)) }
+pub(crate) fn connect() -> Result<ProjectClient, DockerError> {
+    let project = Project::new(Namespace::new(env!("CARGO_PKG_NAME")), "proxies");
+    Ok(Docker::connect(zirbana_docker::Host::socket(engine_socket()?))?.project(&project, NonZero::<usize>::MIN))
+}
 
 pub(crate) fn create_network() -> io::Result<String> {
     let name = unique_name(env!("CARGO_PKG_NAME"))?;
@@ -78,17 +81,17 @@ pub(crate) fn start_container(network: &str, arguments: &[&str]) -> io::Result<(
     Ok((name, address))
 }
 
-pub(crate) async fn start_proxy<'docker>(docker: &'docker Docker, network: &str, options: &[&str], arguments: impl Iterator<Item = String>) -> Result<Proxy<Interruptible<'docker>>, Box<dyn Error>> {
+pub(crate) async fn start_proxy(docker: &ProjectClient, network: &str, options: &[&str], arguments: impl Iterator<Item = String>) -> Result<Proxy<Interruptible>, Box<dyn Error>> {
     let (image, start, arguments) = (image("traefik")?, format!("mkdir -p {DIRECTORY} && exec traefik \"$@\""), arguments.collect::<Vec<_>>());
     let command = ["--entrypoint", "sh", &image, "-c", &start, "traefik"].into_iter().chain(arguments.iter().map(String::as_str));
     let (id, address) = start_container(network, &options.iter().copied().chain(command).collect::<Vec<_>>())?;
-    let container = Container { docker, namespace: Namespace::new(env!("CARGO_PKG_NAME")), id, concurrency: NonZero::<usize>::MIN };
+    let container = Container { docker: docker.clone(), id };
     let proxy = Proxy { host: Interruptible { container, address, point: None }, administration: Administration { .. }, directory: DIRECTORY.to_owned() };
     proxy.answering(WITHIN).await?;
     Ok(proxy)
 }
 
-pub(crate) async fn start_published_proxy<'docker>(engine: &'docker Docker, network: &str) -> Result<(Proxy<Interruptible<'docker>>, String), Box<dyn Error>> {
+pub(crate) async fn start_published_proxy(engine: &ProjectClient, network: &str) -> Result<(Proxy<Interruptible>, String), Box<dyn Error>> {
     let startup = Startup { directory: DIRECTORY, entry_points: &[HTTP, CALLS], .. };
     let proxy = start_proxy(engine, network, &["--publish", "127.0.0.1::80"], startup.arguments()).await?;
     let address = docker(&["port", &proxy.host.container.id, "80/tcp"], "")?;
@@ -106,22 +109,22 @@ pub(crate) fn start_backends(network: &str) -> Result<(String, [SocketAddr; 6]),
     Ok((container, [8001, 8002, 8003, 8004, 8005, 8006].map(|port| (address, port).into())))
 }
 
-pub(crate) async fn start_proxy_with_backends(engine: &Docker) -> Result<(Proxies<'static, String, Interruptible<'_>>, String, [SocketAddr; 6]), Box<dyn Error>> {
+pub(crate) async fn start_proxy_with_backends(engine: &ProjectClient) -> Result<(Proxies<'static, String, Interruptible>, String, [SocketAddr; 6]), Box<dyn Error>> {
     let network = create_network()?;
     let (_, backends) = start_backends(&network)?;
     let (proxy, address) = start_published_proxy(engine, &network).await?;
     Ok((grouped([("web", proxy)]), address, backends))
 }
 
-pub(crate) fn grouped<'docker, const COUNT: usize>(proxies: [(&str, Proxy<Interruptible<'docker>>); COUNT]) -> Proxies<'static, String, Interruptible<'docker>> {
+pub(crate) fn grouped<const COUNT: usize>(proxies: [(&str, Proxy<Interruptible>); COUNT]) -> Proxies<'static, String, Interruptible> {
     Proxies { members: proxies.map(|(name, proxy)| (name.to_owned(), proxy)).into(), loads_within: WITHIN, .. }
 }
 
 // --- [REQUESTS]
 
-pub(crate) fn route_to<'route>(host: &'route str, path: &'route str, backend: SocketAddr) -> Route<'route> {
-    let backends = vec![HttpBackend { endpoint: backend.into(), .. }];
-    HttpRoute { entry_point: HTTP, host: Some(host), path: Some(path), revisions: BTreeMap::from([("v1", Revision { backends, .. })]), .. }.into()
+pub(crate) fn route_to(host: &str, path: &str, backend: SocketAddr) -> Route {
+    let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint: backend.into(), .. }].into(), .. })]);
+    Route { entry_point: HTTP.into(), http: Some(Http { host: Some(host.to_owned()), path: Some(path.to_owned()), .. }), revisions }
 }
 
 pub(crate) fn exchange(peer: &str, port: u16, request: &str) -> String { format!(r#"nc "{peer}" {port} -e sh -c "printf '{request}'; cat >&9" 9>&1"#) }

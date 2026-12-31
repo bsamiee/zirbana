@@ -1,33 +1,38 @@
 use core::time::Duration;
-use std::error::Report;
+use std::collections::BTreeMap;
+use std::{error::Report, io};
 
+use flate2::bufread::ZlibDecoder;
 use futures::future::join_all;
+use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Serialize, Serializer};
-use sqlx::Row;
+use prost::bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use sqlx::types::Text;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
-use super::{StoreError, TelemetryStore, UnixNanos, content};
+use super::{StoreError, TelemetryStore, UnixNanos};
 use crate::export::{DeliveryError, Destinations, Disposition};
+use crate::protocol::encoding::read;
 use crate::{Acceptance, Batch, Identity, OtlpExporter, Payload, Protocol, Provenance, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Default, Serialize)]
-pub struct Export {
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Export"))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Export<E = DeliveryError> {
     pub accepted: u64,
     pub pending: u64,
     pub warnings: Vec<String>,
     pub refused: Vec<RefusedBatch>,
-    pub failures: Vec<ExportFailure>,
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeMap<String, E>"))]
+    pub failures: BTreeMap<Signal, E>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RefusedBatch {
     pub sequence: i64,
     pub signal: Signal,
@@ -35,25 +40,12 @@ pub struct RefusedBatch {
     pub reason: String,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize)]
-pub struct ExportFailure {
-    pub signal: Signal,
-    #[serde(serialize_with = "error_text")]
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
-    pub error: DeliveryError,
-}
-
-impl Export {
-    #[must_use]
+impl<E> Export<E> {
     pub const fn is_complete(&self) -> bool { self.pending == 0 && self.refused.is_empty() && self.failures.is_empty() }
 
-    fn and(mut self, other: Self) -> Self {
-        self.accepted += other.accepted;
-        self.warnings.extend(other.warnings);
-        self.refused.extend(other.refused);
-        self.failures.extend(other.failures);
-        self
+    pub fn map<F>(self, convert: impl Fn(E) -> F) -> Export<F> {
+        let failures = self.failures.into_iter().map(|(signal, error)| (signal, convert(error))).collect();
+        Export { failures, ..self }
     }
 }
 
@@ -64,27 +56,12 @@ struct Queue<'delivery> {
     signal: Signal,
 }
 
-#[derive(Clone, Copy)]
 struct Claim {
     owner: Uuid,
     batch: i64,
-    source: Source,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Arrival,
-    Copy,
-    History,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase")]
-enum Outcome {
-    Accepted,
-    Relayed,
-    Copied,
-    Refused,
+    is_history: bool,
+    provenance: Provenance,
+    payload: Bytes,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -99,18 +76,20 @@ impl TelemetryStore {
         };
         let active = owed().await?;
         if active.is_empty() {
-            return Ok(Export::default());
+            return Ok(Export { accepted: 0, pending: 0, warnings: Vec::new(), refused: Vec::new(), failures: BTreeMap::new() });
         }
         self.expire(now).await?;
         let queues = active.into_iter().map(async |(Text(signal), count)| Queue { store: self, exporter, destination, signal }.deliver(count, now, running).await);
-        let sent = join_all(queues).await.into_iter().fold(Export::default(), Export::and);
-        Ok(Export { pending: owed().await?.iter().map(|(_, count)| count).sum(), ..sent })
+        let (answers, failures): (Vec<_>, Vec<_>) = join_all(queues).await.into_iter().unzip();
+        let (accepted, refused): (Vec<_>, Vec<_>) = answers.into_iter().flatten().partition_result();
+        let pending = owed().await?.iter().map(|(_, count)| count).sum();
+        Ok(Export { accepted: accepted.len() as u64, pending, warnings: accepted.into_iter().flatten().collect(), refused, failures: failures.into_iter().flatten().collect() })
     }
 }
 
 impl Queue<'_> {
-    async fn deliver(self, count: u64, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> Export {
-        let (mut export, started) = (Export::default(), Instant::now());
+    async fn deliver(self, count: u64, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> (Vec<Result<Option<String>, RefusedBatch>>, Option<(Signal, DeliveryError)>) {
+        let (mut answers, started) = (Vec::new(), Instant::now());
         let clock = || now.saturating_add(started.elapsed()).unwrap_or(Timestamp::MAX);
         let within = match self.exporter.timeout(self.signal) {
             Duration::MAX => Destinations::default().timeout,
@@ -119,104 +98,68 @@ impl Queue<'_> {
         let sending = async {
             for _ in (0..count.min(128)).take_while(|_| running()) {
                 let Some(claim) = self.claim(clock(), within).await? else { break };
-                let answer = timeout(within, self.transmit(claim)).await.unwrap_or_else(|elapsed| Err(elapsed.into()));
-                let settled = self.settle(claim, &answer, clock()).await;
-                match answer? {
-                    Some(Acceptance { rejected: 0, message, .. }) => {
-                        export.accepted += 1;
-                        export.warnings.extend(message);
-                    }
-                    Some(Acceptance { rejected: records, message, .. }) =>
-                        export.refused.push(RefusedBatch { sequence: claim.batch, signal: self.signal, records, reason: message.unwrap_or_default() }),
-                    None => {}
-                }
+                let answer = timeout(within, self.transmit(&claim)).await.unwrap_or_else(|elapsed| Err(elapsed.into()));
+                let settled = self.settle(&claim, &answer, clock()).await;
+                answers.push(match answer? {
+                    Acceptance { rejected: 0, message, .. } => Ok(message),
+                    Acceptance { rejected: records, message, .. } => Err(RefusedBatch { sequence: claim.batch, signal: self.signal, records, reason: message.unwrap_or_default() }),
+                });
                 settled?.ok_or(StoreError::Displaced { sequence: claim.batch })?;
             }
             Ok::<_, DeliveryError>(())
         };
         let sent = sending.await;
-        export.failures.extend(sent.err().map(|error| ExportFailure { signal: self.signal, error }));
-        export
+        (answers, sent.err().map(|error| (self.signal, error)))
     }
 
     async fn claim(&self, now: Timestamp, within: Duration) -> Result<Option<Claim>, StoreError> {
+        let mut transaction = self.store.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
+        let next = sqlx::query_as::<_, (i64, Option<Text<Uuid>>, UnixNanos, Option<UnixNanos>, bool, Vec<u8>)>(include_str!("claim.sql"));
+        let next = next.bind(self.destination).bind(Text(self.signal)).bind(UnixNanos::from(now)).fetch_optional(&mut *transaction).await?;
+        let Some((batch, identity, recorded, history, is_history, payload)) = next else { return Ok(None) };
         let (owner, lease) = (Uuid::now_v7(), now.saturating_add(within.saturating_add(Duration::from_secs(5))).unwrap_or(Timestamp::MAX));
-        let claim = sqlx::query_as::<_, (Option<i64>, Option<bool>, Option<i64>)>(
-            "
-            UPDATE telemetry_destination SET owner = ?1, attempted = ?2, available = ?3
-            WHERE (name, signal) = (?4, ?5) AND ifnull(available <= ?2, TRUE) AND (
-                EXISTS (SELECT 1 FROM telemetry_sendable WHERE (destination, signal) = (?4, ?5))
-                OR EXISTS (SELECT 1 FROM telemetry_owed WHERE (destination, signal) = (?4, ?5) AND is_history)
-            )
-            RETURNING (SELECT batch FROM telemetry_sendable WHERE (destination, signal) = (?4, ?5) ORDER BY sequence LIMIT 1),
-                (SELECT is_copy FROM telemetry_sendable WHERE (destination, signal) = (?4, ?5) ORDER BY sequence LIMIT 1), (
-                SELECT sequence FROM telemetry_batch NOT INDEXED WHERE signal = ?5 AND sequence < history
-                    AND EXISTS (SELECT 1 FROM telemetry_owed WHERE (destination, signal, batch) = (?4, ?5, telemetry_batch.sequence) AND is_history)
-                ORDER BY sequence DESC LIMIT 1
-            )
-            ",
-        );
-        let claim = claim.bind(Text(owner)).bind(UnixNanos::from(now)).bind(UnixNanos::from(lease)).bind(self.destination).bind(Text(self.signal));
-        let candidates = claim.fetch_optional(self.store.database.writer().await?).await?;
-        Ok(candidates.and_then(|candidate| match candidate {
-            (Some(batch), Some(true), _) => Some(Claim { owner, batch, source: Source::Copy }),
-            (Some(batch), Some(false) | None, _) => Some(Claim { owner, batch, source: Source::Arrival }),
-            (None, _, history) => Some(Claim { owner, batch: history?, source: Source::History }),
-        }))
+        let leasing = sqlx::query("UPDATE telemetry_destination SET owner = ?, attempted = ?, available = ? WHERE (name, signal) = (?, ?)");
+        let leasing = leasing.bind(Text(owner)).bind(UnixNanos::from(now)).bind(UnixNanos::from(lease)).bind(self.destination).bind(Text(self.signal));
+        leasing.execute(&mut *transaction).await?;
+        transaction.commit().await?;
+        let provenance = Provenance { identity: identity.map(|Text(id)| Identity { id, recorded: recorded.into() }), history: history.map(Timestamp::from) };
+        Ok(Some(Claim { owner, batch, is_history, provenance, payload: payload.into() }))
     }
 
-    async fn payload(&self, Claim { batch, source, .. }: Claim) -> Result<Option<Payload>, StoreError> {
-        let stored = sqlx::query("SELECT identity, payload, received, coalesce(origin, received) AS origin FROM telemetry_batch WHERE sequence = ?").bind(batch);
-        let Some(row) = stored.fetch_optional(&self.store.database.reader().await?).await? else { return Ok(None) };
-        let [received, recorded] = [row.try_get::<UnixNanos, _>("received")?, row.try_get("origin")?].map(Timestamp::from);
-        let identity = row.try_get::<Option<Text<Uuid>>, _>("identity")?.map(|Text(id)| Identity { id, recorded });
-        let protobuf = spawn_blocking(move || content(&row)).await.map_err(|stopped| sqlx::Error::Io(stopped.into()))??.into();
-        Ok(Some(Payload { signal: self.signal, protobuf, provenance: Provenance { identity, history: (source != Source::Arrival).then_some(received) } }))
-    }
-
-    async fn transmit(&self, claim: Claim) -> Result<Option<Acceptance>, DeliveryError> {
-        let Some(payload) = self.payload(claim).await? else { return Ok(None) };
-        self.exporter.send(&payload).await.map(Some).or_else(|error| match error.disposition() {
-            Disposition::Refused => {
-                let rejected = Batch::decode(self.signal, Protocol::HttpProtobuf, &payload.protobuf).map_or(1, |batch| batch.record_count() as u64);
-                Ok(Some(Acceptance { store: None, rejected, message: Some(Report::new(error).to_string()) }))
+    async fn transmit(&self, claim: &Claim) -> Result<Acceptance, DeliveryError> {
+        let (payload, provenance) = (claim.payload.clone(), claim.provenance);
+        let sending = async {
+            let protobuf = spawn_blocking(move || read(ZlibDecoder::new(&*payload))).await.map_err(io::Error::from)??.into();
+            self.exporter.send(&Payload { signal: self.signal, protobuf, provenance }).await
+        };
+        match sending.await {
+            Ok(accepted) => Ok(Acceptance { store: accepted.store.filter(|_| self.exporter.identifies_batches()), ..accepted }),
+            Err(error) if error.disposition() == Disposition::Refused => {
+                let batch = read(ZlibDecoder::new(&*claim.payload)).ok().and_then(|protobuf| Batch::decode(self.signal, Protocol::HttpProtobuf, &protobuf).ok());
+                Ok(Acceptance { store: None, rejected: batch.map_or(1, |batch| batch.record_count() as u64), message: Some(Report::new(error).to_string()) })
             }
-            Disposition::Retryable { .. } | Disposition::Waiting => Err(error),
-        })
+            Err(error) => Err(error),
+        }
     }
 
-    async fn settle(&self, Claim { owner, batch, source }: Claim, answer: &Result<Option<Acceptance>, DeliveryError>, now: Timestamp) -> Result<bool, StoreError> {
-        let (outcome, store, failure, available) = match answer {
-            Ok(Some(Acceptance { rejected: 0, store, .. })) => match store.filter(|_| self.exporter.identifies_batches()) {
-                Some(store) => (Some(if source == Source::Arrival { Outcome::Relayed } else { Outcome::Copied }), Some(Text(store)), None, None),
-                None => (Some(Outcome::Accepted), None, None, None),
-            },
-            Ok(Some(Acceptance { message, .. })) => (Some(Outcome::Refused), None, message.clone(), None),
-            Ok(None) => (None, None, None, None),
+    async fn settle(&self, claim: &Claim, answer: &Result<Acceptance, DeliveryError>, now: Timestamp) -> Result<bool, StoreError> {
+        let (rejected, failure, available) = match answer {
+            Ok(Acceptance { rejected: 0, .. }) => (Some(0), None, None),
+            Ok(Acceptance { rejected, message, .. }) => (Some(rejected.cast_signed()), message.clone(), None),
             Err(error) => {
-                let after = match error.disposition() {
-                    Disposition::Retryable { after } => after,
-                    Disposition::Refused | Disposition::Waiting => Duration::ZERO,
-                };
-                (None, None, Some(Report::new(error).to_string()), Some(UnixNanos::from(now.saturating_add(after).unwrap_or(Timestamp::MAX))))
+                let after = if let Disposition::Retryable { after } = error.disposition() { after } else { Duration::ZERO };
+                (None, Some(Report::new(error).to_string()), Some(UnixNanos::from(now.saturating_add(after).unwrap_or(Timestamp::MAX))))
             }
         };
+        let store = answer.as_ref().ok().filter(|answer| answer.rejected == 0).and_then(|answer| answer.store).map(Text);
         let mut transaction = self.store.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
-        let settle = sqlx::query_scalar::<_, bool>(
-            "
-            INSERT INTO telemetry_delivery (batch, destination, signal, bytes, outcome, store) SELECT sequence, ?1, signal, length(payload), ?4, ?5 FROM telemetry_batch
-            WHERE sequence = ?6 AND ?4 IS NOT NULL AND EXISTS (SELECT 1 FROM telemetry_destination WHERE (name, signal, owner) = (?1, ?2, ?3))
-            ON CONFLICT (batch, destination) DO UPDATE SET store = excluded.store, outcome = iif(excluded.outcome = 'copied', ifnull(outcome, 'copied'), excluded.outcome);
-            UPDATE telemetry_destination SET owner = NULL, available = ?8, failure = ?9, refused = refused + (?4 IS 'refused'), history = iif(?7 AND ?4 IS NOT NULL, ?6, history)
-            WHERE (name, signal, owner) = (?1, ?2, ?3) RETURNING TRUE;
-            ",
-        );
-        let settle = settle.bind(self.destination).bind(Text(self.signal)).bind(Text(owner)).bind(outcome.map(<&str>::from)).bind(store).bind(batch).bind(source == Source::History);
-        let is_settled = settle.bind(available).bind(failure).fetch_optional(&mut *transaction).await?.is_some();
-        if is_settled && outcome.is_some_and(|outcome| outcome != Outcome::Refused) {
+        let settle = sqlx::query_scalar::<_, bool>(include_str!("settlement.sql")).bind(self.destination).bind(Text(self.signal)).bind(Text(claim.owner)).bind(rejected).bind(store);
+        let settle = settle.bind(claim.batch).bind(claim.provenance.history.is_some()).bind(claim.is_history).bind(available).bind(failure);
+        let is_settled = settle.fetch_optional(&mut *transaction).await?.is_some();
+        if is_settled && rejected == Some(0) {
             let answering = sqlx::query(
                 "
-                UPDATE telemetry_destination SET store = ?2, history = iif(history IS NULL OR store IS NULL, history, 1 + (SELECT max(sequence) FROM telemetry_batch))
+                UPDATE telemetry_destination SET store = ?2, history = iif(history IS NULL, NULL, 1 + (SELECT max(sequence) FROM telemetry_batch))
                 WHERE name = ?1 AND store IS NOT ?2
                 ",
             );
@@ -226,5 +169,3 @@ impl Queue<'_> {
         Ok(is_settled)
     }
 }
-
-fn error_text<S: Serializer>(error: &DeliveryError, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }

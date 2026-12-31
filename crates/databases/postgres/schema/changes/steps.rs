@@ -3,14 +3,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Itertools, chain};
-use petgraph::unionfind::UnionFind;
+use petgraph::{algo::kosaraju_scc, graphmap::UnGraphMap};
 
 use super::comparison::{Comparison, Fate};
 use super::names::Rename;
 use super::objects::Generation;
-use super::{Blocks, Conflict, Effect, Step, lineage, ordered};
+use super::{Conflict, Effect, Mode, Step, ordered};
 use crate::hazards::split_path;
-use crate::schema::catalog::{Constraint, Detail, Id, Index, IndexedKey, Kind, Object, RuleClass, View, Work};
+use crate::schema::catalog::{Constraint, Detail, Id, Index, IndexedKey, Kind, Object, Rule, RuleClass, View, Work, lineage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,37 +37,34 @@ struct Statement<'schema> {
     work: Work,
 }
 
-#[derive(Default)]
-struct Arrivals<'schema> {
-    transacted: Vec<Statement<'schema>>,
-    following: Vec<Step>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Exclusion<'schema> {
-    Name(Cow<'schema, str>),
-    Sole(&'schema Id),
-    Value(&'schema Id),
-    Rows(&'schema Id),
-    Writes(&'schema Id),
-    Bounds(&'schema Id),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Claim<'schema> {
+    Object(&'schema Id),
+    Name(&'schema str),
+    Role(Kind, &'schema Id),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Fate<'_> {
+    const fn order(&self, kind: Kind) -> Order {
+        match self {
+            Self::Created if !matches!(kind, Kind::Routine | Kind::Trigger) => Order::Addition,
+            _ if matches!(kind, Kind::Routine | Kind::Aggregate | Kind::Trigger) && !matches!(self, Self::Dropped) => Order::Routine,
+            _ => Order::Removal,
+        }
+    }
+}
+
 impl<'schema> Comparison<'schema> {
-    pub(super) fn steps(&self, transacted: &BTreeSet<&str>) -> Result<Vec<Step>, Conflict> {
-        let Arrivals { transacted: created, following } = self.arrivals(transacted)?;
+    pub(super) fn steps(&self) -> Result<Vec<Step>, Conflict> {
+        let (created, following) = self.arrivals()?;
         let released = self.fates.iter().filter_map(|(&object, fate)| {
-            if let Fate::Altered { release: Some(text), .. } = fate { Some(Statement { object, phase: Phase::Release, text: Cow::Borrowed(*text), work: Work::Definition }) } else { None }
+            if let Fate::Altered { release: Some(text), .. } = fate { Some(Statement { object, phase: Phase::Release, text: Cow::Owned(text.clone()), work: Work::Definition }) } else { None }
         });
         let renamed = self.renames.iter().map(|Rename { id: object, statement, .. }| Statement { object, phase: Phase::Rename, text: Cow::Borrowed(statement.as_str()), work: Work::Definition });
-        let extended = self
-            .fates
-            .values()
-            .filter_map(|fate| if let Fate::Extended(labels) = fate { Some(labels) } else { None })
-            .flatten()
-            .map(|statement| Step::Alone { statement: statement.clone(), effects: Vec::new() });
+        let extended = self.fates.values().filter_map(|fate| if let Fate::Extended(labels) = fate { Some(labels) } else { None }).flatten();
+        let extended = extended.map(|statement| Step { mode: Mode::Alone, statements: vec![statement.clone()], .. });
         let (discarded, removed, aside) = self.index_removals();
         let transactions = self.transactions(chain!(released, renamed, aside, self.removals()?, created).collect());
         let builds = self.fates.iter().filter(|(_, fate)| matches!(fate, Fate::Exchanged)).filter_map(|(id, _)| self.build(id));
@@ -79,8 +76,7 @@ impl<'schema> Comparison<'schema> {
         let (place, _) = self.preparation(id, object)?;
         let held = self.live.get(&place);
         match &object.detail {
-            Detail::Constraint(Constraint { key: Some(IndexedKey { index, .. }), .. }) =>
-                held.is_none_or(|held| !held.is_finished()).then(|| index.build(&index.temporary_name(Generation::Next), held.is_some())),
+            Detail::Constraint(Constraint { key: Some(IndexedKey { index, .. }), .. }) => held.is_none_or(|held| held.is_unfinished).then(|| index.build(&index.temporary_name(Generation::Next))),
             _ => {
                 let parts = self.declared.values().filter(|part| part.parent.as_ref() == Some(id));
                 let indexes = parts.filter_map(|part| if let Detail::Index(index) = &part.detail { Some((index, index.temporary_name(Generation::Next))) } else { None }).collect::<Vec<_>>();
@@ -88,7 +84,7 @@ impl<'schema> Comparison<'schema> {
                 let former = held.and_then(|held| held.drop.clone());
                 let created = indexes.iter().map(|(index, name)| index.creation(name, &place.path));
                 let statements = chain!(former, [self.materialization(id, object, &place.path)], created).collect();
-                (!is_built).then(|| Step::Build { relation: id.path.clone(), statements })
+                (!is_built).then(|| Step { mode: Mode::Build, statements, effects: vec![Effect { relation: id.path.clone(), work: Work::Build, .. }] })
             }
         }
     }
@@ -114,19 +110,19 @@ impl<'schema> Comparison<'schema> {
     }
 
     fn index_removals(&self) -> (Vec<Step>, Vec<Step>, Vec<Statement<'schema>>) {
-        let keys = self.declared.values().filter_map(|object| if let Detail::Constraint(Constraint { key: Some(key), .. }) = &object.detail { Some(key.index.id(&key.index.name)) } else { None });
+        let keys = self.declared.values().filter_map(|object| if let Detail::Constraint(Constraint { key: Some(key), .. }) = &object.detail { Some(key.index.path.as_str()) } else { None });
         let keys = keys.collect::<BTreeSet<_>>();
         let leaving = self.fates.iter().filter(|(_, fate)| fate.leaves()).filter_map(|(&id, _)| Some((id, self.online_index(id)?)));
-        let removing = |id: &'schema Id, index: &Index, name: &str| Step::IndexRemoval { index: index.id(name), statement: index.removal(name), effects: self.effects(id, Work::Definition) };
-        let (discarded, usable): (Vec<_>, Vec<_>) = leaving.partition(|(_, index)| !index.is_usable);
-        let (replaced, dropped): (Vec<_>, Vec<_>) = usable.into_iter().partition(|(id, _)| self.arrives(id) || keys.contains(*id));
-        let set_aside = |index: &Index| index.temporary_name(Generation::Former);
-        let removed = chain!(replaced.iter().map(|(id, index)| removing(id, index, &set_aside(index))), dropped.iter().map(|(id, index)| removing(id, index, &index.name)));
-        let aside = replaced.iter().map(|&(object, index)| {
-            let text = Cow::Owned(index.renaming(&index.name, &set_aside(index)));
-            Statement { object, phase: Phase::Rename, text, work: Work::Definition }
-        });
-        (discarded.iter().map(|(id, index)| removing(id, index, &index.name)).collect(), removed.collect(), aside.collect())
+        let removing = |id: &'schema Id, index: &Index, name: &str| index.step(name, None, self.effects(id, Work::Definition));
+        let (discarded, usable): (Vec<_>, Vec<_>) = leaving.partition(|(id, _)| self.live[*id].is_unfinished);
+        let usable = usable.into_iter().map(|(id, index)| (id, index, (self.arrives(id) || keys.contains(id.path.as_str())).then(|| index.temporary_name(Generation::Former))));
+        let (removed, aside): (Vec<_>, Vec<_>) = usable
+            .map(|(object, index, former)| {
+                let renamed = former.as_ref().map(|former| Statement { object, phase: Phase::Rename, text: index.renaming(&index.name, former).into(), work: Work::Definition });
+                (removing(object, index, former.as_ref().unwrap_or(&index.name)), renamed)
+            })
+            .unzip();
+        (discarded.iter().map(|(id, index)| removing(id, index, &index.name)).collect(), removed, aside.into_iter().flatten().collect())
     }
 
     fn removals(&self) -> Result<Vec<Statement<'schema>>, Conflict> {
@@ -144,41 +140,37 @@ impl<'schema> Comparison<'schema> {
 
     // --- [ARRIVALS]
 
-    fn arrivals(&self, transacted: &BTreeSet<&str>) -> Result<Arrivals<'schema>, Conflict> {
+    fn arrivals(&self) -> Result<(Vec<Statement<'schema>>, Vec<Step>), Conflict> {
         let arriving = self.fates.iter().filter(|(_, fate)| match fate {
-            Fate::Created | Fate::Validated | Fate::Rebuilt | Fate::Exchanged | Fate::Replaced | Fate::Altered { statement: Some(_), .. } => true,
+            Fate::Created | Fate::Finished | Fate::Exchanged | Fate::Replaced | Fate::Altered { statement: Some(_), .. } => true,
             Fate::Extended(_) | Fate::Altered { statement: None, .. } | Fate::Dropped => false,
         });
         let arriving = &arriving.filter_map(|(&id, _)| Some((id, self.wanted(id)?))).collect::<BTreeMap<_, _>>();
         let has_new_parent = |id: &Id| arriving[id].parent.as_ref().is_some_and(|parent| self.arrives(parent));
         let selected = arriving.keys().copied().collect();
         let ordered = ordered(|id| arriving[id], &self.recomputed, &selected, |id| !(arriving[id].is_inline && has_new_parent(id)))?;
-        let (arrivals, _) = ordered.into_iter().fold((Arrivals::default(), BTreeSet::new()), |(mut arrivals, mut late), id| {
+        let (statements, following, _) = ordered.into_iter().fold((Vec::new(), Vec::new(), BTreeSet::new()), |(mut statements, mut following, mut late), id| {
             let object = arriving[id];
             let is_filled = object.parent.as_ref().is_some_and(|parent| parent.kind == Kind::MaterializedView);
-            let is_transacted = has_new_parent(id) || transacted.contains(object.create.as_str());
-            let (statement, following) = self.arrival(id, object, is_transacted);
+            let (statement, steps) = self.arrival(id, object, has_new_parent(id));
             let statement = statement.map(|(text, work)| (text, if has_new_parent(id) && !is_filled { Work::Definition } else { work }));
             let is_late = object.requirements().any(|need| late.contains(need));
-            if is_late || !following.is_empty() {
-                late.insert(id);
-            }
+            late.extend((is_late || !steps.is_empty()).then_some(id));
             let (delayed, prompt) = if is_late { (statement, None) } else { (None, statement) };
-            arrivals.transacted.extend(prompt.map(|(text, work)| Statement { object: id, phase: Phase::Create, text, work }));
-            arrivals.following.extend(delayed.map(|(text, work)| Step::Transaction { statements: vec![text.into_owned()], work }));
-            arrivals.following.extend(following);
-            (arrivals, late)
+            statements.extend(prompt.map(|(text, work)| Statement { object: id, phase: Phase::Create, text, work }));
+            following.extend(delayed.map(|(text, work)| Step { mode: Mode::Transaction(work), statements: vec![text.into_owned()], .. }).into_iter().chain(steps));
+            (statements, following, late)
         });
-        Ok(arrivals)
+        Ok((statements, following))
     }
 
-    fn arrival(&self, id: &'schema Id, object: &'schema Object, is_transacted: bool) -> (Option<(Cow<'schema, str>, Work)>, Vec<Step>) {
+    fn arrival(&self, id: &'schema Id, object: &'schema Object, has_new_parent: bool) -> (Option<(Cow<'schema, str>, Work)>, Vec<Step>) {
         let defined = |text: String| (Some((Cow::Owned(text), Work::Definition)), Vec::new());
         let created = || (Some(self.creation(id, object)), Vec::new());
         let is_exchanged = object.parent.as_ref().is_some_and(|parent| matches!(self.fates.get(parent), Some(Fate::Exchanged)));
         let validation = |constraint: &Constraint| match &object.parent {
-            Some(Id { kind: Kind::Domain, .. }) => Step::Transaction { statements: vec![constraint.validate.clone()], work: Work::Scan },
-            _ => Step::Alone { statement: constraint.validate.clone(), effects: self.effects(id, Work::Scan) },
+            Some(Id { kind: Kind::Domain, .. }) => Step { mode: Mode::Transaction(Work::Scan), statements: vec![constraint.validate.clone()], .. },
+            _ => Step { mode: Mode::Alone, statements: vec![constraint.validate.clone()], effects: self.effects(id, Work::Scan) },
         };
         match (self.fates.get(id), &object.detail) {
             (Some(Fate::Altered { statement, work, .. }), _) => (statement.clone().map(|text| (text, *work)), Vec::new()),
@@ -187,18 +179,17 @@ impl<'schema> Comparison<'schema> {
                 let [_, name, _] = split_path(&id.path).unwrap_or_default();
                 defined(self.with_privileges(id, object, &format!("ALTER MATERIALIZED VIEW {} RENAME TO {name}", object.beside(id).path)))
             }
-            (Some(Fate::Validated), Detail::Constraint(constraint)) => (None, vec![validation(constraint)]),
-            (Some(Fate::Rebuilt), Detail::Index(index)) if index.is_online => (None, vec![index.build(&index.name, true)]),
+            (Some(Fate::Finished), Detail::Constraint(constraint)) => (None, vec![validation(constraint)]),
             (_, Detail::Index(index)) if is_exchanged => defined(index.renaming(&index.temporary_name(Generation::Next), &index.name)),
-            _ if is_transacted => created(),
-            (_, Detail::Index(index)) if index.is_online => (None, vec![index.build(&index.name, false)]),
+            _ if has_new_parent => created(),
+            (_, Detail::Index(index)) if index.is_online => (None, vec![index.build(&index.name)]),
             (_, Detail::Constraint(constraint @ Constraint { is_online: true, key: None, .. })) =>
                 (Some((format!("{} NOT VALID", object.create).into(), Work::Definition)), vec![validation(constraint)]),
             (Some(Fate::Created), Detail::Constraint(Constraint { is_online: true, key: Some(key), .. })) => {
                 let (index, place) = (&key.index, key.index.id(&key.index.name));
                 let held = self.live.get(&place).filter(|_| !self.leaves(&place));
-                let build = held.is_none_or(|held| !held.is_finished()).then(|| index.build(&index.name, held.is_some()));
-                (None, build.into_iter().chain([Step::Transaction { statements: vec![key.attachment(&index.name)], work: Work::Definition }]).collect())
+                let build = held.is_none_or(|held| held.is_unfinished).then(|| index.build(&index.name));
+                (None, build.into_iter().chain([Step { mode: Mode::Transaction(Work::Definition), statements: vec![key.attachment(&index.name)], .. }]).collect())
             }
             _ => created(),
         }
@@ -228,87 +219,69 @@ impl<'schema> Comparison<'schema> {
     fn effects(&self, id: &'schema Id, work: Work) -> Vec<Effect> {
         let holders = iter::once(id).chain(self.live.get(id).and_then(|held| held.parent.as_ref()).and_then(|parent| self.dependents.get(parent)).into_iter().flatten().copied());
         let relations = holders.filter_map(|holder| self.relation(holder)).unique();
-        relations.map(|relation| Effect { relation: relation.to_owned(), blocks: Blocks::Nothing, work }).collect()
+        relations.map(|relation| Effect { relation: relation.to_owned(), work, .. }).collect()
     }
 
     // --- [TRANSACTIONS]
 
     fn transactions(&self, mut statements: Vec<Statement<'schema>>) -> Vec<Step> {
         const LARGEST_ADDITION: usize = 64;
-        let sets = self.dependent_sets();
-        let set = |statement: &Statement<'_>| sets.get(statement.object).copied();
-        let orders = self.fates.iter().map(|(id, fate)| {
-            (sets.get(id).copied(), match fate {
-                Fate::Created if !matches!(id.kind, Kind::Routine | Kind::Trigger) => Order::Addition,
-                _ if matches!(id.kind, Kind::Routine | Kind::Aggregate | Kind::Trigger) && !matches!(fate, Fate::Dropped) => Order::Routine,
-                _ => Order::Removal,
-            })
-        });
-        let orders = orders.into_grouping_map().max();
-        let is_new = |id: &'schema Id| lineage(self.declared, id).last().is_some_and(|root| matches!(self.fates.get(root), Some(Fate::Created))) && !self.locks_existing(id);
-        let additions = self.fates.keys().map(|&id| (sets.get(id).copied(), is_new(id))).into_grouping_map().fold(true, |is_new, _, is_part| is_new && is_part);
-        statements.sort_by_key(|statement| {
-            let set = set(statement);
-            (!additions.get(&set).copied().unwrap_or_default(), orders.get(&set).copied(), set, statement.phase)
-        });
-        let grouped = statements.chunk_by(|statement, next| set(statement) == set(next) || [statement, next].map(|statement| additions.get(&set(statement)) == Some(&true)) == [true; 2]);
-        let limited = grouped.flat_map(|group| {
-            let is_addition = group.first().is_some_and(|statement| additions.get(&set(statement)) == Some(&true));
-            group.chunks(if is_addition { LARGEST_ADDITION } else { usize::MAX })
-        });
-        let transactions = limited.map(|group| Step::Transaction {
+        let places = self.places();
+        let place = |statement: &Statement<'_>| places.get(statement.object).copied();
+        let is_addition = |statement: &Statement<'_>| place(statement).is_some_and(|(is_change, ..)| !is_change);
+        statements.sort_by_cached_key(|statement| (place(statement), statement.phase));
+        let grouped = statements.chunk_by(|statement, next| place(statement) == place(next) || is_addition(statement) && is_addition(next));
+        let limited = grouped.flat_map(|group| group.chunks(if group.first().is_some_and(is_addition) { LARGEST_ADDITION } else { usize::MAX }));
+        let transactions = limited.map(|group| Step {
+            mode: Mode::Transaction(group.iter().map(|statement| statement.work).max().unwrap_or_default()),
             statements: group.iter().map(|statement| statement.text.clone().into_owned()).collect(),
-            work: group.iter().map(|statement| statement.work).max().unwrap_or_default(),
+            ..
         });
         transactions.collect()
     }
 
-    fn locks_existing(&self, id: &'schema Id) -> bool {
-        let object = self.wanted(id);
-        let referenced = object
-            .into_iter()
-            .filter(|_| matches!(id.kind, Kind::Constraint | Kind::Partition | Kind::Inheritance))
-            .flat_map(|object| object.needs.iter().chain(object.rule.as_ref().and_then(|rule| rule.references.as_ref()).map(|reference| &reference.table)));
-        referenced.into_iter().any(|need| self.live.contains_key(need) && !self.leaves(need))
+    fn is_within_addition(&self, id: &'schema Id) -> bool {
+        let locking = self.wanted(id).filter(|_| matches!(id.kind, Kind::Constraint | Kind::Partition | Kind::Inheritance));
+        let locked = locking.into_iter().flat_map(|object| object.needs.iter().chain(object.rule.as_ref().and_then(|rule| rule.references.as_ref()).map(|reference| &reference.table)));
+        let is_new = lineage(self.declared, id).last().is_some_and(|root| matches!(self.fates.get(root), Some(Fate::Created)));
+        is_new && !locked.into_iter().any(|need| self.live.contains_key(need) && !self.leaves(need))
     }
 
-    fn dependent_sets(&self) -> BTreeMap<&'schema Id, usize> {
-        let changed = self.fates.keys().copied().chain(self.renames.iter().map(|rename| &rename.id)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-        let places = iter::zip(changed.iter().copied(), 0..).collect::<BTreeMap<&Id, usize>>();
-        let objects = |id: &'schema Id| [self.live.get(id), self.wanted(id)].into_iter().flatten();
-        let needed = changed.iter().flat_map(|&id| objects(id).flat_map(|object| object.requirements().chain(object.links())).map(move |need| (id, need)));
+    fn places(&self) -> BTreeMap<&'schema Id, (bool, Option<Order>, &'schema Id)> {
+        let changed = self.fates.keys().copied().chain(self.renames.iter().map(|rename| &rename.id)).collect::<BTreeSet<_>>();
+        let objects = changed.iter().flat_map(|&id| [self.live.get(id), self.wanted(id)].into_iter().flatten().map(move |object| (id, object)));
+        let needs = objects.clone().flat_map(|(id, object)| object.requirements().chain(object.links()).map(move |need| (id, need)));
         let recomputed = self.recomputed.iter().flat_map(|(&result, routines)| routines.iter().map(move |&routine| (result, routine)));
-        let mut sets = UnionFind::<usize>::new(changed.len());
-        for (place, needed) in needed.chain(recomputed).filter_map(|(id, need)| places.get(id).zip(places.get(need))) {
-            sets.union(*place, *needed);
-        }
-        let replacing = changed.iter().enumerate().flat_map(|(place, &id)| objects(id).flat_map(move |object| exclusions(id, object)).map(move |exclusion| (exclusion, place)));
-        let renaming = self.renames.iter().filter_map(|Rename { former, id, .. }| Some((id, former, *places.get(id)?)));
-        let renaming = renaming.flat_map(|(id, former, place)| [id, former].map(|id| (Exclusion::Name(Cow::Borrowed(id.path.as_str())), place)));
-        for [(exclusion, place), (next, other)] in replacing.chain(renaming).sorted_unstable().collect::<Vec<_>>().array_windows() {
-            if exclusion == next {
-                sets.union(*place, *other);
-            }
-        }
-        iter::zip(changed, sets.into_labeling()).collect()
+        let needs = needs.chain(recomputed).chain(changed.iter().map(|&id| (id, id))).filter(|(id, need)| changed.contains(id) && changed.contains(need));
+        let names = self.renames.iter().flat_map(|Rename { former, id, .. }| [former, id].map(|name| (id, Claim::Name(&name.path))));
+        let edges = chain!(needs.map(|(id, need)| (id, Claim::Object(need))), objects.flat_map(|(id, object)| claims(id, object).map(move |claim| (id, claim))), names);
+        let graph = edges.map(|(id, claim)| (Claim::Object(id), claim)).collect::<UnGraphMap<_, ()>>();
+        let places = kosaraju_scc(&graph).into_iter().flat_map(|members| {
+            let members = members.into_iter().filter_map(|member| if let Claim::Object(id) = member { Some(id) } else { None }).collect::<BTreeSet<_>>();
+            let parts = members.iter().filter_map(|&id| self.fates.get(id).map(|fate| (self.is_within_addition(id), fate.order(id.kind))));
+            let (is_new, order) = parts.reduce(|(is_new, order), (is_part, part)| (is_new && is_part, order.max(part))).unzip();
+            let place = members.first().map(|&first| (is_new != Some(true), order, first));
+            members.into_iter().filter_map(move |id| Some((id, place?)))
+        });
+        places.collect()
     }
 }
 
-fn exclusions<'schema>(id: &'schema Id, object: &'schema Object) -> impl Iterator<Item = Exclusion<'schema>> {
+fn claims<'schema>(id: &'schema Id, object: &'schema Object) -> impl Iterator<Item = Claim<'schema>> {
     let name = match &object.detail {
-        Detail::Constraint(Constraint { key: Some(IndexedKey { index, .. }), .. }) => Some(Cow::Owned(index.id(&index.name).path)),
-        Detail::Sequence(sequence) => Some(Cow::Borrowed(sequence.name.as_str())),
+        Detail::Constraint(Constraint { key: Some(IndexedKey { index, .. }), .. }) => Some(index.path.as_str()),
+        Detail::Sequence(sequence) => Some(sequence.name.as_str()),
         _ => None,
     };
-    let parent = object.parent.as_ref();
+    let is_sole = |rule: &Rule| rule.rejects_null && matches!(rule.class, RuleClass::Key | RuleClass::Exclusion | RuleClass::NotNull);
     let role = match id.kind {
-        Kind::Constraint if object.rule.as_ref().is_some_and(|rule| rule.rejects_null && matches!(rule.class, RuleClass::Key | RuleClass::Exclusion | RuleClass::NotNull)) =>
-            parent.map(Exclusion::Sole),
-        Kind::Default | Kind::Identity => parent.map(Exclusion::Value),
-        Kind::Policy | Kind::RowSecurity | Kind::ForcedRowSecurity => parent.map(Exclusion::Rows),
-        Kind::Trigger | Kind::Rule => parent.map(Exclusion::Writes),
-        Kind::Partition => object.needs.first().map(Exclusion::Bounds),
+        Kind::Constraint => object.rule.as_ref().filter(|rule| is_sole(rule)).and(Some(Kind::Constraint)),
+        Kind::Default | Kind::Identity => Some(Kind::Default),
+        Kind::Policy | Kind::RowSecurity | Kind::ForcedRowSecurity => Some(Kind::Policy),
+        Kind::Trigger | Kind::Rule => Some(Kind::Trigger),
+        Kind::Partition => Some(Kind::Partition),
         _ => None,
     };
-    chain!(id.kind.shares_names().then_some(Exclusion::Name(Cow::Borrowed(id.path.as_str()))), name.map(Exclusion::Name), role)
+    let holder = if id.kind == Kind::Partition { object.needs.first() } else { object.parent.as_ref() };
+    chain!(id.kind.shares_names().then_some(id.path.as_str()), name).map(Claim::Name).chain(role.zip(holder).map(|(role, holder)| Claim::Role(role, holder)))
 }

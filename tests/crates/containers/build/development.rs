@@ -1,6 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::nonpoison::Mutex;
@@ -12,8 +12,11 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::task::yield_now;
 use zirbana_build::{
-    Application, Archives, Build, BuildError, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, EcosystemError, Evaluation, Image, LockedRevision, Reaction, WorkingTree,
+    Application, Archives, Build, BuildError, Capture, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, EcosystemError, Evaluation, Evaluator, Image, LockedRevision, Reaction,
+    WorkingTree,
 };
+use zirbana_docker::{Docker, Host, Namespace};
+use zirbana_filesystem::Cache;
 use zirbana_registry::{AuthConfig, Client, platforms};
 
 use crate::shell;
@@ -24,23 +27,9 @@ const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0"}' > package.json
 echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
 echo 'serve()' > server.js"#;
 
-const GO: &str = r#"mkdir -p cmd assets docs/legal
-echo 'FROM golang:1.26 AS tools
-WORKDIR /app
-COPY go.mod go.su[m] ./
-RUN --mount=type=bind,source=tools.txt,target=tools.txt go mod download
-ARG GUIDE=guide
-ARG PAGE=none
-COPY docs/$GUIDE.md docs/${PAGE}.md docs/$TERMS/text.md /docs/
-FROM tools AS dev
-COPY . .
-CMD ["air"]
-FROM tools AS release
-COPY cmd ./cmd
-RUN go build ./cmd' > Dockerfile
-echo 'module shop' > go.mod; echo sums > go.sum; echo air > tools.txt; echo '*.log' > .dockerignore
-echo one > assets/logo.svg; echo 'package main' > cmd/main.go
-for page in guide page draft legal/text; do echo one > docs/$page.md; done"#;
+const FOLDERS: &str = "mkdir -p cmd assets docs/legal
+echo 'FROM scratch' > Dockerfile; echo '*.log' > .dockerignore
+for file in go.mod go.sum cmd/main.go assets/logo.svg docs/draft.md docs/legal/text.md; do echo one > $file; done";
 
 const PYTHON: &str = r#"mkdir -p schemas src/shop
 echo one > schemas/order.sql
@@ -57,20 +46,28 @@ requires = ["hatchling"]
 cache-keys = [{ file = "messages/*.proto" }, { file = "src/shop/version.py" }]' > pyproject.toml
 echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock"#;
 
-async fn followed(folder: &Path, content: Content, reaction: Reaction, earlier: Option<&Development>) -> Result<Development, BuildError> {
+async fn followed(folder: &Path, content: Content, reaction: Reaction, earlier: Option<&Development>, read: &[&str]) -> Result<Development, BuildError> {
     let platform = platforms::new(Os::Linux, Arch::Amd64, None);
-    WorkingTree::read(folder, None).await?.develop(&Image { content, .. }, &platform, reaction, earlier, async |_: Evaluation<'_>| Ok(Vec::new())).await
+    let paths = async |_: &Capture| Ok(read.iter().map(|&path| path.to_owned()).collect());
+    WorkingTree::read(folder, None).await?.develop(&Image { content, .. }, &platform, reaction, earlier, unasked, paths).await
+}
+
+async fn unasked(_: Evaluation<'_>) -> Result<Vec<u8>, BuildError> { Ok(Vec::new()) }
+
+fn synchronized(path: &str, sync: &[(&str, &str)]) -> Content {
+    let sync = sync.iter().map(|&(source, place)| (source.into(), place.to_owned())).collect();
+    Content::Dockerfile(Dockerfile { path: path.into(), develop: Some(DevelopmentStage { sync, .. }), .. })
 }
 
 async fn developed(folder: &Path, reaction: Reaction, earlier: Option<&Development>) -> Result<Development, BuildError> {
     let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    followed(folder, Content::Application(application), reaction, earlier).await
+    followed(folder, Content::Application(application), reaction, earlier, &[]).await
 }
 
 async fn installed(folder: &Path, command: Option<&NEVec<String>>) -> Result<[Digest; 3], Box<dyn Error>> {
     let (ecosystem, inputs) = (Ecosystem::Python { folder: ".".into() }, Some(["schemas".into()].into()));
     let application = Application { project: "shop".to_owned(), ecosystem, command: command.cloned(), inputs, .. };
-    let development = followed(folder, Content::Application(application), Reaction::Restart, None).await?;
+    let development = followed(folder, Content::Application(application), Reaction::Restart, None, &[]).await?;
     let installation = development.archives().nth(1).cloned().ok_or("an archive of the installation")?;
     Ok([development.image().digest(), installation, development.digest().clone()])
 }
@@ -121,7 +118,7 @@ async fn compiled_files_have_an_archive_for_each_platform_beside_one_image() -> 
     let (working, image) = (WorkingTree::read(home.path(), None).await?, Image { content: Content::Application(application), .. });
     let on = async |architecture| {
         let platform = platforms::new(Os::Linux, architecture, None);
-        working.develop(&image, &platform, Reaction::Restart, None, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
+        working.develop(&image, &platform, Reaction::Restart, None, unasked, async |_: &Capture| Ok(BTreeSet::new())).await
     };
     let (one, other) = (on(Arch::Amd64).await?, on(Arch::ARM64).await?);
     assert_eq!(one.image().digest(), other.image().digest());
@@ -244,22 +241,19 @@ async fn a_reloader_takes_the_place_of_the_build_of_its_app() -> Result<(), Box<
     assert_matches!(archived(&restart, archives.path()).await, Err(BuildError::Unoffered { .. }), "a build needs a builder");
     assert!(archived(&reload, archives.path()).await?.contains_key("app/server.js"));
     let site = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    let site = followed(home.path(), Content::Files { folder: "dist".into(), from: Some(site) }, Reaction::Reload, None).await?;
+    let site = followed(home.path(), Content::Files { folder: "dist".into(), from: Some(site) }, Reaction::Reload, None, &[]).await?;
     assert_matches!(archived(&site, archives.path()).await, Err(BuildError::Unoffered { .. }), "a file server has no reloader that builds");
     assert_eq!(restart.image().digest(), reload.image().digest(), "both run from one image");
     Ok(())
 }
 
 #[rstest]
-#[case::source_another_stage_copies("cmd/main.go", ".", "/app", false, Some("app/cmd/main.go"))]
-#[case::file_a_step_names("go.mod", ".", "/app", true, Some("app/go.mod"))]
+#[case::file_no_copy_names("cmd/main.go", ".", "/app", false, Some("app/cmd/main.go"))]
+#[case::file_a_copy_names("go.mod", ".", "/app", true, Some("app/go.mod"))]
 #[case::file_a_pattern_names("go.sum", ".", "/app", true, Some("app/go.sum"))]
-#[case::file_a_mount_names("tools.txt", ".", "/app", true, Some("app/tools.txt"))]
-#[case::manifest_no_step_names("package.json", ".", "/app", true, Some("app/package.json"))]
-#[case::file_the_default_of_an_argument_names("docs/guide.md", ".", "/app", true, Some("app/docs/guide.md"))]
-#[case::file_an_argument_of_the_build_names("docs/page.md", ".", "/app", true, Some("app/docs/page.md"))]
-#[case::file_behind_a_variable_nobody_states("docs/legal/text.md", ".", "/app", true, Some("app/docs/legal/text.md"))]
-#[case::file_beside_those("docs/draft.md", ".", "/app", false, Some("app/docs/draft.md"))]
+#[case::file_in_a_folder_a_copy_names("docs/legal/text.md", ".", "/app", true, Some("app/docs/legal/text.md"))]
+#[case::file_beside_that_folder("docs/draft.md", ".", "/app", false, Some("app/docs/draft.md"))]
+#[case::manifest_no_copy_names("package.json", ".", "/app", true, Some("app/package.json"))]
 #[case::file_beside_the_synchronized_folder("assets/logo.svg", "cmd", "/app/cmd", true, None)]
 #[case::synchronized_file("assets/logo.svg", "assets/logo.svg", "/srv/logo.svg", false, Some("srv/logo.svg"))]
 #[tokio::test]
@@ -271,11 +265,8 @@ async fn a_dockerfile_builds_again_for_what_its_steps_name_and_gets_the_rest_as_
     #[case] arrives: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
-    shell(home.path(), GO, &[]).await?;
-    let stage = DevelopmentStage { target: Some("dev".to_owned()), sync: [(source.into(), place.to_owned())].into() };
-    let arguments = [("PAGE".parse()?, "page".to_owned())].into();
-    let dockerfile = Dockerfile { path: "Dockerfile".into(), target: Some("release".to_owned()), arguments, develop: Some(stage), .. };
-    let develop = async || followed(home.path(), Content::Dockerfile(dockerfile.clone()), Reaction::Restart, None).await;
+    shell(home.path(), FOLDERS, &[]).await?;
+    let develop = async || followed(home.path(), synchronized("Dockerfile", &[(source, place)]), Reaction::Restart, None, &["/", "/go.mod", "/go.su[m]", "/docs/legal"]).await;
     let before = develop().await?;
     shell(home.path(), r#"echo edited > "$1"; echo noise > run.log"#, &[edited]).await?;
     let after = develop().await?;
@@ -287,50 +278,19 @@ async fn a_dockerfile_builds_again_for_what_its_steps_name_and_gets_the_rest_as_
     Ok(())
 }
 
-#[rstest]
-#[case::argument_over_an_earlier_variable("FROM alpine\nENV DIR=beside\nARG DIR=named\nCOPY src/$DIR /x", true, false)]
-#[case::argument_nobody_states_leaves_the_variable("FROM alpine\nENV DIR=named\nARG DIR\nCOPY src/$DIR /x", true, false)]
-#[case::argument_with_an_unknown_default_keeps_it("ARG DIR=beside\nFROM alpine\nARG DIR=$HOME\nCOPY src/$DIR /x", true, true)]
-#[case::variable_of_an_earlier_stage_over_its_argument("FROM scratch AS base\nENV DIR=named\nARG DIR=beside\nFROM base\nCOPY src/$DIR /x", true, false)]
-#[case::argument_of_an_earlier_stage("FROM scratch AS base\nARG DIR=named\nFROM base\nCOPY src/$DIR /x", true, false)]
-#[case::argument_its_base_image_may_set_too("FROM alpine AS base\nARG DIR=named\nFROM base\nCOPY src/$DIR /x", true, true)]
-#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are a variable of the Dockerfile")]
-#[case::variable_without_an_equals_sign("FROM alpine\nENV DIR named and more\nENV NAME=${DIR:+named}\nCOPY src/$NAME /x", true, false)]
-#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are a variable of the Dockerfile")]
-#[case::variable_taken_away("FROM alpine\nENV DIR=beside\nENV --unset DIR\nCOPY src/${DIR:-named} /x", true, false)]
-#[case::arguments_that_see_the_one_before("FROM alpine\nARG FIRST=named DIR=$FIRST\nCOPY src/$DIR /x", true, false)]
-#[case::variables_that_see_the_earlier_value("FROM alpine\nENV FIRST=named\nENV FIRST=beside DIR=$FIRST\nCOPY src/$DIR /x", true, false)]
-#[expect(clippy::literal_string_with_formatting_args, reason = "the braces are a variable of the Dockerfile")]
-#[case::default_in_place_of_an_empty_value("FROM alpine\nARG DIR=\nCOPY src/${DIR:-named} /x", true, false)]
-#[case::empty_value_that_is_set("FROM alpine\nARG DIR=\nCOPY src/named${DIR-beside} /x", true, false)]
-#[case::expression_without_an_answer("FROM alpine\nARG DIR=named.go\nCOPY src/${DIR%.go} /x", true, true)]
-#[case::text_in_single_quotes("FROM alpine\nARG DIR=beside\nARG TEXT='$DIR'\nCOPY src/named src/$TEXT /x", true, false)]
-#[case::escaped_reference("FROM alpine\nARG DIR=beside\nCOPY src/named src/\\$DIR /x", true, false)]
-#[case::escape_the_first_line_states("# escape=`\nFROM alpine\nARG DIR=beside\nCOPY src/named src/`$DIR /x", true, false)]
-#[case::trigger_of_an_earlier_stage("FROM scratch AS base\nONBUILD COPY src/named /x\nFROM base", true, false)]
-#[case::parent_of_the_context("FROM alpine\nCOPY ../src/named /x", true, false)]
-#[case::mount_with_options_in_capitals("FROM alpine\nRUN --mount=TYPE=bind,Source=src/named,target=/x true", true, false)]
-#[case::mount_in_quotes("FROM alpine\nRUN --mount=type=bind,source=\"src/named\",target=/x true", true, true)]
-#[case::secret_in_quotes("FROM alpine\nRUN --mount=type=secret,id=\"named\" true", false, false)]
 #[tokio::test]
-async fn a_step_reads_what_buildkit_makes_of_its_variables_and_anything_where_only_an_image_knows_one(
-    #[case] recipe: &str,
-    #[case] reads_named: bool,
-    #[case] reads_beside: bool,
-) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    shell(home.path(), "mkdir src; echo one > src/named; echo one > src/beside; printf '%s\\n' \"$1\" > Dockerfile", &[recipe]).await?;
-    let stage = DevelopmentStage { sync: [("src".into(), "/src".to_owned())].into(), .. };
-    let image = async || {
-        let dockerfile = Dockerfile { path: "Dockerfile".into(), develop: Some(stage.clone()), .. };
-        Ok::<_, BuildError>(followed(home.path(), Content::Dockerfile(dockerfile), Reaction::Restart, None).await?.image().digest())
+async fn a_dockerfile_with_synchronized_files_is_refused_while_no_engine_says_what_it_reads() -> Result<(), Box<dyn Error>> {
+    let (home, readings) = (TempDir::new()?, TempDir::new()?);
+    shell(home.path(), FOLDERS, &[]).await?;
+    let (docker, registry) = (Docker::connect(Host::socket(&readings.path().join("docker.sock")))?, Client::new(AuthConfig::default()));
+    let evaluator = Evaluator { cache: Cache::new(readings.path().join("answers"), home.path().to_owned()), namespace: Namespace::new("zirbana-build-tests"), .. };
+    let (working, platform) = (WorkingTree::read(home.path(), None).await?, platforms::new(Os::Linux, Arch::Amd64, None));
+    let develop = async |sync: &[(&str, &str)]| {
+        let paths = async |capture: &Capture| evaluator.paths(&docker, &platform, &registry, "web", capture).await;
+        working.develop(&Image { content: synchronized("Dockerfile", sync), .. }, &platform, Reaction::Restart, None, unasked, paths).await
     };
-    let before = image().await?;
-    for (file, is_read) in [("src/named", reads_named), ("src/beside", reads_beside)] {
-        shell(home.path(), "echo edited > \"$1\"", &[file]).await?;
-        assert_eq!(image().await? != before, is_read, "`{file}` in\n{recipe}");
-        shell(home.path(), "echo one > \"$1\"", &[file]).await?;
-    }
+    assert_matches!(develop(&[("cmd", "/app/cmd")]).await, Err(BuildError::Docker(failure)) if failure.is_stopped());
+    assert_matches!(develop(&[]).await, Ok(_), "nobody is asked for a Dockerfile that is built whole");
     Ok(())
 }
 
@@ -338,9 +298,8 @@ async fn a_step_reads_what_buildkit_makes_of_its_variables_and_anything_where_on
 async fn a_file_arrives_at_the_place_of_each_synchronized_folder_around_it() -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), "mkdir -p api/settings; echo 'FROM scratch\nCOPY api /srv/api\nCOPY api/settings /etc/api' > Dockerfile; echo text > api/settings/app.toml", &[]).await?;
-    let sync = [("api", "/srv/api"), ("api/settings", "/etc/api")].map(|(source, place)| (source.into(), place.to_owned()));
-    let dockerfile = Dockerfile { path: "Dockerfile".into(), develop: Some(DevelopmentStage { sync: sync.into(), .. }), .. };
-    let development = followed(home.path(), Content::Dockerfile(dockerfile), Reaction::Restart, None).await?;
+    let content = synchronized("Dockerfile", &[("api", "/srv/api"), ("api/settings", "/etc/api")]);
+    let development = followed(home.path(), content, Reaction::Restart, None, &["/api", "/api/settings"]).await?;
     let files = archived(&development, archives.path()).await?;
     let arrived = files.iter().filter(|(_, (text, _))| text == "text\n").map(|(path, _)| path.as_str()).collect::<Vec<_>>();
     assert_eq!(arrived, ["etc/api/app.toml", "srv/api/settings/app.toml"]);
@@ -351,7 +310,7 @@ async fn a_file_arrives_at_the_place_of_each_synchronized_folder_around_it() -> 
 async fn a_served_folder_changes_beside_its_file_server_and_brings_nothing_else() -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), "mkdir -p site/assets; echo first > site/index.html; echo mark > site/assets/logo.svg; echo beside > notes.txt", &[]).await?;
-    let site = async || followed(home.path(), Content::Files { folder: "./site".into(), from: None }, Reaction::Restart, None).await;
+    let site = async || followed(home.path(), Content::Files { folder: "./site".into(), from: None }, Reaction::Restart, None, &[]).await;
     let before = site().await?;
     shell(home.path(), "echo second > site/index.html; rm site/assets/logo.svg; echo other > notes.txt", &[]).await?;
     let after = site().await?;
@@ -369,9 +328,7 @@ async fn a_served_folder_changes_beside_its_file_server_and_brings_nothing_else(
 async fn a_folder_is_synchronized_from_the_context_of_its_dockerfile_alone() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     shell(home.path(), "mkdir api shared; echo 'FROM scratch' > api/Dockerfile; echo text > shared/word.txt", &[]).await?;
-    let stage = DevelopmentStage { sync: [("shared".into(), "/shared".to_owned())].into(), .. };
-    let dockerfile = Dockerfile { path: "api/Dockerfile".into(), develop: Some(stage), .. };
-    let refused = followed(home.path(), Content::Dockerfile(dockerfile), Reaction::Restart, None).await;
+    let refused = followed(home.path(), synchronized("api/Dockerfile", &[("shared", "/shared")]), Reaction::Restart, None, &[]).await;
     assert_matches!(refused, Err(BuildError::Ecosystem(EcosystemError::OutsideContext { path, context })) if path == Path::new("shared") && context == Path::new("api"));
     Ok(())
 }

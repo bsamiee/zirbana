@@ -183,32 +183,24 @@ impl ServiceManager {
 
     async fn journal_logs(&self, LogQuery { source, fields, start, follow }: &LogQuery) -> Result<BoxStream<'static, Result<LogItem, MachineError>>, ServiceError> {
         const READ: [&str; 4] = ["MESSAGE", "PRIORITY", "_PID", "SYSLOG_TIMESTAMP"];
-        let (services, privilege) = match source {
-            LogSource::Matches(_) => (BTreeSet::new(), Privilege::Root),
+        let (services, privilege, matches) = match source {
+            LogSource::Matches(matches) => (BTreeSet::new(), Privilege::Root, matches.iter().map(|(field, value)| format!("{field}={value}")).collect()),
             LogSource::Services { ids, login } => {
                 let services = ids.iter().cloned().collect::<BTreeSet<_>>();
                 let is_own = login.is_none() && services.iter().all(|id| id.scope == Scope::User);
-                (services, if is_own { Privilege::User } else { Privilege::Root })
+                let matches = self.unit_matches(&services, login.as_deref()).await?;
+                (services, if is_own { Privilege::User } else { Privilege::Root }, matches)
             }
         };
-        let matches = match source {
-            LogSource::Matches(matches) => matches.iter().map(|(field, value)| format!("{field}={value}")).collect(),
-            LogSource::Services { login, .. } => self.unit_matches(&services, login.as_deref()).await?,
-        };
-        let from = match start {
-            LogStart::Last(count) => format!("--lines={count}"),
-            LogStart::Since(at) => format!("--since=@{}us", at.as_microsecond()),
-            LogStart::After(cursor) => format!("--cursor={cursor}"),
+        let (from, whole, saved) = match start {
+            LogStart::Last(count) => (format!("--lines={count}"), None, None),
+            LogStart::Since(at) => (format!("--since=@{}us", at.as_microsecond()), Some("--no-tail"), None),
+            LogStart::After(cursor) => (format!("--cursor={cursor}"), Some("--no-tail"), Some(cursor.clone())),
         };
         let mentioned = Scope::ALL.into_iter().flat_map(unit_fields).map(|(field, _)| field);
         let output = format!("--output-fields={}", READ.into_iter().chain(mentioned).chain(fields.iter().map(String::as_str)).format(","));
-        let whole = (!matches!(start, LogStart::Last(_))).then_some("--no-tail");
         let words = ["journalctl", "--quiet", "--all", "--output=json", &output, &from].into_iter().chain(whole).chain(follow.then_some("--follow"));
         let lines = self.machine.with_privilege(privilege).lines(words.chain(matches.iter().map(String::as_str))).await?;
-        let saved = match start {
-            LogStart::After(cursor) => Some(cursor.clone()),
-            LogStart::Last(_) | LogStart::Since(_) => None,
-        };
         let mut journal = Journal { machine: self.machine.clone(), services, fields: fields.clone(), saved };
         Ok(lines.map_ok(move |line| stream::iter(journal.read(&line).map(Ok))).try_flatten().boxed())
     }

@@ -1,11 +1,9 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::errors::{Site, Subject};
 use crate::hosting::{Instance, SelfHostedService};
 use crate::overrides::Override;
 use crate::quantities::Size;
-use crate::reference::{Address, Declaration, Origin, declared};
 use crate::schema::{builder, record, words};
 use crate::secrets::Source;
 use crate::values::SettingValue;
@@ -19,7 +17,7 @@ pub struct Local {
     #[schemars(description = "Source of application values on this computer. Omit to inherit the backend's application source.")]
     pub secrets: Option<Source> = None,
     #[schemars(description = "Overrides for default self-hosted service implementations on the development computer.")]
-    pub self_hosted: Vec<SelfHostedService> = Vec::new(),
+    pub self_hosted: BTreeSet<SelfHostedService> = BTreeSet::new(),
     #[schemars(description = "Named local service instances. Individual requests without an assignment get their own instance.")]
     pub instances: Vec<Instance> = Vec::new(),
     #[schemars(description = "Named volumes held by the development computer's Docker engine.")]
@@ -34,14 +32,6 @@ pub struct Local {
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs to run under the development computer's service manager.")]
     pub daemons: Vec<Daemon> = Vec::new(),
-}
-
-impl Local {
-    pub(crate) fn declarations(&self) -> impl Iterator<Item = Declaration<'_>> {
-        let root = Site::from(Subject::Local);
-        let volumes = root.rows("volumes", &self.volumes).map(|(at, volume)| Declaration::new(Address::from(&volume.id), at).managed(&Origin::Create, &volume.options));
-        declared!(self, root, instances, containers, daemons).chain(volumes)
-    }
 }
 
 #[record(Copy, Default)]

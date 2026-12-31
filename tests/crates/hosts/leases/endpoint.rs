@@ -1,6 +1,6 @@
 use core::assert_matches;
 use core::cell::Cell;
-use core::future::{pending, ready};
+use core::future::pending;
 use core::{error::Error, time::Duration};
 use std::env;
 use std::io::{self, ErrorKind};
@@ -15,12 +15,11 @@ use tempfile::TempDir;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
 use zirbana_filesystem::locks::{Access, LockFile};
+use zirbana_leases::LeaseError;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::pool::{Drain, Pool, Shared};
-use zirbana_leases::server::{Broker, Unreleased};
-use zirbana_leases::{LeaseError, Refusal};
+use zirbana_leases::server::{Broker, Lent, Offer};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -35,25 +34,16 @@ impl Shared for Names {
     type Key = &'static str;
     type Value = ();
     type Error = io::Error;
-
-    fn close(&self, _: &&'static str) -> impl Future<Output = io::Result<()>> { ready(Ok(())) }
 }
 
 struct Register(Pool<Names>);
 
 impl Broker for Register {
     type Request = String;
-    type Resource = ();
-    type Values = ();
-    type Action = ();
     type Status = ();
     type Error = io::Error;
 
-    fn acquire(&self, _: String, _: CancellationToken) -> impl Future<Output = io::Result<((), ())>> { ready(Ok(((), ()))) }
-
-    fn perform(&self, (): &mut (), (): ()) -> impl Future<Output = io::Result<()>> { ready(Ok(())) }
-
-    fn release(&self, (): ()) -> impl Future<Output = Result<(), Unreleased<(), io::Error>>> { ready(Ok(())) }
+    async fn lend(&self, _: String, offer: Offer<io::Error>) -> Lent<io::Error> { offer.lend(async { Ok((async || Ok::<_, io::Error>(()), ())) }).await }
 
     fn status(&self) {}
 
@@ -124,7 +114,7 @@ async fn a_server_that_is_not_the_one_started_is_refused_and_the_started_process
 #[rstest]
 #[case::with_a_reason(
     |_: &Path| shell(r#"echo '{"jsonrpc":"2.0","id":null,"error":{"code":7,"message":"no room"}}'"#),
-    |failure: &LeaseError| matches!(failure, LeaseError::Refused(Refusal { code: 7, .. }))
+    |failure: &LeaseError| matches!(failure, LeaseError::Refused(refusal) if refusal.code() == 7)
 )]
 #[case::without_a_word(|_: &Path| shell("exit 3"), |failure: &LeaseError| matches!(failure, LeaseError::Exited { status } if status.code() == Some(3)))]
 #[case::for_want_of_its_program(|folder: &Path| Command::new(folder.join("missing")), |failure: &LeaseError| failure.kind() == ErrorKind::NotFound)]

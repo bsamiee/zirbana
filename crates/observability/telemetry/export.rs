@@ -60,6 +60,39 @@ pub enum Disposition {
     Waiting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum Answer {
+    #[strum(to_string = "HTTP {0}")]
+    Http(StatusCode),
+    #[strum(to_string = "gRPC {0}")]
+    Grpc(Code),
+}
+
+impl Answer {
+    fn disposition(self, advice: Option<Duration>) -> Disposition {
+        match (self, advice) {
+            (
+                Self::Http(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
+                | Self::Grpc(Code::Cancelled | Code::DeadlineExceeded | Code::Aborted | Code::OutOfRange | Code::Unavailable | Code::DataLoss),
+                after,
+            ) => Disposition::Retryable { after: after.unwrap_or_default() },
+            (Self::Grpc(Code::ResourceExhausted), Some(after)) => Disposition::Retryable { after },
+            (Self::Http(_) | Self::Grpc(_), _) => Disposition::Refused,
+        }
+    }
+
+    fn kind(self) -> ErrorKind {
+        match self {
+            Self::Http(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) | Self::Grpc(Code::Unauthenticated | Code::PermissionDenied) => ErrorKind::PermissionDenied,
+            Self::Http(StatusCode::REQUEST_TIMEOUT) | Self::Grpc(Code::DeadlineExceeded) => ErrorKind::TimedOut,
+            Self::Http(StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS) | Self::Grpc(Code::Aborted | Code::ResourceExhausted) => ErrorKind::ResourceBusy,
+            Self::Grpc(Code::FailedPrecondition | Code::InvalidArgument | Code::NotFound | Code::OutOfRange | Code::Unimplemented) => ErrorKind::InvalidInput,
+            Self::Http(status) if status.is_client_error() => ErrorKind::InvalidInput,
+            Self::Http(_) | Self::Grpc(_) => ErrorKind::Other,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DeliveryError {
@@ -69,25 +102,22 @@ pub enum DeliveryError {
     Encode(#[from] io::Error),
     #[error("send OTLP")]
     Transport(#[from] reqwest::Error),
-    #[error("OTLP receiver returned HTTP {status}{}", message.as_deref().map_or_else(String::new, |text| format!(": {text}")))]
-    Status { status: StatusCode, retry_after: Option<Duration>, message: Option<String> },
+    #[error("OTLP receiver returned {answer}{}", message.as_deref().map_or_else(String::new, |text| format!(": {text}")))]
+    Answered { answer: Answer, disposition: Disposition, message: Option<String> },
     #[error("OTLP request exceeded {limit} bytes")]
     RequestSize { limit: usize },
     #[error("OTLP response exceeded {limit} bytes")]
     ResponseSize { limit: usize },
-    #[error("OTLP receiver returned gRPC {code}{}", message.as_deref().map_or_else(String::new, |text| format!(": {text}")))]
-    Grpc { code: Code, message: Option<String>, disposition: Disposition },
     #[error("OTLP export exceeded its deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
-    #[error("OTLP receiver answered outside the protocol")]
-    Response(#[source] Box<dyn Error + Send + Sync>),
+    #[error("OTLP receiver answered outside the protocol: {0}")]
+    Response(String),
     #[cfg(feature = "storage")]
     #[error("read or settle a delivery")]
     Store(#[from] StoreError),
 }
 
 impl DeliveryError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Setting { .. } | Self::RequestSize { .. } => ErrorKind::InvalidInput,
@@ -95,27 +125,13 @@ impl DeliveryError {
             Self::Transport(source) if source.is_builder() => ErrorKind::InvalidInput,
             Self::Transport(source) if source.is_timeout() => ErrorKind::TimedOut,
             Self::Deadline(_) => ErrorKind::TimedOut,
-            Self::Status { status, .. } => match *status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
-                StatusCode::REQUEST_TIMEOUT => ErrorKind::TimedOut,
-                StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
-                status if status.is_client_error() => ErrorKind::InvalidInput,
-                _ => ErrorKind::Other,
-            },
-            Self::Grpc { code, .. } => match code {
-                Code::Unauthenticated | Code::PermissionDenied => ErrorKind::PermissionDenied,
-                Code::DeadlineExceeded => ErrorKind::TimedOut,
-                Code::Aborted | Code::ResourceExhausted => ErrorKind::ResourceBusy,
-                Code::FailedPrecondition | Code::InvalidArgument | Code::NotFound | Code::OutOfRange | Code::Unimplemented => ErrorKind::InvalidInput,
-                _ => ErrorKind::Other,
-            },
+            Self::Answered { answer, .. } => answer.kind(),
             #[cfg(feature = "storage")]
             Self::Store(source) => source.kind(),
             Self::Transport(_) | Self::Response(_) | Self::ResponseSize { .. } => ErrorKind::Other,
         }
     }
 
-    #[must_use]
     pub fn disposition(&self) -> Disposition {
         match self {
             Self::RequestSize { .. } | Self::ResponseSize { .. } | Self::Encode(_) => Disposition::Refused,
@@ -123,12 +139,7 @@ impl DeliveryError {
             Self::Setting { .. } | Self::Transport(_) | Self::Deadline(_) | Self::Response(_) => Disposition::Waiting,
             #[cfg(feature = "storage")]
             Self::Store(_) => Disposition::Waiting,
-            Self::Status { status, retry_after, .. } => match *status {
-                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT =>
-                    Disposition::Retryable { after: retry_after.unwrap_or_default() },
-                _ => Disposition::Refused,
-            },
-            Self::Grpc { disposition, .. } => *disposition,
+            Self::Answered { disposition, .. } => *disposition,
         }
     }
 }
@@ -137,7 +148,7 @@ impl DeliveryError {
 
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
-        let settings = Settings::new(environment);
+        let settings = Settings::new(destinations, environment);
         let mut clients = HashMap::new();
         let mut route = |signal| Route::new(signal, destinations, &settings, &mut clients);
         Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
@@ -163,3 +174,7 @@ impl OtlpExporter {
         }
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::configuration::VARIABLE_PREFIX;

@@ -10,15 +10,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use url::Url;
-use uuid::Uuid;
 use zirbana::daemon::HostDuty;
 use zirbana::decoding::read;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_backup::Subject;
+use zirbana_backup::{Archive, Listing, Subject};
+use zirbana_deployment::continuity::Backups;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
+use zirbana_object_storage::{Endpoint, REGION};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_valkey::PORT;
 
@@ -28,21 +28,10 @@ use crate::support::checkout::with;
 use crate::support::deployment::{Deployment, Plan, answering, app, internet, unrouted};
 use crate::support::machines::Machine;
 use crate::support::services::recorded_port;
-use crate::support::stores::{Answer, Tenant, archive_store_on};
+use crate::support::stores::{Answer, Archives, Tenant, archive_store_on};
 use crate::support::{Report, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Archives {
-    archives: Vec<Archive>,
-}
-
-#[derive(Deserialize)]
-struct Archive {
-    id: Uuid,
-    subject: Subject,
-}
 
 fn servers() -> Value { [("postgres", "rows"), ("kv", "keys"), ("bucket", "files")].map(|(service, name)| json!({ "service": service, "id": format!("instance:{name}") })).into_iter().collect() }
 
@@ -55,7 +44,7 @@ async fn a_release_of_one_app_leaves_another_whose_declaration_changed_and_a_pla
     const OPTIONS: [[&str; 3]; 2] = [["kv", "instance:keys", "dir"], ["bucket", "instance:files", "s3.config"]];
     let shop = Deployment::start("beside").await?;
     let [machine] = &shop.machines;
-    let sql = shop.author.path().join("sql");
+    let sql = shop.root.path().join("sql");
     fs_err::create_dir(&sql)?;
     let structured = json!({ "db": { "postgres": { "structure": "./sql" } } });
     let declare = |version: &str, resources: &Value| {
@@ -96,7 +85,7 @@ async fn an_app_with_a_refused_schema_and_one_that_asks_for_sign_in_hold_back_no
         "routes": [{ "target": "app:web/process:serve", "visibility": "private" }, { "target": "identity", "visibility": "private" }]
     });
     shop.define(&json!([blog, desk, web]), &with(shop.routed("app:web/process:serve"), &environment))?;
-    let schema = shop.author.path().join("sql");
+    let schema = shop.root.path().join("sql");
     fs_err::create_dir(&schema)?;
     let programs = async || -> Result<BTreeMap<String, String>, Box<dyn Error>> {
         let apps = machine.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::App(_)));
@@ -136,10 +125,10 @@ async fn an_app_that_left_loses_its_logins_and_none_of_its_data_although_the_sta
     left.write("left").await?;
 
     declare(&["web"])?;
-    fs_err::remove_dir_all(EngineHome::User(&shop.path("home")).path(Location::Store))?;
+    fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store))?;
     shop.converge().await?;
     let recovered = shop.state().await?;
-    let [current, administrator] = [Tenant::recorded(&recovered, "web")?.through(machine).await?, Tenant::administrator(&recovered, "web", "desk")?.through(machine).await?];
+    let [current, administrator] = [Tenant::recorded(&recovered, "web")?.through(machine).await?, Tenant::administrator(&machine.docker, &recovered, "web", "desk").await?.through(machine).await?];
     assert_eq!(left.read().await?, [Answer::Refused, Answer::Refused, Answer::Refused], "logins of the app that left");
     assert_eq!(administrator.read().await?, held("left"), "data of the app that left");
     assert_eq!(current.read().await?, held("stayed"), "data of its neighbor on the same servers");
@@ -151,7 +140,7 @@ async fn an_app_that_left_loses_its_logins_and_none_of_its_data_although_the_sta
 async fn a_scheduled_archive_brings_the_latest_rows_back_after_retention_removed_the_others() -> Result<(), Box<dyn Error>> {
     let docs = Deployment::on("scheduled", ["web", "vault"]).await?;
     let [web, vault] = &docs.machines;
-    let (endpoint, [writer, deletion], _joined) = archive_store_on(&docs.network, "archives").await?;
+    let Archives { endpoint, writer, deletion, joined: _joined, .. } = archive_store_on(&docs.network, "archives").await?;
     let schedule = json!({ "every": "1d", "keep": "1ms" });
     let resources = with(Tenant::resources(&json!({})), &json!({ "cart": { "kv": { "copies": { "omit": ["session:*"] } } } }));
     let place = ["app:docs/process:serve", "instance:rows", "instance:keys", "instance:files"].map(|workload| json!({ "workload": workload, "on": "machine:web" }));
@@ -168,7 +157,7 @@ async fn a_scheduled_archive_brings_the_latest_rows_back_after_retention_removed
     let tenant = Tenant::recorded(&docs.state().await?, "docs")?.through(web).await?;
     let ran = |machine: &Machine, duty: HostDuty| machine.exec(&["systemctl", "start", &format!("{}{duty}.service", service_prefix(&docs.project))]).map_err(|failure| format!("{duty}: {failure}"));
     let archived = async |form: &[&str]| -> Result<BTreeMap<String, Archive>, Box<dyn Error>> {
-        let Archives { archives } = read(succeeded(engine(&[&["backup", "list", "production", "--json"], form].concat()).await?)?.as_bytes())?;
+        let Backups { listing: Listing { archives, .. }, .. } = read(succeeded(engine(&[&["backup", "list", "production", "--json"], form].concat()).await?)?.as_bytes())?;
         let count = archives.len();
         let latest = archives.into_iter().map(|archive| (archive.subject.name.clone(), archive)).collect::<BTreeMap<_, _>>();
         (latest.len() == count).then_some(latest).ok_or_else(|| format!("{count} archives, where retention keeps one of each source").into())
@@ -183,9 +172,9 @@ async fn a_scheduled_archive_brings_the_latest_rows_back_after_retention_removed
     ran(vault, HostDuty::BackupPrune)?;
     let kept = archived(&[]).await?;
     assert_eq!(kept.keys().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["0", "bucket", "docs_db"]), "the key-value store, bucket and database the schedule covers");
-    let Archive { id, subject: Subject { service, name } } = kept.get("docs_db").ok_or("the schedule left no archive of the database")?;
-    let until = (Timestamp::now() + SignedDuration::from_hours(1)).to_string();
-    let restore = ["backup", "restore", "production", service, "--database", name, "--archive", &id.to_string(), "--keep-until", &until, "--apply"];
+    let Archive { id, subject: Subject { service, name }, .. } = kept.get("docs_db").ok_or("the schedule left no archive of the database")?;
+    let (database, id, until) = (format!("{service}/{name}"), id.to_string(), (Timestamp::now() + SignedDuration::from_hours(1)).to_string());
+    let restore = ["backup", "restore", "production", &database, &id, "--keep-until", &until, "--apply"];
     succeeded(engine(&restore).await?)?;
     let [rows, cart, file] = tenant.read().await?;
     assert_eq!(
@@ -250,7 +239,7 @@ async fn a_signed_address_of_a_bucket_on_another_machine_is_good_with_and_withou
     assert_eq!((endpoint.scheme(), endpoint.host_str()), ("https", Some(data.address().to_string().as_str())), "what the app gets for a bucket behind an open network");
 
     let (id, secret) = (variable("ACCESS_KEY_ID").await?, variable("SECRET_ACCESS_KEY").await?);
-    let store = |url: &str| ObjectStorage::compatible(&Endpoint::compatible(url, REGION), AccessKey { id: &id, secret: &secret, session_token: None });
+    let store = |url: &str| Endpoint::new(url, REGION).open(AccessKey { id: &id, secret: &secret, session_token: None });
     let port = endpoint.port().and_then(|port| port.try_into().ok()).ok_or("the bucket has no port")?;
     let beside = store(&format!("http://127.0.0.1:{}", data.forward(port).await?));
     beside.s3().put_object().bucket(&bucket).key("word").body(ByteStream::from_static(b"ochre")).send().await?;

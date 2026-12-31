@@ -5,8 +5,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, postgres::PgAdvisoryLock, types::Json};
 
-use super::catalog::{Id, Interface};
+use super::catalog::{Catalog, Id, Interface};
 use super::changes::Fill;
+use super::digest;
 use super::installation::{Privileges, SchemaObjects};
 use crate::{errors::PostgresError, hazards::Hazard, server::rolled_back};
 
@@ -107,7 +108,13 @@ impl Records {
         Ok(rolled_back(transaction, records).await?)
     }
 
+    pub(crate) fn stage(&self, catalog: &Catalog, excluded: &BTreeSet<Id>) -> String { digest([catalog.stage(excluded), serde_json::json!(self.renames).to_string()]) }
+
     pub(crate) fn interface(&self, version: &str) -> Option<&Interface> { self.versions.get(version).map(|recorded| &recorded.interface).or_else(|| self.former.get(version)) }
+
+    pub(crate) fn interfaces<'version>(&self, versions: impl IntoIterator<Item = &'version String>) -> BTreeMap<String, Interface> {
+        versions.into_iter().filter_map(|version| Some((version.clone(), self.interface(version)?.clone()))).collect()
+    }
 
     pub async fn exclude(connection: &mut PgConnection, undeclared: impl IntoIterator<Item = &Id>) -> Result<(), PostgresError> {
         let excluding = sqlx::query("INSERT INTO schema_versions.exclusion SELECT unnest($1::text[]) ON CONFLICT DO NOTHING").bind(undeclared.into_iter().map(Id::to_string).collect_vec());

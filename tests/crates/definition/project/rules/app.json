@@ -225,7 +225,7 @@
     ],
     "environments": [
         { "id": "environment:everything" },
-        { "id": "environment:listed", "apps": [{ "related": "app:resize" }, { "refused": "app:ghost" }, { "refused": "app:resize" }] },
+        { "id": "environment:listed", "apps": { "refused": ["app:resize", "app:ghost"], "names": ["ghost"] } },
         { "id": "environment:preview", "apps": ["app:left", "app:pair"] },
         { "id": "environment:production", "apps": ["app:mail", "app:shop", "app:left", "app:right"] }
     ]

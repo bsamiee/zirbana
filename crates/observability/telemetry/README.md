@@ -27,7 +27,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use zirbana_telemetry::export::{Destination, Destinations};
-use zirbana_telemetry::metrics::{Instrument, Series, metrics, number};
+use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
 use zirbana_telemetry::signals::resource_metrics;
 use zirbana_telemetry::storage::{Query, SeriesFilter};
 use zirbana_telemetry::{Batch, OtlpExporter, ServiceIdentity, TelemetryStore};
@@ -35,9 +35,9 @@ use zirbana_telemetry::{Batch, OtlpExporter, ServiceIdentity, TelemetryStore};
 pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
     let store = TelemetryStore::new(Path::new("observations.sqlite3"));
     let now = Timestamp::now();
-    let series = Series { time: now, start: None, name: "queue.depth", unit: "{job}", instrument: Instrument::Gauge };
+    let points = Observation { time: now, start: None }.points([], [("queue.depth", "{job}", Instrument::Gauge, Some(number(depth)))]);
     let service = ServiceIdentity::new("shop", "production", "orders");
-    let batch = Batch::from_iter([resource_metrics(service.attributes(), metrics([series.point(number(depth), [])]))]);
+    let batch = Batch::from(resource_metrics(service.attributes(), metrics(points)));
     store.record(&batch, now, None, &["collector"]).await?;
 
     let destination = Destination { endpoint: "https://otlp.example.com".parse()?, protocol: None };
@@ -46,8 +46,8 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
     for refused in &export.refused {
         eprintln!("lost {} records of batch {}: {}", refused.records, refused.sequence, refused.reason);
     }
-    for failure in &export.failures {
-        eprintln!("{} wait: {}", failure.signal, failure.error);
+    for (signal, error) in &export.failures {
+        eprintln!("{signal} wait: {error}");
     }
 
     let filter = SeriesFilter { metric: Some("queue.depth".to_owned()), step: Some("5m".parse()?) };
@@ -58,7 +58,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`signals` alone is on by default. It holds the batches and their conversions, and every other feature includes it. Without it, the package is `Protocol`, the names of the OTLP protocols, and `schema` describes them as JSON Schema.
+`signals` alone is on by default. It holds the batches and their conversions, and every other feature includes it. Without it, the package is `Protocol`, the names of the OTLP protocols, and `Traffic`: how many requests succeeded, failed or are unknown, and a [`Histogram`](#04-histograms) of how long they took. `schema` describes them as JSON Schema.
 
 | [INDEX] | [FEATURE]    | [ADDS]                                                                  |
 | :-----: | :----------- | :---------------------------------------------------------------------- |
@@ -67,7 +67,6 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 |  [03]   | `prometheus` | `prometheus::Scraper`, which reads Prometheus and OpenMetrics endpoints |
 |  [04]   | `storage`    | `TelemetryStore` with its queries                                       |
 |  [05]   | `serve`      | `TelemetryServer`. Includes `export`, `receive` and `storage`           |
-|  [06]   | `viewer`     | Page that shows the store at `/` of the server. Includes `serve`        |
 
 ## [02]-[ORIGIN]
 
@@ -91,7 +90,7 @@ OpenTelemetry has no attribute for a working copy or a declared process, so thes
 
 Programs without an exporter can still be read. `output_record` makes a log record of a line they print. When the line is a JSON object, the record takes its message, severity, trace, span and exception from it, under the names that pino, structlog, `tracing`, Serilog and the .NET console formatter use. Any other line is its own body, with the severity it begins with.
 
-`record_journal` stores a line that states no severity as an error when it comes from `stderr`, and as information when it comes from `stdout`. The lines of a stack trace that Python, Node, .NET or Rust prints become one record when they come in one call. It names the exception, its message and the frame in the app's own code. A trace whose lines come in separate calls is split, so collect lines for a moment before you store them.
+`record_journal` stores a line that states no severity as an error when it comes from `stderr`, and as information when it comes from `stdout`. The lines of a stack trace that Python, Node, .NET or Rust prints become one record when they come in one call. It names the exception, its message and the frame in the app's own code. `follow_journal` stores the entries of a stream and waits up to 100 ms for lines that belong together.
 
 ## [03]-[QUERIES]
 
@@ -107,6 +106,7 @@ Each `Query` selects an origin, a route and a period, and its filter picks the r
 |  [06]   | `ReleaseFilter` | Requests, latencies and restarts of releases by period             |
 |  [07]   | `CopyFilter`    | Latest value and rate of a metric for each container of a process  |
 |  [08]   | `SeriesFilter`  | Metrics over time                                                  |
+|  [09]   | `QueueFilter`   | Batches that wait for their export, by destination and signal      |
 
 This function follows the failures of one session and prints the trace of each, down to the exception. It needs one more dependency.
 
@@ -140,11 +140,14 @@ pub async fn watch_failures(store: &TelemetryStore, session: String) -> Result<(
 }
 ```
 
-- Queries cover the hour before `now` unless you state `since` and `until`. One that names a trace or a position covers all time
-- Each returns at most 100 records unless you set `limit`. `Page::omitted` counts the rest
+- Queries cover the hour before `now` unless you state `since` and `until`
+- Those that name a trace or a position cover all time, as does `QueueFilter`
+- Each returns every match unless you set `limit`. `Page::omitted` then counts the rest
 - For batches, `Page::omitted` is the sequence to continue from with `BatchFilter::before`
-- `follow` yields the current page, then a page each time records arrive that match
-- Pages of routes, releases and copies after a position have those something arrived for since, each over the period of the query
+- Programs that learn the kind of a report at run time pass a `FilterVisitor` to `QueryKind::visit`, which calls it with the filter of that kind
+- `Filter::report` puts the page of any filter into a `QueryReport`
+- `follow` yields the current page, then a page each time records arrive that match. After a failure, it goes on from the last one
+- Pages of routes, releases, copies and queues after a position have those something arrived for since, each over the period of the query
 - What this store or a clone of it writes is reported at once, and what other processes write within a second
 - `Page::after` is the position of a page. Give it to `Query::after` to read or follow what arrived later, whatever time the records state
 - `trace` takes a trace ID, or a UUID such as the one of a release
@@ -169,7 +172,7 @@ When spans share a start time, trace and span ID within a namespace, environment
 
 When a series predates the query, its first reading establishes the starting counts. One that appears beside others of its resource starts at zero. A start time between readings or a decrease in any bucket marks a reset. Correcting a start time before both readings preserves the measured increase.
 
-`Latency` has the percentiles in seconds. Each is an [`Estimate`](#04-histograms) with the bounds of its bucket, and spans give the exact value in all of them. `Latency::error_rate` leaves unknown calls out.
+`Latency` has the percentiles in seconds. Each is an [`Estimate`](#04-histograms) with the bounds of its bucket, and spans give the exact value in all of them. `outcomes` counts the requests that succeeded, failed or are unknown, and `Outcomes::error_rate` leaves the unknown ones out.
 
 ### [03.2]-[RELEASES]
 
@@ -182,11 +185,11 @@ It takes the requests of the first source that has any, and `source` names it:
 
 For a release, the proxy counts what it passed on. For all together, it counts what visitors sent, with the requests it refused itself.
 
-Each `RequestPeriod` covers one `step` from its `since`, a minute by default, with the requests that succeeded and failed and the latencies of those that did not fail. All periods of both releases have the same bounds, those where every histogram is certain.
+`periods` has a `RequestPeriod` for each `step`, a minute by default, by the time it starts. Its `traffic` counts the requests that succeeded and failed, and has the latencies of those that did not fail in the buckets their source reported. Adding histograms keeps the bounds that all of them have.
 
-- No periods: nobody read the release. `latest` is the time of its last reading
+- No periods: nobody read the release. `latest` is the time of its last reading, and `latest_batch` the batch it came in
 - Periods with counts of 0: somebody read it, and no request came
-- `outcomes` is absent where the proxy missed the status of gRPC calls and neither histograms nor spans of the app have it
+- `outcomes` has `unknown` calls where the proxy missed the status of gRPC calls and neither histograms nor spans of the app have it
 - `counted_after` is the last step before those whose requests a period holds. It lies further back when readings were missed
 - Readings of the app stand in for the proxy where they cover all steps its periods hold and share none with a period it judged
 - Requests between the last reading before `since` and the first after it are in no period. Begin 1 step earlier, and leave the first period out
@@ -196,15 +199,15 @@ Parts of a release can lie in different stores, such as its requests on one mach
 
 ### [03.3]-[COPIES]
 
-`CopyFilter` lists every container of the origin that sent anything in the period. `reading` has the latest value, the rate since the reading before and the age, added over the series of the container. It is absent where the metric is.
+`CopyFilter` lists every container of the origin that sent anything in the period. `reading` has the latest value, the rate since the reading before and the age, added over the series of the container. When metrics of one name state more than one `container.id`, the container read last counts alone. It is absent where the metric is. With `share_of`, value and rate are shares of the latest value of another metric, such as `container.cpu.time` of `container.cpu.limit`.
 
 ## [04]-[HISTOGRAMS]
 
-`metrics::Histogram` holds explicit buckets, exponential histograms of OTLP and native histograms of Prometheus alike. `Point::distribution` reads it from a metric.
+`Histogram` holds explicit buckets, exponential histograms of OTLP and native histograms of Prometheus alike. `Point::distribution` reads it from a metric. Durations collect into one, as do pairs of an upper bound and its count, with `Duration::MAX` for the last bucket.
 
 ```rust
-use zirbana_telemetry::Batch;
-use zirbana_telemetry::metrics::{Histogram, points};
+use zirbana_telemetry::metrics::points;
+use zirbana_telemetry::{Batch, Histogram};
 
 pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f64)> {
     let read = |batch: &Batch| batch.metrics().flat_map(|(_, metric)| points(metric)).filter_map(|point| point.distribution()?.value).sum::<Histogram>();
@@ -216,11 +219,12 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 - `+` adds histograms and keeps the bounds at which both counts are certain. Exponential ones meet at the coarser scale
 - `growth` is what came between readings. Fewer values than before are a new count
 - `quantile` and `share` return an `Estimate` with the bounds that are certain. One is absent where the bucket is open
+- `exact` counts the values up to a bound where the buckets tell, and `within` gives the least and the most there can be
 - Inside a bucket the estimate is linear for explicit bounds and logarithmic for exponential ones
 
 ## [05]-[STORE]
 
-`record` returns after the batch and its deliveries are on disk. `record_journal` stores the entries a program reads from a journal and their last position in one transaction. After a restart the program resumes from `position`. When it reads the entry at that position again, everything up to it is skipped. Positions are opaque, so give each entry its own and keep one ordered reader per journal. When entries exceed the size limit together, they are stored in parts. For one that exceeds it alone, the caller supplies a record that takes its place.
+`record` returns after the batch and its deliveries are on disk. `record_journal` stores the entries a program reads from a journal and their last position in one transaction. After a restart the program resumes from `position`. `follow_journal` does this for a stream of entries, until the stream ends or fails. When it reads the entry at that position again, everything up to it is skipped. Positions are opaque, so give each entry its own and keep one ordered reader per journal. When entries exceed the size limit together, they are stored in parts. For one that exceeds it alone, the caller supplies a record that takes its place.
 
 - By default each batch expires 7 days after the `received` time you pass, even when a receiver is offline
 - Recording the same batch and ID again locally extends retention. Records without a timestamp keep the first receipt time
@@ -236,12 +240,14 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 - Processes on one computer can share the file. A write that waits for more than 5 seconds fails
 - Use one package version across processes sharing the file
 - Schema changes copy rows by column name. Unmapped populated columns or constraint conflicts leave the original file intact
+- After such a change, the next read or write builds the index again, batch by batch, also in a store that was open before
+- Interrupted work goes on with the read or write after it
 
 ## [06]-[EXPORT]
 
 `record` takes the names of the destinations that are to get the batch. You choose these names. `deliver` sends one destination what it has not received yet. Nothing is sent between your calls, so call it on a schedule or after each `record`. A `TelemetryServer` calls it for you.
 
-`deliver` claims one pending batch at a time per signal and sends up to 128 per signal in parallel with the other signals. Another sender can resume an interrupted delivery once its timeout and a five-second grace period pass. Inspect `pending`, `failures` and `refused` even when the call succeeds. When another sender took over a batch meanwhile, the report counts the acceptance and records the lost claim in `failures`. The queue then keeps what the other sender learned.
+`deliver` claims one pending batch at a time per signal and sends up to 128 per signal in parallel with the other signals. Another sender can resume an interrupted delivery once its timeout and a five-second grace period pass. Inspect `pending`, `failures` and `refused` even when the call succeeds. When another sender took over a batch meanwhile, the report counts the acceptance and records the lost claim in `failures`. The queue then keeps what the other sender learned. `failures` has the error that ended the delivery of a signal.
 
 | [INDEX] | [ANSWER]                                                               | [BATCH]                                 |
 | :-----: | :--------------------------------------------------------------------- | :-------------------------------------- |
@@ -251,15 +257,16 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 |  [04]   | Permanent gRPC errors and `RESOURCE_EXHAUSTED` without a time to retry | In `refused`, never sent again          |
 |  [05]   | Request or answer over its limit, 64 MiB and 4 MiB by default          | In `refused`, never sent again          |
 |  [06]   | No answer within 10 seconds by default, or a network outage            | In `failures`, waits for the next call  |
+|  [07]   | None, as the stored batch cannot be unpacked                           | In `refused`, never sent again          |
 
 - Only this one call names a refused batch, so log it. The store owes it to that destination no longer
 - `Destinations::identify_batches` sends a batch identity so a `TelemetryServer` keeps one copy when a sender retries after a lost reply
 - `Acceptance::store` is the ID of the store behind a `TelemetryServer`, which `TelemetryStore::identity` returns there
 - Call `abandon` to cancel deliveries for a retired destination
 
-Read `QueueQuery` for the state of the queues: pending batches and bytes, history among them, the oldest pending receipt, the last attempt, next availability, failure and cumulative dropped and refused batch counts by destination and signal.
+`QueueFilter` reports each queue: pending batches and bytes, history among them, the oldest pending receipt, the last attempt, next availability, failure and cumulative dropped and refused batch counts. The origin and period of the query choose the pending batches that count.
 
-`OtlpExporter::new` uses endpoints and headers from `Destinations` first, then the `OTEL_EXPORTER_OTLP` environment variables. Variables also set compression, certificates and timeout. `Destinations::variables` returns the endpoints, protocols and headers as such variables for another program, with the header values in plain text. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
+`OtlpExporter::new` uses endpoints and headers from `Destinations` first, then the `OTEL_EXPORTER_OTLP` environment variables. Variables also set compression, certificates and timeout. `Destinations::variables` returns the endpoints, protocols and headers as such variables for another program, with the header values in plain text. `Destinations::beside` leaves out the signals for which that program already names an endpoint. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
 
 ### [06.1]-[STORES_WITH_THE_SAME_HISTORY]
 
@@ -275,7 +282,8 @@ Read `QueueQuery` for the state of the queues: pending batches and bytes, histor
 - Another store ID behind the endpoint is another history, as after the loss of a machine. It gets everything again
 - What exceeds the backlog limit becomes history for a store, and is dropped for any other destination
 - Stores that left the declaration are served from the endpoint `subscribe` returns, until they have all or the batches expire
-- Any other destination that left loses what waits for it
+- What waits for any other destination that left goes as new batches to the declared store with the lowest position
+- Without a declared store, such batches are lost
 - `QueueStatus::history` counts the batches still to be copied. A store has everything when `pending` is 0
 
 Stores with the same history can pass it on to one collector outside, which gets each batch once. State their order in `Subscription::History::position`. The store with the lowest position takes a batch together with the debt to the destinations behind it. The others get a copy afterwards, which they store and pass on to nobody. While the first one does not answer, the next one takes new batches with their debt, and the first gets copies of these once it is back.
@@ -283,6 +291,7 @@ Stores with the same history can pass it on to one collector outside, which gets
 - Batches this store itself owes to a destination without a store, such as the collector outside, go to all stores as copies
 - What a store took and had not passed on when it was lost waits there until it is back. The other stores hold it, and do not pass it on
 - Batches can go to the collector twice when the first store took them and its answer was lost
+- When no store answered for a time, those that come back together can each take what waited, so the collector gets it from each
 
 Receivers compare source receipt times, so an older copy cannot replace a newer batch with the same identity. New batches age from first receipt there. History keeps its original receipt time and skips onward delivery.
 
@@ -383,13 +392,13 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 
 One port accepts OTLP and answers queries at `/query/<kind>`. It has no login and no TLS, so whoever reaches the address can read and write the store. For another address than loopback, put `TelemetryServer::router` behind a login in your own `axum` server.
 
-`serve::fetch` puts a query or a `QueueQuery` to a server by its URL and returns what `TelemetryStore::read` returns there. `Limits` bound the time and the size of the response. Over HTTP, the fields of the query are its parameters, and a report refuses a parameter it does not have. `route` is an HTTP path such as `/orders`, or a host and path such as `api.example.org/orders`.
+`serve::fetch` puts a query to a server by its URL and returns what `TelemetryStore::read` returns there. `Limits` bound the time and the size of the response. Over HTTP, the fields of the query are its parameters, and a report refuses a parameter it does not have. `route` is an HTTP path such as `/orders`, or a host and path such as `api.example.org/orders`.
 
 Requests for `text/event-stream` follow the query. Each event holds a page and its position as the event ID, so an `EventSource` resumes where it stopped. The streams end when the server shuts down.
 
 Bind the listener before you serve, and `local_addr` tells its address. `Destinations::from` with the URL that reaches it, then `variables`, gives the settings with which another program sends its signals there.
 
-With `viewer`, the page at `/` follows failures, traces, logs, requests and the use of each copy, grouped by checkout, session and process. `/?trace=<id>` opens one trace as a timeline with its exceptions and logs.
+`TelemetryServer` shows a page at `/`. It follows failures, traces, logs, requests and the use of each copy, grouped by checkout, session and process. `/?trace=<id>` opens one trace as a timeline with its exceptions and logs.
 
 ### [07.2]-[FORWARDING]
 
@@ -402,6 +411,7 @@ While `serve` runs, it calls `deliver` independently for each destination. It dr
 Senders get a success once their batch is stored. They can lose records when the server refuses data or accepts only part of it.
 
 - They drop a malformed batch, one over 64 MiB and one in another format. `Limits` changes the size
+- One whose ID and age cannot be read is refused as well, since it would be stored a second time without them
 - They send it again after HTTP 503, when it took over 10 seconds or the write failed, as on a full disk
 - Repeating a batch without its identity after a lost answer leaves both copies in the store
 - `/metrics` adds pending batches and bytes, dropped deliveries and export refusals per signal and destination
@@ -424,8 +434,9 @@ Senders get a success once their batch is stored. They can lose records when the
 - When a native histogram contradicts itself, its classic buckets take its place
 - Counts of a float histogram are read when they are whole numbers
 - Series that OTLP cannot hold are left out and named in `Scrape::errors`, such as gauge histograms and fractional counts
-- `Scrape::attributed` puts all series under the identity you give
-- Labels `job` and `instance` that say something else than this identity stay as `prometheus.job` and `prometheus.instance`
+- `Target::resource` describes what you scrape. The labels `job` and `instance` and those of `target_info` add what it leaves open
+- Where they contradict it, it wins, and `job` and `instance` stay as `prometheus.job` and `prometheus.instance`
+- With `honor_labels` the labels win, as with this setting in Prometheus, and each `job` and `instance` becomes a resource of its own
 
 ## [09]-[LIMITS_OF_QUERIES]
 

@@ -123,13 +123,10 @@ impl KubernetesError {
         }
     }
 
-    #[must_use]
     pub fn status(&self) -> Option<&Status> { if let Self::Status(status) = self { Some(status) } else { None } }
 
-    #[must_use]
     pub fn is_transient(&self) -> bool { matches!(self.kind(), ErrorKind::ConnectionAborted | ErrorKind::ResourceBusy | ErrorKind::TimedOut | ErrorKind::Other) }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Failed { status: ExitStatus::Exited(129..) | ExitStatus::Signalled(_), .. }

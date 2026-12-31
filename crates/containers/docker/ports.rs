@@ -23,10 +23,8 @@ pub struct ContainerPort {
 }
 
 impl ContainerPort {
-    #[must_use]
     pub const fn tcp(number: NonZero<u16>) -> Self { Self { number, protocol: PortSummaryTypeEnum::TCP } }
 
-    #[must_use]
     pub fn parse(key: &str) -> Option<Self> {
         let (number, protocol) = key.split_once('/').unwrap_or((key, ""));
         let protocol = match protocol.to_ascii_lowercase().parse().ok()? {
@@ -45,10 +43,8 @@ pub struct PublishedPort {
 }
 
 impl PublishedPort {
-    #[must_use]
     pub const fn tcp(container: NonZero<u16>, address: IpAddr, port: Option<NonZero<u16>>) -> Self { Self { container: ContainerPort::tcp(container), address: Some(address), port } }
 
-    #[must_use]
     pub fn socket(&self) -> Option<SocketAddr> { Some(SocketAddr::new(self.address?, self.port?.get())) }
 
     fn overlaps(&self, other: &Self) -> bool {

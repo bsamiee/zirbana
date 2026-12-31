@@ -4,10 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
+from zirbana import _values
 lazy import zirbana
 lazy from zirbana._lists import ListOf
-lazy from typing import NotRequired, TypedDict
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Droplet", "Launch", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
 
@@ -24,7 +26,7 @@ class Launch(TypedDict, closed=True):
     """VPC UUID. Omit to use the regional default VPC."""
 
 
-class Droplet(Declaration):
+class Droplet(_values.Declaration):
     """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
@@ -45,14 +47,14 @@ def droplet(
         launch: Image and network of the Droplet to create.
         region: A region slug. Omit it to discover the size in every offered region. Required with `launch`.
     """
-    return build(
+    return _values.build(
         Droplet,
         {"size": size, "credential": credential, "launch": launch, "region": region},
         tag="digitalocean.droplet",
     )
 
 
-class Postgres(Declaration):
+class Postgres(_values.Declaration):
     """DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
 
     __slots__ = ()
@@ -72,14 +74,14 @@ def postgres(
         size: The database plan size slug.
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
-    return build(
+    return _values.build(
         Postgres,
         {"region": region, "size": size, "admits": admits, "credential": credential},
         tag="digitalocean.postgres",
     )
 
 
-class Spaces(Declaration):
+class Spaces(_values.Declaration):
     """DigitalOcean Spaces for app object storage. Provisioning is unavailable."""
 
     __slots__ = ()
@@ -92,10 +94,10 @@ def spaces(*, region: str, credential: str | None = None) -> Spaces:
         region: Provider region for the bucket.
         credential: Credential variable prefix for the provider account.
     """
-    return build(Spaces, {"region": region, "credential": credential}, tag="digitalocean.spaces")
+    return _values.build(Spaces, {"region": region, "credential": credential}, tag="digitalocean.spaces")
 
 
-class Vpc(Declaration):
+class Vpc(_values.Declaration):
     """DigitalOcean VPC network in one region."""
 
     __slots__ = ()
@@ -103,10 +105,10 @@ class Vpc(Declaration):
 
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """DigitalOcean VPC network in one region."""
-    return build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
+    return _values.build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
 
 
-class Zone(Declaration):
+class Zone(_values.Declaration):
     """DigitalOcean DNS zone in the account selected by the credentials."""
 
     __slots__ = ()
@@ -133,7 +135,7 @@ def zone(
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(
+    return _values.build(
         Zone,
         {
             "id": f"zone:{domain}",

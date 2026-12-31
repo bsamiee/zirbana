@@ -16,8 +16,9 @@ use zirbana_machine::commands::shell;
 use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError, ShellSession};
 use zirbana_ssh::{Client, ClientConfig};
-use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
+
+use super::start;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,8 +30,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 async fn one_worker_at_a_time_holds_a_lock_across_connections_users_and_programs() -> Result<(), Box<dyn Error>> {
     const ADD: &str = r#"read -r count <"$1"; sleep 0.05; echo "$((count + 1))" >"$1""#;
     const GUARDED: &str = r#"case $(uname -s) in Darwin) exec lockf -k "$@";; *) exec flock -- "$@";; esac"#;
-    let (container, client) = Container::start().await?;
-    let (here, first, second, home) = (Machine::LOCAL, Machine::from(client), Machine::from(container.connect().await?), TempDir::new()?);
+    let (container, first) = start().await?;
+    let (here, second, home) = (Machine::LOCAL, Machine::from(container.connect().await?), TempDir::new()?);
     let [first_root, second_root] = [&first, &second].map(Machine::root);
     let remote = [(&first, &first), (&first_root, &first), (&second, &second), (&second_root, &second)];
     for (folder, callers) in [(home.path(), [(&here, &here); 4]), (Path::new("/home/trial"), remote)] {
@@ -55,8 +56,8 @@ async fn a_lock_returns_when_its_connection_or_its_caller_goes_and_no_work_runs_
             parent=$(sed -n 's/^PPid:[[:space:]]*//p' "$process/status")
             case $(cat "/proc/$parent/comm") in sshd*) kill -KILL "$parent";; esac
         done"#;
-    let (_container, client) = Container::start().await?;
-    let (machine, lock) = (Machine::from(client), Path::new("locks/host"));
+    let (_container, machine) = start().await?;
+    let lock = Path::new("locks/host");
     let severed = async {
         machine.root().exec(shell(SEVER).args(["/home/trial/locks/host"])).await?;
         pending::<Result<(), MachineError>>().await
@@ -83,8 +84,8 @@ async fn a_lock_returns_when_its_connection_or_its_caller_goes_and_no_work_runs_
 
 #[tokio::test]
 async fn a_holder_that_falls_silent_loses_its_lock_and_learns_it() -> Result<(), Box<dyn Error>> {
-    let (container, client) = Container::start().await?;
-    let (machine, lock) = (Machine::from(client), Path::new("locks/host"));
+    let (container, machine) = start().await?;
+    let lock = Path::new("locks/host");
     let config = ClientConfig { keepalive: Some(Duration::from_secs(1)), unanswered: NonZero::<u32>::MIN, ..container.options.clone() };
     let ((entered, holding), (resume, resumed)) = (oneshot::channel(), mpsc::channel::<()>());
     let silent = spawn_blocking(move || {
@@ -110,8 +111,8 @@ async fn a_shell_runs_one_command_after_the_other_with_what_its_wrapper_opened_a
     const OPEN: &str = r#"exec 9<>"$1"; shift; exec "$@""#;
     const WRITE: &str = r#"printf %s "$1" >&9"#;
     const KILL: &str = r#"for process in /proc/[0-9]*; do test ! "$process/fd/9" -ef "$1" || kill -KILL "${process#/proc/}"; done"#;
-    let (_container, client) = Container::start().await?;
-    let (remote, home, file, large) = (Machine::from(client), TempDir::new()?, Path::new("/home/trial/opened"), "x".repeat(200_000));
+    let (_container, remote) = start().await?;
+    let (home, file, large) = (TempDir::new()?, Path::new("/home/trial/opened"), "x".repeat(200_000));
     for (machine, file) in [(&Machine::LOCAL, home.path().join("opened")), (&remote, file.to_owned())] {
         let writing = async |session: ShellSession| {
             session.exec(shell(WRITE).args(["first"])).await?;

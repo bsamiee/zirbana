@@ -1,10 +1,7 @@
 use core::cell::OnceCell;
 use core::{num::NonZero, pin::pin, time::Duration};
-use std::path::Path;
 use std::rc::Rc;
 
-use futures::FutureExt;
-use futures::future::LocalBoxFuture;
 use jiff::Timestamp;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, CallToolResult, ClientCapabilities, CreateTaskResult, JsonObject, MetaObject, ProgressNotificationParam};
@@ -17,9 +14,8 @@ use tokio::task::JoinError;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use zirbana_deployment::host::progress::Progress;
-use zirbana_deployment::host::{DefinitionSource, Host, Run};
-use zirbana_deployment::requests::{Invocation, Operation, OperationResult, Place, Project, invoke};
-use zirbana_deployment::{DeploymentError, Failure};
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::requests::{Invocation, OperationResult, Request};
 use zirbana_service_manager::supervision::Stop;
 use zirbana_terminal::capture::Capture;
 
@@ -27,13 +23,7 @@ use crate::server::{Connection, ConnectionState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Call {
-    pub(crate) place: Place,
-    pub(crate) stop: CancellationToken,
-    pub(crate) follower: Option<Follower>,
-}
-
-pub(crate) struct Follower {
+struct Follower {
     events: mpsc::WeakSender<Progress>,
     lagged: CancellationToken,
 }
@@ -46,63 +36,44 @@ impl Follower {
 }
 
 impl Connection {
-    // --- [OPERATIONS]
-
-    pub(crate) async fn prepare(
-        &self,
-        command: &'static str,
-        project: Project,
-        Call { place: Place { directory, timeout, definition }, stop, follower }: Call,
-    ) -> Result<(Run, Host), DeploymentError> {
-        let ConnectionState { host, within: limit, .. } = self.0.as_ref();
+    pub(crate) fn begin(&self, command: &'static str, stop: CancellationToken) -> (Run, Host) {
+        let ConnectionState { host, within, .. } = self.0.as_ref();
         let started = Timestamp::now();
-        let folder = directory.as_ref().map_or_else(|| host.root.clone(), |path| host.root.join(path));
-        let run = Run::new(command, started).with_cancellation(stop).with_directory(directory).within(timeout).within(*limit);
-        let run = match follower {
-            Some(follower) => run.with_progress(move |event| follower.send(event)),
-            None => run,
-        };
-        let definition = match definition {
-            Some(document) => DefinitionSource::Document(serde_json::to_vec(&document)?.into()),
-            None => host.definition.clone(),
-        };
-        let root = run.bounded(async || project.resolve(&folder, &definition).await).await?;
-        Ok((run, Host { root, definition, started, ..host.clone() }))
+        (Run::new(command, started).with_cancellation(stop).within(*within), Host { started, ..host.clone() })
     }
 
-    pub(crate) async fn perform<O: Operation>(self, operation: O, call: Call) -> Result<CallToolResult, Box<Failure<Value>>> {
-        let directory = call.place.directory.clone();
-        let refused = |error: &DeploymentError, partial| failure(error, partial, directory.as_deref());
-        let (run, host) = self.prepare(O::NAME, operation.project(), call).await.map_err(|error| refused(&error, None))?;
-        let Invocation { result, is_successful } = invoke(operation, &run, &host, capture).await.map_err(|(error, partial)| refused(&error, partial))?;
-        let answer = if is_successful { CallToolResult::structured } else { CallToolResult::structured_error };
-        Ok(answer(json!(OperationResult::Completed { result })))
-    }
-
-    // --- [ANSWERS]
-
-    pub(crate) async fn call(
+    pub(crate) async fn call<Input: 'static>(
         &self,
         context: RequestContext<RoleServer>,
-        place: Place,
-        work: impl FnOnce(Self, Call) -> LocalBoxFuture<'static, Result<CallToolResult, Box<Failure<Value>>>>,
+        command: &'static str,
+        request: Request<Input>,
+        work: impl AsyncFnOnce(Self, Request<Input>, Run, Host) -> Invocation + 'static,
     ) -> Result<CallToolResponse, ErrorData> {
-        let ConnectionState { within, stopped, children, tasks, .. } = self.0.as_ref();
-        let limit = place.timeout.into_iter().chain(*within).min();
+        let ConnectionState { stopped, children, tasks, .. } = self.0.as_ref();
+        let stop = stopped.child_token();
+        let (run, host) = self.begin(command, stop.clone());
+        let limit = run.within(request.place.timeout).time_limit();
         let options = context.client_capabilities().filter(ClientCapabilities::supports_tasks).map(|_| {
             let budget = limit.map(|limit| Duration::from(limit).saturating_add(<Stop>::GRACE).as_millis());
             TaskOptions::new().with_ttl_ms(budget.map(|budget| DEFAULT_TASK_TTL_MS.max(u64::try_from(budget).unwrap_or(u64::MAX))))
         });
-        let (stop, lagged, task) = (stopped.child_token(), CancellationToken::new(), Rc::new(OnceCell::new()));
+        let (lagged, task) = (CancellationToken::new(), Rc::new(OnceCell::new()));
         let (sender, events) = mpsc::channel(1024);
-        let is_followed = options.is_some() || context.meta.get_progress_token().is_some();
-        let follower = is_followed.then(|| Follower { events: sender.downgrade(), lagged: lagged.clone() });
-        let working = work(self.clone(), Call { place, stop: stop.clone(), follower }).inspect(move |_| drop(sender));
+        let run = if options.is_some() || context.meta.get_progress_token().is_some() {
+            let follower = Follower { events: sender.downgrade(), lagged: lagged.clone() };
+            run.with_progress(move |event| follower.send(event))
+        } else {
+            run
+        };
+        let connection = self.clone();
+        let working = async move {
+            let answer = Box::pin(work(connection, request, run, host)).await;
+            drop(sender);
+            answer
+        };
         let cancelled = context.ct.clone();
         let mut answering = children.spawn_local(answered(working, context, Rc::clone(&task), events, stop.clone(), lagged));
-        let finished = |ended: Result<(Result<CallToolResult, Box<Failure<Value>>>, Option<MetaObject>), JoinError>| {
-            ended.map(|(answer, meta)| answer.unwrap_or_else(failed).with_meta(meta).into()).map_err(internal)
-        };
+        let finished = |ended: Result<(Invocation, Option<MetaObject>), JoinError>| ended.map(|(answer, meta)| tool_result(&answer).with_meta(meta).into()).map_err(internal);
         let Some(options) = options else { return finished(answering.await) };
         if let Ok(ended) = timeout(Duration::from_millis(DEFAULT_POLL_INTERVAL_MS), &mut answering).await {
             return finished(ended);
@@ -116,9 +87,9 @@ impl Connection {
             Box::pin(async move {
                 let (answer, meta) = answering.await.map_err(|error| TaskExit::Error(internal(error)))?;
                 drop(abandoned.disarm());
-                match answer {
-                    Err(failure) if matches!(failure.as_ref(), Failure { cancelled: true, run: None, partial: None, .. }) => Err(TaskExit::Cancelled),
-                    answer => Ok(answer.unwrap_or_else(failed).with_meta(meta)),
+                match &answer.result {
+                    OperationResult::Failed { failure } if failure.cancelled && failure.run.is_none() && failure.partial.is_none() => Err(TaskExit::Cancelled),
+                    OperationResult::Failed { .. } | OperationResult::Completed { .. } => Ok(tool_result(&answer).with_meta(meta)),
                 }
             })
         });
@@ -130,20 +101,21 @@ impl Connection {
 
 // --- [ANSWERS]
 
-pub(crate) fn failure(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Box<Failure<Value>> { Box::new(Failure::from_error(error, partial).in_directory(directory)) }
-
-pub(crate) fn failed(failure: Box<Failure<Value>>) -> CallToolResult { CallToolResult::structured_error(json!(OperationResult::Failed { failure })) }
+pub(crate) fn tool_result(answer: &Invocation) -> CallToolResult {
+    let form = if answer.is_successful() { CallToolResult::structured } else { CallToolResult::structured_error };
+    form(json!(answer.result))
+}
 
 pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorData { ErrorData::internal_error(error.to_string(), None) }
 
 async fn answered(
-    work: impl Future<Output = Result<CallToolResult, Box<Failure<Value>>>>,
+    work: impl Future<Output = Invocation>,
     context: RequestContext<RoleServer>,
     task: Rc<OnceCell<TaskContext>>,
     events: mpsc::Receiver<Progress>,
     stop: CancellationToken,
     lagged: CancellationToken,
-) -> (Result<CallToolResult, Box<Failure<Value>>>, Option<MetaObject>) {
+) -> (Invocation, Option<MetaObject>) {
     let cancelled = async {
         context.ct.cancelled().await;
         if let Some(task) = task.get() {
@@ -192,7 +164,7 @@ async fn notify(context: &RequestContext<RoleServer>, task: &OnceCell<TaskContex
 
 // --- [CAPTURES]
 
-const fn capture() -> Capture {
+pub(crate) const fn capture() -> Capture {
     const ESCAPED: usize = r"\u0000".len() + r"\\u0000".len();
     const LIMIT: NonZero<usize> = NonZero::new(DEFAULT_MAX_LINE_LENGTH / (4 * ESCAPED).next_power_of_two()).unwrap();
     Capture::new(LIMIT)

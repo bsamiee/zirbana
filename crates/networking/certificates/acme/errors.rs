@@ -2,7 +2,6 @@ use core::fmt::{self, Display};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
-use data_encoding::DecodeError;
 use jiff::Timestamp;
 use reqwest::StatusCode;
 
@@ -18,16 +17,12 @@ pub enum RequestError {
     Unanswered(#[from] reqwest::Error),
     #[error("the authority refuses the request: {problem}{}{}", listed(names), retry_at.map_or_default(|at| format!(". Repeat it after {at}")))]
     Refused { status: StatusCode, problem: Problem, names: BTreeMap<Domain, Problem>, retry_at: Option<Timestamp> },
-    #[error("the authority did not find every proof{}", listed(names))]
-    Unproven { names: BTreeMap<Domain, Problem> },
-    #[error("the authority cannot issue the certificate: {0}")]
-    Failed(Problem),
     #[error("the order expired before its certificate was issued")]
     Expired,
     #[error("the authority offers no {0}")]
     Unsupported(String),
     #[error("the key of the external account is no base64url text")]
-    Binding(#[from] DecodeError),
+    Binding(#[from] base64::DecodeError),
     #[error(transparent)]
     Certificate(#[from] CertificateError),
     #[error("the authority does not follow the protocol")]
@@ -35,40 +30,36 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Unanswered(source) if source.is_timeout() => ErrorKind::TimedOut,
-            Self::Refused { retry_at: Some(_), .. } | Self::Refused { status: StatusCode::TOO_MANY_REQUESTS, .. } => ErrorKind::ResourceBusy,
-            Self::Refused { status: StatusCode::NOT_FOUND, .. } => ErrorKind::NotFound,
-            Self::Refused { status: StatusCode::CONFLICT, .. } => ErrorKind::AlreadyExists,
-            Self::Refused { status, problem, .. } => match problem.kind {
-                Some(ProblemKind::RateLimited | ProblemKind::BadNonce | ProblemKind::OrderNotReady) => ErrorKind::ResourceBusy,
-                Some(ProblemKind::AccountDoesNotExist | ProblemKind::ExternalAccountRequired | ProblemKind::Unauthorized | ProblemKind::UserActionRequired) => ErrorKind::PermissionDenied,
-                Some(ProblemKind::ServerInternal) => ErrorKind::Other,
-                None if status.is_server_error() => ErrorKind::Other,
-                Some(_) | None => ErrorKind::InvalidInput,
+            Self::Unanswered(_) | Self::Protocol(_) => ErrorKind::Other,
+            Self::Refused { retry_at: Some(_), .. } => ErrorKind::ResourceBusy,
+            Self::Refused { status, problem, .. } => match (*status, problem.kind) {
+                (StatusCode::TOO_MANY_REQUESTS, _) => ErrorKind::ResourceBusy,
+                (StatusCode::NOT_FOUND, _) => ErrorKind::NotFound,
+                (StatusCode::CONFLICT, _) => ErrorKind::AlreadyExists,
+                (status, None) if status.is_server_error() => ErrorKind::Other,
+                (_, problem) => problem.map_or(ErrorKind::InvalidInput, ProblemKind::kind),
             },
-            Self::Failed(Problem { kind: Some(ProblemKind::ServerInternal), .. }) | Self::Unanswered(_) | Self::Protocol(_) => ErrorKind::Other,
-            Self::Unproven { .. } | Self::Failed(_) | Self::Binding(_) => ErrorKind::InvalidInput,
+            Self::Binding(_) => ErrorKind::InvalidInput,
             Self::Expired => ErrorKind::Interrupted,
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::Certificate(source) => source.kind(),
         }
     }
 
-    #[must_use]
     pub const fn retry_at(&self) -> Option<Timestamp> { if let Self::Refused { retry_at, .. } = self { *retry_at } else { None } }
 
     pub(super) const fn rejects_nonce(&self) -> bool { matches!(self, Self::Refused { problem: Problem { kind: Some(ProblemKind::BadNonce), .. }, .. }) }
 
     pub(super) const fn rejects_replacement(&self) -> bool {
-        match self {
-            Self::Refused { problem, .. } => matches!(problem.kind, Some(ProblemKind::AlreadyReplaced | ProblemKind::Malformed | ProblemKind::Unauthorized)),
-            Self::Protocol(source) => matches!(source, instant_acme::Error::Other(_)),
-            Self::Unsupported(_) => true,
-            Self::Unanswered(_) | Self::Unproven { .. } | Self::Failed(_) | Self::Expired | Self::Binding(_) | Self::Certificate(_) => false,
-        }
+        matches!(
+            self,
+            Self::Refused { problem: Problem { kind: Some(ProblemKind::AlreadyReplaced | ProblemKind::Malformed | ProblemKind::Unauthorized), .. }, .. }
+                | Self::Protocol(instant_acme::Error::Other(_))
+                | Self::Unsupported(_)
+        )
     }
 
     pub(super) fn refused(status: StatusCode, problem: instant_acme::Problem, retry_at: Option<Timestamp>) -> Self {
@@ -134,6 +125,17 @@ pub enum ProblemKind {
     ServerInternal,
     Unauthorized,
     UserActionRequired,
+}
+
+impl ProblemKind {
+    const fn kind(self) -> ErrorKind {
+        match self {
+            Self::BadNonce | Self::OrderNotReady | Self::RateLimited => ErrorKind::ResourceBusy,
+            Self::AccountDoesNotExist | Self::ExternalAccountRequired | Self::Unauthorized | Self::UserActionRequired => ErrorKind::PermissionDenied,
+            Self::ServerInternal => ErrorKind::Other,
+            Self::AlreadyReplaced | Self::Caa | Self::Connection | Self::Dns | Self::InvalidProfile | Self::Malformed | Self::RejectedIdentifier => ErrorKind::InvalidInput,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

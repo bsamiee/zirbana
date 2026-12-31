@@ -4,9 +4,12 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, build
+from zirbana import _values
 lazy import zirbana
-lazy from typing import NotRequired, TypedDict
+lazy from zirbana._lists import ListOf
+lazy from collections.abc import Mapping
+lazy from string.templatelib import Template
+lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Cron", "Delivery", "EngineRelease", "PreviewPolicy", "Repository", "delivery"]
 
@@ -41,7 +44,7 @@ type Repository = str
 """GitHub repository as `<owner>/<name>`."""
 
 
-class Delivery(Declaration):
+class Delivery(_values.Declaration):
     """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
 
     __slots__ = ()
@@ -69,7 +72,7 @@ def delivery(
         repository: Repository owned by the named GitHub user or organization.
         runner: GitHub Actions runner label for the workflow.
     """
-    return build(
+    return _values.build(
         Delivery,
         {
             "production": production,

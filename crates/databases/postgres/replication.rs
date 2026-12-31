@@ -7,12 +7,11 @@ use sqlx::PgConnection;
 use sqlx::types::Text;
 
 use crate::schema::installation::{self, Privileges, SchemaObjects};
-use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH, statistics::Sample};
+use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH, server::execute, statistics::Sample};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod failover;
-mod limits;
 mod members;
 mod membership;
 mod modes;
@@ -27,6 +26,8 @@ pub(crate) const SCHEMA: SchemaObjects<'static> =
 
 pub(crate) const SWITCHOVER: i64 = i64::from_be_bytes(*b"failover");
 
+pub(crate) const UNARCHIVED: &str = "unarchived_wal";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, derive_more::Display)]
@@ -34,7 +35,6 @@ pub(crate) const SWITCHOVER: i64 = i64::from_be_bytes(*b"failover");
 pub struct Lsn(pub u64);
 
 impl Lsn {
-    #[must_use]
     pub const fn bytes_since(self, earlier: Self) -> u64 { self.0.saturating_sub(earlier.0) }
 }
 
@@ -90,7 +90,8 @@ impl FromStr for MemberName {
     type Err = InvalidMemberName;
 
     fn from_str(text: &str) -> Result<Self, InvalidMemberName> {
-        let is_slot_name = matches!(text.len(), 1..=MAX_IDENTIFIER_LENGTH) && text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_')) && text != "pg_conflict_detection";
+        let is_slot_name =
+            matches!(text.len(), 1..=MAX_IDENTIFIER_LENGTH) && text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_')) && !["pg_conflict_detection", UNARCHIVED].contains(&text);
         is_slot_name.then(|| Self(text.to_owned())).ok_or_else(|| InvalidMemberName(text.to_owned()))
     }
 }
@@ -127,14 +128,24 @@ pub async fn is_followed(connection: &mut PgConnection, position: Lsn) -> Result
     Ok(followed.bind(Text(position)).fetch_one(connection).await?)
 }
 
+pub async fn archive_again(connection: &mut PgConnection, since: Lsn) -> Result<(), PostgresError> { Ok(execute(connection, archiving_again(since)).await?) }
+
+pub(crate) fn archiving_again(since: Lsn) -> String {
+    format!(
+        r#"COPY (
+            SELECT max(name COLLATE "C") FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{{24}}$' AND substr(name, 9) COLLATE "C" >= substr(pg_walfile_name('{since}'), 9) GROUP BY substr(name, 9)
+            UNION ALL SELECT name FROM pg_ls_waldir() WHERE name LIKE '%.history'
+        ) TO PROGRAM 'set -e; cd pg_wal/archive_status; while read -r name; do [ ! -e $name.done ] || mv $name.done $name.ready; done; sync .'; SELECT pg_reload_conf()"#
+    )
+}
+
 pub async fn archived_through(connection: &mut PgConnection) -> Result<Option<Timestamp>, PostgresError> { Ok(RecoveryPoint::observe(connection).await?.archived_through) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::failover::{Contact, Election, ElectionError, Fence, Former, Ineligible, LastPosition, Loss, Promotion, ShutdownCheckpoint};
+pub use self::failover::{Contact, Election, ElectionError, Fence, Former, Ineligible, LastPosition, Loss, Promotion};
 #[cfg(feature = "docker")]
 pub(crate) use self::failover::{KEEP_PASSED, UNDO_PASSING};
-pub use self::limits::{DefaultLimits, LimitChange};
 pub use self::members::{Member, Role, Standby, WriterPosition};
 #[cfg(feature = "docker")]
 pub(crate) use self::membership::{AUTHORITY, expose, host, identified};

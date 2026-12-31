@@ -28,15 +28,14 @@
             "pg stat": { "refused": 1 },
             "Port": { "refused": 5433 }
         },
-        "selfHosted": [{ "related": "redis" }, "rustfs", { "refused": "redis" }],
         "instances": [
             {
                 "id": "instance:main",
                 "service": "postgres",
-                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "related": "app:shop" }]
+                "serves": { "related": { "refused": ["app:shop", "queue:mail", "queue:uploads", "app:ghost", "queue:ghost"], "names": ["queue:uploads", "ghost", "queue:ghost"] } }
             },
-            { "id": "instance:other", "service": "postgres", "serves": [{ "refused": "app:shop" }, "app:mail"] },
-            { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
+            { "id": "instance:other", "service": "postgres", "serves": { "refused": ["app:shop", "app:mail"], "names": ["app:shop"] } },
+            { "id": "instance:events", "service": "stream", "serves": { "refused": ["app:shop", "queue:mail"] } },
             { "related": { "id": "instance:rest", "service": "cache" } },
             { "refused": { "id": "instance:more", "service": "cache" } },
             { "id": "instance:kept", "service": "kv" },
@@ -53,13 +52,12 @@
                 { "cloudflare.objectStorage": {} },
                 { "refused": { "digitalocean.postgres": { "region": "fra1", "size": "s" } } }
             ],
-            "selfHosted": [{ "related": "redis" }, { "refused": "redis" }],
             "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "web.internal" } } }, { "id": "machine:box", "capacity": { "ssh": { "host": "box.internal" } } }],
             "instances": [
                 {
                     "id": "instance:main",
                     "service": "postgres",
-                    "serves": ["app:shop", "queue:mail", { "refused": "app:idle" }, { "refused": "queue:idle" }, { "refused": "bucket:media" }]
+                    "serves": { "refused": ["app:shop", "queue:mail", "app:idle", "queue:idle", "bucket:media"], "names": ["app:idle", "queue:idle", "bucket:media"] }
                 },
                 { "id": "instance:files", "service": "postgres", "hosted": { "refused": { "aws.objectStorage": { "region": "us-east-2" } } } },
                 { "id": "instance:events", "service": "stream", "hosted": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
@@ -78,7 +76,7 @@
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
             "daemons": [{ "id": "daemon:sync", "command": ["sync"] }],
             "place": [
-                { "workload": "app:shop/process:work", "on": [{ "related": "machine:web" }, "machine:box", { "refused": "machine:web" }], "replicas": 3 },
+                { "workload": "app:shop/process:work", "on": ["machine:web", "machine:box"], "replicas": 3 },
                 { "workload": "app:shop/process:web", "on": { "refused": ["machine:web", "machine:ghost"] } },
                 {
                     "workload": "app:docs/process:web",
@@ -89,13 +87,11 @@
                 { "workload": "app:shop", "on": "machine:box", "replicas": { "refused": 2 }, "memory": { "refused": "1GB" } },
                 { "workload": "app:docs", "cpus": { "refused": 2 }, "service": { "refused": "docs" } },
                 { "workload": "app:press", "replicas": 2, "memory": "1GB" },
-                { "workload": "app:mail", "gpus": { "refused": 1 } },
                 { "workload": { "refused": "app:idle" } },
                 { "workload": { "refused": "container:ghost" } },
                 { "workload": "app:mail/process:fill", "replicas": { "refused": 2 }, "memory": "4GB", "cpus": 0.5, "gpus": 1 },
                 { "workload": "container:search", "replicas": { "refused": "each" }, "memory": { "refused": "4GB" } },
                 { "workload": "daemon:sync", "replicas": 1 },
-                { "workload": "instance:main", "replicas": { "refused": 3 } },
                 { "related": { "workload": "postgres", "on": "machine:web" } },
                 { "workload": "instance:events", "on": { "refused": "machine:web" } },
                 { "workload": "instance:media" },

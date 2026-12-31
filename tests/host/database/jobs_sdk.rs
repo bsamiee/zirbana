@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use zirbana_jobs::NewJob;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs_tests::postgres::{installed, local};
-use zirbana_postgres_tests::{SharedServer, until};
+use zirbana_postgres_tests::{Database, SharedServer, until};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -170,10 +170,10 @@ async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends
         Command::new("dotnet").args(["build", "--nologo", "--disable-build-servers"]).current_dir(folder.path()).status().await?.exit_ok()?;
     }
     let server = SharedServer::of_this_run()?;
-    let pool = installed(&server, language, &[local(QUEUE)]).await?;
-    sqlx::raw_sql("CREATE TABLE ledger (amount integer)").execute(&pool).await?;
+    let Database { pool, .. } = &installed(&server, language, &[local(QUEUE)]).await?;
+    sqlx::raw_sql("CREATE TABLE ledger (amount integer)").execute(pool).await?;
     for kind in ["settle", "reject", "steps"] {
-        Schema::default().queue(QUEUE).typed().send(&pool, &NewJob::new(&json!({ "kind": kind }))?).await?;
+        Schema::default().queue(QUEUE).typed().send(pool, &NewJob::new(&json!({ "kind": kind }))?).await?;
     }
     let mut url = pool.connect_options().to_url_lossy();
     url.set_query(None);
@@ -186,14 +186,14 @@ async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends
     assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()), "the first worker dies in the middle of its job");
 
     let mut second = worker()?;
-    until(&pool, "(SELECT count(*) = 3 FROM jobs.job WHERE finished_at IS NOT NULL)").await?;
+    until(pool, "(SELECT count(*) = 3 FROM jobs.job WHERE finished_at IS NOT NULL)").await?;
     kill_process(second.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the second worker ended by itself")?, Signal::TERM)?;
     assert!(timeout(PATIENCE, second.wait()).await??.success(), "SIGTERM drains the worker");
 
     let ended = sqlx::query_as::<_, (String, String, Option<String>, i32)>(
         "SELECT message->>'kind', outcome::text, CASE WHEN outcome <> 'done' THEN failure END, attempt FROM jobs.job ORDER BY enqueued_at, id",
     )
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await?;
     let row = |kind: &str, outcome: &str, failure: Option<&str>, attempt| (kind.to_owned(), outcome.to_owned(), failure.map(str::to_owned), attempt);
     assert_eq!(ended, [row("settle", "done", None, 1), row("reject", "failed", Some("no such upload"), 1), row("steps", "done", None, 2)]);
@@ -201,12 +201,12 @@ async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends
         "SELECT md5(c.job::text || '/key:' || p.name)::uuid::text || '.' || c.step::text, c.result::int
          FROM jobs.workflow_step c LEFT JOIN jobs.workflow_step p ON (p.job, p.step) = (c.job, c.parent) WHERE c.kind = 'effect'",
     )
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await?;
     let (key, paid) = reservations.into_iter().exactly_one()?;
     let invoice = fs_err::read_dir(invoices.path())?.exactly_one().map_err(|_| "expected one invoice")??.path();
     assert_eq!(invoice, invoices.path().join(key));
     assert_eq!(fs_err::read_to_string(invoice)?, format!("{paid}\n"));
-    assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM ledger ORDER BY amount").fetch_all(&pool).await?, [-7, 7]);
-    Ok(server.drop_database(&pool).await?)
+    assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM ledger ORDER BY amount").fetch_all(pool).await?, [-7, 7]);
+    Ok(())
 }

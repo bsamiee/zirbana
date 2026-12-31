@@ -1,55 +1,28 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, TryStreamExt, future::join, stream};
+use futures::{StreamExt, TryStreamExt, future::join, stream};
 use google_cloud_dns_v1::client::{Changes, ManagedZones, Projects, ResourceRecordSets};
 use google_cloud_dns_v1::model::managed_zone_dns_sec_config::State;
-use google_cloud_dns_v1::model::{self, Change, ManagedZone, RRSetRoutingPolicy, ResourceRecordSet, managed_zone};
+use google_cloud_dns_v1::model::{self, Change, ManagedZone, ResourceRecordSet, managed_zone};
 use google_cloud_gax::options::RequestOptionsBuilder;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::google::{Project, Service, items, optional, write_error};
-use zirbana_accounts::{Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
-use super::changes::{check_unused, submit_changes};
-use super::native_sets::{NativeSet, check_requests, native_sets};
-use super::orders::{create_once, find_owned_zone};
-use super::record_sets::list_record_sets;
-use super::{ApexTtls, Content, Record, Routing, Visibility, Zone, ZoneProvider};
-use crate::capabilities::{Capabilities, Capacity, NativeChange, Quota, RequestLimits, SetLimits, TtlLimits};
+use super::{Content, Record, Visibility, Zone, ZoneProvider, check_unused, create_once, list_record_sets, own_zone, policies};
+use crate::capabilities::{Capabilities, Capacity, RequestLimits};
+use crate::changes::Write;
 use crate::errors::DnsError;
-use crate::records::{RecordChange, RecordKey, RecordSet, presentation::PresentationFormat};
+use crate::records::{RecordKey, RecordSet, presentation::PresentationFormat};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
 
-const CAPABILITIES: Capabilities = Capabilities {
-    types: &[
-        RecordType::A,
-        RecordType::AAAA,
-        RecordType::CAA,
-        RecordType::CNAME,
-        RecordType::DS,
-        RecordType::HTTPS,
-        RecordType::MX,
-        RecordType::NAPTR,
-        RecordType::NS,
-        RecordType::PTR,
-        RecordType::SRV,
-        RecordType::SSHFP,
-        RecordType::SVCB,
-        RecordType::TLSA,
-        RecordType::TXT,
-    ],
-    marked_types: &[],
-    ttl: TtlLimits { minimum: 0, lowest: 0, maximum: None, automatic: false },
-    set: SetLimits { values: None, texts: None, name_servers: None, characters: None, value_characters: None },
-    proxies: false,
-    flattens_cnames: false,
-    separate_records: false,
-};
+const CAPABILITIES: Capabilities = Capabilities { transaction: Some(RequestLimits { .. }), .. };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -68,7 +41,7 @@ impl Supplier<Zone> for Project {
         read_zone(self, name).await?.map(|native| observed(self, &native)).transpose()
     }
 
-    async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { find_owned_zone(self, domain, owner).await }
+    async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { own_zone(self, domain, owner).await }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         create_once(self, domain, owner, async |apex| {
@@ -76,22 +49,22 @@ impl Supplier<Zone> for Project {
             let body = ManagedZone::new().set_name(&name).set_dns_name(PresentationFormat::ZONE.name(&apex)).set_description(format!("Records of {domain}"));
             let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
             let request = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner);
-            request.send().await.map(|_| Submission::new(name, None)).map_err(write_error("create a public Cloud DNS zone"))
+            request.send().await.map(|_| Submission::new(name, ())).map_err(write_error("create a public Cloud DNS zone"))
         })
         .await
     }
 
-    async fn mark(&self, zone: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn mark(&self, zone: &Observation<Zone>, owner: Uuid) -> Result<Operation, ProviderError> {
         let mark = ManagedZone::new().set_labels([(Owner::KEY, owner.to_string())]);
         let request = self.client.open(ManagedZones::builder()).await?.patch().set_project(&self.id).set_managed_zone(&zone.identity.immutable).set_body(mark);
         let operation = request.send().await.map_err(write_error("mark the owner of the Cloud DNS zone"))?;
-        self.submitted(&Service::ManagedZone { zone: zone.identity.immutable.clone() }, operation.id).map(Some)
+        self.submitted(&Service::ManagedZone { zone: zone.identity.immutable.clone() }, operation.id)
     }
 
-    async fn delete(&self, zone: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, zone: &Observation<Zone>, _: Uuid) -> Result<Operation, ProviderError> {
         check_unused(self, zone).await?;
         let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&zone.identity.immutable).with_idempotency(false);
-        optional(request.send().await, "delete the Cloud DNS zone").map(|_| None).map_err(ProviderError::mutation)
+        request.send().await.map(|()| Operation::default()).map_err(write_error("delete the Cloud DNS zone"))
     }
 }
 
@@ -103,7 +76,7 @@ async fn read_zone(project: &Project, name: &str) -> Result<Option<ManagedZone>,
 fn zones<'zones>(account: &'zones Project, apex: Option<&'zones Name>) -> Discovery<'zones, Zone> {
     let listing = async move {
         let request = account.client.open(ManagedZones::builder()).await?.list().set_project(&account.id).set_or_clear_dns_name(apex.map(|apex| PresentationFormat::ZONE.name(apex)));
-        Ok(items(request.by_item()).map(|zone| observed(account, &zone.map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS zones"))?)))
+        Ok(items(request.by_item()).map(|zone| observed(account, &zone?)))
     };
     stream::once(listing).try_flatten().boxed()
 }
@@ -117,7 +90,7 @@ fn observed(project: &Project, native: &ManagedZone) -> Result<Observation<Zone>
         _ => None,
     };
     let zone = Zone { account: Some(project.id.clone()), visibility, ..Zone::new(domain, Some(PROVIDER), &native.name_servers) };
-    Ok(Observation::new(name, id.to_string(), Owner::among(native.labels.iter()), true, zone))
+    Ok(Observation::new(name, id.to_string(), Owner::among(native.labels.iter()), Condition::Ready, zone))
 }
 
 // --- [RECORDS]
@@ -126,96 +99,65 @@ fn observed(project: &Project, native: &ManagedZone) -> Result<Observation<Zone>
 impl ZoneProvider for Project {
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> { zones(self, Some(apex)) }
 
+    async fn current_capabilities(&self) -> Result<Capabilities, DnsError> { Ok(limited(&quota(self).await?)) }
+
     async fn capacity(&self, zone: &Observation<Zone>) -> Result<Capacity, DnsError> {
         let id = &zone.identity.immutable;
         let (quota, native) = join(quota(self), read_zone(self, id)).await;
         let (quota, native) = (quota?, native?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?);
-        let (set, request) = limits(&quota);
-        let state = native.dnssec_config.and_then(|signing| signing.state);
-        Ok(Capacity {
-            capabilities: Capabilities { set, ..CAPABILITIES },
-            quota: Quota { limit: size(quota.rrsets_per_managed_zone), used: None },
-            request,
-            protected: BTreeSet::new(),
-            is_signed: state.is_some_and(|state| state != State::Off),
-        })
+        let is_signed = native.dnssec_config.and_then(|signing| signing.state).is_some_and(|state| state != State::Off);
+        Ok(Capacity { capabilities: limited(&quota), limit: size(quota.rrsets_per_managed_zone), is_signed, .. })
     }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;
         let names = keys.map(|keys| keys.iter().map(|key| &key.name).collect());
         let client = self.client.open(ResourceRecordSets::builder()).await?;
-        let rows = |name: Option<&Name>| rows(&client, self, &zone.identity.immutable, name);
+        let rows = |name: Option<&Name>| {
+            let request = client.list().set_project(&self.id).set_managed_zone(&zone.identity.immutable).set_or_clear_name(name.map(|name| PresentationFormat::ZONE.name(name)));
+            items(request.by_item())
+        };
         let rows = list_record_sets(self.limits(), names, 100, rows(None), async |name| rows(Some(name)).try_collect::<Vec<_>>().await).await?;
         let observe = |row: ResourceRecordSet| {
             let (name, kind) = row.name.as_deref().zip(row.r#type.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &zone.observed.domain))?;
             let is_alias = kind == "ALIAS";
             let key = RecordKey::from_provider(&apex, name, if is_alias { RecordType::ANAME.into() } else { kind }, PresentationFormat::ZONE)?;
+            let ttl = row.ttl.and_then(|ttl| ttl.try_into().ok());
             let content = match &row.routing_policy {
-                Some(policy) => Content::Routed(routing(policy)),
+                Some(policy) => Content::Routed { policies: policies(&json!(policy), &["kind"]) },
                 None if is_alias => Content::Alias { target: row.rrdatas.concat() },
-                None => RecordSet::from_provider(&key, row.ttl, row.rrdatas.iter().map(|text| PresentationFormat::ZONE.parse(&key, text))).into(),
+                None => RecordSet::from_provider(&key, ttl, row.rrdatas.iter().map(|text| PresentationFormat::ZONE.parse(&key, text))).into(),
             };
-            let native = if row.routing_policy.is_some() { json!(row) } else { json!(row.rrdatas) };
-            Ok(Record::observe(key, None, content, native))
+            Ok(Record::observe(None, kind, Record { key, ttl, content, native: json!(row) }))
         };
         rows.into_iter().map(observe).collect()
     }
 
-    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], previous: &[Observation<Record>], _: Option<Uuid>) -> Result<Vec<Operation>, DnsError> {
-        let native = |NativeSet { key, ttl, texts }: NativeSet<'_>| {
-            ResourceRecordSet::new().set_name(PresentationFormat::ZONE.name(&key.name)).set_type(key.kind.to_string()).set_ttl(ttl.cast_signed()).set_rrdatas(texts)
-        };
-        let (set_limits, request_limits) = limits(&quota(self).await?);
-        let mut desired = changes.iter().filter_map(|change| change.desired.as_ref());
-        desired.try_for_each(|set| set_limits.check(set).map_err(|reason| DnsError::Unsupported { key: set.key().clone(), reason, source: None }))?;
-        let (deletions, additions) = native_sets(changes, previous, PresentationFormat::ZONE)?;
-        let deletions = deletions.into_iter().map(|set| NativeChange { key: set.key, size: set.size(0, 1), native: Change::new().set_deletions([native(set)]) });
-        let additions = additions.into_iter().map(|set| NativeChange { key: set.key, size: set.size(1, 0), native: Change::new().set_additions([native(set)]) });
-        let changes = deletions.chain(additions).collect::<Vec<_>>();
-        check_requests(&changes, request_limits)?;
-        let client = self.client.open(Changes::builder()).await?;
-        submit_changes(self.limits(), [request_limits.batches(changes, |_| ()).map(|changes| submit(self, &client, &zone.identity.immutable, changes))]).await
+    async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], _: Option<Uuid>) -> Result<Operation, DnsError> {
+        let deletions = writes.iter().filter_map(|write| write.current).map(native).collect::<Result<Vec<_>, _>>()?;
+        let additions = writes.iter().filter_map(|write| write.desired.as_ref()).map(|set| {
+            let RecordKey { name, kind } = set.key();
+            let addition = ResourceRecordSet::new().set_name(PresentationFormat::ZONE.name(name)).set_type(kind.to_string());
+            Ok(addition.set_ttl(set.seconds()?.cast_signed()).set_rrdatas(set.zone_values()))
+        });
+        let change = Change::new().set_deletions(deletions).set_additions(additions.collect::<Result<Vec<_>, DnsError>>()?);
+        Ok(submit(self, &zone.identity.immutable, change).await?)
     }
 
-    async fn apex_ttls(&self, zone: &Observation<Zone>) -> Result<ApexTtls, DnsError> {
-        let ttls = apex_sets(self, zone).await?.into_iter().map(|(kind, ttl, _)| (kind, ttl));
-        ApexTtls::longest(&zone.observed.domain, ttls)
-    }
-
-    async fn set_apex_ttls(&self, zone: &Observation<Zone>, ttls: ApexTtls) -> Result<Vec<Operation>, DnsError> {
-        let sets = apex_sets(self, zone).await?.into_iter().filter_map(|(kind, current, set)| Some((ttls.change(kind, current)?, set.set_signature_rrdatas(Vec::<String>::new()))));
-        let changes = sets.map(|(ttl, set)| Change::new().set_additions([set.clone().set_ttl(ttl.cast_signed())]).set_deletions([set])).collect::<Vec<_>>();
-        let client = self.client.open(Changes::builder()).await?;
-        submit_changes(self.limits(), [(!changes.is_empty()).then(|| submit(self, &client, &zone.identity.immutable, changes))]).await
+    async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, ttl: u32) -> Result<Operation, ProviderError> {
+        let current = native(row)?;
+        submit(self, &zone.identity.immutable, Change::new().set_additions([current.clone().set_ttl(ttl.cast_signed())]).set_deletions([current])).await
     }
 }
 
-fn rows(client: &ResourceRecordSets, project: &Project, zone: &str, name: Option<&Name>) -> impl Stream<Item = Result<ResourceRecordSet, ProviderError>> + use<> {
-    let request = client.list().set_project(&project.id).set_managed_zone(zone).set_or_clear_name(name.map(|name| PresentationFormat::ZONE.name(name)));
-    items(request.by_item()).map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS record sets"))
+fn native(row: &Observation<Record>) -> Result<ResourceRecordSet, ProviderError> {
+    PROVIDER.decode::<ResourceRecordSet>(&row.observed.native).map(|set| set.set_signature_rrdatas(Vec::<String>::new()))
 }
 
-async fn apex_sets(project: &Project, zone: &Observation<Zone>) -> Result<Vec<(RecordType, u32, ResourceRecordSet)>, DnsError> {
-    let (client, apex) = (project.client.open(ResourceRecordSets::builder()).await?, zone.observed.apex()?);
-    let sets = rows(&client, project, &zone.identity.immutable, Some(&apex)).try_collect::<Vec<_>>().await?;
-    let lasting = |set: ResourceRecordSet| {
-        let kind = set.r#type.as_deref()?.parse::<RecordType>().ok()?;
-        Some((kind, u32::try_from(set.ttl?).ok()?, set))
-    };
-    Ok(sets.into_iter().filter_map(lasting).collect())
-}
-
-async fn submit(project: &Project, client: &Changes, zone: &str, changes: Vec<Change>) -> Result<Option<Operation>, ProviderError> {
-    let (deletions, additions): (Vec<_>, Vec<_>) = changes.into_iter().map(|change| (change.deletions, change.additions)).unzip();
-    let body = Change::new().set_deletions(deletions.into_iter().flatten()).set_additions(additions.into_iter().flatten());
-    let change = client.create().set_project(&project.id).set_managed_zone(zone).set_body(body).send().await.map_err(write_error("change Cloud DNS record sets"))?;
-    project.submitted(&Service::Dns { zone: zone.to_owned() }, change.id).map(Some)
-}
-
-fn routing(policy: &RRSetRoutingPolicy) -> Routing {
-    let policies = [(policy.primary_backup.is_some(), Routing::Failover), (policy.geo.is_some(), Routing::Geolocation), (policy.wrr.is_some(), Routing::Weighted)];
-    policies.into_iter().find_map(|(is_stated, routing)| is_stated.then_some(routing)).unwrap_or(Routing::Other)
+async fn submit(project: &Project, zone: &str, change: Change) -> Result<Operation, ProviderError> {
+    let request = project.client.open(Changes::builder()).await?.create().set_project(&project.id).set_managed_zone(zone).set_body(change);
+    let change = request.send().await.map_err(write_error("change Cloud DNS record sets"))?;
+    project.submitted(&Service::Dns { zone: zone.to_owned() }, change.id)
 }
 
 // --- [LIMITS]
@@ -228,11 +170,10 @@ async fn quota(project: &Project) -> Result<model::Quota, ProviderError> {
     project.client.cache.get(&project.id, read).await
 }
 
-fn limits(quota: &model::Quota) -> (SetLimits, RequestLimits) {
-    let set = SetLimits { values: size(quota.resource_records_per_rrset), name_servers: size(quota.nameservers_per_delegation), ..SetLimits::default() };
-    let request =
-        RequestLimits { additions: size(quota.rrset_additions_per_change), deletions: size(quota.rrset_deletions_per_change), values: None, characters: size(quota.total_rrdata_size_per_change) };
-    (set, request)
+fn limited(quota: &model::Quota) -> Capabilities {
+    let most = |limit| size(limit).unwrap_or(usize::MAX);
+    let transaction = RequestLimits { additions: most(quota.rrset_additions_per_change), deletions: most(quota.rrset_deletions_per_change), characters: most(quota.total_rrdata_size_per_change), .. };
+    Capabilities { values: size(quota.resource_records_per_rrset), name_servers: size(quota.nameservers_per_delegation), transaction: Some(transaction), ..CAPABILITIES }
 }
 
 fn size(limit: Option<i32>) -> Option<usize> { limit.and_then(|size| usize::try_from(size).ok()) }

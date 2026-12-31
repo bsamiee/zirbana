@@ -2,36 +2,38 @@ use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
+use strum::VariantArray;
 use zirbana_rollouts::autoscaling;
 use zirbana_rollouts::rollout::{Bake, Limits, Strategy};
 
-use crate::app::{App, process::Process};
+use crate::app::process::Process;
 use crate::backups::Backups;
 use crate::builds::Builds;
 use crate::cluster::Cluster;
 use crate::container::Container;
 use crate::daemon::Daemon;
-use crate::errors::{InvalidValue, Refusal, Site, grouped};
+use crate::declaration::{Declaration, Lookup};
+use crate::errors::{InvalidValue, Site, grouped};
 use crate::filesystem::{self, SharedFilesystem};
 use crate::grant::Grant;
 use crate::hosting::{HostedService, Instance, Place, Replicas, SelfHostedService, Workload};
-use crate::machine::assets::{Asset, Disk, DiskSnapshot, Image, ReservedAddress};
+use crate::machine::assets::{Asset, AssetSite, Disk, DiskSnapshot, Image, ReservedAddress};
 use crate::machine::upkeep::{AutomaticRecovery, Maintenance, Recovery};
 use crate::machine::{Machine, MachinePool, MachineReference, Reach, Retirement};
-use crate::monitoring::{Indicator, Monitoring, Objective};
+use crate::monitoring::{DefaultAlert, Indicator, Monitoring, Objective};
 use crate::names::{Hostname, Name};
 use crate::network::{Mesh, Subnet, Vpc};
 use crate::overrides::Override;
-use crate::provider::{DnsZone, ProviderName, google};
+use crate::provider::{DnsZone, ProviderName, ProviderScope, google};
 use crate::quantities::Duration;
-use crate::reference::{Address, Declaration, Id, Kind, Origin, ProcessReference, Segment, declared};
+use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::registry::ImageRepository;
 use crate::route::{Acme, Addressed, Challenge, Edge, Ingress, Issuance, Route, Target, Unprovable, Visibility};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
 use crate::values::SettingValue;
-use crate::volume::Volume;
+use crate::volume::{Access, Volume};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -91,7 +93,7 @@ pub struct Environment {
     #[schemars(description = "Secret source overrides for this environment, inheriting other scopes from the backend.")]
     pub secrets: Sources = Sources { .. },
     #[schemars(description = "Overrides for default self-hosted service implementations.")]
-    pub self_hosted: Vec<SelfHostedService> = Vec::new(),
+    pub self_hosted: BTreeSet<SelfHostedService> = BTreeSet::new(),
     #[schemars(description = "Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.")]
     pub registry: Option<ImageRepository> = None,
     #[schemars(description = "Builders and shared steps of this environment. What it leaves out comes from the backend's `builds`.")]
@@ -101,7 +103,7 @@ pub struct Environment {
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     pub instances: Vec<Instance> = Vec::new(),
     #[schemars(description = "Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.")]
-    pub apps: Option<Vec<Id<{ Kind::App }>>> = None,
+    pub apps: Option<BTreeSet<Id<{ Kind::App }>>> = None,
     #[schemars(description = "Explicit workload and service placement rules. Omit a rule to let the engine choose placement.")]
     pub place: Vec<Place> = Vec::new(),
     #[schemars(description = "Explicit hostname and path mappings for app processes, containers, and identity endpoints.")]
@@ -136,7 +138,14 @@ pub struct Environment {
 impl Environment {
     pub fn alert_receivers(&self) -> impl Iterator<Item = &AlertReceiver> { self.receivers.iter().rev().unique_by(|receiver| &receiver.name) }
 
-    #[must_use]
+    pub fn default_alerts(&self) -> BTreeSet<DefaultAlert> {
+        let is_disabled = |default: &DefaultAlert| self.monitoring.iter().any(|monitoring| monitoring.disabled.contains(default));
+        let is_replaced = |default: &DefaultAlert| self.alerts.iter().any(|alert| alert.rule.name == default.to_string());
+        DefaultAlert::VARIANTS.iter().copied().filter(|default| !is_disabled(default) && !is_replaced(default)).collect()
+    }
+
+    pub fn is_shared(&self, volume: &Id<{ Kind::Volume }>) -> bool { self.volumes.iter().any(|declared| declared.id == *volume && declared.access != Access::SingleMachine) }
+
     pub fn is_observed(&self) -> bool {
         let is_scaled = |rule: &Place| matches!(&rule.replicas, Replicas::Autoscale(policy) if policy.targets().into_iter().any(|target| !matches!(target, autoscaling::Target::QueueAge(_))));
         let is_limited = |stated: &Override| {
@@ -148,7 +157,6 @@ impl Environment {
         is_declared || self.place.iter().any(is_scaled) || self.overrides.iter().any(is_limited) || self.objectives.iter().any(is_counted)
     }
 
-    #[must_use]
     pub(crate) fn with_pool_members(self) -> Self {
         let members = self.machine_pools.iter().flat_map(MachinePool::members).collect_vec();
         let networks = self.networks.into_iter().map(|network| {
@@ -164,21 +172,19 @@ impl Environment {
         Self { machines, networks, ..self }
     }
 
-    pub(crate) fn machine_sites(&self) -> impl Iterator<Item = (Site, &Machine)> + Clone {
-        let root = Site::from(&self.id);
-        let pools = root.rows("machinePools", &self.machine_pools).map(|(at, pool)| (&pool.id, at)).collect::<BTreeMap<_, _>>();
-        root.rows("machines", &self.machines).map(move |(at, machine)| (machine.pool.as_ref().and_then(|pool| pools.get(pool)).cloned().unwrap_or(at), machine))
+    pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> {
+        let (disks, snapshots) = (self.disks.iter().map(Asset::Disk), self.snapshots.iter().map(Asset::Snapshot));
+        disks.chain(snapshots).chain(self.addresses.iter().map(Asset::Address)).chain(self.images.iter().map(Asset::Image))
     }
 
-    pub(crate) fn asset_sites(&self) -> impl Iterator<Item = (Site, Asset<'_>)> {
-        let root = Site::from(&self.id);
-        let disks = root.rows("disks", self.disks.iter().map(Asset::Disk));
-        let snapshots = root.rows("snapshots", self.snapshots.iter().map(Asset::Snapshot));
-        let addresses = root.rows("addresses", self.addresses.iter().map(Asset::Address));
-        disks.chain(snapshots).chain(addresses).chain(root.rows("images", self.images.iter().map(Asset::Image)))
-    }
+    pub fn asset(&self, address: &Address) -> Option<Asset<'_>> { self.assets().find(|asset| asset.address() == *address) }
 
-    pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> { self.asset_sites().map(|(_, asset)| asset) }
+    pub fn asset_site<'environment>(&'environment self, asset: Asset<'environment>) -> Option<AssetSite<'environment>> {
+        let holder = if asset.machine().is_some() { asset } else { self.asset(&asset.dependency()?)? };
+        let machine = self.machines.find(holder.machine()?)?;
+        let scope = machine.capacity.provider_scope()?;
+        Some(AssetSite { holder, machine, scope: ProviderScope { credential: holder.references().credential.or(scope.credential), placement: holder.placement().or(scope.placement), ..scope } })
+    }
 
     pub fn zones(&self) -> impl Iterator<Item = (Site, &DnsZone)> {
         let root = Site::from(&self.id);
@@ -187,7 +193,7 @@ impl Environment {
         iter::chain(own, routed).chain(self.challenge_zone().map(|zone| (root.keys(&["ingress", "certificates", "challenge"]), zone)))
     }
 
-    pub(crate) fn declarations(&self) -> Vec<Declaration<'_>> {
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Declaration<'_>> {
         let root = Site::from(&self.id);
         let subnets = root.rows("networks", &self.networks).flat_map(|(at, network)| {
             at.rows("subnets", &network.subnets).flat_map(move |(at, subnet)| {
@@ -205,36 +211,18 @@ impl Environment {
             iter::chain(hostname.map(|hostname| Declaration::new(Segment::Route(hostname).into(), at).managed(&Origin::Create, &route.options)), tunnel)
         });
         let zones = self.zones().map(|(at, zone)| {
-            let (origin, options) = zone.managed().unzip();
-            Declaration { address: Address::from(zone.id()), at: at.key(zone.tag()), options, origin: origin.unwrap_or(&Origin::Create) }
+            let (declaration, (origin, options)) = (Declaration::new(Address::from(zone.id()), at.key(zone.tag())), zone.managed().unzip());
+            Declaration { options: options.unwrap_or(declaration.options), origin: origin.unwrap_or(declaration.origin), ..declaration }
         });
-        let clusters = root.rows("clusters", &self.clusters).map(|(at, cluster)| Declaration::new(Address::from(&cluster.id), at).managed(&Origin::Create, &cluster.options));
-        let machines = self.machine_sites().map(|(at, machine)| Declaration::new(Address::from(&machine.id), at).managed(&machine.origin, &machine.options));
-        let pools = root.rows("machinePools", &self.machine_pools).map(|(at, pool)| Declaration::new(Address::from(&pool.id), at).managed(&Origin::Create, &pool.options));
-        let filesystems = root.rows("sharedFilesystems", &self.shared_filesystems);
-        let filesystems = filesystems.map(|(at, filesystem)| Declaration::new(Address::from(&filesystem.id), at).managed(filesystem.origin(), &filesystem.options));
-        let volumes = root.rows("volumes", &self.volumes).map(|(at, volume)| Declaration::new(Address::from(&volume.id), at).managed(&Origin::Create, &volume.options));
-        declared!(self, root, disks, snapshots, addresses, images, networks, instances, containers, daemons)
-            .chain(filesystems)
-            .chain(volumes)
-            .chain(machines)
-            .chain(pools)
-            .chain(clusters)
-            .chain(subnets)
-            .chain(routes)
-            .chain(zones)
-            .collect()
+        subnets.chain(routes).chain(zones)
     }
 
     // --- [APPS]
 
-    #[must_use]
     pub fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
 
-    #[must_use]
     pub fn rollout(&self, app: &Id<{ Kind::App }>) -> Option<&Strategy<Duration>> { self.overrides.iter().find(|row| row.app == *app)?.rollout.as_ref() }
 
-    #[must_use]
     pub fn sized(&self, reference: &ProcessReference, process: &Process) -> Process {
         match self.rule(&Workload::from(reference)) {
             Some(Place { memory, cpus, gpus, .. }) => Process { memory: memory.or(process.memory), cpus: cpus.or(process.cpus), gpus: gpus.or(process.gpus), ..process.clone() },
@@ -247,31 +235,26 @@ impl Environment {
         iter::chain([workload.clone()], app).filter_map(|workload| self.place.iter().find(|rule| rule.workload == workload))
     }
 
-    #[must_use]
     pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
 
     // --- [STORAGE]
 
-    #[must_use]
-    pub fn disk(&self, id: &Id<{ Kind::Disk }>) -> Option<&Disk> { self.disks.iter().find(|disk| disk.id == *id) }
-
-    #[must_use]
-    pub fn shared_filesystem(&self, id: &Id<{ Kind::SharedFilesystem }>) -> Option<&SharedFilesystem> { self.shared_filesystems.iter().find(|filesystem| filesystem.id == *id) }
-
-    #[must_use]
     pub fn filesystem_server(&self, id: &Id<{ Kind::SharedFilesystem }>) -> Option<filesystem::Server<'_>> {
-        Some(match &self.shared_filesystem(id)?.source {
-            filesystem::Source::Nfs { disk } => filesystem::Server::Machine(&self.disk(disk)?.on),
+        let source = &self.shared_filesystems.find(id)?.source;
+        Some(match source {
+            filesystem::Source::Nfs { disk } => filesystem::Server::Machine(&self.disks.find(disk)?.on),
             filesystem::Source::NfsExport { location } => filesystem::Server::External(location),
-            filesystem::Source::AwsEfs(filesystem) => filesystem::Server::Supplier(filesystem.scope()),
-            filesystem::Source::AzureFiles(share) => filesystem::Server::Supplier(share.scope()),
-            filesystem::Source::GoogleFilestore(instance) => filesystem::Server::Supplier(instance.scope()),
+            filesystem::Source::AwsEfs(_) | filesystem::Source::AzureFiles(_) | filesystem::Source::GoogleFilestore(_) => filesystem::Server::Supplier(source.provider_scope()?),
         })
     }
 
     // --- [MACHINES]
 
     pub fn hosts(&self) -> impl Iterator<Item = &Machine> + Clone { self.machines.iter().filter(|machine| machine.reach() != Reach::Priced) }
+
+    pub fn pool_members<'environment>(&'environment self, pool: &Id<{ Kind::MachinePool }>) -> impl Iterator<Item = &'environment Machine> {
+        self.machines.iter().filter(move |machine| machine.pool.as_ref() == Some(pool))
+    }
 
     // --- [NETWORKS]
 
@@ -283,7 +266,6 @@ impl Environment {
         self.machines.iter().filter(move |machine| network.contains(&machine.id))
     }
 
-    #[must_use]
     pub fn operator_ranges<'environment>(&'environment self, network: Option<&'environment Vpc>) -> &'environment [ipnet::IpNet] {
         network.map(|network| network.operators.as_slice()).filter(|ranges| !ranges.is_empty()).unwrap_or(&self.operators)
     }
@@ -318,7 +300,6 @@ impl Environment {
 
     // --- [ROUTES]
 
-    #[must_use]
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
 
     pub fn hostname(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
@@ -333,29 +314,6 @@ impl Environment {
         [wildcard, &labelled, zone.id().domain().as_ref()].into_iter().filter(|part| !part.is_empty()).join(".").parse().map(Some)
     }
 
-    #[must_use]
-    pub fn addressed_routes(&self, apps: &[App]) -> (Vec<(Site, Addressed)>, Vec<Refusal>) {
-        let root = Site::from(&self.id);
-        let addressed = |at: Site, field: Site, route: Route| {
-            let zone = self.route_zone(&route)?.clone();
-            let hostname = self.hostname(&route).transpose()?;
-            Some(hostname.map(|hostname| (at, Addressed { hostname, zone, route })).map_err(|invalid| field.refuse(invalid.to_string())))
-        };
-        let stated = root.rows("routes", &self.routes).filter_map(|(at, route)| addressed(at.clone(), at.key("subdomain"), route.clone())).collect_vec();
-        let is_free = |hostname: &Hostname| stated.iter().flatten().all(|(_, routed)| routed.hostname != *hostname);
-        let implied = self.implied_route(apps).and_then(|route| addressed(root.key("zone"), root.key("label"), route));
-        let implied = implied.filter(|implied| implied.as_ref().map_or(true, |(_, routed)| is_free(&routed.hostname)));
-        iter::chain(stated, implied).partition_result()
-    }
-
-    fn implied_route(&self, apps: &[App]) -> Option<Route> {
-        self.zone.as_ref()?;
-        let only = apps.iter().filter(|app| self.runs(&app.id)).flat_map(App::listening).unique().exactly_one().ok()?;
-        let target = Target::Declared(only);
-        self.routes.iter().all(|route| route.target != target).then_some(Route { target, .. })
-    }
-
-    #[must_use]
     pub fn served_zones<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeSet<&'definition DnsZone> {
         let answering = grouped::<_, _, BTreeSet<_>>(routes.into_iter().map(|routed| (routed.zone.id(), [routed.is_published()])));
         self.zones().map(|(_, zone)| zone).filter(|zone| answering.get(zone.id()).is_none_or(|published| published.contains(&true))).collect()
@@ -367,7 +325,6 @@ impl Environment {
 
     // --- [CERTIFICATES]
 
-    #[must_use]
     pub fn certificates<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeMap<&'definition Hostname, Result<Issuance<'definition>, Unprovable>> {
         let public_first = routes.into_iter().sorted_by_key(|routed| routed.claim());
         public_first.filter_map(|routed| Some((&routed.hostname, self.issuance(routed)?))).unique_by(|&(hostname, _)| hostname).collect()

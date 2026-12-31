@@ -6,11 +6,11 @@ use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use zirbana::reference::{Address, Kind};
 
+use crate::candidates::Stage;
 use crate::dependencies::{Dependencies, LinkIndex, reachable};
 use crate::errors::{PlacementConflict, require_empty};
 use crate::links::{Effect, Link, Relation};
 use crate::placement::Intent;
-use crate::resources::Resources;
 use crate::{PlanError, inventory::Evidence};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,7 +30,6 @@ pub enum Target {
 }
 
 impl Target {
-    #[must_use]
     pub const fn address(&self) -> &Address {
         match self {
             Self::Component(address) | Self::Command(address) => address,
@@ -38,7 +37,7 @@ impl Target {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Role {
@@ -47,7 +46,7 @@ pub enum Role {
     Affected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Reason {
@@ -59,21 +58,21 @@ pub enum Reason {
     Link(Link),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Member {
     pub role: Role,
     pub because: BTreeSet<Reason>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct Selection(pub BTreeMap<Address, Member>);
 
 impl Selection {
-    #[must_use]
     pub fn role(&self, address: &Address) -> Option<Role> { self.0.get(address).map(|member| member.role) }
 
-    #[must_use]
+    pub fn includes(&self, address: &Address) -> bool { self.role(address) == Some(Role::Included) }
+
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub fn affected(&self) -> impl Iterator<Item = (&Address, &BTreeSet<Reason>)> {
@@ -151,9 +150,9 @@ impl<'link> Graph<'link> {
 
 // --- [TARGETS]
 
-impl<M: Clone, H: Clone> Intent<M, H> {
+impl<On: Stage> Intent<On> {
     pub fn select(&self, targets: &BTreeSet<Target>) -> Result<Self, PlanError> {
-        let Self { resources: Resources { containers, daemons, instances, volumes }, processes, routes, entrances, dependencies } = self;
+        let Self { processes, dependencies, .. } = self;
         let declared = dependencies.declared().collect::<BTreeSet<_>>();
         require_empty(targets.iter().map(Target::address).filter(|address| !declared.contains(address)).cloned().map(PlacementConflict::Unknown)).map_err(PlanError::Conflicts)?;
 
@@ -182,18 +181,7 @@ impl<M: Clone, H: Clone> Intent<M, H> {
         let owners = selected.iter().chain(&commands).filter_map(|program| apps.get(program).copied()).chain(commands.iter().copied().filter(|address| address.kind() == Kind::App));
         let owners = owners.collect::<BTreeSet<_>>();
         let includes = |address: &Address| selected.contains(address) || owners.contains(address);
-        Ok(Self {
-            resources: Resources {
-                containers: containers.iter().filter(|container| includes(&(&container.id).into())).cloned().collect(),
-                daemons: daemons.iter().filter(|daemon| includes(&(&daemon.id).into())).cloned().collect(),
-                instances: instances.iter().filter(|instance| includes(&instance.address())).cloned().collect(),
-                volumes: volumes.iter().filter(|volume| includes(&(&volume.id).into())).cloned().collect(),
-            },
-            processes: processes.iter().filter(|run| includes(&(&run.process).into())).cloned().collect(),
-            routes: routes.iter().filter(|routed| routed.route.target.declared().is_none_or(includes)).cloned().collect(),
-            entrances: entrances.clone(),
-            dependencies: dependencies.within(includes),
-        })
+        Ok(Self { dependencies: dependencies.within(includes), ..self.retained(includes) })
     }
 }
 

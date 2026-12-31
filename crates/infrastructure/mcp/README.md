@@ -28,9 +28,9 @@ Credentials come from the environment of the server. Many clients start a server
 
 ## [01]-[TOOLS]
 
-Tool names replace spaces in command names with hyphens (`state-repair`). Use the argument names in each tool's input schema, such as `keep_until` for `backup-restore`. Unknown names are refused, and so are options that exclude each other or lack one that they need. `logs` returns a snapshot.
+Tool names replace spaces in command names with hyphens (`state-repair`). Use the argument names in each tool's input schema, such as `keepUntil` for `backup-restore`. Unknown names are refused, and so are options that exclude each other or lack one that they need. `logs` returns a snapshot.
 
-Every tool takes `in`, which says where the call works. Its `directory` selects another project, `timeout` ends the call after a time, and `definition` is a [compiled definition](../../../docs/design/definition.md#011-compiled_definitions) to use in place of the folder's own:
+Every tool takes `in`, which says where the call works. Its `directory` selects another project, by a path from the server's folder or an absolute one, in which `~` is not expanded. `timeout` ends the call after a time, and `definition` is a [compiled definition](../../../docs/design/definition.md#011-compiled_definitions) to use in place of the folder's own:
 
 ```json
 { "environment": "production", "in": { "directory": "shop", "timeout": "5m" } }
@@ -75,6 +75,6 @@ For a client that supports tasks, a call that takes longer than a second becomes
 
 Each tool publishes its output schema. Read `structuredContent.status` to select `result` for a completed operation or `failure` for a failed one. A command that exits unsuccessfully also sets `isError` and carries its exit code or interruption in `result`. In a failure, `class` says what a repetition would do, `diagnostics` gives each message with its optional primary position and related positions, `partial` holds what was done and `run` identifies an accepted run.
 
-When a failure includes `next`, pass it as the parameters of `tools/call`. Its `name` identifies the tool. If you passed `in.directory` to the current call, `next.arguments.in` repeats that path. Add the `definition` you passed yourself. This also applies to failures in a run report, replayed events and live progress. For an address that another run holds, `state-inspect` names the holder and leaves the claim in place. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
+When a failure includes `next`, pass it as the parameters of `tools/call`. Its `name` identifies the tool. If you passed `in.directory` to the current call, `next.arguments.in` names that folder by its whole path. Add the `definition` you passed yourself. This also applies to failures in a run report, replayed events and live progress. For an address that another run holds, `state-inspect` names the holder and leaves the claim in place. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` keep the first and last 256 KiB of a longer stream, and `omittedBytes` counts the rest.

@@ -9,9 +9,16 @@ Start with a failure the caller can observe. A provider may accept a purchase an
 - Extend the smallest existing case that distinguishes the defect. Establish the failure before the fix and exercise the same case afterward
 - Derive the expected outcome from the protocol or an independent example. Compare typed records, failure variants and durable effects
 - Remove cases that match diagnostic text, repeat constants or confirm implementation details. Remove fixtures that lose their last consumer
+- Put cases with one question into a table of rows that read as sentences, as [`a_plan_refuses`](../../tests/crates/infrastructure/deployment/plan.rs)
+- Give each mistake in a table of refusals an answer of its own. A row stays green with its defect if a later step returns the same error
+- Take the answers of a stand-in from its supplier's published specification. Answers written after our struct cannot show that it is wrong
+- Build definitions with `zirbana-declarations` and recorded state with `Snapshot::place`. JSON belongs in cases about decoding
+- Hold each implementation of a contract to one law over drawn histories, as [`History`](../../tests/crates/messaging/jobs/delivery.rs) does for jobs
+- State the parameter types of a closure in an `rstest` row, as the macro binds each argument before the call
 - Use a controlled clock or an observed event for ordering. Reserve a real host for behavior that depends on its processes or services
 - Reuse the deployment of a finished trial in a sweep, as [`over_deployments`](../../tests/crates/containers/docker/host/replacement.rs) does
 - Start a trial from a new deployment when a used one lacks what the fault could destroy, such as a volume that Docker removes with its container
+- Trials of a sweep share one thread. A `Drop` that waits for a server stops all of them, and the server may be waiting for one
 - Let the trial of a sweep without a fault assert that its program succeeds. A program that fails by itself otherwise passes as an interrupted one
 
 Use [Rust benchmarks](../benchmarks/rust.md) for performance measurements.
@@ -40,10 +47,21 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 - Host suites of `hosts/ssh`, `infrastructure/state`, `messaging/jobs` and `storage/backup` belong to their test packages, such as `zirbana-ssh-tests`
 - [Nextest](../../.config/nextest.toml) sets the process limits and timeouts of the host profile
 - Mistakes a type rules out stand as programs in the documentation of the test package. ` ```compile_fail,E0521 ` states the expected error
+- Fixtures prepare what a case needs at its first use. Nextest names no suite for that
+- [`prepare`](../../tests/crates/containers/docker/preparation.rs) runs a script once per run. Every case that asks gets its answer or its failure
+- Scripts of `prepare` outlast the case that began them. A case that waits for one spends its own time
+- Scripts get the name of an object as `$0`. Containers, networks and volumes with that name go when the run ends
+- Built images and the volumes of machines outlast a run. A newer version removes those that no present run asked for
 - Take an image from a catalog with `zirbana_docker_tests::image`, which pulls it once for all cases
+- `Catalog` lists what the engine or a toolchain pulls. `pull` fetches a list before a case depends on it
 - Images that only fixtures use are in [`images.toml`](../../tests/crates/containers/docker/images.toml)
-- [`images.sh`](../../tests/crates/containers/docker/images.sh) pulls the images of the engine's host suite before its first case
+- `Engine` of `zirbana-docker-tests` answers at a socket as a Docker Engine with an ID and volumes of your choice, and holds no containers
+- `Proxy` beside it puts a [`Failpoint`](../../tests/faults/README.md) in front of a Docker socket. Give its `socket` to a client or `DOCKER_HOST`
 - `Service` starts a registry, an object store or a stand-in for a cloud. `own` and `unique_name` give Docker objects that go away with the case
+- `Service::zot` is a registry with the referrers API, and it deletes nothing that an index names. `Service::registry` lacks both
+- `Shelf` of `zirbana-accounts-tests` answers as one supplier, with the objects and prices of a case. `Suppliers` puts shelves behind their hosts
+- Open an account there with `accounts::aws`, `azure`, `digitalocean`, `google`, `incus` or `neon`
+- `answering` gives a stand-in an answer of the case, `preceded` a rival's request before one it saw, and `altered` a change to each answer
 - `Hierarchy` of `zirbana-dns-tests` starts the name servers of a parent and its zones, and a resolver that follows the delegation
 - Connect to the Docker Engine at `engine_socket`, which is the one the `docker` command uses
 - What all SDKs share stands in the JSON files under [`tests/sdks/`](../../tests/sdks/), one row for each exchange with the engine
@@ -55,10 +73,12 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 - Cases on what an app can do with a service lease it through [`zirbana-fixtures`](../../crates/definition/fixtures/README.md), as an app's tests do
 - [`Container::order`](../../tests/crates/hosts/ssh/container.rs) boots a server from the user data of an order, with its distribution's cloud-init
 - `launch_systems` beside it starts [machines](#03-machines) and signs in to each as `root`
-- [`server.sh`](../../tests/crates/databases/postgres/server.sh) starts one PostgreSQL server for the cases of a run
-- Cases create their own databases and roles there. One that changes the server itself starts an `OwnServer`
-- [`cluster.sh`](../../tests/crates/containers/kubernetes/cluster.sh) starts one K3s server for the cases of a run, on a machine of its own
-- `SharedCluster::namespace` gives a case its place there. Cases about a lost or drained node take a machine of their own into the cluster with `join`
+- `SharedServer::of_this_run` starts one PostgreSQL server for the cases of a run. Its log is in `/tmp/zirbana-tests.postgres.log`, also after the run
+- `SharedServer::database` creates a database there. It goes with its value, as does each one whose name begins with its name
+- Roles stay on that server until the run ends
+- Start an `OwnServer` for a case that changes the server itself
+- `SharedCluster::of_this_run` starts one K3s server for the cases of a run, on a machine of its own
+- `SharedCluster::with_namespace` gives a case its place there. `join` takes a machine of the case into the cluster, whose node it can lose or drain
 - `before_first_change` lets a rival act between a read of the library and the change that follows
 - `cut_after` ends a connection after so many changes
 - [`Hosts`](../../tests/crates/containers/k3s/lib.rs) gives a case machines with K3s releases on their disks, and `replace` puts an empty one in
@@ -67,7 +87,7 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 
 ## [03]-[MACHINES]
 
-Cases under [`tests/host/remote/`](../../tests/host/remote/) deploy to real machines. Each is a container that runs systemd, an SSH server and a Docker Engine of its own, with an address on a network of the case. [`machines.sh`](../../tests/crates/containers/docker/machines.sh) builds their image once, and a machine is ready within a second. In [`.config/nextest.toml`](../../.config/nextest.toml), `machines` prepares that image alone. `services` adds a volume with the images of the engine and `clusters` one with K3s, which all machines read. Give a suite the least it needs, as a new sandbox fills these volumes first.
+Cases under [`tests/host/remote/`](../../tests/host/remote/) deploy to real machines. Each is a container that runs systemd, an SSH server and a Docker Engine of its own, with an address on a network of the case. [`SystemContainer::boot`](../../tests/crates/containers/docker/systems.rs) builds their image once, and a machine is ready within a second. `volume` of `Launch` adds what all machines read: `Volume::Images` has the images of the engine and `Volume::K3s` the releases of K3s. Name one only where the case needs it, as a new sandbox fills these volumes in up to ten minutes.
 
 Machines start from an overlay, which no kernel exports over NFS. With `--volume=/system` among the options of `Launch`, they start from a disk of their own, which also holds `/var/lib`, as the servers in the cases of `zirbana-volumes` do. A server exports each folder on the way to a shared one, so none of them may stand on the overlay.
 
@@ -76,7 +96,8 @@ Machines start from an overlay, which no kernel exports over NFS. With `--volume
 ```rust
 let shop = Deployment::on("left", ["web", "edge"]).await?;
 let [web, edge] = &shop.machines;
-shop.define(&apps, &environment)?;
+let page = site("web", "page");
+shop.declare(&shop.backend().apps(&page).environments(shop.serving(&page, web)))?;
 shop.converge().await?;
 
 let outage = edge.interrupt(Outage::PowerLoss).await?;
@@ -84,12 +105,26 @@ assert_eq!(web.served("example.org").await?, "page");
 outage.end().await?;
 ```
 
+- `backend()` has the name and state store of the case, and `production()` its machines
+- Add everything else with the [builders](../../crates/definition/declarations/README.md)
+- `serving(&app, web)` is that environment with a private route to the app, which runs twice on `web`
+- Machines are handles too, as in `place(&app).on(edge)` and `ingress([web, edge])`. `edge.handle()` takes settings such as `upkeep`
+- [`programs`](../../tests/host/support/programs.rs) has a server for one page, a file server and programs that only run
+- [`Checkout`](../../tests/host/support/checkout.rs) is a folder on this computer, with the local Docker Engine and an `up` that follows edits
+- Both have a `Workspace`: `backend`, `declare`, `write`, `engine`, `answer`, `state`, `store`, and `path` for a file in the home of their commands
+- Add to `shop.author.credentials` what commands and controllers have to know. `shop.elsewhere(&[..])` runs a command in the folder of the runner
+- `page(&up.session, &site)`, `serving` and `container` take an app with one process, or `site.select("web")`
+- Pass `site.address()` or `api.select(&db).address()?` to a command and compare with it, so that a case names each thing once
+- `shop.engine(&[..])` is a command. One of the operations below ends it, within 2 minutes
+- `text()` gives what a successful command printed. `answer::<T>()` and `report()` add `--json` and decode the answer or the outcome of a deployment
+- `refused(ExitCode::DataErr)` gives the diagnostics of a command that ends with that status, `within(limit)` the plain output under another limit
 - `Outage` takes the power of a machine, its time or its peers away until `end`
 - Machines without power are silent, as in a cloud: nothing refuses a connection to them. Their disks stay, and `end` boots them again
 - Frozen machines go on where they stopped, as a former leader does
 - `web.intercept(&point, is_effect)` puts a [`Failpoint`](../../tests/faults/README.md) between the engine and the Docker of a machine
 - `with_shared_state` keeps the state on a server that none of the machines holds, and `install_controller` installs a controller on one of them
-- `web.components()` finds the containers of an app by its address in the definition. Names of containers belong to the engine and change with it
+- `web.components()` and `trial.docker.components()` find containers by their address in the definition, and `addresses()` lists what runs
+- Names of containers belong to the engine and change with it
 - `connecting(names, web, work)` replaces the `cloudflared` that starts on `web` during `work`, as only Cloudflare accepts the real one
 - This stand-in takes the present token of the tunnel alone. Visitors go through the container of every connector Cloudflare counts as connected
 - Nest one `connecting` per machine that starts a connector

@@ -2,23 +2,20 @@ use core::{fmt, iter, net::SocketAddr, num::NonZero};
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::io::{self, ErrorKind};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use bollard::errors::Error;
-use itertools::Itertools;
-use nonempty_collections::NEVec;
+use itertools::{Either, Itertools};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use zirbana_machine::MachineError;
-use zirbana_machine::docker::PreparationError;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::supervision::Signal;
-#[cfg(feature = "ssh")]
-use zirbana_ssh::SshError;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::CommandError;
 
 use crate::containers::Exit;
-use crate::ownership::{Conflict, ConflictOwner, Resource};
+use crate::ownership::{Conflict, ConflictReason, Resource};
 use crate::ports::{self, ContainerPort};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,18 +39,10 @@ pub enum NotReady {
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum ConnectionError {
-    #[error("could not reach Docker at `{}`", socket.display())]
-    Socket { socket: PathBuf, source: Arc<io::Error> },
-    #[cfg(feature = "ssh")]
-    #[error(transparent)]
-    Ssh(Arc<SshError>),
-}
-
-#[cfg(feature = "ssh")]
-impl From<SshError> for ConnectionError {
-    fn from(source: SshError) -> Self { Self::Ssh(Arc::new(source)) }
+#[error("could not reach Docker at `{}`", socket.display())]
+pub struct ConnectionError {
+    pub socket: Arc<Path>,
+    pub source: Arc<MachineError>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,12 +106,12 @@ pub enum DockerError {
     Lifetime { time: jiff::SignedDuration },
     #[error("`{image}` is not the image {digest}")]
     ImageChanged { image: String, digest: Digest },
+    #[error("{}", _0.iter().map(Report::new).format("\n"))]
+    Independent(NEVec<Self>),
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
     Machine(#[from] MachineError),
-    #[error(transparent)]
-    Preparation(#[from] PreparationError),
     #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
@@ -132,7 +121,6 @@ pub enum DockerError {
 }
 
 impl DockerError {
-    #[must_use]
     pub const fn status(&self) -> Option<u16> {
         match self {
             Self::Engine(source) | Self::Outdated { source } | Self::PortAllocated { source, .. } | Self::Operation { source, .. }
@@ -143,23 +131,22 @@ impl DockerError {
         }
     }
 
-    #[must_use]
     pub fn kind(&self) -> ErrorKind {
+        let is_lasting = |kind: &ErrorKind| {
+            matches!(kind, ErrorKind::AlreadyExists | ErrorKind::FileTooLarge | ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied)
+        };
         match self {
+            Self::Independent(failures) => failures.iter().map(Self::kind).find(is_lasting).unwrap_or_else(|| failures.first().kind()),
             Self::Cleanup { failure, .. } => failure.kind(),
-            Self::Unreachable(ConnectionError::Socket { .. }) if self.is_stopped() => ErrorKind::ConnectionRefused,
-            Self::Unreachable(ConnectionError::Socket { source, .. }) => source.kind(),
-            #[cfg(feature = "ssh")]
-            Self::Unreachable(ConnectionError::Ssh(source)) => source.kind(),
+            Self::Unreachable(_) if self.is_stopped() => ErrorKind::ConnectionRefused,
+            Self::Unreachable(ConnectionError { source, .. }) => source.kind(),
             Self::Engine(Error::IOError { err }) | Self::Operation { source: Error::IOError { err }, .. } | Self::Io(err) => err.kind(),
-            Self::Terminal(TerminalError { source, .. }) => source.kind(),
+            Self::Fenced(source) | Self::Terminal(TerminalError { source, .. }) => source.kind(),
             Self::Machine(source) => source.kind(),
-            Self::Preparation(source) => source.kind(),
             Self::Registry(source) => source.kind(),
             Self::Engine(Error::RequestTimeoutError) | Self::OwnerTimeout | Self::TimedOut { .. } => ErrorKind::TimedOut,
             Self::Engine(_) | Self::Operation { .. } => answered(self.status()),
-            Self::Fenced(source) => source.kind(),
-            Self::Conflict(conflicts) if conflicts.iter().all(|conflict| matches!(conflict.owner, ConflictOwner::Session(_))) => ErrorKind::ResourceBusy,
+            Self::Conflict(conflicts) if conflicts.iter().all(|conflict| matches!(conflict.reason, ConflictReason::Session(_))) => ErrorKind::ResourceBusy,
             Self::ImageChanged { .. } | Self::InputChanged { .. } | Self::PortAllocated { .. } | Self::VolumeInUse { .. } => ErrorKind::ResourceBusy,
             Self::Conflict(_) | Self::Occupied { .. } => ErrorKind::AlreadyExists,
             Self::Encode(_) | Self::Malformed { .. } => ErrorKind::InvalidData,
@@ -179,20 +166,27 @@ impl DockerError {
         }
     }
 
-    #[must_use]
     pub fn is_transient(&self) -> bool { self.is_disconnected() || self.status().is_some_and(|status| status >= 500) || matches!(self.kind(), ErrorKind::ResourceBusy | ErrorKind::TimedOut) }
 
-    #[must_use]
-    pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
+    pub fn is_stopped(&self) -> bool {
+        match self {
+            Self::Independent(failures) => failures.iter().all(Self::is_stopped),
+            Self::Unreachable(ConnectionError { source, .. }) => !matches!(**source, MachineError::Connection(_)) && matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused),
+            _ => false,
+        }
+    }
 
-    #[must_use]
     pub fn is_disconnected(&self) -> bool {
         match self {
-            Self::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == ErrorKind::PermissionDenied => false,
-            #[cfg(feature = "ssh")]
-            Self::Unreachable(ConnectionError::Ssh(source)) => source.is_retryable(),
+            Self::Independent(failures) => failures.iter().all(Self::is_disconnected),
+            Self::Machine(MachineError::Connection(refusal)) => refusal.is_retryable(),
+            Self::Unreachable(ConnectionError { source, .. }) => match &**source {
+                MachineError::Connection(refusal) => refusal.is_retryable(),
+                MachineError::Command { .. } => false,
+                source => source.kind() != ErrorKind::PermissionDenied,
+            },
             Self::Engine(Error::IOError { err }) | Self::Operation { source: Error::IOError { err }, .. } | Self::Io(err) => err.kind() != ErrorKind::InvalidData,
-            Self::Unreachable(_) | Self::TimedOut { .. } | Self::Engine(Error::HyperResponseError { .. }) | Self::Operation { source: Error::HyperResponseError { .. }, .. } => true,
+            Self::TimedOut { .. } | Self::Engine(Error::HyperResponseError { .. }) | Self::Operation { source: Error::HyperResponseError { .. }, .. } => true,
             refused => matches!(refused.status(), Some(502..=504)),
         }
     }
@@ -208,6 +202,29 @@ impl DockerError {
             Self::Engine(source) => Self::Operation { operation, subject: subject.to_string(), source },
             other => other,
         }
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = &Self> {
+        match self {
+            Self::Independent(failures) => Either::Left(failures.iter()),
+            failure => Either::Right(iter::once(failure)),
+        }
+    }
+
+    pub fn beside(self, others: impl IntoIterator<Item = Self>) -> Self {
+        let mut failures = NEVec::from(self);
+        failures.extend(others.into_iter().flat_map(NEVec::<Self>::from));
+        match failures.len().get() {
+            1 => failures.into_nonempty_iter().next().0,
+            _ => Self::Independent(failures),
+        }
+    }
+
+    pub fn all(failures: impl IntoIterator<Item = Self>) -> Result<(), Self> { failures.into_iter().reduce(|first, next| first.beside([next])).map_or(Ok(()), Err) }
+
+    pub(crate) fn gather<T>(results: impl IntoIterator<Item = Result<T, Self>>) -> Result<Vec<T>, Self> {
+        let (done, failures): (Vec<_>, Vec<_>) = results.into_iter().partition_result();
+        Self::all(failures).map(|()| done)
     }
 
     pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
@@ -238,6 +255,10 @@ impl From<Conflict> for DockerError {
     fn from(conflict: Conflict) -> Self { Self::Conflict(NEVec::new(conflict)) }
 }
 
+impl From<ConnectionError> for io::Error {
+    fn from(failure: ConnectionError) -> Self { Self::new(failure.source.kind(), failure) }
+}
+
 impl From<io::Error> for DockerError {
     fn from(source: io::Error) -> Self {
         let own = source.downcast::<Self>().or_else(|other| other.downcast::<Error>().map(Self::from));
@@ -246,7 +267,12 @@ impl From<io::Error> for DockerError {
 }
 
 impl From<DockerError> for NEVec<DockerError> {
-    fn from(failure: DockerError) -> Self { Self::new(failure) }
+    fn from(failure: DockerError) -> Self {
+        match failure {
+            DockerError::Independent(failures) => failures,
+            failure => Self::new(failure),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -277,8 +303,6 @@ pub(crate) fn allow_missing<T>(answer: Result<T, Error>) -> Result<Option<T>, Do
         answer => Ok(answer.map(Some)?),
     }
 }
-
-pub(crate) fn combine_failures(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> { NEVec::try_from_vec(failures).map_or(Ok(()), Err) }
 
 pub(crate) fn reject_conflicts(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 

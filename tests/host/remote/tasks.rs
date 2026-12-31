@@ -22,8 +22,8 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana::reference::Address;
 use zirbana_deployment::host::ownership::Component;
-use zirbana_deployment::inspection::Settlement;
-use zirbana_deployment::requests::workloads::{Status, WorkloadHistory, WorkloadReceipt, WorkloadRun};
+use zirbana_deployment::inspection::{Recovery, Settlement};
+use zirbana_deployment::requests::workloads::{Status, WorkloadHistory, WorkloadRun};
 use zirbana_deployment::rotation::Rotated;
 use zirbana_deployment::state::work::Disclosed;
 use zirbana_deployment::state::work::rotation::Phase;
@@ -32,9 +32,9 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::record::Record;
 
 use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, WITHIN, answering, app, internet};
+use crate::support::deployment::{Deployment, answering, app, internet};
 use crate::support::machines::{Machine, creates_a_component, starts_a_container};
-use crate::support::{Report, interrupt_worker, succeeded, variant};
+use crate::support::{Report, WITHIN, interrupt_worker, succeeded, variant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -52,11 +52,6 @@ struct Inspection {
 #[derive(Deserialize)]
 struct Recorded {
     records: BTreeMap<Address, Record<Disclosed>>,
-}
-
-#[derive(Deserialize)]
-struct Decided {
-    settlement: Settlement,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -90,7 +85,7 @@ async fn started_since(machine: &Machine, since: Timestamp) -> Result<Vec<String
 
 async fn last_run(shop: &Deployment, task: &str) -> Result<Value, Box<dyn Error>> {
     let mut command = shop.engine(&["repeat", task, "production", "--json"]);
-    variant(succeeded(timeout(WITHIN, command.envs(internet()).output()).await??)?.as_bytes())
+    Ok(zirbana::decoding::read(succeeded(timeout(WITHIN, command.envs(internet()).output()).await??)?.as_bytes())?)
 }
 
 // --- [RUNS]
@@ -166,7 +161,7 @@ async fn a_requested_command_runs_once_and_keeps_its_outcome_when_its_caller_and
         let runs = history_until(&shop, workload, |runs| !runs.is_empty() && !runs.iter().any(is_pending)).await?;
         assert_matches!(runs.as_slice(), [run] if run.id.to_string() == *id && run.due.is_none() && outcome(run)? == expected, "{runs:?}");
         let since = Timestamp::now();
-        let WorkloadReceipt { run, .. } = shop.answer(&["workload", "run", workload, "production", "--id", id]).await?;
+        let run: WorkloadRun = shop.answer(&["workload", "run", workload, "production", "--id", id]).await?;
         assert_eq!((outcome(&run)?, started_since(web, since).await?), (expected, Vec::new()), "the same request again: {run:?}");
     }
     Ok(())
@@ -346,7 +341,7 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
 
     let ran: Vec<String> = sqlx::query_scalar("select word from ran order by ctid").fetch_all(&mut gate).await?;
     assert_eq!(ran, ["seed", "first", "third", "fourth", "fifth"], "a task that started ends once, and one that never did leaves with its release");
-    let containers = web.docker.project_containers(&shop.project).await?;
+    let containers = web.docker.summaries().await?;
     let is_task = |component: &Component| [SEED, MIGRATE].contains(&component.to_string().as_str());
     let left = containers.iter().filter(|container| Component::read(container.labels.as_ref()).as_ref().is_some_and(is_task)).collect::<Vec<_>>();
     assert!(left.is_empty(), "a container of a task stays behind: {left:?}");
@@ -380,8 +375,8 @@ async fn a_lost_migration_holds_back_its_version_until_it_is_given_up_and_never_
     let request = open().await?.ok_or("the migration has no open request")?;
     let give_up = async || -> Result<(Option<ExitCode>, Settlement), Box<dyn Error>> {
         let output = timeout(WITHIN, shop.engine(&["state", "settle", "production", &request.to_string(), "--absent", "--json"]).output()).await??;
-        let Decided { settlement } = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
-        Ok((ExitCode::try_from(output.status).ok(), settlement))
+        let mut recovery: Recovery = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        Ok((ExitCode::try_from(output.status).ok(), recovery.resources.remove(&migrate).ok_or("the answer omits the migration")?))
     };
     assert_matches!(give_up().await?, (Some(ExitCode::Unavailable), Settlement::Open { .. }), "a migration that still runs is not given up");
     assert_eq!(open().await?, Some(request));
@@ -393,7 +388,7 @@ async fn a_lost_migration_holds_back_its_version_until_it_is_given_up_and_never_
     assert_eq!(started_since(web, since).await?, Vec::<String>::new(), "nobody knows what the lost migration did, so it is not run again");
     assert_eq!((web.served("example.org").await?.as_str(), web.components().await?), ("released", released), "the released version goes on: {refused:?}");
     let lost = last_run(&shop, MIGRATE).await?;
-    assert_eq!((lost.pointer("/last/id"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), Some(&Value::Null), None), "{lost}");
+    assert_eq!((lost.pointer("/last/id"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), None, None), "{lost}");
 
     assert_matches!(give_up().await?, (Some(ExitCode::Ok), Settlement::Closed { .. }), "nothing shows that it goes on");
     release("next", "true")?;
@@ -486,7 +481,7 @@ async fn tasks_of_an_app_that_moved_end_where_they_started_before_the_next_relea
     let report = applying.await?;
     assert_eq!((report.released.into_iter().collect::<Vec<_>>(), report.failures), (APPS.map(str::to_owned).to_vec(), Vec::new()));
     assert_eq!(started_since(entering, Timestamp::UNIX_EPOCH).await?, tasks, "each task runs once where its app moved");
-    let left = leaving.docker.project_containers(&shop.project).await?.into_iter().filter_map(|container| container.names).collect::<Vec<_>>();
+    let left = leaving.docker.summaries().await?.into_iter().filter_map(|container| container.names).collect::<Vec<_>>();
     assert_eq!(left, Vec::<Vec<String>>::new(), "nothing of either task is left");
     Ok(())
 }

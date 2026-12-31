@@ -17,7 +17,6 @@ pub enum Module {
 }
 
 impl Module {
-    #[must_use]
     pub fn source(self) -> String {
         match self {
             Self::Reading => include_str!("reading.rs")

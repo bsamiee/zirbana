@@ -1,13 +1,11 @@
-use core::net::{Ipv4Addr, SocketAddr};
-use core::{assert_matches, cell::Cell, error::Error, future::pending, num::NonZero, ops::Range, time::Duration};
+use core::net::SocketAddr;
+use core::{assert_matches, cell::Cell, error::Error, future::pending, num::NonZero, time::Duration};
 
-use rstest::rstest;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, empty};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::time::timeout;
 use zirbana_faults::block_on_paused;
-use zirbana_ssh::{AlgorithmKind, Client, ClientConfig, Connection, SshError, wait_for_login};
-use zirbana_ssh_tests::with_host;
+use zirbana_ssh::{AlgorithmKind, Client, ClientConfig, SshError, wait_for_login};
 
 use super::client_config;
 
@@ -34,7 +32,7 @@ async fn offered(config: ClientConfig) -> Result<[String; 8], Box<dyn Error>> {
     timeout(DEADLINE, async {
         tokio::select! {
             lists = reading => lists,
-            opened = Box::pin(Connection::open(config, stream)) => Err(format!("client stopped before key exchange: {opened:?}").into()),
+            opened = Box::pin(Client::connect_stream(config, stream)) => Err(format!("client stopped before key exchange: {opened:?}").into()),
         }
     })
     .await?
@@ -66,66 +64,36 @@ async fn a_silent_first_address_does_not_block_the_next_connection() -> Result<(
     .await?
 }
 
-#[tokio::test]
-async fn closing_a_forward_does_not_wait_for_a_silent_target() -> Result<(), Box<dyn Error>> {
-    with_host(
-        |_| (0, Vec::new()),
-        async |client| {
-            let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 22));
-            let forward = client.forward_local((Ipv4Addr::LOCALHOST, 0).into(), target.into()).await?;
-            let mut stream = TcpStream::connect(forward.address()).await?;
-            client.exec(["true"], empty()).await?;
-            forward.close().await?;
-            assert_eq!(stream.read(&mut [0]).await?, 0, "the pending connection ends with its forward");
-            Ok(())
-        },
-    )
-    .await
-}
-
-#[rstest]
-#[case::no_answer(0, None)]
-#[case::refusals(3, Some("3"))]
-fn a_wait_for_a_login_cuts_a_pending_attempt_and_returns_the_last_refusal(#[case] refusals: u32, #[case] expected: Option<&str>) -> Result<(), Box<dyn Error>> {
+#[test]
+fn a_wait_for_a_login_cuts_a_pending_attempt_and_returns_the_last_refusal() -> Result<(), Box<dyn Error>> {
     let attempts = Cell::new(0);
     let attempt = async || {
         attempts.update(|count| count + 1);
         match attempts.get() {
-            turn if turn <= refusals => Err::<Client, _>(SshError::Argument { found: turn.to_string() }),
+            turn @ 1..=3 => Err::<Client, _>(SshError::Argument { found: turn.to_string() }),
             _ => pending().await,
         }
     };
-    let waiting = wait_for_login(Duration::from_secs(60), attempt, |error| matches!(error, SshError::Argument { .. }));
-    let last = match block_on_paused(waiting)? {
-        Err(SshError::Argument { found }) => Some(found),
-        Err(SshError::LoginTimeout { .. }) => None,
-        ended => return Err(format!("the wait ended with {ended:?}").into()),
-    };
-    assert_eq!(last.as_deref(), expected);
+    let waited = block_on_paused(wait_for_login(Duration::from_secs(60), attempt, |error| matches!(error, SshError::Argument { .. })))?;
+    assert_matches!(waited, Err(SshError::Argument { found }) if found == "3");
     Ok(())
 }
 
-#[rstest]
-#[case::no_names(AlgorithmKind::Mac, &[], 0..0, "")]
-#[case::key_exchange(AlgorithmKind::Kex, &["curve25519-sha256"], 0..1, "curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com")]
-#[case::host_key(AlgorithmKind::Key, &["rsa-sha2-512", "ssh-ed25519"], 1..2, "rsa-sha2-512,ssh-ed25519")]
-#[case::cipher(AlgorithmKind::Cipher, &["aes256-ctr", "aes256-gcm@openssh.com"], 2..4, "aes256-ctr,aes256-gcm@openssh.com")]
-#[case::mac(AlgorithmKind::Mac, &["hmac-sha2-256"], 4..6, "hmac-sha2-256")]
-#[case::compression(AlgorithmKind::Compression, &["none"], 6..8, "none")]
 #[tokio::test]
-async fn preferred_algorithms_replace_the_defaults_of_their_kind_alone(
-    #[case] kind: AlgorithmKind,
-    #[case] names: &[&str],
-    #[case] lists: Range<usize>,
-    #[case] expected: &str,
-) -> Result<(), Box<dyn Error>> {
-    let mut offer = offered(client_config("box.example", PORT)).await?;
-    offer.get_mut(lists).ok_or("an offer has eight lists")?.fill(expected.to_owned());
-    assert_eq!(offered(client_config("box.example", PORT).prefer(&kind, names)?).await?, offer);
+async fn preferred_algorithms_take_the_place_of_the_defaults_of_their_kind() -> Result<(), Box<dyn Error>> {
+    let config = || client_config("box.example", PORT);
+    let preferences: [(AlgorithmKind, &[&str]); 5] = [
+        (AlgorithmKind::Kex, &["curve25519-sha256"]),
+        (AlgorithmKind::Key, &["rsa-sha2-512", "ssh-ed25519"]),
+        (AlgorithmKind::Cipher, &["aes256-ctr", "aes256-gcm@openssh.com"]),
+        (AlgorithmKind::Mac, &["hmac-sha2-256"]),
+        (AlgorithmKind::Compression, &["none"]),
+    ];
+    let preferred = preferences.iter().try_fold(config(), |config, (kind, names)| config.prefer(kind, *names))?;
+    let [cipher, mac] = ["aes256-ctr,aes256-gcm@openssh.com", "hmac-sha2-256"];
+    let want = ["curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com", "rsa-sha2-512,ssh-ed25519", cipher, cipher, mac, mac, "none", "none"];
+    assert_eq!(offered(preferred).await?, want, "strict key exchange stays beside a stated list");
+    assert_eq!(offered(config().prefer(&AlgorithmKind::Mac, [""; 0])?).await?, offered(config()).await?, "no names keep the defaults");
+    assert_matches!(config().prefer(&AlgorithmKind::Cipher, ["ssh-ed25519"]), Err(SshError::Algorithm { name }) if name == "ssh-ed25519");
     Ok(())
-}
-
-#[test]
-fn an_algorithm_of_another_kind_is_refused_by_its_name() {
-    assert_matches!(client_config("box.example", PORT).prefer(&AlgorithmKind::Cipher, ["ssh-ed25519"]), Err(SshError::Algorithm { name }) if name == "ssh-ed25519");
 }

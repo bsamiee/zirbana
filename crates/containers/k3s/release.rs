@@ -1,4 +1,3 @@
-use core::ops::RangeInclusive;
 use core::str::FromStr;
 use core::time::Duration;
 use std::borrow::Cow;
@@ -9,6 +8,8 @@ use zirbana_filesystem::Download;
 use zirbana_machine::commands::shell;
 use zirbana_machine::facts::Platform;
 use zirbana_machine::{Machine, MachineError};
+
+use crate::configuration::Role;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,8 +26,6 @@ pub struct Version {
 
 impl Version {
     pub const OLDEST: Self = Self { major: 1, minor: 33, patch: 1, revision: 1 };
-
-    const fn is_within(self, minors: u16, other: Self) -> bool { self.major == other.major && self.minor.abs_diff(other.minor) <= minors }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,51 +46,33 @@ impl FromStr for Version {
 
 // --- [STEPS]
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Skew {
-    pub servers: RangeInclusive<Version>,
-    pub agents: Option<RangeInclusive<Version>>,
-}
-
-impl Skew {
-    const SERVERS: u16 = 1;
-    const AGENTS: u16 = 3;
-
-    pub fn new(servers: impl IntoIterator<Item = Version>, agents: impl IntoIterator<Item = Version>) -> Option<Self> { Some(Self { servers: range(servers)?, agents: range(agents) }) }
-
-    pub fn server(&self, from: Option<Version>, to: Version) -> Result<(), UnsupportedStep> {
-        let (oldest, newest) = (*self.servers.start(), *self.servers.end());
-        match (from, &self.agents) {
-            (Some(from), _) if to < from => Err(UnsupportedStep::Downgrade { from, to }),
-            _ if to > oldest && !to.is_within(Self::SERVERS, oldest) => Err(UnsupportedStep::SkipsMinor { from: oldest, to }),
-            _ if to < newest && !to.is_within(Self::SERVERS, newest) => Err(UnsupportedStep::BehindServers { server: newest, to }),
-            (_, Some(agents)) if agents.end().minor > to.minor => Err(UnsupportedStep::AheadOfServers { server: to, to: *agents.end() }),
-            (_, Some(agents)) if !to.is_within(Self::AGENTS, *agents.start()) => Err(UnsupportedStep::LeavesAgents { agent: *agents.start(), to }),
-            _ => Ok(()),
-        }
-    }
-
-    pub fn agent(&self, to: Version) -> Result<(), UnsupportedStep> {
-        let (oldest, newest) = (*self.servers.start(), *self.servers.end());
-        (to <= oldest).ok_or(UnsupportedStep::AheadOfServers { server: oldest, to })?;
-        to.is_within(Self::AGENTS, newest).ok_or(UnsupportedStep::BehindServers { server: newest, to })
+impl Version {
+    pub fn supports(self, role: Role, from: Option<Self>, members: impl IntoIterator<Item = (Role, Self)>) -> Result<(), UnsupportedStep> {
+        let serves = |server: Self, agent: Self| match server.minor.checked_sub(agent.minor) {
+            Some(0..=3) => Ok(()),
+            Some(4..) => Err(UnsupportedStep::TooOld { agent, server }),
+            None => Err(UnsupportedStep::TooNew { agent, server }),
+        };
+        from.filter(|from| role == Role::Server && self < *from).map_or(Ok(()), |from| Err(UnsupportedStep::Downgrade { from, to: self }))?;
+        members.into_iter().try_for_each(|(other, version)| match (role, other) {
+            (Role::Server, Role::Server) => (self.minor.abs_diff(version.minor) <= 1).ok_or(UnsupportedStep::SkipsMinor { from: version, to: self }),
+            (Role::Server, Role::Agent) => serves(self, version),
+            (Role::Agent, Role::Server) => serves(version, self),
+            (Role::Agent, Role::Agent) => Ok(()),
+        })
     }
 }
-
-fn range(versions: impl IntoIterator<Item = Version>) -> Option<RangeInclusive<Version>> { versions.into_iter().minmax().into_option().map(|(oldest, newest)| oldest..=newest) }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnsupportedStep {
     #[error("a server of K3s {from} cannot go back to {to}, as its database may have changed. Restore a snapshot that {to} took instead")]
     Downgrade { from: Version, to: Version },
-    #[error("K3s {from} cannot become {to} in one step. Go through the newest release of v{}.{}", from.major, from.minor.saturating_add(Skew::SERVERS))]
+    #[error("servers of K3s {from} and {to} cannot run side by side. Go through the newest release of each minor version between them")]
     SkipsMinor { from: Version, to: Version },
-    #[error("agents of K3s {agent} are too old for a server of {to}, so they are upgraded first")]
-    LeavesAgents { agent: Version, to: Version },
-    #[error("an agent of K3s {to} is newer than a server of {server}")]
-    AheadOfServers { server: Version, to: Version },
-    #[error("K3s {to} is too old beside a server of {server}")]
-    BehindServers { server: Version, to: Version },
+    #[error("an agent of K3s {agent} is too old for a server of {server}, so it is upgraded first")]
+    TooOld { agent: Version, server: Version },
+    #[error("an agent of K3s {agent} is newer than a server of {server}")]
+    TooNew { agent: Version, server: Version },
 }
 
 // --- [RELEASES]
@@ -105,8 +86,7 @@ pub struct Release {
 impl Release {
     pub(crate) async fn install(&self, machine: &Machine, platform: &Platform, path: &Path, within: Duration) -> Result<(), MachineError> {
         const INSTALLED: &str = r#""$1" --version 2>/dev/null || :"#;
-        let printed = machine.exec(shell(INSTALLED).args([path])).await?;
-        let installed = String::from_utf8_lossy(&printed).split_ascii_whitespace().nth(2).and_then(|version| version.parse::<Version>().ok());
+        let installed = machine.text(shell(INSTALLED).args([path])).await?.split_ascii_whitespace().nth(2).and_then(|version| version.parse::<Version>().ok());
         match installed {
             Some(version) if version == self.version => Ok(()),
             Some(_) | None => self.download(machine, platform, path, within).await,

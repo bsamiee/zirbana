@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Comparison, Difference, Observation, Refusal, Resource, SyncStatus};
 #[cfg(any(feature = "netbird", feature = "tailscale"))]
-use zirbana_accounts::Owner;
-use zirbana_accounts::{Comparison, Difference, Observation, Provider, Refusal, Resource};
+use zirbana_accounts::{Condition, Owner};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,11 +19,11 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub fn after(&self, change: &BTreeMap<IpNet, bool>) -> Result<BTreeSet<IpNet>, Refusal> {
-        let prefixes = change.iter().map(|(range, enabled)| (range.trunc(), *enabled)).collect::<BTreeMap<_, _>>();
-        change.iter().all(|(range, enabled)| prefixes.get(&range.trunc()) == Some(enabled)).ok_or(Refusal::Invalid("one prefix cannot be enabled and withdrawn together"))?;
-        let unchanged = self.enabled.iter().copied().filter(|range| !prefixes.contains_key(range));
-        Ok(unchanged.chain(prefixes.iter().filter_map(|(&range, &enabled)| enabled.then_some(range))).collect())
+    pub(crate) fn after(&self, change: &BTreeMap<IpNet, bool>) -> Result<BTreeSet<IpNet>, Refusal> {
+        let prefixes = change.iter().map(|(range, enables)| (range.trunc(), *enables)).collect::<BTreeMap<_, _>>();
+        change.iter().all(|(range, enables)| prefixes.get(&range.trunc()) == Some(enables)).ok_or(Refusal::Invalid("one prefix cannot be enabled and withdrawn together"))?;
+        let unchanged = self.enabled.iter().filter(|range| !prefixes.contains_key(range));
+        Ok(unchanged.chain(prefixes.iter().filter(|(_, enables)| **enables).map(|(range, _)| range)).copied().collect())
     }
 }
 
@@ -47,20 +47,14 @@ pub struct Peer {
 
 impl Peer {
     #[cfg(any(feature = "netbird", feature = "tailscale"))]
-    pub(crate) fn observe(self, id: String, name: String, owner: Option<Owner>, failure: Option<String>) -> Observation<Self> {
-        let ready = self.connected == Some(true) && self.approved && !self.addresses.is_empty() && failure.is_none();
-        Observation { name: Some(name), failure, ..Observation::new(id.clone(), id, owner, ready, self) }
+    pub(crate) fn observed(self, id: String, name: String, owner: Option<Owner>, obstacles: impl IntoIterator<Item = Option<String>>) -> Observation<Self> {
+        let is_ready = self.connected == Some(true) && self.approved && !self.addresses.is_empty();
+        let condition = obstacles.into_iter().flatten().next().map_or_else(|| is_ready.into(), Condition::Failed);
+        Observation { name: Some(name), ..Observation::new(id.clone(), id, owner, condition, self) }
     }
 
-    fn difference(&self, change: &Change) -> Result<Option<Difference>, Refusal> {
-        match change {
-            Change::Approval(approved) => Ok((*approved != self.approved).then(|| Difference::new("approved", approved, self.approved))),
-            Change::Routes(edits) => {
-                let routes = self.routes.as_ref().ok_or(Refusal::Unsupported("the control plane does not expose this peer's routes"))?;
-                let desired = routes.after(edits)?;
-                Ok((desired != routes.enabled).then(|| Difference::new("routes", desired, &routes.enabled)))
-            }
-        }
+    pub(crate) fn routed(&self, change: &BTreeMap<IpNet, bool>) -> Result<BTreeSet<IpNet>, Refusal> {
+        self.routes.as_ref().ok_or(Refusal::Unsupported("the control plane does not expose this peer's routes"))?.after(change)
     }
 }
 
@@ -70,10 +64,11 @@ impl Resource for Peer {
 
     const KIND: &'static str = "mesh peer";
 
-    fn compare(peer: &Observation<Self>, change: &Change, _: Provider, (): ()) -> Comparison {
-        match peer.observed.difference(change) {
-            Ok(difference) => Comparison { differences: Vec::from_iter(difference), ..Comparison::default() },
-            Err(refusal) => Comparison { refusal: Some(refusal), ..Comparison::default() },
-        }
+    fn compare(Observation { observed, .. }: &Observation<Self>, change: &Change, (): ()) -> Comparison {
+        let compared = match change {
+            Change::Approval(approved) => Ok(Difference::new("approved", approved, observed.approved)),
+            Change::Routes(edits) => observed.routed(edits).map(|desired| Difference::new("routes", desired, observed.routes.as_ref().map(|routes| &routes.enabled))),
+        };
+        compared.map_or_else(|refusal| Comparison { refusal: Some(refusal), ..Comparison::default() }, |difference| Comparison::of(SyncStatus::OutOfSync, difference))
     }
 }

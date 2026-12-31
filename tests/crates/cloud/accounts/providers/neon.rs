@@ -5,7 +5,7 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Call, Objects, array, at, json_reply, merged, text};
+use super::{Call, Objects, array, at, json_reply, merged, page, text};
 use crate::proxy::{Reply, reply};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -18,6 +18,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let key = call.headers.get(AUTHORIZATION).and_then(|login| login.to_str().ok()?.strip_prefix("Bearer "));
     match (method, path) {
         ("GET", []) if call.path == ["pricing.md"] => reply(StatusCode::OK, objects.template("pricing").and_then(Value::as_str).unwrap_or_default().to_owned()),
+        ("GET", ["pg-extensions.md"]) => reply(StatusCode::OK, objects.template("extensions").and_then(Value::as_str).unwrap_or_default().to_owned()),
         ("GET", ["v2.json"]) => json_reply(StatusCode::OK, objects.template("specification").unwrap_or(&Value::Null)),
         _ if key != Some("token") => failed(StatusCode::UNAUTHORIZED, "authentication failed"),
         ("GET", ["users", "me", "organizations"]) => json_reply(StatusCode::OK, &json!({ "organizations": [objects.template("organizations")] })),
@@ -105,7 +106,7 @@ fn listed(objects: &Objects, call: &Call, path: &[&str]) -> Reply {
     let (collection, limit) = (path.last().copied().unwrap_or_default(), call.parameter("limit").and_then(|limit| limit.parse().ok()).unwrap_or(10));
     let place = path.join("/");
     let is_selected = |row: &&Value| call.parameter("search").is_none_or(|part| ["name", "id"].iter().any(|field| row[*field].as_str().is_some_and(|text| text.contains(part))));
-    let (rows, next) = call.token_page("cursor", limit, objects.values(&place).filter(is_selected));
+    let (rows, next) = page(call.parameter("cursor"), limit, objects.values(&place).filter(is_selected));
     let annotations = rows.iter().filter_map(|row| {
         let id = row["id"].as_str()?;
         Some((id.to_owned(), json!({ "object": { "type": "branch", "id": id }, "value": objects.resources.get(&format!("{place}/{id}/annotation"))? })))

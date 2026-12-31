@@ -1,30 +1,28 @@
-use core::{net::IpAddr, num::NonZero};
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join_all};
 use google_cloud_compute_v1::model::{
-    self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, UpcomingMaintenance, access_config, attached_disk, instances,
-    metadata,
+    self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
 };
-use google_cloud_compute_v1::{
-    client, model::instance::Status, model::machine_type::Accelerators, model::network_interface::StackType, model::scheduling::OnHostMaintenance, model::upcoming_maintenance::MaintenanceReasons,
-};
+use google_cloud_compute_v1::{client, model::instance::Status, model::network_interface::StackType, model::scheduling::OnHostMaintenance, model::upcoming_maintenance::MaintenanceReasons};
 use google_cloud_oslogin_common::model::SshPublicKey;
 use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
 use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{self, NAME_PREFIX, Native, Path, current, last, marks, resource_path, zone_of};
-use zirbana_accounts::google::{Mutation, Project, items, optional};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, MutationBatch, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::google::compute_engine::{self, NAME_PREFIX, Native, Path, last, marks, resource_path, zone_of};
+use zirbana_accounts::google::{Mutation, Project, items, located, optional};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission};
 
-use super::{AddressScope, AttachedDisks, Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request};
+use super::{AddressScope, Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, addresses};
+use crate::accounts::{Compute, KeyAuthority, KeyChange, LoginKey, Suppliers};
+use crate::attachments::Attachment;
+use crate::disks;
 use crate::hardware::{self, DiskKind, Hardware};
-use crate::health::{Event, EventKind, Health, Monitor, Report};
-use crate::logins::{KeyAuthority, KeyChange, LoginKey, Logins};
-use crate::orders::Orders;
+use crate::health::{Event, EventKind, Health, Report};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,17 +42,10 @@ pub struct Launch {
     pub network: Option<String>,
     pub subnetwork: Option<String>,
     pub external_ip: bool,
-    pub user: String,
 }
 
-pub(crate) struct AttachedInstance<'read> {
-    pub machine: String,
-    pub location: Option<Location>,
-    pub instance: Option<&'read model::Instance>,
-}
-
-#[derive(Default)]
-pub(crate) struct Instances(BTreeMap<[String; 2], model::Instance>);
+#[derive(Debug, Default)]
+pub struct Instances(BTreeMap<[String; 2], model::Instance>);
 
 impl Instances {
     pub(crate) async fn read(project: &Project, users: Vec<String>) -> Result<Self, ProviderError> {
@@ -64,7 +55,7 @@ impl Instances {
                 [only] => Vec::from_iter(model::Instance::read(project, Path { place: compute_engine::Location::Zone(zone), name: only }).await?),
                 _ => {
                     let listed = project.client.open(client::Instances::builder()).await?.list().set_project(&project.id).set_zone(zone);
-                    items(listed.by_item()).try_collect().await.map_err(ProviderError::sdk(PROVIDER, "list the Compute Engine instances of the zone"))?
+                    items(listed.by_item()).try_collect().await?
                 }
             };
             Ok::<_, ProviderError>(instances.into_iter().filter_map(|instance| Some(([zone.to_owned(), instance.name.clone()?], instance))).collect::<Vec<_>>())
@@ -72,17 +63,13 @@ impl Instances {
         join_all(reads).await.into_iter().flatten_ok().collect::<Result<_, _>>().map(Self)
     }
 
-    pub(crate) fn attached<'read>(&'read self, project: &'read Project, users: &'read [String]) -> impl Iterator<Item = AttachedInstance<'read>> {
+    pub(crate) fn attachments<'read>(&'read self, project: &'read Project, users: &'read [String]) -> impl Iterator<Item = (Attachment, Option<&'read model::Instance>)> {
         users.iter().map(move |user| match instance(project, user) {
             Some((zone, name)) => {
-                let location = Location { region: None, zone: Some(zone.to_owned()) };
-                AttachedInstance {
-                    machine: name.to_owned(),
-                    location: Some(Location { region: location.region(PROVIDER).map(str::to_owned), ..location }),
-                    instance: self.0.get(&[zone, name].map(str::to_owned)),
-                }
+                let location = located(Location { region: None, zone: Some(zone.to_owned()) });
+                (Attachment { machine: name.to_owned(), location: Some(location), .. }, self.0.get(&[zone, name].map(str::to_owned)))
             }
-            None => AttachedInstance { machine: resource_path(user).to_owned(), location: None, instance: None },
+            None => (Attachment { machine: resource_path(user).to_owned(), .. }, None),
         })
     }
 }
@@ -97,24 +84,25 @@ fn instance<'user>(project: &'user Project, user: &'user str) -> Option<(&'user 
 #[async_trait]
 impl Kind<Project> for Machine {
     type Native = model::Instance;
+    type Related = BTreeMap<[String; 2], Result<MachineType, ProviderError>>;
 
     const ENDPOINT: &'static str = "vm";
     const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
-    async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
+    async fn related(project: &Project, instances: &[model::Instance]) -> Result<Self::Related, ProviderError> {
+        let listed = async |[zone, name]: [String; 2]| hardware::google::machine_type(project, &zone, &name).await;
+        Ok(hardware::machine_types(PROVIDER, instances.iter().filter_map(machine_type), listed).await)
+    }
+
+    fn observe(_: &Project, native: model::Instance, listed: &Self::Related) -> Result<Observation<Self>, ProviderError> {
         let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a Compute Engine instance"));
-        let size = last(native.machine_type.as_deref()).ok_or_else(missing)?;
+        let kind = machine_type(&native).ok_or_else(missing)?;
         let status = native.status.as_ref().ok_or_else(missing)?;
         let interfaces = &native.network_interfaces;
-        let listed = hardware::google::machine_type(project, &last(native.zone.as_deref()).unwrap_or_default(), &size).await;
-        let unlisted = || PROVIDER.refuse(&size, "the zone lists no such machine type");
-        let specification = listed.and_then(|listed| listed.ok_or_else(unlisted));
-        let cards = native
-            .guest_accelerators
-            .iter()
-            .map(|card| Accelerators::new().set_or_clear_guest_accelerator_type(last(card.accelerator_type.as_deref())).set_or_clear_guest_accelerator_count(card.accelerator_count));
-        let equipped = specification.map(|kind| if kind.accelerators.is_empty() { kind.set_accelerators(cards) } else { kind });
-        let hardware = equipped.as_ref().map_or_else(Hardware::unknown, hardware::google::hardware);
+        let hardware = listed.get(&kind).map_or_default(|listed| listed.as_ref().map_or_else(Hardware::unknown, hardware::google::hardware));
+        let attached = native.guest_accelerators.iter().map(|card| (card.accelerator_type.as_deref().and_then(|link| link.rsplit('/').next()), card.accelerator_count));
+        let gpus = hardware.gpus.and_then(|included| Some(hardware::google::gpus(attached)?.max(included)));
+        let [_, size] = kind;
         let vcpus = match native.advanced_machine_features.as_ref().map(|features| (features.visible_core_count, features.threads_per_core)) {
             None | Some((None, None)) => hardware.vcpus,
             Some((cores, threads)) => cores.zip(threads).and_then(|(cores, threads)| u32::try_from(cores.checked_mul(threads)?).ok()).and_then(NonZero::new).map(NonZero::get),
@@ -123,7 +111,7 @@ impl Kind<Project> for Machine {
         let disks = attached.into_iter().map(|disk| MachineDisk {
             id: id_from_link(disk.source.as_deref()),
             interface: disk.device_name.clone(),
-            retention: if disk.auto_delete == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
+            retention: DiskRetention::deleted(disk.auto_delete == Some(true)),
             boot: disk.boot == Some(true),
         });
         let power = match status {
@@ -145,29 +133,25 @@ impl Kind<Project> for Machine {
             lifecycle: if hardware::google::chips(&size).is_some() { Lifecycle::Ephemeral } else { Lifecycle::Persistent { local } },
             recovery: group.map(|(_, group)| Recovery::Group(group.to_owned())),
             size: Some(size),
-            hardware: Hardware { vcpus, ..hardware },
+            hardware: Hardware { vcpus, gpus, ..hardware },
             disks: disks.collect(),
             interfaces: interfaces.iter().filter_map(|interface| interface.name.as_deref()).map(|name| NetworkInterface { id: name.to_owned(), primary: name == "nic0" }).collect(),
-            public: addresses(public)?,
-            private: addresses(private)?,
+            public: addresses(PROVIDER, public.flatten().map(String::as_str))?,
+            private: addresses(PROVIDER, private.flatten().map(String::as_str))?,
             ..
         };
-        let observation = native.observation(power.is_settled(), machine)?;
+        let observation = native.observation(power.into(), machine)?;
         Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(observation.name), ..observation })
     }
 
+    fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
+        interface(request)?;
+        request.size.name(PROVIDER).and(zone_of(project, &project.location)).map(drop)
+    }
+
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, zone, size) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
-        let network = request.resolve_network_reference(PROVIDER, launch.network.as_deref(), |network| &network.network)?;
-        let subnetwork = request.resolve_network_reference(PROVIDER, launch.subnetwork.as_deref(), |network| &network.subnet)?;
-        (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
-        let ipv6 = request.network.and_then(|network| network.ipv6);
-        let interface = model::NetworkInterface::new()
-            .set_or_clear_network(network)
-            .set_or_clear_subnetwork(subnetwork)
-            .set_access_configs(launch.external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)))
-            .set_or_clear_stack_type(ipv6.map(|_| StackType::Ipv4Ipv6))
-            .set_ipv_6_access_configs((ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6)));
+        let (launch, interface) = (request.launch::<Launch>(PROVIDER)?, interface(&request)?);
+        let (zone, size) = (zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
         let (kind, iops, throughput) = performance(zone, request.boot.kind);
         let image = if launch.image.contains('/') { launch.image.clone() } else { format!("global/images/{}", launch.image) };
         let boot = AttachedDiskInitializeParams::new()
@@ -180,7 +164,7 @@ impl Kind<Project> for Machine {
         let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
         let once = request.ssh_port_script().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
         let is_pinned = hardware::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
-        let login = admit(project, LoginKey { user: &launch.user, public: request.public_key }).await?;
+        let login = admit(project, LoginKey { user: request.user, public: request.public_key }).await?;
         let instance = model::Instance::new()
             .set_description(request.name)
             .set_machine_type(format!("zones/{zone}/machineTypes/{size}"))
@@ -193,17 +177,19 @@ impl Kind<Project> for Machine {
         project.insert::<Self, _>(&request, owner, instance).await
     }
 
-    async fn mark(project: &Project, machine: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let disks = project.owned_disks(machine).await?;
-        let marking = disks.iter().map(|disk| mark_disk(project, disk, owner)).collect::<Vec<_>>();
-        let marked = MutationBatch::default().then_each(marking).await?;
-        marked.then([Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, machine, owner)]).await.map(|sent| sent.operation)
+    async fn mark(project: &Project, machine: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
+        let disks = disks::owned(project, machine).await?;
+        let marking = disks.iter().map(async |disk| {
+            let sent = Natives::<model::Disk>::tag(project, NAME_PREFIX, disk, owner).await?;
+            project.finish(&sent, "mark the disk of the instance", project.limits().step).await
+        });
+        Mutations::new().then_each(marking).then([Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, machine, owner)]).await
     }
 
-    async fn apply(project: &Project, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(project: &Project, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let path = model::Instance::at(project, machine)?;
         let (zone, name) = (path.place.name(), path.name);
-        let sent = match (change, machine.observed.power) {
+        match (change, machine.observed.power) {
             (Change::Power(Power::On | Power::Off), PowerState::Suspended) => instances::ResumeRequest::new().set_zone(zone).set_instance(name).submit(project).await,
             (Change::Power(Power::On), _) => instances::StartRequest::new().set_zone(zone).set_instance(name).submit(project).await,
             (Change::Power(stop), _) => {
@@ -215,33 +201,62 @@ impl Kind<Project> for Machine {
                 instances::SetMachineTypeRequest::new().set_zone(zone).set_instance(name).set_body(body).submit(project).await
             }
             (Change::Retain(disposition), _) => {
-                project.check_exclusive(machine, Some(*disposition)).await?;
-                let Some(disk) = machine.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk)) else { return Ok(None) };
+                disks::check_exclusive(project, machine, Some(*disposition)).await?;
+                let Some(disk) = machine.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk)) else { return Ok(Operation::default()) };
                 let device = disk.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
                 let call = instances::SetDiskAutoDeleteRequest::new().set_zone(zone).set_instance(name).set_device_name(device);
                 call.set_auto_delete(disposition.for_disk(disk) == DiskRetention::Delete).submit(project).await
             }
-        };
-        sent.map(Some)
+        }
     }
 
-    async fn check_removal(project: &Project, machine: &Observation<Self>) -> Result<(), ProviderError> { project.check_exclusive(machine, None).await }
+    async fn check_removal(project: &Project, machine: &Observation<Self>) -> Result<(), ProviderError> { disks::check_exclusive(project, machine, None).await }
 }
 
-async fn mark_disk(project: &Project, disk: &Observation<()>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-    let sent = Natives::<model::Disk>::tag(project, NAME_PREFIX, disk, owner).await?;
-    project.finish(sent.as_ref(), "mark the disk of the instance", project.limits().step).await.map(|()| None)
+fn machine_type(instance: &model::Instance) -> Option<[String; 2]> { Some([last(instance.zone.as_deref()).unwrap_or_default(), last(instance.machine_type.as_deref())?]) }
+
+fn interface(request: &Request<'_>) -> Result<model::NetworkInterface, ProviderError> {
+    let launch = request.launch::<Launch>(PROVIDER)?;
+    let (network, subnetwork) = request.networks(PROVIDER, launch.network.as_deref(), launch.subnetwork.as_deref())?;
+    (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
+    let ipv6 = request.network.and_then(|network| network.ipv6);
+    let interface = model::NetworkInterface::new()
+        .set_or_clear_network(network)
+        .set_or_clear_subnetwork(subnetwork)
+        .set_access_configs(launch.external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)))
+        .set_or_clear_stack_type(ipv6.map(|_| StackType::Ipv4Ipv6));
+    let external = (ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6));
+    Ok(interface.set_ipv_6_access_configs(external))
 }
 
-impl Orders<Machine> for Project {}
-
-// --- [LOGINS]
+// --- [ACCOUNTS]
 
 #[async_trait]
-impl Logins<Machine> for Project {
+impl Compute for Project {
+    fn suppliers(&self) -> Suppliers<'_> { Suppliers { disks: Some(self), snapshots: Some(self), images: Some(self), addresses: Some(self) } }
+
+    async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
+        let model::Instance { status, status_message, resource_status, scheduling, .. } = Machine::current(self, machine).await?;
+        let announced = resource_status.and_then(|status| status.upcoming_maintenance).map(|maintenance| {
+            let kind = match scheduling.map(|scheduling| (scheduling.on_host_maintenance, scheduling.automatic_restart)) {
+                None | Some((None | Some(OnHostMaintenance::Migrate), _)) => EventKind::Migration,
+                Some((Some(OnHostMaintenance::Terminate), Some(false))) => EventKind::Stop,
+                Some((Some(OnHostMaintenance::Terminate), _)) => EventKind::Reboot,
+                Some((Some(_), _)) => EventKind::Maintenance,
+            };
+            let reasons = maintenance.maintenance_reasons.iter().filter_map(MaintenanceReasons::name).join(", ");
+            let [starts, starts_by, ends] = [maintenance.window_start_time, maintenance.latest_window_start_time, maintenance.window_end_time].map(|at| at?.parse::<Timestamp>().ok());
+            Event { kind, description: Some(reasons).filter(|reasons| !reasons.is_empty()), starts, starts_by, ends, .. }
+        });
+        Ok(Report {
+            host: if status == Some(Status::Repairing) { Health::Impaired { since: None, reason: status_message } } else { Health::Unreported },
+            events: Some(announced.into_iter().collect()),
+            ..
+        })
+    }
+
     async fn user(&self, machine: &Observation<Machine>, public_key: &str) -> Result<Option<String>, ProviderError> {
-        let (_, instance) = current::<model::Instance, _>(self, machine).await?;
-        let is_governed = uses_os_login(self, instance.metadata.as_ref()).await?;
+        let is_governed = uses_os_login(self, Machine::current(self, machine).await?.metadata.as_ref()).await?;
         let Some(account) = OptionFuture::from(is_governed.then(|| self.client.account())).await.transpose()?.flatten() else { return Ok(None) };
         let answer = self.client.open(OsLoginService::builder()).await?.get_login_profile().set_name(format!("users/{account}")).set_project_id(&self.id).send().await;
         let is_this = |key: &SshPublicKey| key.key.split_whitespace().take(2).eq(public_key.split_whitespace().take(2));
@@ -251,28 +266,32 @@ impl Logins<Machine> for Project {
     }
 
     async fn key_authority(&self, machine: &Observation<Machine>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
-        let (_, instance) = current::<model::Instance, _>(self, machine).await?;
-        authority(self, instance.metadata.as_ref(), key).await
+        authority(self, Machine::current(self, machine).await?.metadata.as_ref(), key).await
     }
 
     async fn change_key(&self, machine: &Observation<Machine>, change: KeyChange<'_>) -> Result<(), ProviderError> {
-        let (path, instance) = current::<model::Instance, _>(self, machine).await?;
-        let mut metadata = instance.metadata.unwrap_or_default();
-        let (KeyChange::Authorize(key) | KeyChange::Revoke(key)) = change;
-        let added = match (authority(self, Some(&metadata), key).await?, change) {
-            (KeyAuthority::Shared, _) => return Err(PROVIDER.refuse(path.name, "the VM uses OS Login, a project key or an expiring SSH key")),
-            (KeyAuthority::Machine, KeyChange::Authorize(_)) | (KeyAuthority::Guest, KeyChange::Revoke(_)) => return Ok(()),
-            (KeyAuthority::Guest, KeyChange::Authorize(_)) => Some(format!("{}:{}", key.user, key.public)),
-            (KeyAuthority::Machine, KeyChange::Revoke(_)) => None,
+        let path = model::Instance::at(self, machine)?;
+        let write = async |native: model::Instance| {
+            let mut metadata = native.metadata.unwrap_or_default();
+            let (KeyChange::Authorize(key) | KeyChange::Revoke(key)) = change;
+            let added = match (authority(self, Some(&metadata), key).await?, change) {
+                (KeyAuthority::Shared, _) => return Err(PROVIDER.refuse(path.name, "the VM uses OS Login, a project key or an expiring SSH key")),
+                (KeyAuthority::Machine, KeyChange::Authorize(_)) | (KeyAuthority::Guest, KeyChange::Revoke(_)) => return Ok(Operation::default()),
+                (KeyAuthority::Guest, KeyChange::Authorize(_)) => Some(format!("{}:{}", key.user, key.public)),
+                (KeyAuthority::Machine, KeyChange::Revoke(_)) => None,
+            };
+            let present = item(Some(&metadata), SSH_KEYS).unwrap_or_default();
+            let keys = present.lines().filter(|line| entry(line, key).is_none()).chain(added.as_deref()).join("\n");
+            metadata.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
+            metadata.items.push(metadata::Items::new().set_key(SSH_KEYS).set_value(keys));
+            instances::SetMetadataRequest::new().set_zone(path.place.name()).set_instance(path.name).set_body(metadata).submit(self).await
         };
-        let present = item(Some(&metadata), SSH_KEYS).unwrap_or_default();
-        let keys = present.lines().filter(|line| entry(line, key).is_none()).chain(added.as_deref()).join("\n");
-        metadata.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
-        metadata.items.push(metadata::Items::new().set_key(SSH_KEYS).set_value(keys));
-        let operation = instances::SetMetadataRequest::new().set_zone(path.place.name()).set_instance(path.name).set_body(metadata).submit(self).await?;
-        self.finish(Some(&operation), "update the VM SSH keys", self.limits().step).await
+        let operation = self.revise(machine, write).await?;
+        self.finish(&operation, "update the VM SSH keys", self.limits().step).await
     }
 }
+
+// --- [LOGINS]
 
 async fn admit(project: &Project, key: LoginKey<'_>) -> Result<Vec<(&'static str, String)>, ProviderError> {
     if uses_os_login(project, None).await? {
@@ -287,18 +306,13 @@ async fn admit(project: &Project, key: LoginKey<'_>) -> Result<Vec<(&'static str
 }
 
 async fn authority(project: &Project, local: Option<&Metadata>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
-    let inherits = !item(local, BLOCK_PROJECT_KEYS).is_some_and(is_enabled);
-    let login = item(local, OS_LOGIN).map(is_enabled);
-    let entries = item(local, SSH_KEYS).into_iter().flat_map(str::lines).filter_map(|line| entry(line, key));
-    let instance = entries.max_by_key(|authority| *authority == KeyAuthority::Shared).unwrap_or(KeyAuthority::Guest);
-    let shared = match (login, instance) {
-        (Some(true), _) | (_, KeyAuthority::Shared) => return Ok(KeyAuthority::Shared),
-        (Some(false), _) if !inherits => return Ok(instance),
-        _ => shared_metadata(project).await?,
-    };
-    let is_governed = login.is_none() && item(shared.as_ref(), OS_LOGIN).is_some_and(is_enabled);
-    let is_inherited = inherits && item(shared.as_ref(), SSH_KEYS).is_some_and(|keys| keys.lines().any(|line| entry(line, key).is_some()));
-    Ok(if is_governed || is_inherited { KeyAuthority::Shared } else { instance })
+    let among = |metadata: Option<&Metadata>| item(metadata, SSH_KEYS).into_iter().flat_map(str::lines).filter_map(|line| entry(line, key)).max();
+    let (login, blocks, own) = (flag(local, OS_LOGIN), flag(local, BLOCK_PROJECT_KEYS) == Some(true), among(local).unwrap_or(KeyAuthority::Guest));
+    let is_decided = login == Some(true) || own == KeyAuthority::Shared || (login == Some(false) && blocks);
+    let shared = OptionFuture::from((!is_decided).then(|| shared_metadata(project))).await.transpose()?.flatten();
+    let is_governed = login.or_else(|| flag(shared.as_ref(), OS_LOGIN)) == Some(true);
+    let is_inherited = !blocks && among(shared.as_ref()).is_some();
+    Ok(if is_governed || is_inherited { KeyAuthority::Shared } else { own })
 }
 
 fn entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
@@ -315,45 +329,18 @@ fn entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
 
 fn item<'metadata>(metadata: Option<&'metadata Metadata>, key: &str) -> Option<&'metadata str> { metadata?.items.iter().find(|item| item.key.as_deref() == Some(key))?.value.as_deref() }
 
-fn is_enabled(value: &str) -> bool { value.eq_ignore_ascii_case("true") || value == "1" }
+fn flag(metadata: Option<&Metadata>, key: &str) -> Option<bool> { item(metadata, key).map(|value| value.eq_ignore_ascii_case("true") || value == "1") }
 
 async fn uses_os_login(project: &Project, instance: Option<&Metadata>) -> Result<bool, ProviderError> {
-    match item(instance, OS_LOGIN) {
-        Some(setting) => Ok(is_enabled(setting)),
-        None => Ok(item(shared_metadata(project).await?.as_ref(), OS_LOGIN).is_some_and(is_enabled)),
+    match flag(instance, OS_LOGIN) {
+        Some(is_on) => Ok(is_on),
+        None => Ok(flag(shared_metadata(project).await?.as_ref(), OS_LOGIN) == Some(true)),
     }
 }
 
 async fn shared_metadata(project: &Project) -> Result<Option<Metadata>, ProviderError> {
     let answer = project.client.open(client::Projects::builder()).await?.get().set_project(&project.id).send().await;
     answer.map(|native| native.common_instance_metadata).map_err(ProviderError::sdk(PROVIDER, "read the metadata of the project"))
-}
-
-// --- [HEALTH]
-
-#[async_trait]
-impl Monitor<Machine> for Project {
-    async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
-        let (_, model::Instance { status, status_message, resource_status, scheduling, .. }) = current::<model::Instance, _>(self, machine).await?;
-        let maintenance = resource_status.and_then(|status| status.upcoming_maintenance);
-        Ok(Report {
-            host: if status == Some(Status::Repairing) { Health::Impaired { since: None, reason: status_message } } else { Health::Unreported },
-            events: Some(maintenance.into_iter().map(|maintenance| announced(maintenance, scheduling.as_ref())).collect()),
-            ..
-        })
-    }
-}
-
-fn announced(maintenance: UpcomingMaintenance, scheduling: Option<&Scheduling>) -> Event {
-    let kind = match scheduling.map(|scheduling| (scheduling.on_host_maintenance.as_ref(), scheduling.automatic_restart)) {
-        None | Some((None | Some(OnHostMaintenance::Migrate), _)) => EventKind::Migration,
-        Some((Some(OnHostMaintenance::Terminate), Some(false))) => EventKind::Stop,
-        Some((Some(OnHostMaintenance::Terminate), _)) => EventKind::Reboot,
-        Some((Some(_), _)) => EventKind::Maintenance,
-    };
-    let reasons = maintenance.maintenance_reasons.iter().filter_map(MaintenanceReasons::name).join(", ");
-    let [starts, starts_by, ends] = [maintenance.window_start_time, maintenance.latest_window_start_time, maintenance.window_end_time].map(|at| at?.parse::<Timestamp>().ok());
-    Event { kind, description: Some(reasons).filter(|reasons| !reasons.is_empty()), starts, starts_by, ends, .. }
 }
 
 // --- [DISKS]
@@ -374,8 +361,4 @@ fn stops_for_maintenance(kind: &MachineType) -> bool {
     let name = kind.name.as_deref().unwrap_or_default();
     let migrated = if name.starts_with("z3-") { 18_000 } else { 42_000 };
     !kind.accelerators.is_empty() || name.starts_with("h4d-") || name.ends_with("-metal") || hardware::google::bundled_gibibytes(kind) > Some(migrated)
-}
-
-fn addresses<'text>(texts: impl Iterator<Item = &'text Option<String>>) -> Result<Vec<IpAddr>, ProviderError> {
-    texts.flatten().filter(|ip| !ip.is_empty()).unique().map(|ip| ip.parse()).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode an instance address"))
 }

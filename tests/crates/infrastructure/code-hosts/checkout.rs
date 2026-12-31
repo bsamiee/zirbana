@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::{env, fs::Permissions, os::unix::fs::PermissionsExt};
 
 use gix::bstr::ByteSlice;
-use rstest::rstest;
+use itertools::Itertools;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 use zirbana_accounts_tests::{Loss, Outcome};
-use zirbana_code_hosts::CheckoutError;
 use zirbana_code_hosts::github::GitHubError;
+use zirbana_code_hosts::{CheckoutError, Commit};
 use zirbana_code_hosts_tests::{LOGIN, TOKEN, committed, git};
 use zirbana_faults::Fault;
 
@@ -26,13 +26,12 @@ fn write_file(folder: &Path, path: &str, text: &str) -> Outcome<PathBuf> {
 }
 
 fn files(root: &Path) -> Outcome<BTreeMap<PathBuf, Vec<u8>>> {
-    let paths = WalkDir::new(root).into_iter().filter_map(|entry| entry.map(|entry| entry.file_type().is_file().then(|| entry.into_path())).transpose());
-    paths
-        .map(|path| {
-            let path = path?;
-            Ok((path.strip_prefix(root)?.to_owned(), fs_err::read(path)?))
-        })
-        .collect()
+    let files = WalkDir::new(root).into_iter().filter_ok(|entry| entry.file_type().is_file());
+    let contents = files.map(|entry| {
+        let path = entry?.into_path();
+        Ok((path.strip_prefix(root)?.to_owned(), fs_err::read(path)?))
+    });
+    contents.collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -86,13 +85,13 @@ fn only_the_origin_receives_the_token() -> Outcome {
         let checkout = repo.checkout(repo.commit("HEAD~1")?, Some(TOKEN)).await?;
         let far = git(&checkout.path().join("far"), &["rev-parse", "HEAD"])?;
         let redirected = committed(&repo.hosts.repository("acme/shop"), &[], &[("moved", "../moved.git", &far)])?;
-        let result = repo.checkout(repo.github.commit(&redirected)?, Some(TOKEN)).await;
+        let result = repo.checkout(Commit { repository: repo.github.id(), id: redirected.parse()? }, Some(TOKEN)).await;
         assert_matches!(result, Err(GitHubError::Checkout(CheckoutError::Git { .. })), "submodule redirect to {SUBMODULE_HOST}");
         assert_eq!(repo.hosts.state().logins, [("github.com".to_owned(), Some(LOGIN.to_owned())), (SUBMODULE_HOST.to_owned(), None)].into(), "logins by host");
         let arguments = fs_err::read(&log)?;
         let leaks = files(checkout.path())?.into_iter().chain([(log, arguments)]).filter(|(_, bytes)| contains_token(bytes)).map(|(file, _)| file).collect::<BTreeSet<_>>();
         assert_eq!(leaks, BTreeSet::new(), "files or Git arguments containing the token");
-        let missing = repo.github.commit("00000000000000000000000000000000000000ff")?;
+        let missing = Commit { repository: repo.github.id(), id: "00000000000000000000000000000000000000ff".parse()? };
         let error = repo.checkout(missing, Some(TOKEN)).await.err().ok_or("checkout succeeded for a missing commit")?;
         assert_matches!(&error, GitHubError::Checkout(CheckoutError::Git { commit, .. }) if *commit == missing.id, "missing commit {missing:?}");
         assert!(!contains_token(format!("{error} {error:?}").as_bytes()), "checkout error contains the token");
@@ -100,14 +99,12 @@ fn only_the_origin_receives_the_token() -> Outcome {
     })
 }
 
-#[rstest]
-#[case::of_the_repository(0)]
-#[case::of_a_submodule(4)]
-fn cancellation_during_a_request_removes_the_checkout(#[case] request: usize) -> Outcome {
+#[test]
+fn a_checkout_cancelled_while_it_fetches_a_submodule_leaves_no_folder() -> Outcome {
     with_repository([], async |repo| {
-        let point = Fault::CrashBefore.at(request);
+        let point = Fault::CrashBefore.at(4);
         let checkout = repo.internet.losing(&point, Loss::Closed, point.run(Box::pin(repo.checkout(repo.commit("HEAD~1")?, Some(TOKEN))))).await;
-        assert_matches!(checkout, None, "request {request} cancels the checkout");
+        assert_matches!(checkout, None, "the fifth request cancels the checkout");
         assert_eq!(fs_err::read_dir(repo.scratch)?.count(), 0, "directories left after cancellation");
         Ok(())
     })

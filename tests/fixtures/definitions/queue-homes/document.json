@@ -48,14 +48,49 @@
         {
             "id": "app:mail",
             "source": { "node": { "path": "./apps/mail" } },
-            "resources": { "letters": { "receive": { "queue": { "name": "letters" } } } },
+            "resources": { "letters": { "receive": { "queue": { "name": "letters", "message": { "type": "object", "required": ["to"], "properties": { "to": { "type": "string" } } } } } } },
             "settings": { "region": { "output": { "from": "app:shop/setting:region", "field": "value" } } }
+        },
+        {
+            "id": "app:desk",
+            "source": { "node": { "path": "./apps/desk" } },
+            "resources": {
+                "ledger": { "postgres": {} },
+                "files": { "bucket": { "name": "media" } },
+                "mail": { "process": "app:mail/process:web" }
+            },
+            "settings": { "token": { "secret": { "name": "DESK_TOKEN" } } },
+            "env": {
+                "RELEASE": "/v003",
+                "PORT": { "join": { "parts": [{ "output": { "from": "app:desk/database:ledger", "field": "port" } }] } },
+                "AUDIT_URL": { "output": { "from": "audit/production/app:books/database:db", "field": "readUrl" } },
+                "CONFIG": {
+                    "json": {
+                        "value": {
+                            "object": {
+                                "none": null,
+                                "half": 0.5,
+                                "empty": { "object": {} },
+                                "list": { "array": [] },
+                                "hosts": {
+                                    "array": [
+                                        { "output": { "from": "app:desk/database:ledger", "field": "host" } },
+                                        "b",
+                                        2,
+                                        { "join": { "parts": [{ "output": { "from": "app:desk/database:ledger", "field": "host" } }, "/", { "output": { "from": "app:desk/database:ledger", "field": "database" } }] } }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     ],
     "environments": [{
         "id": "environment:production",
         "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
-        "apps": ["app:billing", "app:shop", "app:mail"],
+        "apps": ["app:billing", "app:shop", "app:mail", "app:desk"],
         "machines": [{ "id": "machine:primary", "capacity": { "aws.ec2": { "instanceType": "c8g.large", "region": "us-east-1", "zone": "us-east-1a" } } }],
         "instances": [{
             "id": "instance:accounts",
@@ -69,11 +104,30 @@
             "image": "busybox:1.37.0",
             "env": {
                 "SOURCE": { "output": { "from": "app:shop/database:db", "field": "url" } },
+                "MEDIA_TLS": { "output": { "from": "app:desk/bucket:files", "field": "tls" } },
                 "TOKEN": { "secret": { "name": "SEARCH_TOKEN" } },
                 "REGION": { "output": { "from": "app:shop/setting:region", "field": "value" } }
             }
         }],
+        "overrides": [{ "app": "app:desk", "resources": { "ledger": { "granted": "audit/production/app:books/database:db" } } }],
+        "grants": [
+            { "from": "app:shop/database:db", "to": ["audit/production"] },
+            { "from": "bucket:media", "to": ["reports/production"] }
+        ],
         "ingress": { "entrances": "machine:primary" },
-        "routes": [{ "target": "app:shop/process:web" }]
+        "routes": [{ "target": "app:shop/process:web" }, { "target": "app:mail/process:web", "subdomain": "mail" }]
+    }, {
+        "id": "environment:preview",
+        "apps": ["app:billing", "app:shop"],
+        "containers": [{
+            "id": "container:search",
+            "image": "busybox:1.37.0",
+            "env": {
+                "SOURCE": { "output": { "from": "app:shop/database:db", "field": "url" } },
+                "MEDIA_TLS": { "output": { "from": "app:desk/bucket:files", "field": "tls" } },
+                "TOKEN": { "secret": { "name": "SEARCH_TOKEN" } },
+                "REGION": { "output": { "from": "app:shop/setting:region", "field": "value" } }
+            }
+        }]
     }]
 }

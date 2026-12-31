@@ -45,7 +45,6 @@ pub enum Admission<E: Exchange> {
 }
 
 impl<E: Exchange> Admission<E> {
-    #[must_use]
     pub const fn issued(&self) -> Option<&Issued<E>> {
         match self {
             Self::Offered(issued) => issued.as_ref(),
@@ -100,7 +99,6 @@ pub enum Holding {
 }
 
 impl Holding {
-    #[must_use]
     pub const fn is_taken(&self) -> bool { matches!(self, Self::Taken(_)) }
 
     pub fn generations(&self) -> impl Iterator<Item = Uuid> {

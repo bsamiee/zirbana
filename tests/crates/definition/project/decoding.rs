@@ -1,16 +1,18 @@
 use core::iter;
+use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_path_to_error::Error;
 use zirbana::errors::Refusal;
 use zirbana::{Document, DocumentError, Project, project::Version};
+use zirbana_declarations::Backend;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn project(text: &str) -> Result<Project, DocumentError> { Project::from_json(text.replace("<version>", Version::VERSION).as_bytes()) }
+pub fn decode(text: &str) -> Result<Document, DocumentError> { Project::from_json(text.replace("<version>", Version::VERSION).as_bytes()).map(Project::into_document) }
 
-pub fn decode(text: &str) -> Result<Document, DocumentError> { project(text).map(Project::into_document) }
+pub fn document(backend: &Backend) -> io::Result<Document> { decode(&backend.document()?.to_string()).map_err(io::Error::other) }
 
 pub fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
     match decode(text) {

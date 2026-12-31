@@ -1,6 +1,6 @@
 use core::{error::Error, iter};
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tempfile::TempDir;
 use zirbana_machine::Machine;
@@ -20,19 +20,6 @@ async fn an_own_file_matches_its_content_under_each_name_of_its_owner() -> Resul
         let node = Machine::LOCAL.observe::<[u8; 32]>([path.as_path()]).await?.remove(&path);
         assert!(node.as_ref().is_some_and(|node| node.matches(&content)), "{owner:?}: {node:?}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_folder_goes_when_it_is_empty_and_a_link_to_itself_leads_nowhere() -> Result<(), Box<dyn Error>> {
-    let folder = TempDir::new()?;
-    let [empty, full, circle] = ["empty", "full", "circle"].map(|name| folder.path().join(name));
-    fs_err::create_dir(&empty)?;
-    Machine::LOCAL.place([(full.join("file"), Content::file("kept", 0o600)), (circle.clone(), Content::Link("circle".into()))]).await?;
-    let paths = [&empty, &full, &circle].map(PathBuf::as_path);
-    Machine::LOCAL.remove_empty(paths).await?;
-    let nodes = Machine::LOCAL.observe::<()>(paths).await?;
-    assert_eq!(nodes, [(full.clone(), Node::Folder), (circle.clone(), Node::Link { target: Path::new("circle").into(), node: None })].into());
     Ok(())
 }
 

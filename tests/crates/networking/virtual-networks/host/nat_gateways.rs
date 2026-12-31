@@ -1,6 +1,7 @@
-use core::{iter, mem::discriminant, net::Ipv4Addr};
-use std::collections::{BTreeMap, BTreeSet};
+use core::{iter, net::Ipv4Addr};
+use std::collections::BTreeSet;
 use std::error::Report;
+use std::io::ErrorKind;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
@@ -9,21 +10,18 @@ use futures::future::OptionFuture;
 use ipnet::IpNet;
 use itertools::Itertools;
 use reqwest::{StatusCode, Url, header::CONTENT_LENGTH};
-use uuid::Uuid;
-use zirbana_accounts::Refusal;
-use zirbana_accounts_tests::{Bytes, Cloud, Loss, Moto, Outcome, Reply, Request, converges, keeps_the_contract, online, reply, swept};
+use zirbana_accounts::{Refusal, aws, aws_sdk::AccessKey};
+use zirbana_accounts_tests::{Bytes, Cloud, Loss, Moto, Outcome, Reply, Request, accounts, converges, keeps_the_contract, online, reply, swept};
 use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, Fault};
-use zirbana_virtual_networks::networks::Networks;
-use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, NatGateway, NatGatewayRequest, NextHop, Protocol, TimeoutSeconds};
-use zirbana_virtual_networks::topology::{Goal, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec, Topology};
+use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, NatGateway, NatGatewayRequest, NextHop, Protocol};
+use zirbana_virtual_networks::topology::{Goal, NatSpec, NetworkSpec, Observed, Part, SubnetSpec, Topology};
 
-use super::{RECONCILE_TIMEOUT, ec2::account_at};
+use super::{REGION, WITHIN, ZONE, in_zone, on_aws};
+use crate::fixtures::{key, opening, spec, topology, with_subnet};
 use crate::groups::{Records, advance};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const ZONE: &str = "us-west-2a";
 
 const CONSTRAINED_ZONE: &str = "us-west-2d";
 
@@ -57,7 +55,9 @@ impl Regional {
             Ok(subnet) => held.subnet_id() == Some(subnet.as_str()),
             Err(_) => held.vpc_id() == network.as_deref().ok() && [held.availability_zone(), held.availability_zone_id()].contains(&zone.as_deref().ok()),
         };
-        let subnets = Client::new(account_at(&self.address).await.config()).describe_subnets().send().await?;
+        let login = AccessKey { id: "testing", secret: "testing", session_token: None };
+        let config = aws::connect(aws::Credential::Key(login), Some(REGION)).await.into_builder().endpoint_url(&self.address).build();
+        let subnets = Client::new(&config).describe_subnets().send().await?;
         let held = subnets.subnets().iter().find(is_there).ok_or_else(|| format!("no subnet holds a gateway of {form}"))?;
         (held.availability_zone() != Some(CONSTRAINED_ZONE)).ok_or(NOT_AVAILABLE)?;
         let subnet = held.subnet_id().ok_or("the subnet has no ID")?.to_owned();
@@ -117,33 +117,43 @@ async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
     Ok((address.allocation_id.ok_or("the address has no ID")?, address.public_ip.ok_or("the address is missing")?.parse()?))
 }
 
+fn ways_out(observed: &Observed, subnet: IpNet) -> Vec<(String, bool)> {
+    let gateway = observed.get(&key(Part::NatGateway(subnet))).map(|found| NextHop::NatGateway(found.identity.id.clone()));
+    let table = observed.get(&key(Part::RouteTable(subnet))).and_then(|found| found.observed.try_as_route_table_ref());
+    table.into_iter().flat_map(|table| &table.routes).map(|route| (route.destination.to_string(), route.next_hop.is_some() && route.next_hop == gateway)).collect()
+}
+
+async fn allocations(client: &Client) -> Outcome<Vec<String>> {
+    let held = client.describe_addresses().send().await?;
+    Ok(held.addresses().iter().filter_map(|address| address.allocation_id().map(str::to_owned)).collect())
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_it_alone() -> Outcome {
     online(Regional::new()?, async |internet| {
-        let account = account_at(&internet.address).await;
+        let account = accounts::aws(internet, REGION).await;
         let client = Client::new(account.config());
-        let beside_another = async || {
-            let network = client.create_vpc().cidr_block("10.20.0.0/16").send().await?.vpc.and_then(|vpc| vpc.vpc_id).ok_or("the network has no ID")?;
-            let subnet =
-                client.create_subnet().vpc_id(&network).cidr_block("10.20.0.0/24").availability_zone(ZONE).send().await?.subnet.and_then(|subnet| subnet.subnet_id).ok_or("the subnet has no ID")?;
-            let ((other, _), (_, stated)) = (reserved(&client).await?, reserved(&client).await?);
-            client.create_nat_gateway().subnet_id(&subnet).allocation_id(other).send().await?;
-            Outcome::Ok((network, subnet, BTreeSet::from([stated])))
-        };
         for (is_stated, is_zonal) in [(false, false), (true, false), (false, true)] {
-            keeps_the_contract::<NatGateway, _>(internet, &account, &beside_another, |(network, subnet, stated)| NatGatewayRequest {
+            let beside_another = async || {
+                let network = client.create_vpc().cidr_block("10.20.0.0/16").send().await?.vpc.and_then(|vpc| vpc.vpc_id).ok_or("the network has no ID")?;
+                let subnet = client.create_subnet().vpc_id(&network).cidr_block("10.20.0.0/24").availability_zone(ZONE).send().await?;
+                let subnet = subnet.subnet.and_then(|subnet| subnet.subnet_id).ok_or("the subnet has no ID")?;
+                let ((other, _), (_, stated)) = (reserved(&client).await?, reserved(&client).await?);
+                client.create_nat_gateway().subnet_id(&subnet).allocation_id(other).send().await?;
+                Outcome::Ok((network, subnet, is_stated.then_some(stated).into_iter().collect::<BTreeSet<_>>()))
+            };
+            keeps_the_contract::<NatGateway, _>(internet, &account, beside_another, |(network, subnet, addresses)| NatGatewayRequest {
                 network,
                 subnet,
                 zone: Some(ZONE),
                 uplink: is_zonal.then_some(subnet.as_str()),
-                size: None,
-                addresses: if is_stated { stated } else { const { &BTreeSet::new() } },
-                timeouts: TimeoutSeconds::default(),
+                addresses,
+                ..
             })
             .await?;
-            assert_eq!(client.describe_addresses().send().await?.addresses().len(), 2, "addresses of others stay, with a stated one: {is_stated}, in a subnet: {is_zonal}");
+            assert_eq!(allocations(&client).await?.len(), 2, "addresses of others stay, with a stated one: {is_stated}, in a subnet: {is_zonal}");
         }
         Ok(())
     })
@@ -151,93 +161,76 @@ fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_
 
 #[test]
 fn a_network_without_a_public_subnet_reaches_out_and_takes_ipv6_ranges_across_a_cut_at_any_write() -> Outcome {
-    online(Regional::new()?, async |internet| {
-        let account = account_at(&internet.address).await;
-        let (client, networks) = (Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
-        let (first, second) = ("10.20.0.0/24".parse::<IpNet>()?, "10.20.1.0/24".parse::<IpNet>()?);
-        let subnet = SubnetSpec { location: Some(ZONE.to_owned()), ipv6: Some(Ipv6Access::External), nat: Some(NatSpec::default()), ..SubnetSpec::default() };
-        let spec = NetworkSpec {
-            owner: Uuid::from_u128(4),
-            source: Source::Create,
-            prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
-            ipv6: true,
-            subnets: BTreeMap::from([(first, subnet.clone()), (second, subnet)]),
-            peers: BTreeSet::new(),
-            ingress: Some(BTreeSet::from([IngressRule { protocol: Protocol::Tcp(443.into()), source: "::/0".parse()? }])),
-        };
-        let declared = Topology::new([("shop".to_owned(), Arc::clone(&networks), spec)], BTreeMap::new())?;
+    on_aws(Regional::new()?, async |internet, client, networks| {
+        let ranges = ["10.20.0.0/24", "10.20.1.0/24"];
+        let subnet = SubnetSpec { ipv6: Some(Ipv6Access::External), nat: Some(NatSpec::default()), ..in_zone(ZONE) };
+        let https = IngressRule { protocol: Protocol::Tcp(443.into()), source: "::/0".parse()? };
+        let network = NetworkSpec { ipv6: true, ..opening(&spec("10.20.0.0/16", &[])?, &[https]) };
+        let shop = ranges.iter().try_fold(network, |shop, range| with_subnet(&shop, range, subnet.clone()))?;
+        let declared = topology(networks, [("shop", shop)])?;
         let left = async |(): &()| {
             let observed = declared.observe(declared.keys()).await?;
-            let subnets = observed.values().filter_map(|found| found.observed.try_as_subnet_ref()).map(|held| {
+            let numbered = observed.values().filter_map(|found| found.observed.try_as_subnet_ref()).map(|held| {
                 let numbers = held.prefixes.iter().filter_map(|range| if let IpNet::V6(range) = range { Some((range.addr().segments()[3] % 256, range.prefix_len())) } else { None });
                 numbers.collect_vec()
             });
-            let held = |part| observed.get(&ResourceKey { part, network: "shop".to_owned() });
-            let routes = [first, second].map(|prefix| {
-                let gateway = held(Part::NatGateway(prefix)).map(|found| NextHop::NatGateway(found.identity.id.clone()));
-                let table = held(Part::RouteTable(prefix)).and_then(|found| found.observed.try_as_route_table_ref());
-                table.into_iter().flat_map(|table| &table.routes).map(|route| (route.destination.to_string(), route.next_hop.is_some() && route.next_hop == gateway)).collect_vec()
-            });
-            let is_attached = held(Part::Firewall).and_then(|found| found.observed.try_as_firewall_ref()).is_some_and(|firewall| firewall.internet_gateway.is_some());
-            let world = (declared.changes("shop", &observed)?, subnets.collect_vec(), routes, is_attached, client.describe_addresses().send().await?.addresses().len());
-            let outward = || vec![("0.0.0.0/0".to_owned(), true)];
-            assert_eq!(
-                world,
-                (Vec::new(), vec![vec![(0, 64)], vec![(1, 64)]], [outward(), outward()], true, 2),
-                "each subnet leads out through a gateway of its own, for which the network has an internet gateway"
-            );
-            Ok(world)
+            assert_eq!(numbered.collect_vec(), [[(0, 64)], [(1, 64)]], "each subnet has a range of its own");
+            for range in ranges {
+                assert_eq!(ways_out(&observed, range.parse()?), [("0.0.0.0/0".to_owned(), true)], "{range} leads out through a gateway of its own");
+            }
+            let firewall = observed.get(&key(Part::Firewall)).and_then(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
+            assert!(firewall.internet_gateway.is_some(), "the gateways need an internet gateway: {firewall:?}");
+            assert_eq!((declared.changes("shop", &observed)?, allocations(client).await?.len()), (Vec::new(), 2));
+            Ok(())
         };
-        converges(internet, async || Ok(()), async |()| Ok(declared.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?), left).await?;
+        converges(internet, async || Ok(()), async |()| Ok(declared.reconcile(None, WITHIN).await.map(drop)?), left).await?;
         let part_by_part = async |point: &Arc<Failpoint>| {
             internet.reset().await?;
             let records = Records::default();
             let cut = internet.losing_writes(point, Loss::Closed, advance(&declared, Goal::Declared, &records)).await.map_err(|error| error.to_string());
             advance(&declared, Goal::Declared, &records).await.map_err(|error| format!("{point} retry after {cut:?} failed with {error}"))?;
-            left(&()).await.map(drop)
+            left(&()).await
         };
         swept(Fault::LostReply, part_by_part).await?;
-        let built = async || Ok(declared.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?);
-        let nothing = Topology::new([], BTreeMap::new())?;
         let gone = async |(): &()| {
-            let world = (declared.observe(declared.keys()).await?, client.describe_addresses().send().await?.addresses().len());
-            assert_eq!(world, (Observed::default(), 0), "the gateways leave with their Elastic IPs");
-            Ok(world)
+            assert_eq!((declared.observe(declared.keys()).await?, allocations(client).await?), (Observed::default(), Vec::new()), "the gateways leave with their Elastic IPs");
+            Ok(())
         };
-        converges(internet, built, async |()| Ok(nothing.reconcile(Some(&declared), RECONCILE_TIMEOUT).await.map(drop)?), gone).await
+        let built = async || Ok(declared.reconcile(None, WITHIN).await.map(drop)?);
+        converges(internet, built, async |()| Ok(Topology::default().reconcile(Some(&declared), WITHIN).await.map(drop)?), gone).await
+    })
+}
+
+#[test]
+fn a_gateway_on_a_stated_address_is_made_again_after_its_removal() -> Outcome {
+    on_aws(Regional::new()?, async |_, client, networks| {
+        let (private, (allocation, stated)) = ("10.20.1.0/24", reserved(client).await?);
+        let shop = opening(&spec("10.20.0.0/16", &[])?, &[]);
+        let declared = |nat| Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(ZONE) })?)])?);
+        let (outward, without) = (declared(Some(NatSpec { addresses: BTreeSet::from([stated]), ..NatSpec::default() }))?, declared(None)?);
+        outward.reconcile(None, WITHIN).await?;
+        without.reconcile(Some(&outward), WITHIN).await?;
+        let attached = client.describe_addresses().allocation_ids(allocation).send().await?.addresses.into_iter().flatten().find_map(|address| address.association_id);
+        client.disassociate_address().set_association_id(attached).send().await?;
+        let observed = outward.reconcile(Some(&without), WITHIN).await?;
+        assert_eq!(ways_out(&observed, private.parse()?), [("0.0.0.0/0".to_owned(), true)], "AWS makes nothing for the client token of the removed gateway");
+        Ok(())
     })
 }
 
 #[test]
 fn a_subnet_in_a_constrained_zone_reaches_out_through_a_gateway_in_another_one() -> Outcome {
-    online(Regional::new()?, async |internet| {
-        let account = account_at(&internet.address).await;
-        let (client, networks) = (Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
-        let (public, private, other) = ("10.20.0.0/24".parse::<IpNet>()?, "10.20.1.0/24".parse::<IpNet>()?, "10.20.2.0/24".parse::<IpNet>()?);
-        let in_zone = |zone: &str| SubnetSpec { location: Some(zone.to_owned()), ..SubnetSpec::default() };
-        let declared = |nat: Option<NatSpec>| {
-            let spec = NetworkSpec {
-                owner: Uuid::from_u128(4),
-                source: Source::Create,
-                prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
-                ipv6: false,
-                subnets: BTreeMap::from([(public, in_zone(ZONE)), (private, SubnetSpec { nat, ..in_zone(CONSTRAINED_ZONE) }), (other, in_zone(ZONE))]),
-                peers: BTreeSet::new(),
-                ingress: Some(BTreeSet::new()),
-            };
-            Outcome::Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), spec)], BTreeMap::new())?)
-        };
-        let through = |uplink: IpNet| declared(Some(NatSpec { uplink: Some(uplink), ..NatSpec::default() }));
-        let reserved = async || {
-            let held = client.describe_addresses().send().await?;
-            Outcome::Ok(held.addresses().iter().filter_map(|address| address.allocation_id().map(str::to_owned)).collect_vec())
-        };
+    on_aws(Regional::new()?, async |internet, client, networks| {
+        let [public, private, other] = ["10.20.0.0/24", "10.20.1.0/24", "10.20.2.0/24"];
+        let shop = [public, other].into_iter().try_fold(opening(&spec("10.20.0.0/16", &[])?, &[]), |shop, range| with_subnet(&shop, range, in_zone(ZONE)))?;
+        let declared = |nat| Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(CONSTRAINED_ZONE) })?)])?);
+        let through = |uplink: &str| declared(Some(NatSpec { uplink: Some(uplink.parse()?), ..NatSpec::default() }));
         let regional = declared(Some(NatSpec::default()))?;
         for fault in [Fault::LostReply, Fault::LostRequest] {
             let refused = async |point: &Arc<Failpoint>| {
                 internet.reset().await?;
-                let cut = internet.losing_writes(point, Loss::Closed, regional.reconcile(None, RECONCILE_TIMEOUT)).await.err().ok_or("a gateway stands in a constrained zone")?;
-                let (text, left) = (Report::new(cut).to_string(), reserved().await?);
+                let cut = internet.losing_writes(point, Loss::Closed, regional.reconcile(None, WITHIN)).await.err().ok_or("a gateway stands in a constrained zone")?;
+                let (text, left) = (Report::new(cut).to_string(), allocations(client).await?);
                 assert!(left.iter().all(|address| text.contains(address)), "{point} left {left:?} and said {text}");
                 Ok(())
             };
@@ -247,27 +240,27 @@ fn a_subnet_in_a_constrained_zone_reaches_out_through_a_gateway_in_another_one()
         let outward = through(public)?;
         let left = async |(): &()| {
             let observed = outward.observe(outward.keys()).await?;
-            let held = |part| observed.get(&ResourceKey { part, network: "shop".to_owned() });
-            let gateway = held(Part::NatGateway(private)).ok_or("no gateway was made")?;
-            let uplink = gateway.observed.try_as_nat_gateway_ref().and_then(|gateway| gateway.uplink.as_ref()) == held(Part::Subnet(public)).map(|subnet| &subnet.identity.id);
-            let table = held(Part::RouteTable(private)).and_then(|found| found.observed.try_as_route_table_ref());
-            let hops = table.into_iter().flat_map(|table| &table.routes).filter_map(|route| route.next_hop.clone()).collect_vec();
-            let world = (outward.changes("shop", &observed)?, uplink, hops == [NextHop::NatGateway(gateway.identity.id.clone())], reserved().await?.len());
-            assert_eq!(world, (Vec::new(), true, true, 1), "the private subnet leads out through a gateway in the public one");
-            Ok(world)
+            let gateway = observed.get(&key(Part::NatGateway(private.parse()?))).and_then(|found| found.observed.try_as_nat_gateway_ref()).ok_or("no gateway was made")?;
+            let subnet = observed.get(&key(Part::Subnet(public.parse()?))).map(|found| &found.identity.id);
+            assert_eq!(
+                (gateway.uplink.as_ref(), ways_out(&observed, private.parse()?)),
+                (subnet, vec![("0.0.0.0/0".to_owned(), true)]),
+                "the private subnet leads out through a gateway in the public one"
+            );
+            assert_eq!((outward.changes("shop", &observed)?, allocations(client).await?.len()), (Vec::new(), 1));
+            Ok(())
         };
-        converges(internet, async || Ok(()), async |()| Ok(outward.reconcile(None, RECONCILE_TIMEOUT).await.map(drop)?), left).await?;
+        converges(internet, async || Ok(()), async |()| Ok(outward.reconcile(None, WITHIN).await.map(drop)?), left).await?;
 
         internet.reset().await?;
-        outward.reconcile(None, RECONCILE_TIMEOUT).await?;
+        outward.reconcile(None, WITHIN).await?;
         internet.written();
-        let moved = through(other)?;
-        let refusal = moved.reconcile(Some(&outward), RECONCILE_TIMEOUT).await.err().and_then(|error| error.refusal());
-        assert_eq!((refusal.map(|refusal| discriminant(&refusal)), internet.written()), (Some(discriminant(&Refusal::Unsupported(""))), 0), "a gateway never moves by itself");
+        let refusal = through(other)?.reconcile(Some(&outward), WITHIN).await.err().and_then(|error| error.refusal());
+        assert_eq!((refusal.map(Refusal::kind), internet.written()), (Some(ErrorKind::Unsupported), 0), "a gateway never moves by itself");
         let without = declared(None)?;
-        without.reconcile(Some(&outward), RECONCILE_TIMEOUT).await?;
-        assert_eq!(reserved().await?, Vec::<String>::new(), "a gateway leaves with its address");
-        outward.reconcile(Some(&without), RECONCILE_TIMEOUT).await?;
-        left(&()).await.map(drop)
+        without.reconcile(Some(&outward), WITHIN).await?;
+        assert_eq!(allocations(client).await?, Vec::<String>::new(), "a gateway leaves with its address");
+        outward.reconcile(Some(&without), WITHIN).await?;
+        left(&()).await
     })
 }

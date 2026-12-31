@@ -55,55 +55,54 @@ public sealed class Api : Choice
 }
 
 [InterpolatedStringHandler]
-public sealed class AppFiles : ExpressionChoice
+public sealed class AppFilesValue : ExpressionChoice
 {
-    public AppFiles(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+    public AppFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
 
-    private AppFiles(object value) : base(value) { }
+    private AppFilesValue(object value) : base(value) { }
 
-    public static implicit operator AppFiles(string value) => new((object)value);
+    public static implicit operator AppFilesValue(ProgramFile value) => new((object)value);
 
-    public static implicit operator AppFiles(long value) => new((object)value);
+    public static implicit operator AppFilesValue(string value) => new((object)value);
 
-    public static implicit operator AppFiles(bool value) => new((object)value);
+    public static implicit operator AppFilesValue(long value) => new((object)value);
 
-    public static implicit operator AppFiles(Expression value) => new((object)value);
+    public static implicit operator AppFilesValue(bool value) => new((object)value);
 
-    public static implicit operator AppFiles(ProgramFile value) => new((object)value);
+    public static implicit operator AppFilesValue(Expression value) => new((object)value);
 }
 
-public sealed class AppResources : Choice
+public sealed class AppResourcesValue : Choice
 {
-    private AppResources(object value) : base(value) { }
+    private AppResourcesValue(object value) : base(value) { }
 
-    public static implicit operator AppResources(Request value) => new((object)value);
+    public static implicit operator AppResourcesValue(Request value) => new((object)value);
 
-    public static implicit operator AppResources(Postgres value) => new((object)value);
+    public static implicit operator AppResourcesValue(Postgres value) => new((object)value);
 
-    public static implicit operator AppResources(Bucket value) => new((object)value);
+    public static implicit operator AppResourcesValue(Bucket value) => new((object)value);
 
-    public static implicit operator AppResources(Cache value) => new((object)value);
+    public static implicit operator AppResourcesValue(Cache value) => new((object)value);
 
-    public static implicit operator AppResources(Kv value) => new((object)value);
+    public static implicit operator AppResourcesValue(Kv value) => new((object)value);
 
-    public static implicit operator AppResources(Stream value) => new((object)value);
+    public static implicit operator AppResourcesValue(Stream value) => new((object)value);
 
-    public static implicit operator AppResources(Queue value) => new((object)value);
+    public static implicit operator AppResourcesValue(Queue value) => new((object)value);
 
-    public static implicit operator AppResources(Receive value) => new((object)value);
+    public static implicit operator AppResourcesValue(Receive value) => new((object)value);
 
-    public static implicit operator AppResources(Identity value) => new((object)value);
+    public static implicit operator AppResourcesValue(Identity value) => new((object)value);
 
-    public static implicit operator AppResources(App value) => new((object)value);
+    public static implicit operator AppResourcesValue(App value) => new((object)value);
 
-    public static implicit operator AppResources(ProcessHandle value) => new((object)value);
+    public static implicit operator AppResourcesValue(ProcessHandle value) => new((object)value);
 }
 
 public sealed record ArchiveDeletion : IFields
 {
     /// <summary>Credential variable prefix for deletion. The writer uses a different credential.</summary>
     public required string Credential { get; init; }
-
     /// <summary>Machine that runs retention, for <c>continuous</c> too. It must not write archives. Omit to run retention through the operator.</summary>
     public Machine? On { get; init; }
 
@@ -126,7 +125,6 @@ public sealed record AutomaticRecovery : IFields
 {
     /// <summary>Time without contact to most controllers after which the machine counts as lost. Its supplier can confirm it earlier. Defaults to 2 minutes.</summary>
     public string? After { get; init; }
-
     /// <summary>Order a new server when the lost one is gone or does not start again. Servers with a paid term are never ordered this way. Defaults to true.</summary>
     public bool? Replace { get; init; }
 
@@ -138,10 +136,8 @@ public sealed record BackupSchedule : IFields
 {
     /// <summary>Time between scheduled backup attempts for one database or key-value store.</summary>
     public required string Every { get; init; }
-
     /// <summary>Time to keep each copy the schedule made, such as <c>30d</c>. The newest one stays, and copies made on request stay until you remove them.</summary>
     public required string Keep { get; init; }
-
     /// <summary>Longest time one run may take before it is ended, so that it holds no later one back. Defaults to <c>every</c>, which it cannot exceed.</summary>
     public string? Within { get; init; }
 
@@ -153,10 +149,8 @@ public sealed record Bake : IFields
 {
     /// <summary>Time both versions serve at least before the next step, such as <c>10m</c>.</summary>
     public required string Time { get; init; }
-
     /// <summary>How much worse the new version may run. Above a limit the former one returns. Without limits the time alone passes.</summary>
     public ReleaseLimits? Limits { get; init; }
-
     /// <summary>Time from the beginning of a step within which its limits have to be decided, such as <c>2h</c>. The step goes on as soon as they are, and waits for a person after it. Defaults to <c>time</c>. Few requests reach the new version in a small step, so it needs the longest.</summary>
     public string? Within { get; init; }
 
@@ -182,7 +176,6 @@ public sealed record BaseBackups : IFields
 {
     /// <summary>Time between two base backups. Defaults to a day. A recovery replays the log since one of them, so a shorter time makes it faster.</summary>
     public string? Every { get; init; }
-
     /// <summary>Time between two full ones, and no less than <c>every</c>. Defaults to 7 days. A longer time uploads less, but a recovery reads more base backups, and the store holds expired ones for longer.</summary>
     public string? Full { get; init; }
 
@@ -211,7 +204,7 @@ public sealed class Binding : Choice
     /// <summary>Database or bucket on that server to take over. The engine then manages it as one it created.</summary>
     public static Binding Adopt(string adopt) => new(new Fields(("adopt", adopt)));
 
-    /// <summary>Object another environment grants to this one, at the revision you reviewed: <c>&lt;backend&gt;/&lt;environment&gt;/&lt;address&gt;@&lt;revision&gt;</c>.</summary>
+    /// <summary>Object another environment grants to this one, at the revision you reviewed: <c>&lt;backend>/&lt;environment>/&lt;address>@&lt;revision></c>.</summary>
     public static Binding Granted(string granted) => new(new Fields(("granted", granted)));
 
     /// <summary>Endpoint of an object nobody manages here.</summary>
@@ -222,7 +215,6 @@ public sealed class Binding : Choice
 public sealed record BootDisk : IFields
 {
     public required string Size { get; init; }
-
     /// <summary>Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput.</summary>
     public DiskKind? Kind { get; init; }
 
@@ -247,7 +239,6 @@ public sealed class BuildContext : Choice
 public sealed record BuildImages : IFields
 {
     public required string Builder { get; init; }
-
     public required string Runtime { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("builder", Builder), ("runtime", Runtime)];
@@ -258,14 +249,14 @@ public sealed class Builder : Choice
 {
     private Builder(object value) : base(value) { }
 
-    /// <summary>Docker of the computer that deploys, such as a CI runner.</summary>
-    public static Builder Local { get; } = new("local");
-
     /// <summary>Docker of a machine in this environment, or of a server from one of its machine pools. A deployment that builds orders a member of the pool and gives it back afterwards. Neither runs a workload unless <c>place</c> names it.</summary>
     public static Builder Machine(BuilderMachineMachine machine) => new(new Fields(("machine", machine)));
 
     /// <summary>BuildKit server that the computer that deploys can reach.</summary>
     public static Builder Buildkit(Buildkit buildkit) => new(new Fields(("buildkit", buildkit)));
+
+    /// <summary>Docker of the computer that deploys, such as a CI runner.</summary>
+    public static Builder Local { get; } = new("local");
 }
 
 public sealed class BuilderMachineMachine : Choice
@@ -282,7 +273,6 @@ public sealed record Buildkit : IFields
 {
     /// <summary>Address of the server, such as <c>tcp://builder.internal:1234</c> or <c>unix:///run/buildkit/buildkitd.sock</c>.</summary>
     public required string Endpoint { get; init; }
-
     /// <summary>TLS settings. Omit for a server that takes unencrypted connections.</summary>
     public BuildkitTls? Tls { get; init; }
 
@@ -294,8 +284,7 @@ public sealed record BuildkitTls : IFields
 {
     /// <summary>Authority that signed the certificate of the server, stated by the content of its PEM file. Omit to trust the authorities of the system.</summary>
     public string? Authority { get; init; }
-
-    /// <summary>Prefix of the supplier secrets <c>&lt;prefix&gt;_CERTIFICATE</c> and <c>&lt;prefix&gt;_KEY</c>, with which the engine proves its identity. Omit when the server asks for none.</summary>
+    /// <summary>Prefix of the supplier secrets <c>&lt;prefix>_CERTIFICATE</c> and <c>&lt;prefix>_KEY</c>, with which the engine proves its identity. Omit when the server asks for none.</summary>
     public string? Credential { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("authority", Authority), ("credential", Credential)];
@@ -306,7 +295,6 @@ public sealed record Builds : IFields
 {
     /// <summary>Builders in order of preference. Each platform of an image goes to the first one that runs it without emulation. Without builders, images are built on the machines that run the app, which an empty list asks for too.</summary>
     public IEnumerable<Builder>? Builders { get; init; }
-
     /// <summary>Repository in which builders keep finished steps for each other, such as <c>ghcr.io/acme/shop-cache</c>. It holds source files too. An empty builder then runs only the steps that changed. Omit to keep steps on the builder that ran them.</summary>
     public string? Cache { get; init; }
 
@@ -316,14 +304,10 @@ public sealed record Builds : IFields
 public sealed record BurnRate : IFields
 {
     public required string Name { get; init; }
-
     /// <summary>Fraction of the objective's error budget that can be used in both windows.</summary>
     public required double Budget { get; init; }
-
     public required string Short { get; init; }
-
     public required string Long { get; init; }
-
     public Severity? Severity { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("name", Name), ("budget", Budget), ("short", Short), ("long", Long), ("severity", Severity)];
@@ -354,7 +338,6 @@ public sealed record CertificateAuthority : IFields
 {
     /// <summary>ACME directory URL over HTTPS.</summary>
     public required string Directory { get; init; }
-
     /// <summary>Account your team has at the authority. Google Trust Services and ZeroSSL issue to such accounts alone. Omit for an authority that asks for none.</summary>
     public ExternalAccount? ExternalAccount { get; init; }
 
@@ -397,15 +380,44 @@ public sealed class ClusterDistribution : Choice
     public static implicit operator ClusterDistribution(K3s value) => new((object)value);
 }
 
+public sealed class ContainerAfterItem : Choice
+{
+    private ContainerAfterItem(object value) : base(value) { }
+
+    public static implicit operator ContainerAfterItem(App value) => new((object)value);
+
+    public static implicit operator ContainerAfterItem(ProcessHandle value) => new((object)value);
+
+    public static implicit operator ContainerAfterItem(Container value) => new((object)value);
+
+    public static implicit operator ContainerAfterItem(Daemon value) => new((object)value);
+}
+
+[InterpolatedStringHandler]
+public sealed class ContainerFilesValue : ExpressionChoice
+{
+    public ContainerFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+
+    private ContainerFilesValue(object value) : base(value) { }
+
+    public static implicit operator ContainerFilesValue(ProgramFile value) => new((object)value);
+
+    public static implicit operator ContainerFilesValue(string value) => new((object)value);
+
+    public static implicit operator ContainerFilesValue(long value) => new((object)value);
+
+    public static implicit operator ContainerFilesValue(bool value) => new((object)value);
+
+    public static implicit operator ContainerFilesValue(Expression value) => new((object)value);
+}
+
 /// <summary>Base backups of whole PostgreSQL servers with the write-ahead log (WAL) of every change since, both written by pgBackRest. <c>lock</c> does not cover them, but a default retention of the bucket does. The alert <c>recovery-point-late</c> fires while changes older than <c>recoveryPointObjective</c> are in no archive.</summary>
 public sealed record ContinuousArchiving : IFields
 {
     /// <summary>How far back you can return, in whole days such as <c>14d</c>. The store also holds the full base backup this time starts from, which is older.</summary>
     public required string Keep { get; init; }
-
     /// <summary>Copies of whole servers from which a recovery starts, to replay the log from there.</summary>
     public BaseBackups? BaseBackups { get; init; }
-
     /// <summary>Recovery point objective (RPO): the longest time whose changes may be lost with a server. Defaults to 5 minutes. A server with new changes uploads its log at least this often, so a shorter time stores more files.</summary>
     public string? RecoveryPointObjective { get; init; }
 
@@ -419,6 +431,37 @@ public sealed record Copies : IFields
     public IEnumerable<string>? Omit { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("omit", Omit)];
+}
+
+public sealed class DaemonAfterItem : Choice
+{
+    private DaemonAfterItem(object value) : base(value) { }
+
+    public static implicit operator DaemonAfterItem(App value) => new((object)value);
+
+    public static implicit operator DaemonAfterItem(ProcessHandle value) => new((object)value);
+
+    public static implicit operator DaemonAfterItem(Container value) => new((object)value);
+
+    public static implicit operator DaemonAfterItem(Daemon value) => new((object)value);
+}
+
+[InterpolatedStringHandler]
+public sealed class DaemonFilesValue : ExpressionChoice
+{
+    public DaemonFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+
+    private DaemonFilesValue(object value) : base(value) { }
+
+    public static implicit operator DaemonFilesValue(ProgramFile value) => new((object)value);
+
+    public static implicit operator DaemonFilesValue(string value) => new((object)value);
+
+    public static implicit operator DaemonFilesValue(long value) => new((object)value);
+
+    public static implicit operator DaemonFilesValue(bool value) => new((object)value);
+
+    public static implicit operator DaemonFilesValue(Expression value) => new((object)value);
 }
 
 public enum DefaultAlert
@@ -472,10 +515,8 @@ public sealed record Docker : IFields
 {
     /// <summary>Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.</summary>
     public long? Cpus { get; init; }
-
     /// <summary>Memory for the Linux guest on macOS. Omit to use Lima's default.</summary>
     public string? Memory { get; init; }
-
     /// <summary>Automatic Docker startup policy. Omit to start Docker on first use.</summary>
     public DockerStart? Start { get; init; }
 
@@ -485,7 +526,6 @@ public sealed record Docker : IFields
 /// <summary>Automatic Docker startup policy for the development computer.</summary>
 public enum DockerStart
 {
-    /// <summary>Automatic Docker startup policy for the development computer.</summary>
     Login,
 }
 
@@ -494,7 +534,6 @@ public sealed record DockerfileDevelopment : IFields
 {
     /// <summary>Absolute path in the container by folder or file of the build context, relative to the repository root. The image is built without them, so an edit there leaves it alone. Manifests and lockfiles stay in the build, and an edit of one builds it again, as every other edit in the context does.</summary>
     public required Dictionary<string, string> Sync { get; init; }
-
     /// <summary>Stage with the dependencies and tools of development. Defaults to <c>target</c> of the Dockerfile.</summary>
     public string? Target { get; init; }
 
@@ -516,7 +555,6 @@ public sealed record ExternalAccount : IFields
 {
     /// <summary>Key ID that the authority issued.</summary>
     public required string Id { get; init; }
-
     /// <summary>Name of the supplier secret that holds the MAC key issued with the ID, in base64url as the authority shows it.</summary>
     public required string Key { get; init; }
 
@@ -528,13 +566,10 @@ public sealed record ExternalEndpoint : IFields
 {
     /// <summary>Fields of the connection by name. A <c>url</c> also supplies the host, port, login, database and TLS it states, and stands in for <c>poolUrl</c> and <c>readUrl</c>. State <c>authority</c> as one or more certificates in PEM. Each program that connects gets them in a file.</summary>
     public required ExternalEndpointFields Fields { get; init; }
-
     /// <summary>Who owns the data there.</summary>
     public required string Owner { get; init; }
-
     /// <summary>Supplier account the endpoint is expected in. <c>up</c> refuses a database server it finds in another one.</summary>
     public string? Account { get; init; }
-
     /// <summary>What the engine may change in the database. The default <c>read</c> changes nothing there. <c>reconcile</c> brings the declared structure, extensions and settings to it with the login of this endpoint.</summary>
     public SchemaAuthority? Schema { get; init; }
 
@@ -545,65 +580,35 @@ public sealed record ExternalEndpoint : IFields
 public sealed record ExternalEndpointFields : IFields
 {
     public Expression? AccessKeyId { get; init; }
-
     public Expression? App { get; init; }
-
     public Expression? Audience { get; init; }
-
     public Expression? Authority { get; init; }
-
     public Expression? Bucket { get; init; }
-
     public Expression? Callback { get; init; }
-
     public Expression? ClientId { get; init; }
-
     public Expression? ClientSecret { get; init; }
-
     public Expression? Database { get; init; }
-
     public Expression? DiscoveryUrl { get; init; }
-
     public Expression? Endpoint { get; init; }
-
     public Expression? ForcePathStyle { get; init; }
-
     public Expression? Host { get; init; }
-
     public Expression? Issuer { get; init; }
-
     public Expression? JwksUrl { get; init; }
-
     public Expression? Name { get; init; }
-
     public Expression? Password { get; init; }
-
     public Expression? PoolUrl { get; init; }
-
     public Expression? Port { get; init; }
-
     public Expression? Prefix { get; init; }
-
     public Expression? PublicUrl { get; init; }
-
     public Expression? ReadUrl { get; init; }
-
     public Expression? Region { get; init; }
-
     public Expression? RequestChecksumCalculation { get; init; }
-
     public Expression? Scopes { get; init; }
-
     public Expression? SecretAccessKey { get; init; }
-
     public Expression? Store { get; init; }
-
     public Expression? Tls { get; init; }
-
     public Expression? Url { get; init; }
-
     public Expression? User { get; init; }
-
     public Expression? Value { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("accessKeyId", AccessKeyId), ("app", App), ("audience", Audience), ("authority", Authority), ("bucket", Bucket), ("callback", Callback), ("clientId", ClientId), ("clientSecret", ClientSecret), ("database", Database), ("discoveryUrl", DiscoveryUrl), ("endpoint", Endpoint), ("forcePathStyle", ForcePathStyle), ("host", Host), ("issuer", Issuer), ("jwksUrl", JwksUrl), ("name", Name), ("password", Password), ("poolUrl", PoolUrl), ("port", Port), ("prefix", Prefix), ("publicUrl", PublicUrl), ("readUrl", ReadUrl), ("region", Region), ("requestChecksumCalculation", RequestChecksumCalculation), ("scopes", Scopes), ("secretAccessKey", SecretAccessKey), ("store", Store), ("tls", Tls), ("url", Url), ("user", User), ("value", Value)];
@@ -614,14 +619,14 @@ public sealed class Failover : Choice
 {
     private Failover(object value) : base(value) { }
 
+    /// <summary>Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as <c>16 MB</c>. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it.</summary>
+    public static Failover MaxLag(string maxLag) => new(new Fields(("maxLag", maxLag)));
+
     /// <summary>Wait for a person to choose. The database takes no writes until then.</summary>
     public static Failover Manual { get; } = new("manual");
 
     /// <summary>Let the controller promote a standby that has every commit an app was told of. It takes <c>synchronous</c>. While too few standbys answer to prove that, a person chooses.</summary>
     public static Failover Lossless { get; } = new("lossless");
-
-    /// <summary>Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as <c>16 MB</c>. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it.</summary>
-    public static Failover MaxLag(string maxLag) => new(new Fields(("maxLag", maxLag)));
 }
 
 /// <summary>Where a shared filesystem keeps its files.</summary>
@@ -640,6 +645,7 @@ public sealed class FilesystemSource : Choice
     public static implicit operator FilesystemSource(GoogleFilestore value) => new((object)value);
 }
 
+/// <summary>Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.</summary>
 public sealed class GrantFrom : Choice
 {
     private GrantFrom(object value) : base(value) { }
@@ -673,7 +679,6 @@ public sealed record Heartbeat : IFields
 {
     /// <summary>External endpoint that accepts an HTTP POST and reports missed pings.</summary>
     public required string Endpoint { get; init; }
-
     /// <summary>Minimum time between successful pings.</summary>
     public required string Every { get; init; }
 
@@ -684,7 +689,6 @@ public sealed record Heartbeat : IFields
 public sealed record HostFile : IFields
 {
     public required string Content { get; init; }
-
     /// <summary>Permissions. Defaults to <c>0644</c>.</summary>
     public string? Mode { get; init; }
 
@@ -757,13 +761,13 @@ public sealed class IngressEntrancesItem : Choice
     public static implicit operator IngressEntrancesItem(Gateway value) => new((object)value);
 }
 
-public sealed class InstanceServes : Choice
+public sealed class InstanceServesItem : Choice
 {
-    private InstanceServes(object value) : base(value) { }
+    private InstanceServesItem(object value) : base(value) { }
 
-    public static implicit operator InstanceServes(App value) => new((object)value);
+    public static implicit operator InstanceServesItem(App value) => new((object)value);
 
-    public static implicit operator InstanceServes(Queue value) => new((object)value);
+    public static implicit operator InstanceServesItem(Queue value) => new((object)value);
 }
 
 /// <summary>Who can reach the IPv6 addresses of a subnet, where the firewall admits them.</summary>
@@ -780,16 +784,12 @@ public sealed record Lifecycle : IFields
 {
     /// <summary>Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. Defaults to the grace period of <c>stop</c>.</summary>
     public string? Drain { get; init; }
-
     /// <summary>Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in <c>ready</c>. Local runs do not probe.</summary>
     public Live? Live { get; init; }
-
     /// <summary>Readiness probe. By default the health check of the image decides, then a connection to <c>port</c>. Without either, it is ready once it runs.</summary>
     public Ready? Ready { get; init; }
-
     /// <summary>How the program takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>.</summary>
     public Reload? Reload { get; init; }
-
     /// <summary>Shutdown signal and grace period.</summary>
     public Stop? Stop { get; init; }
 
@@ -812,10 +812,8 @@ public sealed record Limits : IFields
 {
     /// <summary>Maximum CPU allocation.</summary>
     public long? Cpus { get; init; }
-
     /// <summary>Maximum open file descriptors.</summary>
     public long? Files { get; init; }
-
     /// <summary>Maximum memory usage.</summary>
     public string? Memory { get; init; }
 
@@ -867,7 +865,6 @@ public sealed record Logs : IFields
 {
     /// <summary>Maximum number of files including the active log. By default only the active log remains.</summary>
     public long? MaxFiles { get; init; }
-
     /// <summary>Log size before rotation. Defaults to 50 MB.</summary>
     public string? MaxSize { get; init; }
 
@@ -879,34 +876,24 @@ public sealed record MachineConnection : IFields
 {
     /// <summary>SSH algorithm preferences, ordered from most preferred to least preferred.</summary>
     public SshAlgorithms? Algorithms { get; init; }
-
     /// <summary>Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections.</summary>
     public HostIdentity? Host { get; init; }
-
     /// <summary>SSH login identity. Defaults to the private key stored under the machine name.</summary>
     public SshIdentity? Identity { get; init; }
-
     /// <summary>Machine in this environment to use as an SSH jump host.</summary>
     public Machine? Jump { get; init; }
-
     /// <summary>Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds.</summary>
     public string? Keepalive { get; init; }
-
     /// <summary>SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script.</summary>
     public long? Port { get; init; }
-
     /// <summary>Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one.</summary>
     public bool? Private { get; init; }
-
     /// <summary>Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none.</summary>
     public long? Sessions { get; init; }
-
     /// <summary>Timeout for connecting and authenticating. Defaults to 30 seconds.</summary>
     public string? Timeout { get; init; }
-
     /// <summary>Consecutive unanswered keepalives before disconnecting. Defaults to 3.</summary>
     public long? Unanswered { get; init; }
-
     /// <summary>Login on a provider's server. Defaults to <c>root</c>. AWS needs it stated. Azure, DigitalOcean and Google need one other than <c>root</c>, which Hostinger creates only by a post-install script.</summary>
     public string? User { get; init; }
 
@@ -918,7 +905,6 @@ public sealed record Maintenance : IFields
 {
     /// <summary>Five-field cron expression in UTC, or with an IANA zone appended in brackets, such as <c>0 2 * * SUN [Europe/Vienna]</c>.</summary>
     public required string Opens { get; init; }
-
     /// <summary>How long the window stays open. Work already dispatched finishes before another host starts.</summary>
     public required string Within { get; init; }
 
@@ -983,19 +969,19 @@ public enum Overlap
     Allow,
 }
 
-public sealed class OverrideResources : Choice
+public sealed class OverrideResourcesValue : Choice
 {
-    private OverrideResources(object value) : base(value) { }
+    private OverrideResourcesValue(object value) : base(value) { }
 
-    public static implicit operator OverrideResources(Binding value) => new((object)value);
+    public static implicit operator OverrideResourcesValue(Binding value) => new((object)value);
 
-    public static implicit operator OverrideResources(GrantedBucket value) => new((object)value);
+    public static implicit operator OverrideResourcesValue(GrantedBucket value) => new((object)value);
 
-    public static implicit operator OverrideResources(GrantedCache value) => new((object)value);
+    public static implicit operator OverrideResourcesValue(GrantedCache value) => new((object)value);
 
-    public static implicit operator OverrideResources(GrantedDatabase value) => new((object)value);
+    public static implicit operator OverrideResourcesValue(GrantedDatabase value) => new((object)value);
 
-    public static implicit operator OverrideResources(GrantedKv value) => new((object)value);
+    public static implicit operator OverrideResourcesValue(GrantedKv value) => new((object)value);
 }
 
 public sealed class Partitioning : Choice
@@ -1026,6 +1012,7 @@ public sealed class PlaceOnItem : Choice
     public static implicit operator PlaceOnItem(Cluster value) => new((object)value);
 }
 
+/// <summary>App, process, container, daemon, volume, named instance, or resource category to place. The <c>on</c> of an app holds for each of its processes, tasks included, whose own rule states none. Its other fields count and size its only process. A volume without a rule goes where the rules of the programs that mount it agree.</summary>
 public sealed class PlaceWorkload : Choice
 {
     private PlaceWorkload(object value) : base(value) { }
@@ -1050,7 +1037,6 @@ public sealed record PostgresCopies : IFields
 {
     /// <summary>Tables whose rows stay behind, such as <c>audit.*</c>. The copy has them empty.</summary>
     public IEnumerable<string>? Omit { get; init; }
-
     /// <summary>Folder of SQL files relative to the application source. They run in name order in an isolated server before <c>omit</c> empties its tables, as an administrator from whom row-level security hides nothing.</summary>
     public string? Sanitize { get; init; }
 
@@ -1062,87 +1048,90 @@ public sealed record PostgresLimits : IFields
 {
     /// <summary>Extra direct connections reserved beyond one per app replica. Defaults to one.</summary>
     public long? ReservedConnections { get; init; }
-
     /// <summary>Part of the free disk for temporary files of queries, divided among the sessions. By default, all databases share half of it.</summary>
     public double? TempFiles { get; init; }
-
     /// <summary>Part of a table that may be unused space before maintenance rewrites it, beside its readers and writers. Defaults to 0.5.</summary>
     public double? UnusedSpace { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("reservedConnections", ReservedConnections), ("tempFiles", TempFiles), ("unusedSpace", UnusedSpace)];
 }
 
+/// <summary>Desired schema, specified by a SQL folder path or a schema configuration with renames, allowed changes and partitions.</summary>
 public sealed class PostgresStructure : Choice
 {
     private PostgresStructure(object value) : base(value) { }
 
-    public static implicit operator PostgresStructure(string value) => new((object)value);
-
     public static implicit operator PostgresStructure(Structure value) => new((object)value);
+
+    public static implicit operator PostgresStructure(string value) => new((object)value);
 }
 
 /// <summary>Application process or one-time task. Continuous processes restart after exit.</summary>
 public sealed record Process : IFields
 {
     /// <summary>Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.</summary>
-    public IEnumerable<ProcessAfter>? After { get; init; }
-
+    public IEnumerable<ProcessAfterItem>? After { get; init; }
     /// <summary>What the process answers on its port. Apps that name the process among their <c>resources</c> get a client with typed calls. By default they get its address alone.</summary>
     public Api? Api { get; init; }
-
     /// <summary>CPUs requested and limited per replica, such as <c>2</c> or <c>0.5</c>. Omit for no limit.</summary>
     public double? Cpus { get; init; }
-
     /// <summary>Development server to run in place of <c>entry</c> under <c>up</c>, such as <c>["pnpm", "dev"]</c>. It gets edited files in place and reloads by itself. By default an edited version starts beside the running one and takes over once it is ready.</summary>
     public IEnumerable<string>? Develop { get; init; }
-
     /// <summary>Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.</summary>
     public IEnumerable<string>? Entry { get; init; }
-
     /// <summary>Environment values for this process. These replace app environment values under the same variable names.</summary>
     public Variables? Env { get; init; }
-
     /// <summary>Files for this process, by absolute path in its container. These replace app files at the same path.</summary>
-    public Dictionary<string, AppFiles>? Files { get; init; }
-
+    public Dictionary<string, ProcessFilesValue>? Files { get; init; }
     /// <summary>Number of GPUs required per replica. Omit to request none.</summary>
     public long? Gpus { get; init; }
-
     /// <summary>Files and folders whose changes run a release task again during development, relative to the repository root. By default every source file of the app counts.</summary>
     public IEnumerable<string>? Inputs { get; init; }
-
     /// <summary>Readiness, liveness and shutdown behavior.</summary>
     public Lifecycle? Keep { get; init; }
-
     /// <summary>Memory requested and limited per replica. Omit for no limit.</summary>
     public string? Memory { get; init; }
-
     /// <summary>Named volumes by absolute path in the container.</summary>
     public Dictionary<string, Volume>? Mounts { get; init; }
-
     /// <summary>Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port.</summary>
     public long? Port { get; init; }
-
     /// <summary>Run continuously, once per release, as a seed for a new database, on a schedule, or on request.</summary>
     public ProcessRun? Run { get; init; }
-
     /// <summary>Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none.</summary>
     public string? Timeout { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("after", After), ("api", Api), ("cpus", Cpus), ("develop", Develop), ("entry", Entry), ("env", Env), ("files", Files), ("gpus", Gpus), ("inputs", Inputs), ("keep", Keep), ("memory", Memory), ("mounts", Mounts), ("port", Port), ("run", Run), ("timeout", Timeout)];
 }
 
-public sealed class ProcessAfter : Choice
+public sealed class ProcessAfterItem : Choice
 {
-    private ProcessAfter(object value) : base(value) { }
+    private ProcessAfterItem(object value) : base(value) { }
 
-    public static implicit operator ProcessAfter(App value) => new((object)value);
+    public static implicit operator ProcessAfterItem(App value) => new((object)value);
 
-    public static implicit operator ProcessAfter(ProcessHandle value) => new((object)value);
+    public static implicit operator ProcessAfterItem(ProcessHandle value) => new((object)value);
 
-    public static implicit operator ProcessAfter(Container value) => new((object)value);
+    public static implicit operator ProcessAfterItem(Container value) => new((object)value);
 
-    public static implicit operator ProcessAfter(Daemon value) => new((object)value);
+    public static implicit operator ProcessAfterItem(Daemon value) => new((object)value);
+}
+
+[InterpolatedStringHandler]
+public sealed class ProcessFilesValue : ExpressionChoice
+{
+    public ProcessFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+
+    private ProcessFilesValue(object value) : base(value) { }
+
+    public static implicit operator ProcessFilesValue(ProgramFile value) => new((object)value);
+
+    public static implicit operator ProcessFilesValue(string value) => new((object)value);
+
+    public static implicit operator ProcessFilesValue(long value) => new((object)value);
+
+    public static implicit operator ProcessFilesValue(bool value) => new((object)value);
+
+    public static implicit operator ProcessFilesValue(Expression value) => new((object)value);
 }
 
 /// <summary>Address of an app's process, such as <c>app:shop/process:web</c>.</summary>
@@ -1155,19 +1144,20 @@ public sealed class ProcessReference : Choice
     public static implicit operator ProcessReference(ProcessHandle value) => new((object)value);
 }
 
+/// <summary>Run continuously, once per release, as a seed for a new database, on a schedule, or on request.</summary>
 public sealed class ProcessRun : Choice
 {
     private ProcessRun(object value) : base(value) { }
+
+    public static ProcessRun Seed(Key<Postgres> seed) => new(new Fields(("seed", seed)));
+
+    public static ProcessRun Schedule(Schedule schedule) => new(new Fields(("schedule", schedule)));
 
     public static ProcessRun Continuous { get; } = new("continuous");
 
     public static ProcessRun Release { get; } = new("release");
 
     public static ProcessRun Manual { get; } = new("manual");
-
-    public static ProcessRun Seed(Key<Postgres> seed) => new(new Fields(("seed", seed)));
-
-    public static ProcessRun Schedule(Schedule schedule) => new(new Fields(("schedule", schedule)));
 }
 
 /// <summary>File a program reads, with its owner, its mode and what the program needs when it changes.</summary>
@@ -1175,13 +1165,10 @@ public sealed record ProgramFile : IFields
 {
     /// <summary>Contents of the file. One private part makes all of it private.</summary>
     public required Expression Content { get; init; }
-
     /// <summary>What the program needs when the contents change while it runs. Another path, owner or mode restarts it.</summary>
     public OnChange? Change { get; init; }
-
     /// <summary>Permissions. Defaults to <c>0600</c> for private contents and <c>0644</c> for public ones.</summary>
     public string? Mode { get; init; }
-
     /// <summary>Owner as <c>user</c> or <c>user:group</c>, each by name or number. Defaults to the user the program runs as.</summary>
     public string? Owner { get; init; }
 
@@ -1266,10 +1253,8 @@ public sealed record Rate : IFields
 {
     /// <summary>Amount in <c>currency</c>.</summary>
     public required double Amount { get; init; }
-
     /// <summary>Currency in which the supplier states its prices, such as <c>USD</c>.</summary>
     public required string Currency { get; init; }
-
     public required RatePeriod Per { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("amount", Amount), ("currency", Currency), ("per", Per)];
@@ -1334,24 +1319,21 @@ public sealed class RegistryConnection : Choice
 {
     private RegistryConnection(object value) : base(value) { }
 
-    /// <summary>Unencrypted HTTP, which also sends the registry's credential in the clear.</summary>
-    public static RegistryConnection Http { get; } = new("http");
-
     /// <summary>HTTPS with a certificate of the authority in this PEM file, stated by its content.</summary>
     public static RegistryConnection Authority(string authority) => new(new Fields(("authority", authority)));
+
+    /// <summary>Unencrypted HTTP, which also sends the registry's credential in the clear.</summary>
+    public static RegistryConnection Http { get; } = new("http");
 }
 
 public sealed record Rehearsals : IFields
 {
     /// <summary>Time between rehearsal attempts for each archive subject.</summary>
     public required string Every { get; init; }
-
     /// <summary>Time since the last successful rehearsal before the alert fires.</summary>
     public required string FreshFor { get; init; }
-
     /// <summary>Machine that runs disposable restorations. Defaults to the first shared store, or the first reachable machine in name order. Continuous archives are replayed on the disk of their own server.</summary>
     public Machine? On { get; init; }
-
     /// <summary>Maximum time for one rehearsal. Defaults to the interval between attempts.</summary>
     public string? Within { get; init; }
 
@@ -1363,16 +1345,12 @@ public sealed record ReleaseLimits : IFields
 {
     /// <summary>Probability with which a release that keeps the limits is never called worse. Defaults to 0.95.</summary>
     public double? Confidence { get; init; }
-
     /// <summary>Share of failed requests above that of the predecessor, such as 0.01.</summary>
     public double? Errors { get; init; }
-
     /// <summary>Rise of the latency percentile over that of the predecessor, such as 0.2 for a fifth. No limit below the width of the buckets that count latencies can be kept.</summary>
     public double? Latency { get; init; }
-
     /// <summary>Percentile that <c>latency</c> limits. Defaults to 0.95.</summary>
     public double? Percentile { get; init; }
-
     /// <summary>Restarts of copies that were ready before.</summary>
     public long? Restarts { get; init; }
 
@@ -1470,16 +1448,15 @@ public sealed record Rollout : IFields
 {
     /// <summary>Watch every step, the last one included, before the release goes on.</summary>
     public Bake? Bake { get; init; }
-
     /// <summary>Growing parts of the copies, and of the visitors of a routed process, that the new version gets before it gets all, such as <c>[0.1, 0.5]</c>.</summary>
     public IEnumerable<double>? Steps { get; init; }
-
     /// <summary>Copies that may run beyond the declared number meanwhile, as a share of it. By default every former copy stays until the last step has passed. At 0, one former copy stops before each new one starts.</summary>
     public double? Surge { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("bake", Bake), ("steps", Steps), ("surge", Surge)];
 }
 
+/// <summary>Process, container, or identity endpoint that receives matching requests.</summary>
 public sealed class RouteTarget : Choice
 {
     private RouteTarget(object value) : base(value) { }
@@ -1522,10 +1499,8 @@ public sealed record Schedule : IFields
 {
     /// <summary>Five-field cron expression with an optional time zone, such as <c>0 2 * * * [Europe/Vienna]</c>. The default zone is UTC.</summary>
     public required string Cron { get; init; }
-
     /// <summary>Run the newest missed time, all missed times, or skip missed times.</summary>
     public MissedTimes? Missed { get; init; }
-
     /// <summary>Skip a run when another is active, wait for the earlier one, or allow both to run.</summary>
     public Overlap? Overlap { get; init; }
 
@@ -1585,13 +1560,10 @@ public sealed record SecretSources : IFields
 {
     /// <summary>Program settings, build inputs, telemetry headers and alert destinations.</summary>
     public SecretSource? Application { get; init; }
-
     /// <summary>Credentials of the store in <c>exchange</c>. Omit to use those of <c>state</c>.</summary>
     public SecretSource? Exchange { get; init; }
-
     /// <summary>State store credentials and the <c>ZIRBANA_ROOT_KEY</c> identity.</summary>
     public SecretSource? State { get; init; }
-
     /// <summary>Machine keys, cloud and registry logins, archive and deletion credentials.</summary>
     public SecretSource? Suppliers { get; init; }
 
@@ -1655,10 +1627,8 @@ public sealed record SignalLimit : IFields
 {
     /// <summary>Maximum age from receipt.</summary>
     public string? Age { get; init; }
-
     /// <summary>Maximum compressed bytes awaiting export per destination. Oldest deliveries drop first.</summary>
     public string? Backlog { get; init; }
-
     /// <summary>Maximum total compressed payload bytes. Omit to limit by age alone.</summary>
     public string? Size { get; init; }
 
@@ -1668,9 +1638,7 @@ public sealed record SignalLimit : IFields
 public sealed record SignalRetention : IFields
 {
     public SignalLimit? Logs { get; init; }
-
     public SignalLimit? Metrics { get; init; }
-
     public SignalLimit? Traces { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("logs", Logs), ("metrics", Metrics), ("traces", Traces)];
@@ -1712,13 +1680,9 @@ public sealed class Source : Choice
 public sealed record SshAlgorithms : IFields
 {
     public IEnumerable<string>? Cipher { get; init; }
-
     public IEnumerable<string>? Compression { get; init; }
-
     public IEnumerable<string>? HostKey { get; init; }
-
     public IEnumerable<string>? KeyExchange { get; init; }
-
     public IEnumerable<string>? Mac { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("cipher", Cipher), ("compression", Compression), ("hostKey", HostKey), ("keyExchange", KeyExchange), ("mac", Mac)];
@@ -1739,10 +1703,8 @@ public sealed record Standbys : IFields
 {
     /// <summary>Number of standbys. The instance takes one machine more, for the writer.</summary>
     public required long Count { get; init; }
-
     /// <summary>How a standby takes the place of a lost writer. Defaults to <c>lossless</c> with <c>synchronous</c>, and to <c>manual</c> without it.</summary>
     public Failover? Failover { get; init; }
-
     /// <summary>Standbys that must have a commit on disk before the app hears that it succeeded, up to <c>count</c>. Defaults to 0, where no commit waits and the last ones can be lost with the writer. From 1 on, losing the writer loses no such commit, but writes wait while fewer standbys answer. State fewer than <c>count</c>, so that one can fail without stopping them.</summary>
     public long? Synchronous { get; init; }
 
@@ -1765,7 +1727,6 @@ public sealed record Stop : IFields
 {
     /// <summary>Initial shutdown signal. Defaults to <c>TERM</c> or the container image's stop signal.</summary>
     public Signal? Signal { get; init; }
-
     /// <summary>Grace period before forced termination. Defaults to 10 seconds.</summary>
     public string? Within { get; init; }
 
@@ -1803,16 +1764,12 @@ public sealed record Structure : IFields
 {
     /// <summary>SQL directory relative to the application source.</summary>
     public required string Folder { get; init; }
-
     /// <summary>Changes that lose data or show rows to more readers, by kind and with the objects as a plan names them. Others are refused.</summary>
     public StructureAllow? Allow { get; init; }
-
     /// <summary>Longest time the app waits for a change of the schema. A change that finds no moment for its lock in that time tries again. Defaults to 3 seconds.</summary>
     public string? LockTimeout { get; init; }
-
     /// <summary>Tables partitioned by range whose partitions are created ahead of time and dropped by age. The SQL directory declares the table without partitions.</summary>
     public Dictionary<string, Partitioning>? Partitions { get; init; }
-
     /// <summary>New names by the former identity of an object as a plan prints it, such as <c>public.orders.note</c> or <c>public.total(integer)</c>. While a release that knows the former name can still run, both names work. Several former names can lead to one, for environments at different releases. Entries can stay after the rename.</summary>
     public Dictionary<string, Renamed>? Renames { get; init; }
 
@@ -1823,22 +1780,24 @@ public sealed record Structure : IFields
 public sealed record StructureAllow : IFields
 {
     public IEnumerable<string>? AlterColumnType { get; init; }
-
     public IEnumerable<string>? DropColumn { get; init; }
-
     public IEnumerable<string>? DropSchema { get; init; }
-
     public IEnumerable<string>? DropSequence { get; init; }
-
     public IEnumerable<string>? DropTable { get; init; }
-
     public IEnumerable<string>? DropType { get; init; }
-
     public IEnumerable<string>? ExposeRows { get; init; }
-
     public IEnumerable<string>? RestartSequence { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("alter-column-type", AlterColumnType), ("drop-column", DropColumn), ("drop-schema", DropSchema), ("drop-sequence", DropSequence), ("drop-table", DropTable), ("drop-type", DropType), ("expose-rows", ExposeRows), ("restart-sequence", RestartSequence)];
+}
+
+public sealed class SubnetMachinesItem : Choice
+{
+    private SubnetMachinesItem(object value) : base(value) { }
+
+    public static implicit operator SubnetMachinesItem(Machine value) => new((object)value);
+
+    public static implicit operator SubnetMachinesItem(MachinePool value) => new((object)value);
 }
 
 /// <summary>Startup, restart, readiness, liveness and shutdown settings for a daemon.</summary>
@@ -1846,22 +1805,16 @@ public sealed record Supervision : IFields
 {
     /// <summary>Maximum number of start attempts. Unlimited by default.</summary>
     public Attempts? Attempts { get; init; }
-
     /// <summary>How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe.</summary>
     public Liveness? Live { get; init; }
-
     /// <summary>Readiness probe. A daemon is ready at startup by default.</summary>
     public Readiness? Ready { get; init; }
-
     /// <summary>How the daemon takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>. <c>notify</c> needs <c>ready</c> to be <c>notify</c> as well.</summary>
     public ServiceReload? Reload { get; init; }
-
     /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
     public Restart? Restart { get; init; }
-
     /// <summary>Start automatically at login for user daemons and at boot for system daemons.</summary>
     public Start? Start { get; init; }
-
     /// <summary>Shutdown signal and grace period.</summary>
     public Stop? Stop { get; init; }
 
@@ -1871,7 +1824,6 @@ public sealed record Supervision : IFields
 public sealed record SystemPackages : IFields
 {
     public IEnumerable<string>? Builder { get; init; }
-
     public IEnumerable<string>? Runtime { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("builder", Builder), ("runtime", Runtime)];
@@ -1882,13 +1834,10 @@ public sealed record Upkeep : IFields
 {
     /// <summary>Plain text files, keyed by absolute host path. Removing a path leaves its file in place.</summary>
     public Dictionary<string, HostFile>? Files { get; init; }
-
     /// <summary>Use a host firewall with the same SSH operators and public routes as the provider. Requires nftables and systemd.</summary>
     public bool? Firewall { get; init; }
-
     /// <summary>Native package names to keep installed. Removing a name leaves its package installed.</summary>
     public IEnumerable<string>? Packages { get; init; }
-
     /// <summary>Kernel settings written to the running kernel and kept at boot. Removing a setting clears its boot declaration.</summary>
     public Dictionary<string, string>? Sysctls { get; init; }
 
@@ -1906,14 +1855,14 @@ public sealed class VolumeAccess : Choice
 {
     private VolumeAccess(object value) : base(value) { }
 
+    /// <summary>Let programs on several machines read one published version. Programs change to another version one copy after the other.</summary>
+    public static VolumeAccess Versions(VolumeVersions versions) => new(new Fields(("versions", versions)));
+
     /// <summary>Keep the programs that mount the volume on one machine.</summary>
     public static VolumeAccess SingleMachine { get; } = new("single-machine");
 
     /// <summary>Let programs on several machines read and write.</summary>
     public static VolumeAccess Shared { get; } = new("shared");
-
-    /// <summary>Let programs on several machines read one published version. Programs change to another version one copy after the other.</summary>
-    public static VolumeAccess Versions(VolumeVersions versions) => new(new Fields(("versions", versions)));
 }
 
 /// <summary>Disk or shared filesystem that holds a volume.</summary>
@@ -1953,6 +1902,23 @@ public sealed class Zone : Choice
     public static implicit operator Zone(ExternalZone value) => new((object)value);
 }
 
+/// <summary>One <c>SettingValue</c>, or several.</summary>
+[CollectionBuilder(typeof(SettingValues), nameof(SettingValues.Create))]
+public sealed class SettingValues : OneOrMany<SettingValue>
+{
+    private SettingValues(object value) : base(value) { }
+
+    public static SettingValues Create(ReadOnlySpan<SettingValue> items) => new(items.ToArray());
+
+    public static implicit operator SettingValues(SettingValue value) => new((SettingValue)value);
+
+    public static implicit operator SettingValues(string value) => new((SettingValue)value);
+
+    public static implicit operator SettingValues(long value) => new((SettingValue)value);
+
+    public static implicit operator SettingValues(bool value) => new((SettingValue)value);
+}
+
 /// <summary>One <c>IngressEntrancesItem</c>, or several.</summary>
 [CollectionBuilder(typeof(IngressEntrancesItems), nameof(IngressEntrancesItems.Create))]
 public sealed class IngressEntrancesItems : OneOrMany<IngressEntrancesItem>
@@ -1985,23 +1951,6 @@ public sealed class PlaceOnItems : OneOrMany<PlaceOnItem>
     public static implicit operator PlaceOnItems(MachinePool value) => new((PlaceOnItem)value);
 
     public static implicit operator PlaceOnItems(Cluster value) => new((PlaceOnItem)value);
-}
-
-/// <summary>One <c>SettingValue</c>, or several.</summary>
-[CollectionBuilder(typeof(SettingValues), nameof(SettingValues.Create))]
-public sealed class SettingValues : OneOrMany<SettingValue>
-{
-    private SettingValues(object value) : base(value) { }
-
-    public static SettingValues Create(ReadOnlySpan<SettingValue> items) => new(items.ToArray());
-
-    public static implicit operator SettingValues(SettingValue value) => new((SettingValue)value);
-
-    public static implicit operator SettingValues(string value) => new((SettingValue)value);
-
-    public static implicit operator SettingValues(long value) => new((SettingValue)value);
-
-    public static implicit operator SettingValues(bool value) => new((SettingValue)value);
 }
 
 /// <summary>Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.</summary>
@@ -2151,7 +2100,7 @@ public sealed partial class Cluster : Declaration
     internal Cluster(Call call) : base(call) { }
 }
 
-/// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME&gt;_KUBECONFIG</c>.</summary>
+/// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME>_KUBECONFIG</c>.</summary>
 public sealed partial class Kubernetes : Declaration
 {
     internal Kubernetes(Call call) : base(call) { }
@@ -2911,7 +2860,7 @@ public static partial class Builders
         new(new Call("Grpc", new(sourceFilePath, sourceLineNumber)) { Tag = "grpc", Fields = [("protos", protos)] });
 
     /// <summary>Deployable application with a source, processes, resource requests, and settings.</summary>
-    /// <param name="name">Unique app name within the backend. The document writes it as <c>app:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique app name within the backend. The document writes it as <c>app:&lt;name></c>.</param>
     /// <param name="source">Application build input, static files, or prebuilt image.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="env">Environment variables for every process of this app.</param>
@@ -2920,7 +2869,7 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="resources">Resource and process requests keyed by the names the app uses to access them.</param>
     /// <param name="settings">Values the app reads by key, each with the type of its value. An environment can override them.</param>
-    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, AppFiles>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, AppResources>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, AppFilesValue>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, AppResourcesValue>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("App", new(sourceFilePath, sourceLineNumber)) { Reference = $"app:{name}", Fields = [("id", $"app:{name}"), ("source", source), ("aliases", aliases), ("env", env), ("files", files), ("processes", processes), ("protect", protect), ("resources", Declaration.Linked(resources, "process")), ("settings", Owned.Of(settings))] }, Declaration.Children($"app:{name}", "process", "web", processes?.Keys, static call => new ProcessHandle(call)));
 
     /// <summary>Backend definition containing apps, environments, and defaults shared across deployments.</summary>
@@ -3012,7 +2961,7 @@ public static partial class Builders
         new(new Call("Ssh", new(sourceFilePath, sourceLineNumber)) { Tag = "ssh", Fields = [("host", host), ("port", port), ("user", user)] });
 
     /// <summary>Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule.</summary>
-    /// <param name="name">Unique cluster name within its environment. The document writes it as <c>cluster:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique cluster name within its environment. The document writes it as <c>cluster:&lt;name></c>.</param>
     /// <param name="distribution">Cluster your team runs, or K3s that the engine installs on machines of this environment.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="namespace">Existing namespace for the objects of this environment. Omit to create one named after the backend and the environment.</param>
@@ -3020,7 +2969,7 @@ public static partial class Builders
     public static Cluster Cluster(string name, ClusterDistribution distribution, IEnumerable<string>? aliases = null, string? @namespace = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Cluster", new(sourceFilePath, sourceLineNumber)) { Reference = $"cluster:{name}", Fields = [("id", $"cluster:{name}"), ("distribution", distribution), ("aliases", aliases), ("namespace", @namespace), ("protect", protect)] });
 
-    /// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME&gt;_KUBECONFIG</c>.</summary>
+    /// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME>_KUBECONFIG</c>.</summary>
     /// <param name="context">Context of the kubeconfig. Omit to use its current context.</param>
     /// <param name="egress">Source ranges of connections that leave the cluster. Databases and firewalls outside it admit these ranges. With a range of a declared network, its programs reach the machines there at private addresses.</param>
     public static Kubernetes Kubernetes(string? context = null, IEnumerable<string>? egress = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
@@ -3043,7 +2992,7 @@ public static partial class Builders
         new(new Call("Collection", new(sourceFilePath, sourceLineNumber)) { Fields = [("every", every), ("keep", keep), ("stores", Owned.Of(stores))] });
 
     /// <summary>Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request.</summary>
-    /// <param name="name">Unique container name within its environment. The document writes it as <c>container:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique container name within its environment. The document writes it as <c>container:&lt;name></c>.</param>
     /// <param name="image">Container image by tag or digest, such as <c>busybox:1.37.0</c>. Each deployment resolves a tag to the digest it names at that time.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="after">Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.</param>
@@ -3064,11 +3013,11 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="run">Run continuously or create a fresh container on request.</param>
     /// <param name="timeout">Time an on-demand container may run before it is stopped.</param>
-    public static Container Container(string name, string image, string? adopt = null, IEnumerable<ProcessAfter>? after = null, IEnumerable<string>? aliases = null, IEnumerable<string>? command = null, double? cpus = null, Variables? env = null, string? existing = null, Dictionary<string, AppFiles>? files = null, Lifecycle? keep = null, bool? keepRunning = null, Lifetime? lifetime = null, Logs? logs = null, string? mark = null, string? memory = null, Dictionary<string, Volume>? mounts = null, long? port = null, bool? protect = null, Run? run = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Container Container(string name, string image, string? adopt = null, IEnumerable<ContainerAfterItem>? after = null, IEnumerable<string>? aliases = null, IEnumerable<string>? command = null, double? cpus = null, Variables? env = null, string? existing = null, Dictionary<string, ContainerFilesValue>? files = null, Lifecycle? keep = null, bool? keepRunning = null, Lifetime? lifetime = null, Logs? logs = null, string? mark = null, string? memory = null, Dictionary<string, Volume>? mounts = null, long? port = null, bool? protect = null, Run? run = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Container", new(sourceFilePath, sourceLineNumber)) { Reference = $"container:{name}", Fields = [("id", $"container:{name}"), ("image", image), ("adopt", adopt), ("after", after), ("aliases", aliases), ("command", command), ("cpus", cpus), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("keepRunning", keepRunning), ("lifetime", lifetime), ("logs", logs), ("mark", mark), ("memory", memory), ("mounts", mounts), ("port", port), ("protect", protect), ("run", run), ("timeout", timeout)] });
 
     /// <summary>Native service managed by launchd on macOS or systemd on Linux.</summary>
-    /// <param name="name">Unique daemon name within its environment. The document writes it as <c>daemon:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique daemon name within its environment. The document writes it as <c>daemon:&lt;name></c>.</param>
     /// <param name="command">Program and its arguments. The program is a name on the search path of the host, a path from <c>/</c>, or the name an uploaded <c>binary</c> gets there.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="after">Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and <c>apply</c> waits for the rest.</param>
@@ -3087,11 +3036,11 @@ public static partial class Builders
     /// <param name="scope">Service manager scope. Defaults to the user scope locally and system scope in named environments.</param>
     /// <param name="timeout">Time a scheduled command may run before it is stopped.</param>
     /// <param name="user">Username for a system service. Defaults to <c>root</c>.</param>
-    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<ProcessAfter>? after = null, IEnumerable<string>? aliases = null, Binary? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, AppFiles>? files = null, Supervision? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, bool? protect = null, Schedule? schedule = null, Scope? scope = null, string? timeout = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<DaemonAfterItem>? after = null, IEnumerable<string>? aliases = null, Binary? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, DaemonFilesValue>? files = null, Supervision? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, bool? protect = null, Schedule? schedule = null, Scope? scope = null, string? timeout = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Daemon", new(sourceFilePath, sourceLineNumber)) { Reference = $"daemon:{name}", Fields = [("id", $"daemon:{name}"), ("command", command), ("adopt", adopt), ("after", after), ("aliases", aliases), ("binary", binary), ("cwd", cwd), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("limits", limits), ("logs", logs), ("mark", mark), ("protect", protect), ("schedule", schedule), ("scope", scope), ("timeout", timeout), ("user", user)] });
 
     /// <summary>Block storage that outlives its machine.</summary>
-    /// <param name="name">Unique disk name within its environment. The document writes it as <c>disk:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique disk name within its environment. The document writes it as <c>disk:&lt;name></c>.</param>
     /// <param name="on">Machine to attach the disk to. It also selects the provider account and location.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3114,7 +3063,7 @@ public static partial class Builders
         new(new Call("DiskKind", new(sourceFilePath, sourceLineNumber)) { Fields = [("name", name), ("iops", iops), ("throughput", throughput)] });
 
     /// <summary>Point-in-time copy of a disk.</summary>
-    /// <param name="name">Unique snapshot name within its environment. The document writes it as <c>snapshot:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique snapshot name within its environment. The document writes it as <c>snapshot:&lt;name></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="credential">Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by <c>source</c>. A snapshot of a disk is in the account of the disk.</param>
@@ -3130,7 +3079,7 @@ public static partial class Builders
         new(new Call("Entrance", new(sourceFilePath, sourceLineNumber)) { Fields = [("machine", machine), ("addresses", addresses)] });
 
     /// <summary>Deployment environment with its own machines, services, application settings, and routes.</summary>
-    /// <param name="name">Unique environment name within the backend other than <c>local</c>. The document writes it as <c>environment:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique environment name within the backend other than <c>local</c>. The document writes it as <c>environment:&lt;name></c>.</param>
     /// <param name="apps">Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.</param>
     /// <param name="billingExports">BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. <c>cost</c> reads the charges of the project there.</param>
     /// <param name="builds">Builders and shared steps of this environment. What it leaves out comes from the backend's <c>builds</c>.</param>
@@ -3240,7 +3189,7 @@ public static partial class Builders
 
     /// <summary>Object of this environment that environments of other backends can use. Each gets a login of its own.</summary>
     /// <param name="from">Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.</param>
-    /// <param name="to">Environments that can use it, as <c>&lt;backend&gt;/&lt;environment&gt;</c>.</param>
+    /// <param name="to">Environments that can use it, as <c>&lt;backend>/&lt;environment></c>.</param>
     /// <param name="access">What they can do with the data. Defaults to <c>read</c>.</param>
     /// <param name="fields">Fields they can read. Omit to grant the whole connection, which a request of another backend needs. A process or container gives its <c>publicUrl</c>, a machine its <c>host</c>.</param>
     public static Grant Grant(GrantFrom from, IEnumerable<string> to, Access? access = null, IEnumerable<Property>? fields = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
@@ -3267,7 +3216,7 @@ public static partial class Builders
 
     /// <summary>Named service instance. Assign resources to it with <c>serves</c> and select its machine with a placement rule.</summary>
     /// <param name="service">Resource category this instance serves, such as <c>postgres</c> or <c>bucket</c>.</param>
-    /// <param name="name">Unique instance name within its environment. The document writes it as <c>instance:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique instance name within its environment. The document writes it as <c>instance:&lt;name></c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="cpus">CPUs requested and limited for the self-hosted server. Omit for no limit.</param>
@@ -3281,7 +3230,7 @@ public static partial class Builders
     /// <param name="settings">Startup settings of the selected self-hosted engine. PostgreSQL settings replace environment values of the same name.</param>
     /// <param name="standbys">More PostgreSQL servers that repeat every change of this one. One of them can take its place when it is lost, and they answer the reads of apps that state <c>maxStaleness</c>. Each keeps its data on a machine of its own, so leave out <c>hosted</c> and <c>volume</c>. A development computer runs one server without them. Omit to run one server.</param>
     /// <param name="volume">Named volume for the self-hosted server's data directory.</param>
-    public static Instance Instance(ResourceKind service, string name, string? adopt = null, IEnumerable<string>? aliases = null, double? cpus = null, string? existing = null, HostedService? hosted = null, long? major = null, string? mark = null, string? memory = null, bool? protect = null, IEnumerable<InstanceServes>? serves = null, Dictionary<string, SettingValue>? settings = null, Standbys? standbys = null, Volume? volume = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Instance Instance(ResourceKind service, string name, string? adopt = null, IEnumerable<string>? aliases = null, double? cpus = null, string? existing = null, HostedService? hosted = null, long? major = null, string? mark = null, string? memory = null, bool? protect = null, IEnumerable<InstanceServesItem>? serves = null, Dictionary<string, SettingValue>? settings = null, Standbys? standbys = null, Volume? volume = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Instance", new(sourceFilePath, sourceLineNumber)) { Reference = $"instance:{name}", Fields = [("service", service), ("id", $"instance:{name}"), ("adopt", adopt), ("aliases", aliases), ("cpus", cpus), ("existing", existing), ("hosted", hosted), ("major", major), ("mark", mark), ("memory", memory), ("protect", protect), ("serves", serves), ("settings", settings), ("standbys", standbys), ("volume", volume)] });
 
     /// <summary>Remove once the time has passed.</summary>
@@ -3300,7 +3249,7 @@ public static partial class Builders
         new(new Call("Local", new(sourceFilePath, sourceLineNumber)) { Fields = [("docker", docker), ("postgres", postgres), ("secrets", secrets), ("selfHosted", selfHosted), .. Part.Fields("Local", parts)] });
 
     /// <summary>Machine available for deployment in an environment.</summary>
-    /// <param name="name">Unique machine name within the backend. The document writes it as <c>machine:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique machine name within the backend. The document writes it as <c>machine:&lt;name></c>.</param>
     /// <param name="capacity">Server at a provider, or an existing machine reached over SSH.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3314,7 +3263,7 @@ public static partial class Builders
         new(new Call("Machine", new(sourceFilePath, sourceLineNumber)) { Reference = $"machine:{name}", Fields = [("id", $"machine:{name}"), ("capacity", capacity), ("adopt", adopt), ("aliases", aliases), ("boot", boot), ("connection", connection), ("existing", existing), ("mark", mark), ("protect", protect), ("site", site), ("upkeep", upkeep)] });
 
     /// <summary>Machine image captured from a boot disk.</summary>
-    /// <param name="name">Unique image name within its environment. The document writes it as <c>image:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique image name within its environment. The document writes it as <c>image:&lt;name></c>.</param>
     /// <param name="machine">Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3325,7 +3274,7 @@ public static partial class Builders
         new(new Call("MachineImage", new(sourceFilePath, sourceLineNumber)) { Reference = $"image:{name}", Fields = [("id", $"image:{name}"), ("machine", machine), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("mark", mark), ("protect", protect)] });
 
     /// <summary>Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as <c>machine:burst-1</c>.</summary>
-    /// <param name="name">Unique machine-pool name within the backend. The document writes it as <c>machine-pool:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique machine-pool name within the backend. The document writes it as <c>machine-pool:&lt;name></c>.</param>
     /// <param name="capacity">Server that each member is, with its <c>launch</c> or <c>order</c>.</param>
     /// <param name="max">Most members at one time.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3384,7 +3333,7 @@ public static partial class Builders
     /// <param name="resources">Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere.</param>
     /// <param name="rollout">How a new release takes over from the one that runs. By default all its copies start, get every visitor once they are ready, and the former ones stop.</param>
     /// <param name="settings">Values that replace those of the app's settings under the same keys, each of the same type.</param>
-    public static Override Override(App app, Dictionary<string, OverrideResources>? resources = null, Rollout? rollout = null, Variables? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Override Override(App app, Dictionary<string, OverrideResourcesValue>? resources = null, Rollout? rollout = null, Variables? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Override", new(sourceFilePath, sourceLineNumber)) { Fields = [("app", app), ("resources", Declaration.Linked(resources, "granted")), ("rollout", rollout), ("settings", settings)] });
 
     /// <summary>Placement rule for a workload or service instance, including where it can run, its replica count and process size.</summary>
@@ -3477,7 +3426,7 @@ public static partial class Builders
         new(new Call("Identity", new(sourceFilePath, sourceLineNumber)) { Tag = "identity", Fields = [("callback", callback)] });
 
     /// <summary>Public address that outlives its machine.</summary>
-    /// <param name="name">Unique address name within its environment. The document writes it as <c>address:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique address name within its environment. The document writes it as <c>address:&lt;name></c>.</param>
     /// <param name="on">Machine to assign the address to. It also selects the provider account and location.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3537,7 +3486,7 @@ public static partial class Builders
         new(new Call("OpenBao", new(sourceFilePath, sourceLineNumber)) { Tag = "openBao", Fields = [("endpoint", endpoint), ("mount", mount), ("path", path), ("namespace", @namespace), ("token", token), ("version", version)] });
 
     /// <summary>Filesystem that several machines mount over NFS. State it as <c>storage</c> of a volume.</summary>
-    /// <param name="name">Unique shared-filesystem name within its environment. The document writes it as <c>shared-filesystem:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique shared-filesystem name within its environment. The document writes it as <c>shared-filesystem:&lt;name></c>.</param>
     /// <param name="source">Disk of this environment, directory of an NFS server outside it, or filesystem of a supplier.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
@@ -3605,7 +3554,7 @@ public static partial class Builders
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Subnet Subnet(string cidr, IEnumerable<SubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<BuilderMachineMachine>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Subnet Subnet(string cidr, IEnumerable<SubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<SubnetMachinesItem>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Subnet", new(sourceFilePath, sourceLineNumber)) { Fields = [("cidr", cidr), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("location", location), ("machines", machines), ("mark", mark), ("protect", protect), .. Part.Fields("Subnet", parts)] });
 
     /// <summary>OpenTelemetry collector that receives the metrics, logs and traces of every app.</summary>
@@ -3621,7 +3570,7 @@ public static partial class Builders
         new(new Call("Telemetry", new(sourceFilePath, sourceLineNumber)) { Fields = [("endpoint", endpoint), ("headers", headers), ("logs", logs), ("metrics", metrics), ("protocol", protocol), ("request", request), ("response", response), ("traces", traces)] });
 
     /// <summary>Named storage that outlives the workloads mounting it.</summary>
-    /// <param name="name">Unique volume name within its environment. The document writes it as <c>volume:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique volume name within its environment. The document writes it as <c>volume:&lt;name></c>.</param>
     /// <param name="access">Machines that can mount the volume at one time. Defaults to <c>single-machine</c>. On machines, the other choices need a shared filesystem as <c>storage</c>.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="mode">Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.</param>
@@ -3633,7 +3582,7 @@ public static partial class Builders
         new(new Call("Volume", new(sourceFilePath, sourceLineNumber)) { Reference = $"volume:{name}", Fields = [("id", $"volume:{name}"), ("access", access), ("aliases", aliases), ("mode", mode), ("owner", owner), ("protect", protect), ("size", size), ("storage", storage)] });
 
     /// <summary>Private address space with its subnets and routes.</summary>
-    /// <param name="name">Unique network name within its environment. The document writes it as <c>network:&lt;name&gt;</c>.</param>
+    /// <param name="name">Unique network name within its environment. The document writes it as <c>network:&lt;name></c>.</param>
     /// <param name="blocks">Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. A new AWS VPC takes IPv4 blocks from <c>/16</c> to <c>/28</c>.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3648,7 +3597,7 @@ public static partial class Builders
         new(new Call("Vpc", new(sourceFilePath, sourceLineNumber)) { Reference = $"network:{name}", Fields = [("id", $"network:{name}"), ("blocks", blocks), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("mark", mark), ("operators", operators), ("peers", peers), ("protect", protect), ("provider", provider), ("subnets", Owned.Of(subnets))] });
 
     /// <summary>Domain managed outside the engine. DNS records are observed through DNS queries.</summary>
-    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain&gt;</c>.</param>
+    /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
     public static ExternalZone ExternalZone(string domain, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("ExternalZone", new(sourceFilePath, sourceLineNumber)) { Tag = "externalZone", Fields = [("id", $"zone:{domain}")] });
 }

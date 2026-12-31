@@ -24,7 +24,7 @@ impl Scope {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Manager {
@@ -38,7 +38,6 @@ impl Manager {
         _ => Self::Systemd,
     };
 
-    #[must_use]
     pub const fn default_path(self) -> &'static str {
         match self {
             Self::Launchd => "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -46,17 +45,14 @@ impl Manager {
         }
     }
 
-    #[must_use]
     pub const fn honors(self, scope: Scope, field: Field) -> bool {
-        match (self, field) {
-            (Self::Launchd | Self::Systemd, Field::User) => matches!(scope, Scope::System),
-            (Self::Launchd, Field::OpenFiles) => matches!(scope, Scope::User),
-            (
-                Self::Launchd,
-                Field::EnvironmentFile | Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::NotifyReload | Field::Watchdog | Field::StopSignal | Field::TimeZone,
-            )
-            | (Self::Systemd, Field::Logs) => false,
-            (Self::Launchd | Self::Systemd, _) => true,
+        match field {
+            Field::User => matches!(scope, Scope::System),
+            Field::OpenFiles => matches!((self, scope), (Self::Systemd, _) | (Self::Launchd, Scope::User)),
+            Field::Logs => matches!(self, Self::Launchd),
+            Field::EnvironmentFile | Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::NotifyReload | Field::Watchdog | Field::StopSignal | Field::TimeZone =>
+                matches!(self, Self::Systemd),
+            Field::Text | Field::Environment | Field::Files | Field::WorkingDirectory | Field::Schedule => true,
         }
     }
 }
@@ -97,7 +93,6 @@ impl Period {
     pub(crate) const DAY: u16 = 24 * Self::HOUR;
     pub(crate) const WEEK: u16 = 7 * Self::DAY;
 
-    #[must_use]
     pub const fn from_mins(minutes: u16) -> Option<Self> {
         match minutes {
             step if Self::DAY.is_multiple_of(step) || (step.is_multiple_of(Self::HOUR) && Self::WEEK.is_multiple_of(step)) => Some(Self { minutes }),
@@ -105,7 +100,6 @@ impl Period {
         }
     }
 
-    #[must_use]
     pub const fn minutes(self) -> u16 { self.minutes }
 }
 
@@ -123,7 +117,7 @@ impl From<Period> for Duration {
     fn from(Period { minutes }: Period) -> Self { Self::from_mins(minutes.into()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon starts."))]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -133,15 +127,17 @@ pub enum Start {
     #[cfg_attr(feature = "schema", schemars(description = "Start when the user signs in."))]
     Login,
     #[cfg_attr(feature = "schema", schemars(description = "Start on request."))]
+    #[default]
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon exits."))]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Restart {
     #[cfg_attr(feature = "schema", schemars(description = "Leave it stopped after exit."))]
+    #[default]
     Never,
     #[cfg_attr(feature = "schema", schemars(description = "Restart after a failed exit."))]
     OnFailure,
@@ -158,6 +154,12 @@ pub enum Attempts {
     Unlimited,
     #[serde(untagged)]
     Count(NonZero<u32>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Start,
+    Retire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]

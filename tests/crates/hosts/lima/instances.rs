@@ -13,9 +13,9 @@ use zirbana_filesystem::{existing, replace};
 use zirbana_lima::{Lima, LimaError, Requirement, RequirementState, Status, Template};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+use crate::{LIMIT, RUNNING};
 
-const LIMIT: Duration = Duration::from_secs(10);
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const LIMACTL: &str = r#"
 case "$1" in
@@ -29,10 +29,6 @@ case "$1" in
 esac
 "#;
 
-const RUNNING: &str = r#"{"status":{"running":true}}"#;
-
-const DEGRADED: &str = r#"{"status":{"running":true,"degraded":true,"errors":["no guest agent"]}}"#;
-
 #[derive(Debug, Clone, Copy)]
 struct State {
     status: &'static str,
@@ -42,6 +38,8 @@ struct State {
 }
 
 const STOPPED: State = State { status: "Stopped", agent: 0, process: 0, event: r#"{"status":{"exiting":true}}"# };
+
+const DEGRADED: State = running(r#"{"status":{"running":true,"degraded":true,"errors":["no guest agent"]}}"#);
 
 const ORPHANED: State = State { status: "Broken", agent: 0, process: 9, event: RUNNING };
 
@@ -74,12 +72,12 @@ impl Guest {
     fn directory(&self) -> PathBuf { self.home.path().join("linux") }
 
     fn listing(&self, State { status, agent, process, .. }: State) -> String {
-        let instance = json!({
+        json!({
             "name": "linux", "dir": self.directory(), "status": status, "vmType": "vz", "hostAgentPID": agent, "driverPID": process,
-            "cpus": 2, "memory": 1_u64 << 31, "disk": 1_u64 << 33, "protected": false, "IdentityFile": "/key",
-            "config": { "arch": "aarch64", "os": "Linux", "vmType": "vz", "user": { "name": "ada" } },
-        });
-        json!({ "instance": instance, "errors": [] }).to_string()
+            "cpus": 2, "memory": 1_u64 << 31, "disk": 1_u64 << 33, "protected": false,
+            "config": { "arch": "aarch64", "os": "Linux", "vmType": "vz" }, "user": "ada", "causes": [],
+        })
+        .to_string()
     }
 
     fn report(&self, state: State) -> io::Result<()> {
@@ -100,9 +98,12 @@ impl Guest {
 
 // --- [OBSERVATION]
 
+#[rstest]
+#[case::its_boot_scripts_run(r#"{"status":{"sshLocalPort":2222}}"#)]
+#[case::its_last_event_is_being_written(r#"{"status":{"runn"#)]
 #[tokio::test]
-async fn an_instance_that_is_stopping_is_asked_again_until_it_settles() -> Result<(), Box<dyn Error>> {
-    let guest = Guest::in_state(running(r#"{"status":{"exiting":true}}"#)).await?;
+async fn an_instance_is_asked_again_while(#[case] event: &'static str) -> Result<(), Box<dyn Error>> {
+    let guest = Guest::in_state(running(event)).await?;
     assert_matches!(guest.lima.instances().await?.as_slice(), [Err(LimaError::Busy { .. })], "the first answer");
     fs_err::write(guest.home.path().join("next"), guest.listing(STOPPED))?;
     assert_eq!(guest.status().await?, Some(Status::Stopped), "the answer after the first one");
@@ -130,12 +131,18 @@ async fn a_program_that_is_not_installed_is_told_apart_from_an_absent_instance()
 // --- [CHANGES]
 
 #[rstest]
-#[case::running(running(RUNNING), &[], &["restart"])]
-#[case::degraded(running(DEGRADED), &["restart"], &["restart"])]
-#[case::stopped(STOPPED, &["start"], &["edit", "start"])]
-#[case::orphaned(ORPHANED, &["start"], &["edit", "start"])]
+#[case::running(running(RUNNING), Status::Running, &[], &["restart"], "restart --tty=false linux")]
+#[case::degraded(DEGRADED, Status::Degraded { errors: vec!["no guest agent".to_owned()] }, &["restart"], &["restart"], "restart --tty=false linux")]
+#[case::stopped(STOPPED, Status::Stopped, &["start"], &["start"], "start --tty=false linux")]
+#[case::orphaned(ORPHANED, Status::Orphaned, &["start"], &["start"], "start --tty=false linux")]
 #[tokio::test]
-async fn a_plan_runs_the_commands_its_state_and_settings_need(#[case] state: State, #[case] same: &[&str], #[case] changed: &[&str]) -> Result<(), Box<dyn Error>> {
+async fn a_plan_runs_the_commands_its_state_and_settings_need(
+    #[case] state: State,
+    #[case] status: Status,
+    #[case] same: &[&str],
+    #[case] changed: &[&str],
+    #[case] restarted: &str,
+) -> Result<(), Box<dyn Error>> {
     for (cpus, want) in [(None, same), (NonZero::new(3), changed)] {
         let guest = Guest::in_state(state).await?;
         guest.lima.plan("linux", LIMIT, &Template { cpus, ..Template::default() }).await?.apply(|_| {}).await?;
@@ -144,17 +151,10 @@ async fn a_plan_runs_the_commands_its_state_and_settings_need(#[case] state: Sta
         let changing = calls.iter().filter(|call| call.contains("--set")).count();
         assert_eq!((commands, changing), (want.to_vec(), usize::from(cpus.is_some())), "{state:?} with {cpus:?}: {calls:?}");
     }
-    Ok(())
-}
-
-#[rstest]
-#[case::running(running(RUNNING), "restart --tty=false linux")]
-#[case::stopped(STOPPED, "start --tty=false linux")]
-#[tokio::test]
-async fn a_restart_can_be_asked_of_a_plan_that_would_change_nothing(#[case] state: State, #[case] want: &str) -> Result<(), Box<dyn Error>> {
     let guest = Guest::in_state(state).await?;
+    assert_eq!(guest.status().await?, Some(status), "{state:?}");
     guest.lima.resume("linux", LIMIT).await?.ok_or("the instance is absent")?.with_restart().apply(|_| {}).await?;
-    assert_eq!(guest.calls()?, [want]);
+    assert_eq!(guest.calls()?, [restarted], "{state:?} with a restart its caller asks for");
     Ok(())
 }
 

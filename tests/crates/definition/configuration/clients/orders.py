@@ -93,6 +93,8 @@ def calls(orders: OrdersClient, authorization: str) -> None:
     files = [File(b"one", "one.png"), File(io.BytesIO(b"two"))]
     arrived: str = orders.add_photos(id="a/b", body={"files": files, "caption": "Désert", "size": {"width": 3}})
     assert arrived.split("\n") == ["a%2Fb", "files:one.png:image/png:one", "files:upload:image/png:two", "caption:DÃ©sert", 'size:application/json:{"width":3}']
+    assert orders.write_note(id=7, body="Désert") == "text/plain; charset=utf-8 DÃ©sert"
+    assert orders.change_note(id=7, body=None) == "application/json null"
     for identifier in ("", ".."):
         try:
             orders.add_photos(id=identifier, body={"files": []})

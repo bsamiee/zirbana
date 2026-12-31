@@ -19,7 +19,7 @@ use crate::schedule::Recurrence;
 use crate::service::{Activation, FileKind, Service, ServiceId, Trigger};
 use crate::status::{ProcessState, ServiceStatus};
 use crate::supervision::{Field, Reload, Restart, Scope, ServiceReload};
-use crate::supervisor::{Control, Supervisor};
+use crate::supervisor::{Control, Ending, Supervisor};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -73,8 +73,7 @@ impl<'manager> Domain<'manager> {
     }
 
     async fn jobs(&self) -> Result<BTreeMap<String, ProcessState>, MachineError> {
-        let printed = self.manager.machine.with_privilege(self.scope.into()).exec(["launchctl", "list"]).await?;
-        let table = String::from_utf8_lossy(&printed);
+        let table = self.manager.machine.with_privilege(self.scope.into()).text(["launchctl", "list"]).await?;
         let job = |line: &str| {
             let [pid, status, label] = line.split('\t').next_chunk().ok()?;
             let ended = || match status {
@@ -105,10 +104,10 @@ impl<'manager> Domain<'manager> {
         Ok((path, plist::from_bytes(&bytes).map_err(io::Error::other)?))
     }
 
-    async fn unload(&self, name: &str) -> Result<(), ServiceError> {
+    async fn unload(&self, name: &str) -> Result<bool, ServiceError> {
         match self.launchctl(&["bootout", "--wait"], Some(name), None).await {
-            Err(error) if !is_absent(&error) => Err(error.into()),
-            Ok(_) | Err(_) => Ok(()),
+            Err(error) if is_absent(&error) => Ok(false),
+            unloaded => Ok(unloaded.map(|_| true)?),
         }
     }
 }
@@ -116,7 +115,7 @@ impl<'manager> Domain<'manager> {
 #[async_trait]
 impl Supervisor for Domain<'_> {
     async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
-        let needs_no_sudo = self.scope == Scope::User || self.manager.machine.client().is_none() && rustix::process::geteuid().is_root();
+        let needs_no_sudo = self.scope == Scope::User || self.manager.machine.is_local() && rustix::process::geteuid().is_root();
         let is_readable = needs_no_sudo || self.manager.read_units(self.scope, prefix).await?.keys().any(|path| FileKind::of(path) == Some(FileKind::Plist));
         if !is_readable {
             return Ok(BTreeMap::new());
@@ -129,7 +128,7 @@ impl Supervisor for Domain<'_> {
         Ok(jobs.into_iter().filter(|(name, _)| name.starts_with(prefix)).map(status).collect())
     }
 
-    async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
+    async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
         let (mut jobs, disabled) = self.observed().await?;
         Ok(ServiceStatus { process: jobs.remove(name).unwrap_or_default(), enabled: disabled.contains(name).then_some(false), ..ServiceStatus::default() })
     }
@@ -149,7 +148,7 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
             ServiceReload::Notify => return Err(self.manager.unsupported(name, Field::NotifyReload, "notify".to_owned())),
         };
         let (_, Job { environment_variables, user_name, working_directory, .. }) = self.installed(name).await?;
-        let process = self.status(name).await?.process;
+        let process = self.observe(name).await?.process;
         let ProcessState::Running { pid } = process else { return Err(ServiceError::ReloadEnded { service: name.to_owned(), process }) };
         let login = user_name.as_deref().into_iter().flat_map(|user| ["sudo", "-n", "-H", "-u", user, "--"]);
         let command = login.chain([PERL, "-e", RELOAD, working_directory.as_deref().unwrap_or("/")]).chain(words.iter().map(String::as_str));
@@ -162,15 +161,7 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
         }
     }
 
-    async fn start(&self, name: &str) -> Result<(), ServiceError> {
-        match self.status(name).await? {
-            ServiceStatus { process: ProcessState::NotLoaded, .. } => self.restart(name).await,
-            ServiceStatus { enabled: Some(false), .. } => self.control(name, Control::Enable).await,
-            ServiceStatus { .. } => Ok(()),
-        }
-    }
-
-    async fn restart(&self, name: &str) -> Result<(), ServiceError> {
+    async fn relaunch(&self, name: &str) -> Result<(), ServiceError> {
         const LOG: &str = r#"mkdir -p -- "$1" && { test -z "$3" || { : >> "$2" && chown -- "$3" "$2"; }; }"#;
         if self.disabled().await?.contains(name) {
             self.control(name, Control::Enable).await?;
@@ -183,28 +174,36 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
         Ok(self.launchctl(&["bootstrap"], None, Some(&path)).await.map(drop)?)
     }
 
-    async fn stop(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
-        let status = self.status(name).await?;
+    async fn end(&self, name: &str, _: Ending) -> Result<ServiceStatus, ServiceError> {
+        let status = self.observe(name).await?;
         self.unload(name).await?;
         Ok(ServiceStatus { process: Some(status.process).filter(|process| matches!(process, ProcessState::Ended(_))).unwrap_or_default(), ..status })
     }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         let command: &[&str] = match action {
-            Control::Resume => return self.start(name).await,
-            Control::Stop => return self.unload(name).await,
+            Control::Resume =>
+                return match self.observe(name).await? {
+                    ServiceStatus { process: ProcessState::NotLoaded, .. } => self.relaunch(name).await,
+                    ServiceStatus { enabled: Some(false), .. } => self.control(name, Control::Enable).await,
+                    ServiceStatus { .. } => Ok(()),
+                },
+            Control::Stop if self.unload(name).await? => return Ok(()),
+            Control::Stop => return self.installed(name).await.map(drop),
             Control::Start => &["kickstart"],
-            Control::TryRestart if !matches!(self.status(name).await?.process, ProcessState::Running { .. }) => return Ok(()),
+            Control::TryRestart if self.observe(name).await?.process.pid().is_none() => return Ok(()),
             Control::Restart | Control::TryRestart => &["kickstart", "-k"],
-            Control::Enable => &["enable"],
-            Control::Disable => &["disable"],
+            Control::Enable | Control::Disable => {
+                self.installed(name).await?;
+                if action == Control::Enable { &["enable"] } else { &["disable"] }
+            }
             Control::Freeze => &["kill", "SIGSTOP"],
             Control::Thaw => &["kill", "SIGCONT"],
             Control::Signal(signal) => &["kill", &format!("SIG{signal}")],
         };
         match self.launchctl(command, Some(name), None).await {
             Err(error) if is_absent(&error) && matches!(action, Control::Start | Control::Restart) => {
-                self.start(name).await?;
+                self.control(name, Control::Resume).await?;
                 match self.installed(name).await? {
                     (_, Job { run_at_load: true, .. }) => Ok(()),
                     (_, Job { run_at_load: false, .. }) => Ok(self.launchctl(command, Some(name), None).await.map(drop)?),

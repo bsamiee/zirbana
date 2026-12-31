@@ -1,6 +1,5 @@
 use core::net::{Ipv4Addr, SocketAddr};
-use core::{error::Error, iter};
-use core::{num::NonZero, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{net::TcpListener, sync::Arc, sync::nonpoison::Mutex};
 
@@ -12,9 +11,6 @@ use axum::{Router, extract::Request};
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
@@ -24,7 +20,6 @@ use opentelemetry_proto::tonic::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, Summary, SummaryDataPoint,
     exponential_histogram_data_point,
 };
-use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
@@ -34,16 +29,13 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::{docker, image, unique_name};
 use zirbana_faults::wire::served;
-use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Point, points};
 use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans, text};
 use zirbana_telemetry::storage::BatchFilter;
-use zirbana_telemetry::{Batch, OtlpExporter, Payload, Protocol, ServiceIdentity, TelemetryStore};
-use zirbana_telemetry::{prometheus::Scraper, receive::Limits};
+use zirbana_telemetry::{Batch, Payload, Protocol, ServiceIdentity, TelemetryStore};
+use zirbana_telemetry::{prometheus::Scraper, prometheus::Target, receive::Limits};
 
-use crate::fixtures::{ACCEPTED, everything, server};
-
-type Failure = Box<dyn Error + Send + Sync>;
+use crate::fixtures::{ACCEPTED, Failure, everything, exporter, server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -225,11 +217,7 @@ fn sent(identity: &ServiceIdentity) -> [Batch; 3] {
         status: Some(Status::default()),
         ..Span::default()
     };
-    [
-        Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource_metrics(identity.attributes(), metrics)] }),
-        Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(identity.attributes(), vec![log])] }),
-        Batch::Traces(ExportTraceServiceRequest { resource_spans: vec![resource_spans(identity.attributes(), vec![span])] }),
-    ]
+    [resource_metrics(identity.attributes(), metrics).into(), resource_logs(identity.attributes(), vec![log]).into(), resource_spans(identity.attributes(), vec![span]).into()]
 }
 
 fn plain(document: Value) -> Value {
@@ -248,9 +236,7 @@ fn plain(document: Value) -> Value {
 
 async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str, batches: &[Batch]) -> Result<(), Failure> {
     let [grpc, http] = addresses;
-    let endpoint = if protocol == Protocol::Grpc { grpc } else { http }.parse()?;
-    let destinations = Destinations::from(Destination { endpoint, protocol: Some(protocol) });
-    let exporter = OtlpExporter::new(&destinations, [("OTEL_EXPORTER_OTLP_COMPRESSION".into(), compression.into())])?;
+    let exporter = exporter(if protocol == Protocol::Grpc { grpc } else { http }, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", compression)])?;
     for batch in batches {
         assert_eq!(exporter.send(&Payload::from(batch)).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
     }
@@ -298,7 +284,7 @@ async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failu
     let scraper = Scraper::new("prometheus");
     for job in &jobs {
         let judged = read_by_prometheus(&query(&format!("{{job=\"{job}\",__name__!~\"up|scrape_(duration|samples|series)_.*\"}}")).await?)?;
-        let read = scraper.scrape(&format!("{endpoint}/{job}").parse()?, PATIENCE, NonZero::<u64>::MAX, Resource::default()).await?;
+        let read = scraper.scrape(&format!("{endpoint}/{job}").parse()?, PATIENCE, NonZero::<u64>::MAX, Target { honor_labels: true, ..Target::default() }).await?;
         let ours = read.batch.metrics().map(|(_, metric)| read_by_us(metric)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
         let twice = ours.iter().map(|(named, _)| named).duplicates().take(4).collect::<Vec<_>>();
         assert!(twice.is_empty() && read.errors.is_empty(), "{job}: read twice {twice:?}, refused {:?}", read.errors);

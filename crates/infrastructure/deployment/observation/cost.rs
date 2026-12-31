@@ -1,55 +1,54 @@
+use core::fmt;
 use core::num::NonZero;
 use core::ops::Range;
-use core::{fmt, iter};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools, chain};
 use jiff::Timestamp;
 use jiff::civil::Date;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::filesystem::{Server, SharedFilesystem};
+use zirbana::hosting::HostedService;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::Asset;
 use zirbana::names::{Name, VariableName};
-use zirbana::network::Vpc;
-use zirbana::project::Document;
+use zirbana::network::Provider;
+use zirbana::provider::ProviderScope;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_compute::offers::Offering;
+use zirbana_costs::Gap;
 use zirbana_costs::charges::Statement;
 use zirbana_costs::prices::Estimate;
-use zirbana_costs::rates::{Rate, Unrated};
+use zirbana_costs::rates::Rate;
 use zirbana_managed_databases::offers::Offer;
 use zirbana_placement::placement::Intent;
-use zirbana_placement::services::{Instance, ServicePlacement};
+use zirbana_placement::services::ServicePlacement;
 
-use crate::DeploymentError;
-use crate::accounts::compute::{site, terms};
-use crate::accounts::credentials::Secret;
-use crate::accounts::providers::Place;
-use crate::accounts::{AccountError, Accounts, BillingScope};
-use crate::changes::is_free;
-use crate::definition::target;
+use crate::accounts::BillingScope;
+use crate::accounts::compute::terms;
+use crate::definition::target::placement;
 use crate::errors::Outcome;
-use crate::host::{Host, Run};
-use crate::machines::filesystems::hosted;
+use crate::errors::failure::Evidence;
+use crate::host::{boxed, each};
 use crate::operator::Operator;
-use crate::plan::inventory::each;
+use crate::services::hosted::origin;
 use crate::state::Snapshot;
 use crate::state::availability::Availability;
+use crate::state::work::steps::StepKind;
+use crate::{DeploymentError, Failure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct Report<'document> {
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Report {
     #[schemars(with = "String")]
     pub at: Timestamp,
-    pub backend: &'document Name,
-    pub environment: &'document Name,
+    pub backend: Name,
+    pub environment: Name,
     pub quotes: Vec<Quote>,
     #[schemars(description = "What the resources cost together however much they are used, one rate for each currency. Members of a machine pool count once they are ordered.")]
     pub total: Vec<Rate>,
@@ -61,12 +60,7 @@ pub struct Report<'document> {
     pub billing: Option<Billing>,
 }
 
-impl Report<'_> {
-    #[must_use]
-    pub fn is_partial(&self) -> bool { !self.quotes.iter().all(Quote::is_read) || !self.billing.iter().all(Billing::is_read) }
-}
-
-impl fmt::Display for Report<'_> {
+impl fmt::Display for Report {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "{}/{} · catalog prices of the declared sizes at {}", self.backend, self.environment, self.at)?;
         self.quotes.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
@@ -87,17 +81,17 @@ impl fmt::Display for Report<'_> {
 // --- [QUOTES]
 
 #[serde_as]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Quote {
     pub resources: BTreeSet<Address>,
     pub product: String,
     pub account: Option<VariableName>,
-    #[serde_as(serialize_as = "Outcome")]
-    #[schemars(with = "zirbana_machine::facts::Reading<Listing>")]
-    pub evidence: Result<Listing, DeploymentError>,
+    #[serde_as(as = "Outcome")]
+    #[schemars(with = "Evidence<Listing>")]
+    pub evidence: Result<Listing, Failure>,
 }
 
-#[derive(Debug, Serialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Listing {
     Machine(Offering),
@@ -106,42 +100,19 @@ pub enum Listing {
 }
 
 impl Listing {
-    fn rate(&self) -> Result<Rate, Unrated> {
+    const fn estimate(&self) -> &Estimate {
         match self {
-            Self::Machine(offering) => offering.rate(),
-            Self::Asset(estimate) => estimate.rate(),
-            Self::Database(offer) => offer.estimate.rate(),
+            Self::Machine(offering) => &offering.offer.estimate,
+            Self::Asset(estimate) => estimate,
+            Self::Database(offer) => &offer.estimate,
         }
     }
 
-    fn fixed(&self) -> Option<Rate> {
-        let fixed = |estimate: &Estimate| estimate.is_complete().then(|| estimate.fixed().ok()).flatten().flatten();
-        match self {
-            Self::Machine(offering) => offering.rate().ok(),
-            Self::Asset(estimate) => fixed(estimate),
-            Self::Database(offer) => fixed(&offer.estimate),
-        }
-    }
-
-    fn is_read(&self) -> bool {
-        let is_read = |estimate: &Estimate| estimate.failures.is_empty();
-        match self {
-            Self::Machine(offering) => offering.unread.is_empty() && offering.estimates().all(is_read),
-            Self::Asset(estimate) => is_read(estimate),
-            Self::Database(offer) => is_read(&offer.estimate),
-        }
-    }
+    fn is_read(&self) -> bool { if let Self::Machine(offering) = self { offering.is_read() } else { self.estimate().is_read() } }
 }
 
 impl Quote {
-    fn new<L>(resources: BTreeSet<Address>, product: impl fmt::Display, account: Option<&VariableName>, answer: Result<Option<L>, impl Into<DeploymentError>>) -> Option<Self>
-    where Listing: From<L> {
-        answer.transpose().map(|answer| Self { resources, product: product.to_string(), account: account.cloned(), evidence: answer.map(Listing::from).map_err(Into::into) })
-    }
-
-    fn fixed(&self) -> Option<Rate> { self.evidence.as_ref().ok()?.fixed() }
-
-    fn is_rated(&self) -> bool { self.evidence.as_ref().is_ok_and(|listing| listing.rate().is_ok()) }
+    fn estimate(&self) -> Option<&Estimate> { self.evidence.as_ref().ok().map(Listing::estimate) }
 
     fn is_read(&self) -> bool { self.evidence.as_ref().is_ok_and(Listing::is_read) }
 }
@@ -152,14 +123,14 @@ impl fmt::Display for Quote {
         self.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
         match &self.evidence {
             Ok(listing) => write!(out, " · {listing}"),
-            Err(error) => write!(out, " · quote failed · {}", std::error::Report::new(error)),
+            Err(failure) => write!(out, " · quote failed · {failure}"),
         }
     }
 }
 
 // --- [BILLING]
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Billing {
     #[schemars(with = "Range<String>")]
     pub dates: Range<Date>,
@@ -168,196 +139,182 @@ pub struct Billing {
 }
 
 #[serde_as]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Account {
     pub scope: BillingScope,
     pub resources: BTreeSet<Address>,
-    #[serde_as(serialize_as = "Outcome")]
-    #[schemars(with = "zirbana_machine::facts::Reading<Statement>")]
-    pub evidence: Result<Statement, AccountError>,
+    #[serde_as(as = "Outcome")]
+    #[schemars(with = "Evidence<Statement>")]
+    pub evidence: Result<Statement, Failure>,
 }
 
 impl Billing {
-    fn is_read(&self) -> bool { self.accounts.iter().all(|account| account.evidence.as_ref().is_ok_and(|statement| statement.failures.is_empty())) }
+    fn is_read(&self) -> bool { self.accounts.iter().all(|account| account.evidence.as_ref().is_ok_and(|statement| !statement.gaps.iter().any(Gap::is_unread))) }
 }
 
 impl fmt::Display for Billing {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "Bills of the accounts of this environment, from {} until {} exclusive", self.dates.start, self.dates.end)?;
         self.accounts.iter().try_for_each(|account| {
-            write!(out, "  {} · ", account.resources.iter().format(", "))?;
+            write!(out, "  {} · {} ", account.resources.iter().format(", "), account.scope.account)?;
             match &account.evidence {
                 Ok(statement) => write!(out, "{statement}"),
-                Err(error) => writeln!(out, "billing failed · {}", std::error::Report::new(error)),
+                Err(failure) => writeln!(out, "billing failed · {failure}"),
             }
         })?;
         self.unread.iter().try_for_each(|resource| writeln!(out, "  {resource} · no bill to read"))
     }
 }
 
-struct Billed {
-    dates: Range<Date>,
-    accounts: BTreeMap<BillingScope, BTreeSet<Address>>,
-    unread: BTreeSet<Address>,
-}
-
-impl Billed {
-    fn new(dates: Range<Date>, standing: &Environment, placed: &Intent) -> Self {
-        let machines = standing.machines.iter().map(|machine| (Address::from(&machine.id), &machine.capacity));
-        let machines = machines.chain(standing.retire_machines.iter().map(|retired| (Address::from(&retired.machine), &retired.capacity)));
-        let machines = machines.map(|(address, capacity)| (address, Place::of_capacity(capacity, None), capacity.credential_scope()));
-        let assets = standing.assets().filter_map(|asset| site(asset, standing).map(|(capacity, credential)| (asset.address(), Place::of_capacity(capacity, None), credential)));
-        let networks = standing.networks.iter().filter_map(|network| Some((network, network.provider.as_ref()?)));
-        let gateways = networks.flat_map(|(network, provider)| gateways(network).map(move |(address, _)| (address, Some(Place::from(provider)), provider.credential_scope())));
-        let services = placed.resources.instances.iter().filter_map(|instance| Some((instance.address(), instance.hosting.provider()?)));
-        let services = services.map(|(address, service)| (address, Some(Place::from(service)), service.terms().credential));
-        let filesystems = supplied_filesystems(standing).map(|(filesystem, credential)| (Address::from(&filesystem.id), Place::of_filesystem(&filesystem.source), credential));
-        let (billed, unread): (Vec<_>, _) = chain!(machines, assets, filesystems, gateways, services).partition_map(|(address, place, credential)| {
-            match place.and_then(|place| BillingScope::of(place, credential, &standing.billing_exports)) {
-                Some(scope) => Either::Left((scope, [address])),
-                None => Either::Right(address),
-            }
-        });
-        Self { dates, accounts: grouped(billed), unread }
-    }
-}
-
-// --- [PRICING]
+// --- [RESOURCES]
 
 #[derive(Clone, Copy)]
-struct Pricing<'run> {
-    accounts: &'run Accounts,
-    standing: &'run Environment,
-    at: Timestamp,
-    parallel: NonZero<usize>,
+enum Order<'held> {
+    Machine(&'held Machine),
+    Asset(Asset<'held>),
+    Database(&'held HostedService, Option<NonZero<u16>>),
+    Filesystem,
+    MountTarget,
 }
 
-impl Pricing<'_> {
-    async fn machines(self) -> Vec<Option<Quote>> {
-        let orders = grouped::<_, _, Vec<_>>(ordered(self.standing).map(|machine| (terms(machine, self.standing), [machine])));
-        let quotes = each(orders.into_values(), self.parallel, async |machines| {
-            let machine = machines.first()?;
-            let resources = machines.iter().map(|machine| Address::from(&machine.id)).collect();
-            Quote::new(resources, &machine.capacity, machine.capacity.credential_scope(), self.accounts.offering(machine, self.standing, self.at).await)
+impl fmt::Display for Order<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Machine(machine) => write!(out, "{}", machine.capacity),
+            Self::Asset(Asset::Disk(disk)) => write!(out, "{}", chain!(disk.size.map(|size| size.to_string()), disk.kind.as_ref().map(|kind| kind.name.to_string())).format(" ")),
+            Self::Asset(Asset::Address(address)) => write!(out, "{} address", address.family),
+            Self::Asset(asset @ (Asset::Snapshot(_) | Asset::Image(_))) => write!(out, "{}", asset.address().kind()),
+            Self::Database(service, _) => write!(out, "{service}"),
+            Self::Filesystem => out.write_str("shared filesystem"),
+            Self::MountTarget => out.write_str("mount target"),
+        }
+    }
+}
+
+struct Resource<'held> {
+    address: Address,
+    origin: Option<&'held Origin>,
+    scope: Option<ProviderScope<'held>>,
+    order: Option<Order<'held>>,
+}
+
+impl<'held> Resource<'held> {
+    fn list(environment: &'held Environment, placed: &'held Intent, state: &'held Snapshot) -> Vec<Self> {
+        let machines = environment.machines.iter().map(|machine| (&machine.id, &machine.capacity, Some(&machine.origin), Some(Order::Machine(machine))));
+        let machines = machines.chain(environment.retire_machines.iter().map(|retired| (&retired.machine, &retired.capacity, None, None)));
+        let machines = machines.map(|(id, capacity, origin, order)| Self { address: id.into(), origin, scope: capacity.provider_scope(), order });
+        let assets = environment.assets().map(|asset| {
+            let scope = environment.asset_site(asset).map(|site| site.scope);
+            Self { address: asset.address(), origin: Some(asset.origin()), scope, order: Some(Order::Asset(asset)) }
         });
-        quotes.await
+        let gateways = environment.networks.iter().flat_map(|network| {
+            let scope = network.provider.as_ref().map(Provider::provider_scope);
+            network.subnets.iter().filter_map(move |subnet| {
+                let address = Address::from(&network.id).child(Segment::Subnet(subnet.cidr)).child(Segment::Gateway);
+                Some(Self { address, origin: Some(&subnet.nat.as_ref()?.origin), scope, order: None })
+            })
+        });
+        let filesystems = environment.shared_filesystems.iter().flat_map(|filesystem| {
+            filesystem.source.provider_scope().into_iter().flat_map(move |scope| {
+                let address = Address::from(&filesystem.id);
+                let targets = state.mount_targets(&address).map(|target| (target.clone(), const { &Origin::Create }, Order::MountTarget)).collect::<Vec<_>>();
+                let parts = chain!([(address, filesystem.source.origin(), Order::Filesystem)], targets);
+                parts.map(move |(address, origin, order)| Self { address, origin: Some(origin), scope: Some(scope), order: Some(order) })
+            })
+        });
+        let databases = placed.resources.instances.iter().filter_map(|instance| {
+            let service = instance.hosting.provider()?;
+            let order = Some(Order::Database(service, instance.hosting.major()));
+            Some(Self { address: instance.address(), origin: Some(origin(environment, instance)), scope: Some(service.provider_scope()), order })
+        });
+        chain!(machines, assets, filesystems, databases, gateways).collect()
     }
 
-    async fn assets(self) -> Vec<Option<Quote>> {
-        let quotes = each(self.standing.assets(), self.parallel, async |asset| {
-            let product = match asset {
-                Asset::Disk(disk) => disk.size.iter().map(ToString::to_string).chain(disk.kind.iter().map(|kind| kind.name.to_string())).join(" "),
-                Asset::Address(address) => format!("{} address", address.family),
-                Asset::Snapshot(_) | Asset::Image(_) => asset.address().kind().to_string(),
-            };
-            let account = site(asset, self.standing).and_then(|(_, credential)| credential);
-            Quote::new(BTreeSet::from([asset.address()]), product, account, self.accounts.asset_price(asset, self.standing, self.at).await)
-        });
-        quotes.await
-    }
+    const fn is_managed(&self) -> bool { matches!(self.origin, Some(Origin::Create | Origin::Adopt { .. })) }
 
-    async fn databases(self, placed: &Intent) -> Vec<Option<Quote>> {
-        let hosted = placed.resources.instances.iter().filter_map(|instance| Some((instance, instance.hosting.provider()?)));
-        let quotes = each(hosted, self.parallel, async |(instance, service)| {
-            let offer = self.accounts.database_offer(service, instance.hosting.major(), self.at).await;
-            Quote::new(BTreeSet::from([instance.address()]), service, service.terms().credential, offer)
-        });
-        quotes.await
-    }
+    fn is_due(&self, state: &Snapshot) -> bool { !matches!(self.order, Some(Order::Machine(machine)) if !machine.is_permanent() && matches!(state.availability(machine), Availability::Absent)) }
+}
 
-    async fn filesystems(self, state: &Snapshot) -> Vec<Option<Quote>> {
-        let ordered = supplied_filesystems(self.standing).filter(|(filesystem, _)| !matches!(filesystem.origin(), Origin::Existing(_)));
-        let parts = ordered.flat_map(|(filesystem, credential)| {
-            let address = Address::from(&filesystem.id);
-            let targets = hosted::recorded_targets(&address, state).cloned().collect::<Vec<_>>();
-            iter::once(address).chain(targets).map(move |part| (part, credential))
-        });
-        let quotes = each(parts, self.parallel, async |(address, credential)| {
-            let product = if address.segments().len() == 1 { "shared filesystem" } else { "mount target" };
-            let estimate = hosted::estimate(&address, self.standing, self.accounts, state, self.at).await;
-            Quote::new(BTreeSet::from([address]), product, credential, estimate.map(Some))
-        });
-        quotes.await
-    }
-
-    async fn billing(self, Billed { dates, accounts, unread }: Billed) -> Billing {
-        let statements = each(accounts, self.parallel, async |(scope, resources)| {
-            let evidence = self.accounts.statement(&scope, dates.clone(), self.at).await;
-            Account { scope, resources, evidence }
-        });
-        let accounts = statements.await;
-        Billing { dates, accounts, unread }
-    }
+struct Quoted {
+    quote: Quote,
+    due: BTreeSet<Address>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn read<'document>(run: &Run, document: &'document Document, environment: &Name, host: &Host, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {
-    let named = target::environment(document, environment)?;
-    let is_ordered = billed.as_ref().is_none_or(|dates| !dates.is_empty());
-    is_ordered.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date"))?;
-    let operator = Operator::connecting(run, document, Some(named), host);
-    let state = run.bounded(async || operator.state().await).await?;
-    let (standing, at) = (state.declaration(named), Timestamp::now());
-    let placed = target::placement(document, named, &state.native())?;
-    let billed = billed.map(|dates| Billed::new(dates, &standing, &placed));
-    let is_billed = billed.as_ref().is_some_and(|billed| !billed.accounts.is_empty());
-    let logins = OptionFuture::from((is_billed || needs_login(&standing, &placed)).then(|| run.bounded(async || operator.supplier_accounts().await)));
-    let pricing = Pricing { accounts: logins.await.transpose()?.unwrap_or(&operator.accounts), standing: &standing, at, parallel: run.parallel };
-    let billing = OptionFuture::from(billed.map(|billed| pricing.billing(billed)));
-    let (machines, assets, filesystems, databases, billing) =
-        tokio::join!(Box::pin(pricing.machines()), Box::pin(pricing.assets()), Box::pin(pricing.filesystems(&state)), Box::pin(pricing.databases(&placed)), Box::pin(billing));
-    let quotes = chain!(machines, assets, filesystems, databases).flatten().collect::<Vec<_>>();
+impl Operator<'_> {
+    pub async fn costs(&self, billed: Option<Range<Date>>) -> Result<(Report, Option<DeploymentError>), DeploymentError> {
+        let is_ordered = billed.as_ref().is_none_or(|dates| !dates.is_empty());
+        is_ordered.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date"))?;
+        let state = self.state().await?;
+        let (declared, at) = (state.declaration(self.environment), Timestamp::now());
+        let placed = placement(self.document, self.environment, &state.native())?;
+        let (operator, resources) = (self.with_environment(&declared), Resource::list(&declared, &placed, &state));
+        let billing = OptionFuture::from(billed.map(|dates| boxed(|| operator.bill(dates, &resources, at))));
+        let (quoted, billing) = tokio::join!(operator.quote(&resources, &state, at), billing);
 
-    let is_unordered = |machine: &&Machine| !machine.is_permanent() && matches!(state.availability(machine), Availability::Absent);
-    let unordered = standing.machines.iter().filter(is_unordered).map(|machine| Address::from(&machine.id)).collect::<BTreeSet<_>>();
-    let counted = quotes.iter().map(|quote| (quote, &quote.resources - &unordered)).filter(|(_, resources)| !resources.is_empty()).collect::<Vec<_>>();
-    let rates = counted.iter().filter_map(|(quote, resources)| Some(quote.fixed()?.times(resources.len() as u64)));
-    let unrated = counted.iter().filter(|(quote, _)| !quote.is_rated()).flat_map(|(_, resources)| resources.iter().cloned());
+        let is_unrated = |quote: &Quote| quote.estimate().is_none_or(|estimate| estimate.rate().is_err());
+        let total = Rate::by_currency(quoted.iter().filter(|quoted| !quoted.due.is_empty()).filter_map(|Quoted { quote, due }| Some(quote.estimate()?.fixed()?.times(due.len().into()))));
+        let unrated = quoted.iter().filter(|quoted| is_unrated(&quoted.quote)).flat_map(|quoted| &quoted.due).cloned().collect();
 
-    let (existing, managed): (BTreeSet<_>, Vec<_>) = supplied(&standing).partition_map(|(address, origin)| match origin {
-        Origin::Existing(_) => Either::Left(address),
-        Origin::Create | Origin::Adopt(_) => Either::Right(address),
-    });
-    let hosted = placed.resources.instances.iter().filter(|instance| instance.hosting.provider().is_some()).map(Instance::address);
-    let stated = managed.into_iter().chain(hosted).collect::<BTreeSet<_>>();
-    let owned = state.resources().filter(|address| state.object(address).is_some_and(|held| held.owner.is_some()));
-    let quoted = quotes.iter().flat_map(|quote| &quote.resources).collect::<BTreeSet<_>>();
-    let is_unpriced = |address: &&Address| !is_free(address) && !quoted.contains(*address);
-    let unpriced = stated.iter().chain(owned).filter(is_unpriced).cloned().collect();
-    let unrecorded = stated.iter().filter(|address| !state.resources().any(|held| address.contains(held))).cloned().collect();
-    let (total, unrated) = (Rate::by_currency(rates), unrated.collect());
-    Ok(Report { at, backend: &document.backend, environment: named.id.name(), quotes, total, unrated, unpriced, unrecorded, existing, billing })
-}
+        let managed = || resources.iter().filter(|resource| resource.is_managed()).map(|resource| &resource.address);
+        let known = quoted.iter().flat_map(|quoted| &quoted.quote.resources).collect::<BTreeSet<_>>();
+        let owned = state.resources().filter(|address| state.object(address).is_some_and(|object| object.owner.is_some()));
+        let unpriced = managed().chain(owned).filter(|address| !StepKind::of(address).is_some_and(StepKind::is_free) && !known.contains(address)).cloned().collect();
+        let unrecorded = managed().filter(|address| !state.resources().any(|recorded| address.contains(recorded))).cloned().collect();
+        let existing = resources.iter().filter(|resource| matches!(resource.origin, Some(Origin::Existing(_)))).map(|resource| resource.address.clone()).collect();
+        let quotes = quoted.into_iter().map(|quoted| quoted.quote).collect();
+        let report = Report { at, backend: self.document.backend.clone(), environment: self.name().clone(), quotes, total, unrated, unpriced, unrecorded, existing, billing };
+        let is_read = report.quotes.iter().all(Quote::is_read) && report.billing.iter().all(Billing::is_read);
+        Ok((report, (!is_read).then_some(DeploymentError::Unresolved("cost observations"))))
+    }
 
-// --- [RESOURCES]
+    // --- [QUOTES]
 
-fn ordered(environment: &Environment) -> impl Iterator<Item = &Machine> { environment.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_))) }
+    async fn quote(&self, resources: &[Resource<'_>], state: &Snapshot, at: Timestamp) -> Vec<Quoted> {
+        let orders = resources.iter().filter(|resource| resource.is_managed()).filter_map(|resource| {
+            let order = resource.order?;
+            let terms = if let Order::Machine(machine) = order { Either::Left(terms(machine, self.environment)) } else { Either::Right(&resource.address) };
+            Some((terms, [(order, resource)]))
+        });
+        let quotes = each(grouped::<_, _, Vec<_>>(orders).into_values(), self.run.parallel, async |alike| {
+            let (order, Resource { address, scope, .. }) = *alike.first()?;
+            let evidence = boxed(|| self.listing(order, address, state, at)).await.map_err(Failure::from).transpose()?;
+            let quote = Quote {
+                resources: alike.iter().map(|(_, resource)| resource.address.clone()).collect(),
+                product: order.to_string(),
+                account: scope.and_then(|scope| scope.credential).cloned(),
+                evidence,
+            };
+            Some(Quoted { quote, due: alike.iter().filter(|(_, resource)| resource.is_due(state)).map(|(_, resource)| resource.address.clone()).collect() })
+        });
+        quotes.await.into_iter().flatten().collect()
+    }
 
-fn gateways(network: &Vpc) -> impl Iterator<Item = (Address, &Origin)> {
-    network.subnets.iter().filter_map(|subnet| Some((Address::from(&network.id).child(Segment::Subnet(subnet.cidr)).child(Segment::Gateway), &subnet.nat.as_ref()?.origin)))
-}
+    async fn listing(&self, order: Order<'_>, address: &Address, state: &Snapshot, at: Timestamp) -> Result<Option<Listing>, DeploymentError> {
+        Ok(match order {
+            Order::Machine(machine) => self.accounts.offering(machine, self.environment, at).await?.map(Listing::from),
+            Order::Asset(asset) => self.accounts.asset_price(asset, self.environment, at).await?.map(Listing::from),
+            Order::Database(service, major) => self.accounts.database_offer(service, major, at).await?.map(Listing::from),
+            Order::Filesystem | Order::MountTarget => Some(self.estimate_filesystem(address, state, at).await?.into()),
+        })
+    }
 
-fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin)> {
-    let gateways = environment.networks.iter().flat_map(gateways);
-    let machines = environment.machines.iter().map(|machine| (Address::from(&machine.id), &machine.origin));
-    let filesystems = supplied_filesystems(environment).map(|(filesystem, _)| (Address::from(&filesystem.id), filesystem.origin()));
-    machines.chain(environment.assets().map(|asset| (asset.address(), asset.origin()))).chain(filesystems).chain(gateways)
-}
+    // --- [BILLS]
 
-fn supplied_filesystems(environment: &Environment) -> impl Iterator<Item = (&SharedFilesystem, Option<&VariableName>)> {
-    environment
-        .shared_filesystems
-        .iter()
-        .filter_map(|filesystem| if let Server::Supplier(scope) = environment.filesystem_server(&filesystem.id)? { Some((filesystem, scope.credential)) } else { None })
-}
-
-// --- [LOGINS]
-
-fn needs_login(standing: &Environment, placed: &Intent) -> bool {
-    let assets = standing.assets().filter(|asset| !matches!(asset.origin(), Origin::Existing(_))).filter_map(|asset| site(asset, standing));
-    let mut capacities = ordered(standing).map(|machine| &machine.capacity).chain(assets.map(|(capacity, _)| capacity));
-    let mut hosted = placed.resources.instances.iter().filter_map(|instance| instance.hosting.provider());
-    let mut filesystems = supplied_filesystems(standing).filter(|(filesystem, _)| !matches!(filesystem.origin(), Origin::Existing(_)));
-    capacities.any(|capacity| Secret::of_capacity(capacity, None).is_some()) || filesystems.next().is_some() || hosted.any(|service| service.terms().size.is_some())
+    async fn bill(&self, dates: Range<Date>, resources: &[Resource<'_>], at: Timestamp) -> Billing {
+        let (billed, unread): (Vec<_>, _) = resources.iter().partition_map(|Resource { address, scope, order, .. }| {
+            let is_billed = !matches!(order, Some(Order::Database(HostedService::DigitaloceanSpaces(_), _)));
+            match scope.filter(|_| is_billed).and_then(|scope| BillingScope::of(scope, &self.environment.billing_exports)) {
+                Some(scope) => Either::Left((scope, [address.clone()])),
+                None => Either::Right(address.clone()),
+            }
+        });
+        let accounts = each(grouped::<_, _, BTreeSet<_>>(billed), self.run.parallel, async |(scope, resources)| {
+            let evidence = self.accounts.statement(&scope, dates.clone(), at).await.map_err(|error| DeploymentError::from(error).into());
+            Account { scope, resources, evidence }
+        });
+        let accounts = accounts.await;
+        Billing { dates, accounts, unread }
+    }
 }

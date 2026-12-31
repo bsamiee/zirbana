@@ -1,8 +1,8 @@
-use core::fmt::Display;
+use core::{fmt::Display, iter};
 
-use super::{Objects, Step};
+use super::{Effect, Mode, Objects, Step};
 use crate::hazards::{HazardKind, split_path};
-use crate::schema::catalog::{Column, ColumnValue, Detail, Id, Index, IndexedKey, Kind, Object, Origin, Sequence, ViewColumn};
+use crate::schema::catalog::{Column, ColumnValue, Detail, Id, Index, IndexedKey, Kind, Object, Origin, Sequence, ViewColumn, Work};
 use crate::schema::digest;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,36 +22,8 @@ impl Generation {
 
 impl Kind {
     pub(super) const fn is_rebuilt_with_columns(self) -> bool {
-        match self {
-            Self::Identity
-            | Self::Constraint
-            | Self::Index
-            | Self::Statistics
-            | Self::Partition
-            | Self::Inheritance
-            | Self::Property
-            | Self::RowSecurity
-            | Self::ForcedRowSecurity
-            | Self::Comment
-            | Self::SecurityLabel => true,
-            Self::Schema
-            | Self::Type
-            | Self::Domain
-            | Self::Attribute
-            | Self::Sequence
-            | Self::SequenceOwner
-            | Self::Table
-            | Self::Column
-            | Self::Default
-            | Self::Policy
-            | Self::Routine
-            | Self::Aggregate
-            | Self::Trigger
-            | Self::Rule
-            | Self::View
-            | Self::MaterializedView
-            | Self::External => false,
-        }
+        matches!(self, Self::Identity | Self::Constraint | Self::Index | Self::Statistics | Self::Partition | Self::Inheritance | Self::Property)
+            || matches!(self, Self::RowSecurity | Self::ForcedRowSecurity | Self::Comment | Self::SecurityLabel)
     }
 
     pub(super) const fn is_part_of_columns(self) -> bool { matches!(self, Self::Index | Self::Constraint | Self::Statistics | Self::SequenceOwner) }
@@ -75,9 +47,9 @@ impl Object {
         links.into_iter().flatten()
     }
 
-    pub(super) const fn is_generated(&self) -> bool { matches!(self.detail, Detail::Column(Column { value: Some(ColumnValue::Stored { .. } | ColumnValue::Virtual), .. })) }
+    pub(super) fn is_generated(&self) -> bool { self.column().is_some_and(Column::is_computed) }
 
-    pub(super) const fn is_stored(&self) -> bool { matches!(self.detail, Detail::Column(Column { value: Some(ColumnValue::Stored { .. }), .. })) }
+    pub(super) fn is_stored(&self) -> bool { self.column().is_some_and(|column| column.value == ColumnValue::Stored) }
 
     pub(crate) fn view_columns(&self) -> &[ViewColumn] { if let Detail::View(view) = &self.detail { &view.columns } else { &[] } }
 
@@ -117,10 +89,14 @@ impl Index {
 
     pub(super) fn renaming(&self, from: &str, to: &str) -> String { format!("ALTER INDEX {}.{from} RENAME TO {to}", self.schema) }
 
-    pub(super) fn removal(&self, name: &str) -> String { format!("DROP INDEX CONCURRENTLY IF EXISTS {}.{name}", self.schema) }
+    pub(super) fn step(&self, name: &str, create: Option<String>, effects: Vec<Effect>) -> Step {
+        let discard = format!("DROP INDEX CONCURRENTLY IF EXISTS {}.{name}", self.schema);
+        Step { mode: Mode::Index(self.id(name)), statements: iter::once(discard).chain(create).collect(), effects }
+    }
 
-    pub(super) fn build(&self, name: &str, invalid: bool) -> Step {
-        Step::ConcurrentIndex { relation: self.relation.clone(), create: self.creation(format_args!("CONCURRENTLY {name}"), &self.relation), discard_invalid: self.removal(name), invalid }
+    pub(super) fn build(&self, name: &str) -> Step {
+        let effect = Effect { relation: self.relation.clone(), work: Work::Build, .. };
+        self.step(name, Some(self.creation(format_args!("CONCURRENTLY {name}"), &self.relation)), vec![effect])
     }
 }
 

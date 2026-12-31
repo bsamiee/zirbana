@@ -64,15 +64,15 @@ declaration::choice! {
 }
 
 declaration::choice! {
-    AppFiles {
-        from expression, ProgramFile;
+    AppFilesValue {
+        from ProgramFile, expression;
     }
 }
 
 declaration::choice! {
-    AppResources {
+    AppResourcesValue {
         from Request, Postgres, Bucket, Bucket<Unnamed>, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity;
-        "process": { App as ProcessHandle, ProcessHandle };
+        "process": { App as ProcessHandle, ProcessHandle, ProcessHandle<String> };
     }
 }
 
@@ -198,12 +198,12 @@ declaration::record! {
 declaration::choice! {
     /// Builder of container images, chosen independently of the machines that run them.
     Builder {
-        /// Docker of the computer that deploys, such as a CI runner.
-        fn local = "local";
         /// Docker of a machine in this environment, or of a server from one of its machine pools. A deployment that builds orders a member of the pool and gives it back afterwards. Neither runs a workload unless `place` names it.
         fn machine(machine: BuilderMachineMachine);
         /// BuildKit server that the computer that deploys can reach.
         fn buildkit(buildkit: Buildkit);
+        /// Docker of the computer that deploys, such as a CI runner.
+        fn local = "local";
     }
 }
 
@@ -292,6 +292,18 @@ declaration::choice! {
     }
 }
 
+declaration::choice! {
+    ContainerAfterItem {
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container, Daemon;
+    }
+}
+
+declaration::choice! {
+    ContainerFilesValue {
+        from ProgramFile, expression;
+    }
+}
+
 declaration::record! {
     /// Base backups of whole PostgreSQL servers with the write-ahead log (WAL) of every change since, both written by pgBackRest. `lock` does not cover them, but a default retention of the bucket does. The alert `recovery-point-late` fires while changes older than `recoveryPointObjective` are in no archive.
     ContinuousArchiving(
@@ -310,6 +322,18 @@ declaration::record! {
     Copies {
         /// Keys or object names that stay behind, such as `session:*`, as the app writes them.
         omit: [String];
+    }
+}
+
+declaration::choice! {
+    DaemonAfterItem {
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container, Daemon;
+    }
+}
+
+declaration::choice! {
+    DaemonFilesValue {
+        from ProgramFile, expression;
     }
 }
 
@@ -372,7 +396,6 @@ declaration::record! {
 declaration::words! {
     /// Automatic Docker startup policy for the development computer.
     DockerStart {
-        /// Automatic Docker startup policy for the development computer.
         Login = "login",
     }
 }
@@ -461,12 +484,12 @@ declaration::record! {
 declaration::choice! {
     /// How a standby takes the place of a lost writer. None does before the former writer is certain to write no more.
     Failover {
+        /// Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as `16 MB`. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it.
+        fn max_lag(max_lag = "maxLag": String);
         /// Wait for a person to choose. The database takes no writes until then.
         fn manual = "manual";
         /// Let the controller promote a standby that has every commit an app was told of. It takes `synchronous`. While too few standbys answer to prove that, a person chooses.
         fn lossless = "lossless";
-        /// Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as `16 MB`. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it.
-        fn max_lag(max_lag = "maxLag": String);
     }
 }
 
@@ -478,8 +501,9 @@ declaration::choice! {
 }
 
 declaration::choice! {
+    /// Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.
     GrantFrom {
-        from Postgres, Bucket, Bucket<Unnamed>, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity, App as ProcessHandle, ProcessHandle, Container, Machine;
+        from Postgres, Bucket, Bucket<Unnamed>, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity, App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container, Machine;
     }
 }
 
@@ -526,7 +550,7 @@ declaration::choice! {
 
 declaration::choice! {
     IndicatorRequestsFieldsTo {
-        from App as ProcessHandle, ProcessHandle, Container;
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container;
     }
 }
 
@@ -537,7 +561,7 @@ declaration::choice! {
 }
 
 declaration::choice! {
-    InstanceServes {
+    InstanceServesItem {
         from App, Queue, Queue<Unnamed>;
     }
 }
@@ -738,7 +762,7 @@ declaration::words! {
 }
 
 declaration::choice! {
-    OverrideResources {
+    OverrideResourcesValue {
         from Binding;
         "granted": { granted::Bucket, granted::Cache, granted::Database, granted::Kv };
     }
@@ -776,8 +800,9 @@ declaration::choice! {
 }
 
 declaration::choice! {
+    /// App, process, container, daemon, volume, named instance, or resource category to place. The `on` of an app holds for each of its processes, tasks included, whose own rule states none. Its other fields count and size its only process. A volume without a rule goes where the rules of the programs that mount it agree.
     PlaceWorkload {
-        from ResourceKind, App, ProcessHandle, Container, Daemon, Instance, Volume;
+        from ResourceKind, App, ProcessHandle, ProcessHandle<String>, Container, Daemon, Instance, Volume;
     }
 }
 
@@ -804,8 +829,9 @@ declaration::record! {
 }
 
 declaration::choice! {
+    /// Desired schema, specified by a SQL folder path or a schema configuration with renames, allowed changes and partitions.
     PostgresStructure {
-        from text, Structure;
+        from Structure, text;
     }
 }
 
@@ -813,7 +839,7 @@ declaration::record! {
     /// Application process or one-time task. Continuous processes restart after exit.
     Process {
         /// Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.
-        after: [ProcessAfter];
+        after: [ProcessAfterItem];
         /// What the process answers on its port. Apps that name the process among their `resources` get a client with typed calls. By default they get its address alone.
         api: Api;
         /// CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit.
@@ -825,7 +851,7 @@ declaration::record! {
         /// Environment values for this process. These replace app environment values under the same variable names.
         env: {Expression};
         /// Files for this process, by absolute path in its container. These replace app files at the same path.
-        files: {AppFiles};
+        files: {ProcessFilesValue};
         /// Number of GPUs required per replica. Omit to request none.
         gpus: i64;
         /// Files and folders whose changes run a release task again during development, relative to the repository root. By default every source file of the app counts.
@@ -846,25 +872,32 @@ declaration::record! {
 }
 
 declaration::choice! {
-    ProcessAfter {
-        from App as ProcessHandle, ProcessHandle, Container, Daemon;
+    ProcessAfterItem {
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container, Daemon;
+    }
+}
+
+declaration::choice! {
+    ProcessFilesValue {
+        from ProgramFile, expression;
     }
 }
 
 declaration::choice! {
     /// Address of an app's process, such as `app:shop/process:web`.
     ProcessReference {
-        from App as ProcessHandle, ProcessHandle;
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>;
     }
 }
 
 declaration::choice! {
+    /// Run continuously, once per release, as a seed for a new database, on a schedule, or on request.
     ProcessRun {
+        fn seed(seed: PostgresKey);
+        fn schedule(schedule: Schedule);
         fn continuous = "continuous";
         fn release = "release";
         fn manual = "manual";
-        fn seed(seed: PostgresKey);
-        fn schedule(schedule: Schedule);
     }
 }
 
@@ -988,10 +1021,10 @@ declaration::choice! {
 declaration::choice! {
     /// How the engine, its builders and the Docker of each machine connect to an image registry.
     RegistryConnection {
-        /// Unencrypted HTTP, which also sends the registry's credential in the clear.
-        fn http = "http";
         /// HTTPS with a certificate of the authority in this PEM file, stated by its content.
         fn authority(authority: String);
+        /// Unencrypted HTTP, which also sends the registry's credential in the clear.
+        fn http = "http";
     }
 }
 
@@ -1102,9 +1135,10 @@ declaration::record! {
 }
 
 declaration::choice! {
+    /// Process, container, or identity endpoint that receives matching requests.
     RouteTarget {
         fn identity = "identity";
-        from App as ProcessHandle, ProcessHandle, Container;
+        from App as ProcessHandle, ProcessHandle, ProcessHandle<String>, Container;
     }
 }
 
@@ -1373,6 +1407,12 @@ declaration::record! {
     }
 }
 
+declaration::choice! {
+    SubnetMachinesItem {
+        from Machine, MachinePool;
+    }
+}
+
 declaration::record! {
     /// Startup, restart, readiness, liveness and shutdown settings for a daemon.
     Supervision {
@@ -1424,12 +1464,12 @@ declaration::words! {
 declaration::choice! {
     /// Machines that can mount a volume at one time.
     VolumeAccess {
+        /// Let programs on several machines read one published version. Programs change to another version one copy after the other.
+        fn versions(versions: VolumeVersions);
         /// Keep the programs that mount the volume on one machine.
         fn single_machine = "single-machine";
         /// Let programs on several machines read and write.
         fn shared = "shared";
-        /// Let programs on several machines read one published version. Programs change to another version one copy after the other.
-        fn versions(versions: VolumeVersions);
     }
 }
 
@@ -1463,10 +1503,49 @@ declaration::choice! {
 }
 
 declaration::child! {
-    /// One of the processes of `app`, for builders that take one.
+    /// One of the processes of `app()`, for builders that take one.
     ProcessHandle of App { field: "processes", kind: "process", implied: "web" }
     outputs {
         Public { host, port, public_url = "publicUrl", url }
+    }
+}
+
+declaration::shared! {
+    origin {
+        /// Native ID of an existing object to take over. The engine then manages it as one it created.
+        adopt: String;
+        /// Native ID of an object to read. The engine uses it and never changes or removes it.
+        existing: String;
+        /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        mark: String;
+    }
+}
+
+declaration::shared! {
+    package {
+        /// Custom build command run after installing dependencies. Replaces the default build command.
+        build: [String];
+        /// Cache directories relative to the repository root, preserved between builds.
+        cache: [String];
+        /// Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
+        env: {crate::Expression<crate::Public>};
+        /// Builder and runtime base images pinned by digest. The builder provides the project's tools.
+        images: crate::BuildImages;
+        /// Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again.
+        inputs: [String];
+        /// Debian packages installed in the builder or runtime image.
+        packages: crate::SystemPackages;
+        /// Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
+        secrets: {crate::Expression<crate::Unnamed>};
+    }
+}
+
+declaration::shared! {
+    resource_options {
+        /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        aliases: [String];
+        /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: bool;
     }
 }
 
@@ -1598,22 +1677,19 @@ declaration::handle! {
         name = "id": String => address("app"),
         /// Application build input, static files, or prebuilt image.
         source: Source,
-    ) -> App {
+    ) -> App at stated {
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// Environment variables for every process of this app.
             env: {Expression};
             /// Files for every process of this app, by absolute path in its container. State the contents alone, or beside an owner and a mode.
-            files: {AppFiles};
+            files: {AppFilesValue};
             /// Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
             processes: {Process};
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
         declares {
             /// Resource and process requests keyed by the names the app uses to access them.
-            resources: {AppResources};
+            resources: {AppResourcesValue};
             /// Values the app reads by key, each with the type of its value. An environment can override them.
             settings: {Expression<Unnamed>};
         }
@@ -1690,22 +1766,9 @@ declaration::handle! {
     ) -> Node {
         kind { tag: "node" }
         options {
-            /// Custom build command run after installing dependencies. Replaces the default build command.
-            build: [String];
-            /// Cache directories relative to the repository root, preserved between builds.
-            cache: [String];
-            /// Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
-            env: {Expression<Public>};
-            /// Builder and runtime base images pinned by digest. The builder provides the project's tools.
-            images: BuildImages;
+            ..package;
             /// Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them.
             include_workspace_root = "includeWorkspaceRoot": bool;
-            /// Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again.
-            inputs: [String];
-            /// Debian packages installed in the builder or runtime image.
-            packages: SystemPackages;
-            /// Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
-            secrets: {Expression<Unnamed>};
         }
     }
 }
@@ -1718,20 +1781,7 @@ declaration::handle! {
     ) -> Python {
         kind { tag: "python" }
         options {
-            /// Custom build command run after installing dependencies. Replaces the default build command.
-            build: [String];
-            /// Cache directories relative to the repository root, preserved between builds.
-            cache: [String];
-            /// Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
-            env: {Expression<Public>};
-            /// Builder and runtime base images pinned by digest. The builder provides the project's tools.
-            images: BuildImages;
-            /// Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again.
-            inputs: [String];
-            /// Debian packages installed in the builder or runtime image.
-            packages: SystemPackages;
-            /// Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
-            secrets: {Expression<Unnamed>};
+            ..package;
         }
     }
 }
@@ -1744,20 +1794,7 @@ declaration::handle! {
     ) -> Dotnet {
         kind { tag: "dotnet" }
         options {
-            /// Custom build command run after installing dependencies. Replaces the default build command.
-            build: [String];
-            /// Cache directories relative to the repository root, preserved between builds.
-            cache: [String];
-            /// Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
-            env: {Expression<Public>};
-            /// Builder and runtime base images pinned by digest. The builder provides the project's tools.
-            images: BuildImages;
-            /// Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again.
-            inputs: [String];
-            /// Debian packages installed in the builder or runtime image.
-            packages: SystemPackages;
-            /// Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
-            secrets: {Expression<Unnamed>};
+            ..package;
         }
     }
 }
@@ -1770,22 +1807,9 @@ declaration::handle! {
     ) -> Rust {
         kind { tag: "rust" }
         options {
+            ..package;
             /// Cargo binary to build, and to run in a process without an `entry`. Omit to build every binary of the crate.
             bin: String;
-            /// Custom build command run after installing dependencies. Replaces the default build command.
-            build: [String];
-            /// Cache directories relative to the repository root, preserved between builds.
-            cache: [String];
-            /// Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
-            env: {Expression<Public>};
-            /// Builder and runtime base images pinned by digest. The builder provides the project's tools.
-            images: BuildImages;
-            /// Files and folders the build reads besides the app and its local packages, relative to the repository root, such as `schemas`. Without them, a `build` of your own reads the whole project, and every edit there builds the app again.
-            inputs: [String];
-            /// Debian packages installed in the builder or runtime image.
-            packages: SystemPackages;
-            /// Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
-            secrets: {Expression<Unnamed>};
         }
     }
 }
@@ -1818,14 +1842,11 @@ declaration::handle! {
         name = "id": String => address("cluster"),
         /// Cluster your team runs, or K3s that the engine installs on machines of this environment.
         distribution: ClusterDistribution,
-    ) -> Cluster {
+    ) -> Cluster at stated {
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// Existing namespace for the objects of this environment. Omit to create one named after the backend and the environment.
             namespace: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }
@@ -1887,25 +1908,21 @@ declaration::handle! {
         name = "id": String => address("container"),
         /// Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time.
         image: String,
-    ) -> Container {
+    ) -> Container at stated {
         kind { segment: "container" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
+            ..origin;
+            ..resource_options;
             /// Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.
-            after: [ProcessAfter];
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            after: [ContainerAfterItem];
             /// Command arguments replacing the image's default command. The image entry point still runs.
             command: [String];
             /// CPUs requested and limited for this container. Omit for no limit.
             cpus: f64;
             /// Environment variables passed to the container.
             env: {Expression};
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Files for the container, by absolute path. State the contents alone, or beside an owner and a mode.
-            files: {AppFiles};
+            files: {ContainerFilesValue};
             /// Readiness and shutdown settings.
             keep: Lifecycle;
             /// Refuse a routed replacement that would have to stop the running container before its successor is ready.
@@ -1914,16 +1931,12 @@ declaration::handle! {
             lifetime: Lifetime;
             /// Rotation policy for Docker's `json-file` logging driver.
             logs: Logs;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// Memory requested and limited for this container. Omit for no limit.
             memory: String;
             /// Named volumes by absolute path in the container.
             mounts: {Volume};
             /// Listening port used by routes and readiness.
             port: i64;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Run continuously or create a fresh container on request.
             run: Run;
             /// Time an on-demand container may run before it is stopped.
@@ -1942,34 +1955,26 @@ declaration::handle! {
         name = "id": String => address("daemon"),
         /// Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.
         command: [String; CommandForm],
-    ) -> Daemon {
+    ) -> Daemon at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
+            ..origin;
+            ..resource_options;
             /// Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and `apply` waits for the rest.
-            after: [ProcessAfter];
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            after: [DaemonAfterItem];
             /// Executable source. Defaults to a program already installed on the host.
             binary: Binary;
             /// Working directory. Defaults to the engine directory for the service's scope.
             cwd: String;
             /// Process environment. The default `PATH` is used unless overridden here.
             env: {Expression};
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.
-            files: {AppFiles};
+            files: {DaemonFilesValue};
             /// Startup, restart, readiness, liveness and shutdown settings.
             keep: Supervision;
             /// Resource limits for the daemon.
             limits: Limits;
             /// File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
             logs: Logs;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Run the command to completion on a calendar instead of running as a continuous service.
             schedule: Schedule;
             /// Service manager scope. Defaults to the user scope locally and system scope in named environments.
@@ -1989,25 +1994,17 @@ declaration::handle! {
         name = "id": String => address("disk"),
         /// Machine to attach the disk to. It also selects the provider account and location.
         on: Machine,
-    ) -> Disk {
+    ) -> Disk at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.
             credential: String;
             /// Keep the disk in the machine's location without attaching it.
             detached: bool;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Filesystem to mount at boot and grow on the attached Linux machine. A blank new disk gets this filesystem. An existing filesystem keeps its data and must have this type.
             filesystem: DiskFilesystem;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             placement: DiskPlacement;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Capacity. Required for a new disk. A larger size grows the disk.
             size: String;
             slot: DiskSlot;
@@ -2041,20 +2038,12 @@ declaration::handle! {
         /// Unique snapshot name within its environment. The document writes it as `snapshot:<name>`.
         name = "id": String => address("snapshot"),
         source: SnapshotSource,
-    ) -> DiskSnapshot {
+    ) -> DiskSnapshot at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.
             credential: String;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
     }
 }
@@ -2073,7 +2062,7 @@ declaration::handle! {
     pub fn environment(
         /// Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`.
         name = "id": String => address("environment"),
-    ) -> Environment {
+    ) -> Environment at stated {
         options {
             /// Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.
             apps: [App];
@@ -2291,28 +2280,20 @@ declaration::handle! {
         service: ResourceKind,
         /// Unique instance name within its environment. The document writes it as `instance:<name>`.
         name = "id": String => address("instance"),
-    ) -> Instance {
+    ) -> Instance at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// CPUs requested and limited for the self-hosted server. Omit for no limit.
             cpus: f64;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.
             hosted: HostedService;
             /// Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.
             major: i64;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// Memory requested and limited for the self-hosted server. Omit for its default allocation.
             memory: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database.
-            serves: [InstanceServes];
+            serves: [InstanceServesItem];
             /// Startup settings of the selected self-hosted engine. PostgreSQL settings replace environment values of the same name.
             settings: {SettingValue};
             /// More PostgreSQL servers that repeat every change of this one. One of them can take its place when it is lost, and they answer the reads of apps that state `maxStaleness`. Each keeps its data on a machine of its own, so leave out `hosted` and `volume`. A development computer runs one server without them. Omit to run one server.
@@ -2367,23 +2348,15 @@ declaration::handle! {
         name = "id": String => address("machine"),
         /// Server at a provider, or an existing machine reached over SSH.
         capacity: Capacity,
-    ) -> Machine {
+    ) -> Machine at stated {
         kind { segment: "machine" }
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// Boot disk for a new AWS, Azure, Google Cloud or Incus machine.
             boot: BootDisk;
             /// SSH login, authentication, host verification, routing, and connection settings.
             connection: MachineConnection;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Place that fails as a whole, such as a building or a rack. Copies and standbys are spread over machines whose sites differ. Defaults to the zone or region that the supplier names. Over SSH it is unknown until you state it.
             site: String;
             upkeep: Upkeep;
@@ -2401,18 +2374,10 @@ declaration::handle! {
         name = "id": String => address("image"),
         /// Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.
         machine: Machine,
-    ) -> MachineImage {
+    ) -> MachineImage at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
+            ..origin;
+            ..resource_options;
         }
     }
 }
@@ -2426,18 +2391,15 @@ declaration::handle! {
         capacity: Capacity,
         /// Most members at one time.
         max: i64,
-    ) -> MachinePool {
+    ) -> MachinePool at stated {
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// Boot disk of each member at AWS, Azure, Google Cloud or Incus.
             boot: BootDisk;
             /// SSH login, authentication, host verification, routing, and connection settings of each member.
             connection: MachineConnection;
             /// Members to keep while the work fits without them. Defaults to none.
             min: i64;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Place that fails as a whole and holds every member, such as a building. Defaults to the zone or region that the supplier names for each.
             site: String;
             /// Most that all members may cost together. The engine then orders no member without a known price in this currency. Omit to limit their number alone.
@@ -2471,18 +2433,10 @@ declaration::handle! {
     /// Gateway through which machines without a public address reach the internet.
     pub fn nat() -> Nat {
         options {
+            ..origin;
+            ..resource_options;
             /// Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.
             addresses: [String];
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes.
             size: i64;
             /// Range of another subnet that holds the AWS gateway and has its own way to the internet. State it for a subnet in a constrained Availability Zone, where AWS supports no gateway.
@@ -2540,7 +2494,7 @@ declaration::handle! {
     ) -> Override {
         options {
             /// Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere.
-            resources: {OverrideResources};
+            resources: {OverrideResourcesValue};
             /// How a new release takes over from the one that runs. By default all its copies start, get every visitor once they are ready, and the former ones stop.
             rollout: Rollout;
             /// Values that replace those of the app's settings under the same keys, each of the same type.
@@ -2592,11 +2546,10 @@ declaration::handle! {
 
 declaration::handle! {
     /// A PostgreSQL database.
-    pub fn postgres() -> Postgres {
+    pub fn postgres() -> Postgres at requested {
         kind { tag: "postgres", segment: "database" }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// How to make a sanitized copy of this database. State `{}` to copy it unchanged. Omit to keep its rows where they are, so a copy starts with the schema and seeds.
             copies: PostgresCopies;
             /// PostgreSQL extensions to install. List each extension once, by its name or with one version.
@@ -2605,8 +2558,6 @@ declaration::handle! {
             limits: PostgresLimits;
             /// How old the data may be that `readUrl` returns, such as `10s`. Standbys at most this far behind the writer then answer, and the writer where there is none. A read can miss a commit from just before it. Omit to read from the writer.
             max_staleness = "maxStaleness": String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Folder of named SQL statements relative to the app. Generation describes them in an isolated PostgreSQL database and writes a typed function for each.
             queries: String;
             /// Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
@@ -2626,11 +2577,10 @@ declaration::handle! {
     pub fn bucket<Naming>(
         /// Shared bucket name. Omit to create a bucket private to the app.
         name: Name<Naming> => name(),
-    ) -> Bucket<Naming> {
+    ) -> Bucket<Naming> at requested {
         kind { tag: "bucket", segment: "bucket", shared: ("name", "bucket") }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// What a sanitized copy of these objects leaves out. State `{}` to copy all of them. Omit to keep them where they are, so a copy starts empty.
             copies: Copies;
             /// Expire objects after this many whole days. Omit to keep objects until deleted.
@@ -2639,8 +2589,6 @@ declaration::handle! {
             lock: bool;
             /// Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.
             origins: [String];
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`.
             public: bool;
         }
@@ -2653,13 +2601,10 @@ declaration::handle! {
 
 declaration::handle! {
     /// Cache with isolated keys and pub/sub channels. The server can evict cached keys.
-    pub fn cache() -> Cache {
+    pub fn cache() -> Cache at requested {
         kind { tag: "cache", segment: "cache" }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
+            ..resource_options;
         }
         outputs {
             Public { authority, host, port, prefix, tls, user }
@@ -2670,15 +2615,12 @@ declaration::handle! {
 
 declaration::handle! {
     /// Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.
-    pub fn kv() -> Kv {
+    pub fn kv() -> Kv at requested {
         kind { tag: "kv", segment: "kv" }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// What a sanitized copy of these keys leaves out. State `{}` to copy all of them. Omit to keep them where they are, so a copy starts empty.
             copies: Copies;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
         outputs {
             Public { authority, host, port, prefix, tls, user }
@@ -2689,11 +2631,10 @@ declaration::handle! {
 
 declaration::handle! {
     /// Append-only event stream that keeps its entries for a declared time.
-    pub fn stream() -> Stream {
+    pub fn stream() -> Stream at requested {
         kind { tag: "stream", segment: "stream" }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request.
             database: PostgresKey;
             /// Entries stored together in one partition. `keep` and `size` remove whole partitions. Defaults to 200,000.
@@ -2702,8 +2643,6 @@ declaration::handle! {
             keep: String;
             /// Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
             message: serde_json::Value;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
             size: String;
         }
@@ -2719,19 +2658,16 @@ declaration::handle! {
     pub fn queue<Naming>(
         /// Name shared by sending and receiving apps.
         name: Name<Naming> => name(),
-    ) -> Queue<Naming> {
+    ) -> Queue<Naming> at requested {
         kind { tag: "queue", segment: "queue", shared: ("name", "queue") }
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one.
             database: PostgresKey;
             /// Time to keep a job after it completes or fails. Defaults to 7 days. Dead letters also wait for alert delivery or manual release.
             keep: String;
             /// Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
             message: serde_json::Value;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
         }
         outputs {
             Public { name, store, tls }
@@ -2745,7 +2681,7 @@ declaration::handle! {
     pub fn receive(
         /// Named queue this app receives from.
         queue: Queue => without(["database"]),
-    ) -> Receive {
+    ) -> Receive at requested {
         kind { tag: "receive", segment: "queue" }
         options {
             /// The app's PostgreSQL request for processing jobs. State it when the app has more than one.
@@ -2760,7 +2696,7 @@ declaration::handle! {
 
 declaration::handle! {
     /// Request sign-in for an app. Identity provider deployment is unavailable.
-    pub fn identity() -> Identity {
+    pub fn identity() -> Identity at requested {
         kind { tag: "identity", segment: "identity" }
         options {
             /// Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.
@@ -2780,26 +2716,18 @@ declaration::handle! {
         name = "id": String => address("address"),
         /// Machine to assign the address to. It also selects the provider account and location.
         on: Machine,
-    ) -> ReservedAddress {
+    ) -> ReservedAddress at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..origin;
+            ..resource_options;
             /// Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.
             credential: String;
             /// Reserve the address in the machine's location without assigning it.
             detached: bool;
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
             /// Address family of a new address. Defaults to IPv4.
             family: AddressFamily;
             /// Provider network interface ID. Specify it when the machine has no unique primary interface.
             interface: String;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Azure resource group for the public address. Omit elsewhere.
             resource_group = "resourceGroup": String;
         }
@@ -2829,14 +2757,11 @@ declaration::handle! {
         target: RouteTarget,
     ) -> Route {
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
+            ..resource_options;
             /// Edge network that publishes the route without opening a port of an entrance. Every public route of one hostname states the same edge.
             edge: cloudflare::Tunnel;
             /// URL path prefix that matches the path and its descendants. Defaults to `/`.
             path: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Subdomain within the DNS zone. `*` answers for every name one level below the zone that no other route names, and `*.eu` for those below `eu`. Defaults to the zone apex for workloads and `auth` for identity.
             subdomain: String;
             /// Time the reverse proxy waits for an upstream response. Omit for no limit.
@@ -2904,12 +2829,9 @@ declaration::handle! {
         name = "id": String => address("shared-filesystem"),
         /// Disk of this environment, directory of an NFS server outside it, or filesystem of a supplier.
         source: FilesystemSource,
-    ) -> SharedFilesystem {
+    ) -> SharedFilesystem at stated {
         options {
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
+            ..resource_options;
         }
     }
 }
@@ -3029,22 +2951,14 @@ declaration::handle! {
         cidr: String,
     ) -> Subnet {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
+            ..origin;
+            ..resource_options;
             /// Give the subnet an IPv6 range beside its `cidr`, at AWS or Google Cloud. Google Cloud never takes it back.
             ipv6: Ipv6Access;
             /// AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers.
             location: String;
             /// Machines with an address in the subnet, and pools whose members get one. A provider's machine joins one subnet.
-            machines: [BuilderMachineMachine];
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
+            machines: [SubnetMachinesItem];
         }
         declares {
             nat: Nat;
@@ -3083,18 +2997,15 @@ declaration::handle! {
     pub fn volume(
         /// Unique volume name within its environment. The document writes it as `volume:<name>`.
         name = "id": String => address("volume"),
-    ) -> Volume {
+    ) -> Volume at stated {
         options {
+            ..resource_options;
             /// Machines that can mount the volume at one time. Defaults to `single-machine`. On machines, the other choices need a shared filesystem as `storage`.
             access: VolumeAccess;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
             /// Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.
             mode: String;
             /// Owner of the volume's root directory in numbers, as `user` or `user:group`. It is set when the directory is created and when you change it. What programs change stays.
             owner: String;
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you raise it. Docker sets no limit on a machine. Leave it out beside `storage`.
             size: String;
             /// Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.
@@ -3110,24 +3021,16 @@ declaration::handle! {
         name = "id": String => address("network"),
         /// Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. A new AWS VPC takes IPv4 blocks from `/16` to `/28`.
         blocks: [String; BlocksForm],
-    ) -> Vpc {
+    ) -> Vpc at stated {
         options {
-            /// Native ID of an existing object to take over. The engine then manages it as one it created.
-            adopt: String;
-            /// Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-            aliases: [String];
-            /// Native ID of an object to read. The engine uses it and never changes or removes it.
-            existing: String;
+            ..origin;
+            ..resource_options;
             /// Have AWS or Google Cloud pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
             ipv6: bool;
-            /// UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
-            mark: String;
             /// SSH source CIDRs for this network, in place of the environment's operators. Required for public SSH on a new provider network when the environment has none.
             operators: [String];
             /// Other networks in this environment to peer with. Declare each peering once.
             peers: [Vpc];
-            /// Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
-            protect: bool;
             /// Provider, account and location of the network. Omit it for a private network that already connects the machines.
             provider: NetworkProvider;
         }
@@ -3142,7 +3045,7 @@ declaration::handle! {
     pub fn external_zone(
         /// Domain of the zone. The document writes it as `zone:<domain>`.
         domain = "id": String => address("zone"),
-    ) -> ExternalZone {
+    ) -> ExternalZone at stated {
         kind { tag: "externalZone" }
     }
 }

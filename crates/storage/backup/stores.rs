@@ -1,16 +1,16 @@
-use core::fmt::{self, Debug};
-use core::{num::NonZero, pin::pin};
+use core::{fmt::Debug, num::NonZero, pin::pin};
 use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use futures::{Stream, TryStreamExt, future::join};
+use futures::{Stream, TryStreamExt};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
-use tokio_util::task::TaskTracker;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::object_store::{Bucket, Service};
+use zirbana_accounts::{Answer, Provider, ProviderError, Refusal};
+use zirbana_object_storage::ObjectStorage;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -34,17 +34,24 @@ const UPLOAD: &str = "upload the archive";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct Store {
-    pub(crate) backend: Arc<dyn Backend>,
-    pub(crate) uploads: TaskTracker,
-}
+pub struct Store(pub(crate) Arc<dyn Backend>);
 
 impl Store {
-    fn new(backend: impl Backend + 'static) -> Self { Self { backend: Arc::new(backend), uploads: TaskTracker::new() } }
+    fn new(backend: impl Backend + 'static) -> Self { Self(Arc::new(backend)) }
 
-    pub(crate) async fn finished(&self) {
-        self.uploads.close();
-        join(self.uploads.wait(), self.backend.finished()).await;
+    pub async fn open(bucket: &Bucket) -> Result<Self, ProviderError> {
+        match &bucket.service {
+            Service::S3 { config, .. } => Ok(Self::s3(ObjectStorage::open(bucket.provider, config), bucket.name.clone())),
+            #[cfg(feature = "azure")]
+            Service::Azure { client, .. } => Self::azure(&bucket.endpoint, &bucket.name, client.credential()),
+            #[cfg(feature = "google")]
+            Service::Google(client) => {
+                let opening = crate::Storage::builder().with_credentials(client.credentials()).build();
+                let storage = opening.await.map_err(ProviderError::sdk(Provider::Google, "open Google Cloud Storage"))?;
+                Ok(Self::google(&bucket.name, storage, client.open(crate::StorageControl::builder()).await?))
+            }
+            _ => Err(bucket.provider.refuse(&bucket.name, Refusal::Unsupported("this program was built without the archive store of its supplier"))),
+        }
     }
 }
 
@@ -52,20 +59,16 @@ impl Store {
 pub(crate) trait Backend: Debug + Send + Sync {
     fn provider(&self) -> Provider;
 
-    fn object_lock(&self) -> Option<&dyn ObjectLock> { None }
-
-    fn unfinished_uploads(&self) -> Option<&dyn UnfinishedUploads> { None }
-
     async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError>;
 
     async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError>;
 
-    async fn create(&self, key: &str, upload: Upload<'_>, uploads: &TaskTracker) -> Result<Creation, ProviderError>;
+    async fn create(&self, key: &str, upload: Upload<'_>) -> Result<Option<String>, ProviderError>;
 
-    async fn create_empty(&self, key: &str, uploads: &TaskTracker) -> Result<(), ProviderError> {
+    async fn create_empty(&self, key: &str) -> Result<(), ProviderError> {
         let file = NamedTempFile::new().map_err(ProviderError::sdk(self.provider(), "stage an empty object"))?;
-        let upload = Upload { file: file.path(), content_type: "application/octet-stream", metadata: HashMap::new(), retain_until: None };
-        match self.create(key, upload, uploads).await {
+        let upload = Upload { file: file.path(), bytes: 0, content_type: "application/octet-stream", metadata: HashMap::new(), retain_until: None };
+        match self.create(key, upload).await {
             Err(refusal) if is_occupied(&refusal) => Ok(()),
             answer => answer.map(drop),
         }
@@ -73,21 +76,17 @@ pub(crate) trait Backend: Debug + Send + Sync {
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError>;
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<Removal, ProviderError>;
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
+
+    async fn has_object_lock(&self) -> Result<bool, ProviderError> { Ok(false) }
+
+    async fn retain_until(&self, key: &str, _: Option<&str>, _: Timestamp) -> Result<(), ProviderError> {
+        Err(self.provider().refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")))
+    }
 
     async fn finished(&self) {}
-}
 
-#[async_trait]
-pub(crate) trait ObjectLock: Send + Sync {
-    async fn is_enabled(&self) -> Result<bool, ProviderError>;
-
-    async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError>;
-}
-
-#[async_trait]
-pub(crate) trait UnfinishedUploads: Send + Sync {
-    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError>;
+    async fn discard(&self, _: &str, _: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), _: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError> { Ok(Vec::new()) }
 }
 
 // --- [OBJECTS]
@@ -98,25 +97,17 @@ pub enum Versions {
     All,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Hold {
+    #[display("until {_0}")]
     Until(#[schemars(with = "String")] Timestamp),
+    #[display("without an end")]
     Indefinite,
 }
 
 impl Hold {
-    #[must_use]
     pub fn is_active(self, now: Timestamp) -> bool { self > Self::Until(now) }
-}
-
-impl fmt::Display for Hold {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Until(end) => write!(formatter, "until {end}"),
-            Self::Indefinite => formatter.write_str("without an end"),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -124,6 +115,12 @@ pub(crate) struct ObjectVersion {
     pub(crate) key: String,
     pub(crate) version: Option<String>,
     pub(crate) received: Timestamp,
+}
+
+impl ObjectVersion {
+    fn new(provider: Provider, prefix: &str, key: Option<String>, version: Option<String>, received: Option<Timestamp>) -> Result<Self, ProviderError> {
+        key.zip(received).map(|(key, received)| Self { key, version, received }).ok_or_else(|| ProviderError::incomplete(provider, prefix))
+    }
 }
 
 #[derive(Debug)]
@@ -137,27 +134,15 @@ pub(crate) struct Object {
 #[derive(Debug)]
 pub(crate) struct Upload<'object> {
     pub(crate) file: &'object Path,
+    pub(crate) bytes: u64,
     pub(crate) content_type: &'object str,
     pub(crate) metadata: HashMap<String, String>,
     pub(crate) retain_until: Option<Timestamp>,
 }
 
-#[derive(Debug)]
-pub(crate) enum Creation {
-    Stored { version: Option<String> },
-    Exists,
-}
-
-#[derive(Debug)]
-pub(crate) enum Removal {
-    Deleted,
-    #[cfg(feature = "azure")]
-    Hidden {
-        refusal: ProviderError,
-    },
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn occupied(provider: Provider) -> ProviderError { Answer { status: Some(StatusCode::PRECONDITION_FAILED), .. }.error(provider, UPLOAD, "its key holds an object already") }
 
 pub(crate) fn is_occupied(refusal: &ProviderError) -> bool { matches!(refusal.status(), Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED)) }
 

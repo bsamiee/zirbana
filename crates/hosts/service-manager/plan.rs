@@ -1,21 +1,24 @@
-use core::{iter, num::NonZero};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
+use serde::{Deserialize, Serialize};
 use zirbana_machine::files::Entry;
 
-use self::comparison::{Activity, Impact};
 use crate::collections::grouped;
 use crate::errors::ServiceError;
 use crate::files::FileChange;
 use crate::manager::ServiceManager;
 use crate::observation::Observation;
+use crate::schedule::{Schedule, Timing, duration};
 use crate::service::{Activation, FileKind, Readiness, Service, ServiceId, Trigger};
 use crate::status::ServiceStatus;
-use crate::supervision::{Field, Limits, Manager, OnChange, Scope, ServiceReload};
+use crate::supervision::{Attempts, Field, Limits, Manager, OnChange, Scope, ServiceReload, Signal};
+use crate::supervisor::Ending;
+use crate::units::UnitType;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,42 +28,49 @@ mod comparison;
 
 // --- [CHANGES]
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Process {
     Keep,
-    Stop,
-    Start { readiness: Option<Readiness> },
-    Restart { readiness: Option<Readiness> },
-    Reload { by: Option<ServiceReload>, readiness: Option<Readiness> },
+    Start,
+    Restart,
+    Reload { by: Option<ServiceReload>, within: Duration },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Upload {
-    pub source: PathBuf,
-    pub destination: PathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Update {
-    pub comparison: Comparison,
-    pub units: BTreeMap<PathBuf, Entry>,
-    pub superseded: BTreeSet<PathBuf>,
-    pub program: Option<Upload>,
-    pub files: BTreeMap<PathBuf, FileChange>,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Transition {
+    pub ending: Option<Ending> = None,
     pub process: Process,
+    pub readiness: Option<Readiness> = None,
+}
+
+impl Transition {
+    pub const fn is_interruption(&self) -> bool { matches!((&self.ending, &self.process), (_, Process::Restart) | (Some(_), Process::Keep)) }
+}
+
+impl From<Process> for Transition {
+    fn from(process: Process) -> Self { Self { process, .. } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Removal {
-    pub paths: BTreeSet<PathBuf>,
+pub enum Program {
+    Keep,
+    Upload { source: PathBuf, destination: PathBuf },
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exchange {
+    pub units: BTreeMap<PathBuf, Entry>,
+    pub program: Program,
     pub files: BTreeMap<PathBuf, FileChange>,
+    pub transition: Transition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Unchanged(Box<Comparison>),
-    Update(Box<Update>),
-    Remove(Removal),
+    Unchanged,
+    Update(Exchange),
+    Remove(Exchange),
     Overridden(NEVec<PathBuf>),
 }
 
@@ -68,29 +78,17 @@ pub enum Action {
 pub struct Change {
     pub service: ServiceId,
     pub after: BTreeSet<String>,
+    pub comparison: Option<Comparison>,
     pub action: Action,
 }
 
 impl Change {
-    #[must_use]
-    pub const fn comparison(&self) -> Option<&Comparison> {
+    pub const fn exchange(&self) -> Option<&Exchange> {
         match &self.action {
-            Action::Unchanged(comparison) => Some(comparison),
-            Action::Update(update) => Some(&update.comparison),
-            Action::Remove(_) | Action::Overridden(_) => None,
+            Action::Update(exchange) | Action::Remove(exchange) => Some(exchange),
+            Action::Unchanged | Action::Overridden(_) => None,
         }
     }
-
-    #[must_use]
-    pub const fn files(&self) -> Option<&BTreeMap<PathBuf, FileChange>> {
-        match &self.action {
-            Action::Update(update) => Some(&update.files),
-            Action::Remove(removal) => Some(&removal.files),
-            Action::Unchanged(_) | Action::Overridden(_) => None,
-        }
-    }
-
-    const fn is_effective(&self) -> bool { self.files().is_some() }
 }
 
 // --- [PLANS]
@@ -108,11 +106,11 @@ impl Plan {
 
     pub fn stages(&self) -> impl Iterator<Item = &[Change]> { self.stages.iter().map(Vec::as_slice) }
 
-    pub fn changes(&self) -> impl Iterator<Item = &Change> { self.stages().flatten().filter(|change| !matches!(change.action, Action::Unchanged(_))) }
+    pub fn changes(&self) -> impl Iterator<Item = &Change> { self.stages().flatten().filter(|change| change.action != Action::Unchanged) }
 
     pub fn interrupted(&self) -> impl Iterator<Item = &ServiceId> { self.interrupted.iter() }
 
-    pub(crate) fn effective(&self) -> impl Iterator<Item = &ServiceId> { self.changes().filter(|change| change.is_effective()).map(|change| &change.service) }
+    pub(crate) fn effective(&self) -> impl Iterator<Item = &ServiceId> { self.stages().flatten().filter(|change| change.exchange().is_some()).map(|change| &change.service) }
 
     pub(crate) fn scopes(&self) -> BTreeSet<Scope> { iter::chain(self.effective(), &self.interrupted).map(|id| id.scope).collect() }
 }
@@ -136,7 +134,7 @@ impl Group<'_> {
         }
     }
 
-    pub(crate) fn identify(&self, path: &Path) -> Option<(ServiceId, FileKind)> { Scope::ALL.into_iter().find_map(|scope| self.manager.identify(scope, path)).filter(|(id, _)| self.owns(&id.name)) }
+    pub(crate) fn identify(&self, path: &Path) -> Option<(ServiceId, FileKind)> { self.manager.identify(path).filter(|(id, _)| self.owns(&id.name)) }
 
     pub(crate) fn selected<'id>(&self, ids: impl IntoIterator<Item = &'id ServiceId>) -> BTreeSet<&'id str> { ids.into_iter().filter(|id| (self.is_selected)(id)).map(|id| id.name.as_str()).collect() }
 
@@ -159,64 +157,35 @@ impl Group<'_> {
             Ok::<_, ServiceError>((service, units, files, comparison))
         });
         let (compared, unreadable): (Vec<_>, Vec<_>) = compared.partition_result();
-        let claimed = compared.iter().flat_map(|(service, _, files, _)| files.iter().filter_map(move |(path, change)| Some((&service.id, path, change.file()?))));
+        let claimed = compared.iter().flat_map(|(service, _, files, _)| files.iter().filter_map(move |(path, change)| Some((&service.id, path, change.file.as_ref()?))));
         let contested = claims.refusals(|id| self.owns(&id.name) && is_selected(id), claimed);
         let unowned = declared.keys().filter(|name| !self.owns(name)).map(|name| ServiceError::Unowned { service: (*name).to_owned(), prefix: prefix.to_owned() });
-        let unsupported = services.iter().flat_map(|service| self.unsupported(service, &declared, observation));
+        let unsupported = services.iter().flat_map(|service| manager.refusals(service, observation, |before| self.owns(before) && !declared.contains_key(before)));
         let duplicates = services.iter().map(|service| &service.id.name).duplicates().map(|name| ServiceError::Duplicate { service: name.clone() });
         let (ranks, cycle) = ranks(services);
         NEVec::try_from_vec(unowned.chain(unsupported).chain(unreadable).chain(contested).chain(duplicates).chain(cycle).collect()).map_or(Ok(()), Err)?;
 
         let overrides = |id: &ServiceId| manager.overrides(id, observation.services.get(id), &observation.files);
         let is_superseded = |id: &ServiceId| declared.get(id.name.as_str()).is_none_or(|successor| successor.id != *id && overrides(&successor.id).is_none());
-        let retired = installed.iter().filter(|(id, _)| is_selected(id) && is_superseded(id)).map(|(id, former)| {
-            let removal = || Removal { paths: former.keys().copied().cloned().collect(), files: claims.changes(id, BTreeMap::new(), None) };
-            Change { service: id.clone(), after: BTreeSet::new(), action: overrides(id).map_or_else(|| Action::Remove(removal()), Action::Overridden) }
+        let retired = installed.keys().filter(|id| is_selected(id) && is_superseded(id)).map(|id| {
+            let removal = || {
+                let transition = Transition { ending: Some(Ending::Retire), process: Process::Keep, .. };
+                Action::Remove(Exchange { units: BTreeMap::new(), program: Program::Remove, files: claims.changes(id, BTreeMap::new(), None), transition })
+            };
+            Change { service: id.clone(), after: BTreeSet::new(), comparison: None, action: overrides(id).map_or_else(removal, Action::Overridden) }
         });
         let absent = BTreeMap::new();
         let converged = compared.into_iter().map(|(service, units, files, comparison)| {
-            let former = installed.get(&service.id).unwrap_or(&absent);
-            let action = overrides(&service.id).map_or_else(|| manager.converge(service, units, files, comparison, former), Action::Overridden);
-            Change { service: service.id.clone(), after: service.after.clone(), action }
+            let converging = || {
+                let action = manager.converge(service, units, files, &comparison, installed.get(&service.id).unwrap_or(&absent));
+                (Some(comparison), action)
+            };
+            let (comparison, action) = overrides(&service.id).map_or_else(converging, |paths| (None, Action::Overridden(paths)));
+            Change { service: service.id.clone(), after: service.after.clone(), comparison, action }
         });
         let stages = grouped::<_, _, Vec<_>>(retired.chain(converged).map(|change| (ranks.get(change.service.name.as_str()).copied(), [change])));
         let stages = stages.into_values().map(|stage| stage.into_iter().sorted_by(|change, other| change.service.name.cmp(&other.service.name)).collect());
         Ok(Plan { stages: stages.collect(), interrupted: journals.iter().filter(|id| is_selected(id)).cloned().collect() })
-    }
-
-    fn unsupported(&self, service: &Service, declared: &BTreeMap<&str, &Service>, observation: &Observation) -> Vec<ServiceError> {
-        let Self { manager, .. } = *self;
-        let Service { id, environment, working_directory, user, limits: Limits { files, .. }, after, trigger, .. } = service;
-        let is_reloaded = service.files.values().any(|file| file.on_change == OnChange::Reload);
-        let limit = observation.open_file_limit.filter(|_| id.scope == Scope::User);
-        let absent = after.iter().filter(|before| manager.manager.honors(id.scope, Field::After) && self.owns(before) && !declared.contains_key(before.as_str())).join(", ");
-        let is_guarded = |path: &Path| manager.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| path.starts_with(manager.home.join(name)));
-        let guarded = working_directory.as_deref().filter(|folder| is_guarded(folder));
-        let conflicting = [
-            files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string())),
-            (!absent.is_empty()).then_some((Field::After, absent)),
-            guarded.map(|folder| (Field::WorkingDirectory, folder.display().to_string())),
-            user.as_ref().filter(|_| service.while_exists.is_some()).map(|name| (Field::User, format!("{name} beside a removal by the service itself"))),
-            (service.while_exists.is_some() && !service.files.is_empty()).then(|| (Field::Files, "a removal by the service itself".to_owned())),
-            trigger.schedule().filter(|_| is_reloaded).map(|_| (Field::Files, "a reload beside a schedule".to_owned())),
-        ];
-        let variables = environment.iter().filter_map(|(name, value)| match name.as_bytes() {
-            [b'a'..=b'z' | b'A'..=b'Z' | b'_', rest @ ..] if rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') =>
-                value.contains('\0').then(|| format!("{name}, whose value holds NUL")),
-            _ => Some(name.clone()),
-        });
-        let misplaced = service.files.iter().flat_map(|(path, file)| {
-            let resolved = manager.file_path(id.scope, path);
-            let is_refused = is_guarded(&resolved) || !manager.is_placeable(&resolved);
-            let owner = file.owner.as_ref().filter(|_| id.scope == Scope::User);
-            [is_refused.then(|| path.display().to_string()), owner.map(|owner| format!("{} owned by {owner}", path.display()))]
-        });
-        let settings = service
-            .unsupported(manager.manager)
-            .chain(conflicting.into_iter().flatten())
-            .chain(variables.map(|variable| (Field::Environment, variable)))
-            .chain(misplaced.flatten().map(|file| (Field::Files, file)));
-        settings.map(|(field, value)| manager.unsupported(&id.name, field, value)).collect()
     }
 }
 
@@ -225,41 +194,59 @@ impl Group<'_> {
 impl ServiceManager {
     pub async fn plan(&self, prefix: &str, services: &[Service]) -> Result<Plan, NEVec<ServiceError>> { Plan::new(self, prefix, services, &self.observe(prefix, services).await?) }
 
-    fn converge(&self, service: &Service, units: BTreeMap<PathBuf, Entry>, files: BTreeMap<PathBuf, FileChange>, comparison: Comparison, former: &BTreeMap<&PathBuf, &Entry>) -> Action {
+    fn converge(&self, service: &Service, units: BTreeMap<PathBuf, Entry>, files: BTreeMap<PathBuf, FileChange>, comparison: &Comparison, former: &BTreeMap<&PathBuf, &Entry>) -> Action {
         let Service { id, start, trigger, .. } = service;
+        let Comparison { is_installed, differences, .. } = comparison;
+        let status = comparison.status.as_ref();
         let (readiness, reload) = match trigger {
             Trigger::Continuous { readiness, reload, .. } => (readiness.as_ref(), Some(reload)),
             Trigger::Schedule { .. } => (None, None),
         };
-        let Comparison { registration, is_installed, differences, .. } = &comparison;
-        let kinds = self.owned_paths(id);
-        let is_setting = |path: &Path| matches!(kinds.get(path), Some(FileKind::Plist | FileKind::Service | FileKind::Timer | FileKind::Env));
-        let is_newly_scheduled = kinds.iter().any(|(path, kind)| *kind == FileKind::Timer && units.contains_key(path) && !former.contains_key(path));
-        let stray = former.keys().copied().filter(|path| is_setting(path) && (is_newly_scheduled || !units.contains_key(*path))).cloned();
         let is_abandoned = !self.uploaded(id, former.values().copied()).is_subset(&self.uploaded(id, units.values()));
-        let superseded = stray.chain(is_abandoned.then(|| self.program_directory(id))).collect();
-        let program = self.upload_paths(service).filter(|_| is_abandoned || differences.contains(&Difference::Program)).map(|(destination, source)| Upload { source: source.clone(), destination });
-
-        let needs = files.values().filter_map(FileChange::needs).collect::<Vec<_>>();
-        let replaced = (!is_installed || program.is_some()).then_some(Impact::Restart);
-        let settings = differences.iter().map(Difference::impact);
-        let rewritten = needs.iter().map(|need| if trigger.schedule().is_none() && *need == OnChange::Restart { Impact::Restart } else { Impact::Install });
-        let impact = settings.chain(rewritten).chain(replaced).max().unwrap_or(Impact::None);
-
-        let is_checked_here = |readiness: &Readiness| matches!(readiness, Readiness::Check { runner, .. } if self.manager == Manager::Launchd || runner.is_empty());
-        let awaited = || readiness.filter(|readiness| is_checked_here(readiness)).cloned();
-        let is_disabled = self.manager == Manager::Launchd && registration.status().is_some_and(|status| status.enabled == Some(false));
-        let process = match (registration.activity(service), start, impact) {
-            (_, Activation::Stopped, _) if registration.status().is_some_and(ServiceStatus::needs_stop) => Process::Stop,
-            (Activity::Loaded | Activity::Running, Activation::Automatic | Activation::OnRequest, Impact::Restart) => Process::Restart { readiness: awaited() },
-            (Activity::Running, Activation::Automatic | Activation::OnRequest, _) if !needs.is_empty() =>
-                Process::Reload { by: reload.filter(|_| needs.contains(&OnChange::Reload)).cloned(), readiness: readiness.cloned() },
-            (Activity::Idle, Activation::Automatic, _) => Process::Start { readiness: awaited() },
-            (_, _, Impact::None) => return Action::Unchanged(Box::new(comparison)),
-            (Activity::Loaded | Activity::Running, Activation::Automatic, Impact::Install) if is_disabled => Process::Start { readiness: awaited() },
-            (_, _, Impact::Install | Impact::Restart) => Process::Keep,
+        let program = match self.upload_paths(service).filter(|_| is_abandoned || differences.contains(&Difference::Program)) {
+            Some((destination, source)) => Program::Upload { source: source.clone(), destination },
+            None if is_abandoned => Program::Remove,
+            None => Program::Keep,
         };
-        Action::Update(Box::new(Update { comparison, units, superseded, program, files, process }))
+
+        // --- [PROCESS]
+
+        let needs = files.values().filter_map(|change| change.needs).collect::<Vec<_>>();
+        let is_replaced = !is_installed || matches!(program, Program::Upload { .. }) || differences.iter().any(Difference::is_read_at_start);
+        let is_restarted = is_replaced || reload.is_some() && needs.contains(&OnChange::Restart);
+        let is_reloaded = !needs.is_empty() && reload.is_some() && status.is_some_and(|status| status.process.pid().is_some());
+        let is_loaded = status.is_some_and(|status| service.is_loaded(status));
+        let is_disabled = self.manager == Manager::Launchd && status.is_some_and(|status| status.enabled == Some(false));
+        let process = match start {
+            Activation::Automatic if differences.contains(&Difference::Process) => Process::Start,
+            Activation::Automatic | Activation::OnRequest if is_loaded && is_restarted => Process::Restart,
+            Activation::Automatic | Activation::OnRequest if is_loaded && is_reloaded =>
+                Process::Reload { by: reload.filter(|_| needs.contains(&OnChange::Reload)).cloned(), within: Readiness::start_limit(readiness) },
+            Activation::Automatic if is_loaded && is_disabled => Process::Start,
+            Activation::Automatic | Activation::OnRequest | Activation::Stopped => Process::Keep,
+        };
+        let is_awaited = |readiness: &Readiness| match (&process, readiness) {
+            (Process::Keep, _) | (_, Readiness::Notify { .. }) => false,
+            (Process::Reload { .. }, Readiness::Check { .. }) => true,
+            (Process::Start | Process::Restart, Readiness::Check { runner, .. }) => self.manager == Manager::Launchd || runner.is_empty(),
+        };
+        let readiness = readiness.filter(|readiness| is_awaited(readiness)).cloned();
+
+        // --- [ENDING]
+
+        let timer = self.unit_path(id, *start).with_extension(UnitType::Timer.to_string());
+        let ending = match (former.contains_key(&timer), units.contains_key(&timer)) {
+            (true, false) => Some(Ending::Retire),
+            (was_scheduled, is_scheduled) => {
+                let is_ended = *start == Activation::Stopped || is_scheduled && !was_scheduled || self.manager == Manager::Launchd && process == Process::Restart;
+                (is_ended && status.is_some_and(ServiceStatus::needs_stop)).then_some(Ending::Stop)
+            }
+        };
+        let is_current = *is_installed && differences.iter().all(|difference| matches!(difference, Difference::Process | Difference::Interrupted));
+        match (ending, process) {
+            (None, Process::Keep) if is_current => Action::Unchanged,
+            (ending, process) => Action::Update(Exchange { units, program, files, transition: Transition { ending, process, readiness } }),
+        }
     }
 
     fn uploaded<'entry>(&self, id: &ServiceId, units: impl Iterator<Item = &'entry Entry>) -> BTreeSet<String> {
@@ -267,13 +254,68 @@ impl ServiceManager {
         units.filter_map(|unit| self.command_words(unit)).flatten().filter(|word| Path::new(word).starts_with(&folder)).collect()
     }
 
-    // --- [OVERRIDES]
+    // --- [REFUSALS]
 
-    #[must_use]
-    pub fn loaded(&self, id: &ServiceId, status: &ServiceStatus) -> Option<FileKind> {
-        let kind = *self.owned_paths(id).get(status.fragment.as_ref()?)?;
-        self.overrides(id, Some(status), &BTreeMap::new()).is_none().then_some(kind)
+    pub(crate) fn refusals(&self, service: &Service, observation: &Observation, is_missing: impl Fn(&str) -> bool) -> Vec<ServiceError> {
+        const NOTIFY_RELOAD: u32 = 253;
+        let Service { id: ServiceId { name, scope }, environment, environment_file, files, working_directory, while_exists, user, logs, after, trigger, stop, .. } = service;
+        let Limits { memory, cpus, files: open_files } = service.limits;
+        let notify = || "notify".to_owned();
+        let triggered = match trigger {
+            Trigger::Continuous { attempts, readiness, watchdog, reload, .. } => vec![
+                (Field::Attempts, if let Attempts::Count(count) = attempts { Some(count.to_string()) } else { None }),
+                (Field::Notify, matches!(readiness, Some(Readiness::Notify { .. })).then(notify)),
+                (Field::Watchdog, watchdog.map(duration)),
+                (Field::NotifyReload, (*reload == ServiceReload::Notify).then(notify)),
+            ],
+            Trigger::Schedule { schedule: Schedule { timing: Timing::Calendar { zone, .. }, .. }, .. } => vec![(Field::TimeZone, zone.as_ref().map(|zone| format!("{zone:?}")))],
+            Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(_), .. }, .. } => Vec::new(),
+        };
+        let settings = [
+            (Field::User, user.clone()),
+            (Field::EnvironmentFile, environment_file.as_ref().map(|path| path.display().to_string())),
+            (Field::Memory, memory.map(|bytes| bytes.to_string())),
+            (Field::Cpus, cpus.map(|count| count.to_string())),
+            (Field::OpenFiles, open_files.map(|limit| limit.to_string())),
+            (Field::Logs, logs.map(|logs| logs.max_size.to_string())),
+            (Field::After, after.first().map(|_| after.iter().join(", "))),
+            (Field::StopSignal, stop.signal.filter(|signal| *signal != Signal::Term).map(|signal| format!("SIG{signal}"))),
+        ];
+        let unsupported = settings.into_iter().chain(triggered).filter(|(field, _)| !self.manager.honors(*scope, *field));
+
+        let limit = observation.open_file_limit.filter(|_| *scope == Scope::User);
+        let release = observation.release.filter(|release| *release < NOTIFY_RELOAD && matches!(trigger, Trigger::Continuous { reload: ServiceReload::Notify, .. }));
+        let missing = after.iter().filter(|before| self.manager.honors(*scope, Field::After) && is_missing(before)).join(", ");
+        let is_guarded = |path: &Path| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| path.starts_with(self.home.join(name)));
+        let is_reloaded = files.values().any(|file| file.on_change == OnChange::Reload);
+        let conflicting = [
+            (Field::OpenFiles, open_files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| files.to_string())),
+            (Field::NotifyReload, release.map(|release| format!("notify under systemd {release}, before {NOTIFY_RELOAD}"))),
+            (Field::After, Some(missing).filter(|missing| !missing.is_empty())),
+            (Field::WorkingDirectory, working_directory.as_deref().filter(|folder| is_guarded(folder)).map(|folder| folder.display().to_string())),
+            (Field::User, while_exists.as_ref().and(user.as_ref()).map(|user| format!("{user} beside a removal by the service itself"))),
+            (Field::Files, while_exists.as_ref().filter(|_| !files.is_empty()).map(|_| "a removal by the service itself".to_owned())),
+            (Field::Files, trigger.schedule().filter(|_| is_reloaded).map(|_| "a reload beside a schedule".to_owned())),
+        ];
+        let variables = environment.iter().map(|(variable, value)| {
+            let refused = match variable.as_bytes() {
+                [b'a'..=b'z' | b'A'..=b'Z' | b'_', rest @ ..] if rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') =>
+                    value.contains('\0').then(|| format!("{variable}, whose value holds NUL")),
+                _ => Some(variable.clone()),
+            };
+            (Field::Environment, refused)
+        });
+        let misplaced = files.iter().flat_map(|(path, file)| {
+            let resolved = self.file_path(*scope, path);
+            let owner = file.owner.as_ref().filter(|_| *scope == Scope::User);
+            let is_refused = is_guarded(&resolved) || !self.is_placeable(&resolved);
+            [is_refused.then(|| path.display().to_string()), owner.map(|owner| format!("{} owned by {owner}", path.display()))].map(|refused| (Field::Files, refused))
+        });
+        let refused = unsupported.chain(conflicting).chain(variables).chain(misplaced).filter_map(|(field, value)| Some(self.unsupported(name, field, value?)));
+        refused.collect()
     }
+
+    // --- [OVERRIDES]
 
     pub(crate) fn overrides(&self, id: &ServiceId, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Entry>) -> Option<NEVec<PathBuf>> {
         let units = self.owned_paths(id).into_iter().filter(|(_, kind)| matches!(kind, FileKind::Plist | FileKind::Service | FileKind::Timer)).map(|(path, _)| path).collect::<Vec<_>>();
@@ -299,4 +341,4 @@ fn ranks(services: &[Service]) -> (BTreeMap<&str, usize>, Option<ServiceError>) 
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use comparison::{Comparison, Difference, ProgramDigests, Registration, Settings};
+pub use comparison::{Comparison, Difference, ProgramDigests, Settings};

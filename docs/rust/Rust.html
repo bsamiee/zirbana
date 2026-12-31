@@ -451,7 +451,6 @@ h2, h3 { break-after: avoid; }
 <h3><a href="#013-not_ready">Not ready</a></h3>
 <ul>
 <li><code>generic_const_exprs</code> puts the whole crate back on the former solver. Compute lengths in <a href="#022-lengths">const items</a></li>
-<li><code>view_types</code> names a borrow of some fields, and no expression makes one from a struct. Pass the fields a function reads</li>
 <li><code>pattern_types</code> restricts an integer by a range, and <code>as</code> does not read it back. Use <code>NonZero</code> or a type with a constructor</li>
 <li><code>forget_trait</code> and <code>move_trait</code> have no final contract. Pin what must stay at its address</li>
 <li><code>async_drop</code> gives no result. Closing something that can fail stays a method</li>
@@ -877,6 +876,7 @@ h2, h3 { break-after: avoid; }
 <ul>
 <li>Destructure <code>let Self { lines, output, .. } = self</code> to use both fields at once. Closures borrow the fields they name, methods all of <code>self</code></li>
 <li>Let the <code>None</code> arm of <code>match sessions.get_mut(&amp;key)</code> insert into the map, also when the other arm returns the entry. It needs no <code>contains_key</code></li>
+<li>Ask for fields with <code>&amp;mut view_type!(Session.{ lines, output })</code>, lent by <code>view_projection!</code> with the same list (<code>view_types</code>). The rest stays free</li>
 <li><code>move</code> says how values enter a closure, and its body decides between <code>Fn</code>, <code>FnMut</code> and <code>FnOnce</code>. One that only reads can be called again</li>
 </ul>
 <div class="sources">

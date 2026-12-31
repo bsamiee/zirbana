@@ -7,24 +7,21 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
-use tokio_util::task::AbortOnDropHandle;
 use zirbana_docker::{Label, Namespace, Project};
 
-use crate::pulls::daemon;
-use crate::transport::listen;
+use crate::transport::daemon;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn network_membership_includes_created_containers_and_excludes_other_networks_with_the_same_name() -> Result<(), Box<dyn Error>> {
-    let (_home, listener, docker) = listen()?;
     let project = Project::new(Namespace::new("networks"), "shop");
     let listed = |id: &str, joined: &str| json!({ "Id": id, "Names": [format!("/{id}")], "NetworkSettings": { "Networks": { "shop": { "NetworkID": joined } } } });
     let bridge = json!({ "Id": "bridge", "Name": "shop", "Labels": project.labels() });
     let answers = [("/containers/json", json!([listed("web", "bridge"), listed("created", ""), listed("elsewhere", "other")])), ("/networks", json!([bridge])), ("/volumes", json!({ "Volumes": [] }))];
     let routes = answers.into_iter().fold(Router::new(), |routes, (path, answer)| routes.route(&format!("/{{version}}{path}"), get(async move || Json(answer))));
-    let _serving = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, routes).await }));
-    let observed = docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
+    let served = daemon(routes)?;
+    let observed = served.docker.project(&project, NonZero::<usize>::MIN).observe().await?;
     let members = observed.network_members.into_iter().map(|(network, members)| (network, members.into_keys().collect())).collect::<BTreeMap<_, BTreeSet<_>>>();
     assert_eq!(members, BTreeMap::from([("bridge".to_owned(), BTreeSet::from(["created", "web"].map(str::to_owned)))]));
     Ok(())
@@ -53,7 +50,7 @@ async fn an_observation_waits_for_a_container_docker_is_removing_and_leaves_it_o
         .route("/{version}/networks", get(async || Json(json!([]))))
         .route("/{version}/volumes", get(async || Json(json!({ "Volumes": [] }))));
     let served = daemon(routes)?;
-    let observed = served.docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
+    let observed = served.docker.project(&project, NonZero::<usize>::MIN).observe().await?;
     assert_eq!((observed.containers, observed.listed), (Vec::new(), Vec::new()));
     Ok(())
 }

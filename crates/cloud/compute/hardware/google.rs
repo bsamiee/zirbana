@@ -19,7 +19,7 @@ pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> R
     }
 }
 
-pub(crate) async fn predefined(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+async fn predefined(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
     let read = async || {
         let types = project.client.open(MachineTypes::builder()).await?;
         optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
@@ -27,7 +27,7 @@ pub(crate) async fn predefined(project: &Project, zone: &str, name: &str) -> Res
     project.client.cache.get(&format!("{}/{zone}/{name}", project.id), read).await
 }
 
-pub(crate) async fn custom(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+async fn custom(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
     let shape = || {
         let (family, shape) = name.split_once("custom-")?;
         let (cpus, memory) = shape.strip_suffix("-ext").unwrap_or(shape).split_once('-')?;
@@ -52,13 +52,17 @@ pub(crate) fn shared_cores(name: &str) -> Option<Decimal> {
 }
 
 pub(crate) fn hardware(machine: &MachineType) -> Hardware {
-    let mut cards = machine.accelerators.iter().filter(|unit| unit.guest_accelerator_type.as_deref().is_none_or(|kind| kind.starts_with("nvidia-")));
-    let gpus = cards.try_fold(0_u32, |total, unit| total.checked_add(unit.guest_accelerator_count?.try_into().ok()?));
+    let cards = machine.accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count));
     Hardware {
-        gpus: gpus.filter(|_| !shares_card(machine)),
+        gpus: gpus(cards).filter(|_| !shares_card(machine)),
         architectures: machine.architecture.iter().filter(|arch| **arch != Architecture::Unspecified).filter_map(Architecture::name).map(architecture).collect(),
         ..Hardware::sized(machine.guest_cpus, machine.memory_mb)
     }
+}
+
+pub(crate) fn gpus<'card>(cards: impl IntoIterator<Item = (Option<&'card str>, Option<i32>)>) -> Option<u32> {
+    let mut cards = cards.into_iter().filter(|(kind, _)| kind.is_none_or(|kind| kind.starts_with("nvidia-")));
+    cards.try_fold(0, |total: u32, (_, count)| total.checked_add(count?.try_into().ok()?))
 }
 
 pub(crate) fn shares_card(machine: &MachineType) -> bool { machine.name.as_deref().is_some_and(|name| name.starts_with("g4-")) && machine.guest_cpus.is_some_and(|cpus| cpus < 48) }

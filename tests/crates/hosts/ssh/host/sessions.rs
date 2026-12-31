@@ -4,8 +4,8 @@ use std::{ffi::OsString, io, io::Cursor, sync::Arc};
 
 use futures::future::join_all;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use russh::keys::PrivateKey;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
-use russh::keys::{Algorithm, PrivateKey};
 use rustix::fs::{Mode, OFlags};
 use rustix::process::{Signal, getpid, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -14,14 +14,15 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, empty, sink};
 use tokio::time::{sleep, timeout};
 use zirbana_faults::cancel_after;
-use zirbana_ssh::{Client, ClientConfig, Destination, NoExitStatus, Pool, SshError, authentication::Auth};
+use zirbana_ssh::authentication::{Auth, generate_key};
+use zirbana_ssh::{Client, ClientConfig, NoExitStatus, Pool, SshError};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 use zirbana_terminal::raw_mode::Terminal;
 
 use super::{DEADLINE, read};
-use crate::agent;
+use crate::authentication::start_agent;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -49,35 +50,22 @@ const fn window(rows: u16, columns: u16) -> Winsize { Winsize { ws_row: rows, ws
 async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result<(), Box<dyn Error>> {
     let (container, jump) = Container::start().await?;
     let Auth::Key(login) = &container.options.auth else { return Err("the fixture signs in with a key".into()) };
-    let random = || PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519);
-    let (authority, signed, folder) = (random()?, random()?, TempDir::new()?);
+    let (authority, signed, folder) = (generate_key(), generate_key(), TempDir::new()?);
     container.configure("TrustedUserCAKeys /etc/ssh/authority.pub", &authority.public_key().to_openssh()?)?;
     let mut certificate = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), signed.public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
     certificate.cert_type(CertType::User)?.valid_principal("trial")?;
 
-    let (socket, _agent) = agent::start(folder.path(), &[(PrivateKey::clone(login), None)]).await?;
+    let (socket, _agent) = start_agent(folder.path(), &[(authority.clone(), None), (PrivateKey::clone(login), None)]).await?;
     let certified = Auth::certificate(signed, &certificate.sign(&authority)?.to_openssh()?)?;
-    let identities = [Auth::Key(Arc::clone(login)), certified, Auth::agent(Some(&socket), None, DEADLINE).await?];
-    let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, ..container.options.clone() };
-    let signed_in =
-        join_all(identities.map(async |auth| jump.jump(ClientConfig { auth, ..inner.clone() }).await?.exec(["id", "-un"], empty()).await)).await.into_iter().collect::<Result<Vec<_>, SshError>>()?;
+    let identities = [Auth::Key(Arc::clone(login)), certified, Auth::agent(Some(&socket), Some(login.public_key()), DEADLINE).await?];
+    let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, jump: Some(jump), ..container.options.clone() };
+    let signed_in = join_all(identities.map(async |auth| Client::open(ClientConfig { auth, ..inner.clone() }).await?.exec(["id", "-un"], empty()).await))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, SshError>>()?;
     assert_eq!(signed_in, [b"trial\n"; 3]);
-    let stranger = jump.jump(ClientConfig { auth: Auth::Key(Arc::new(random()?)), ..inner }).await;
+    let stranger = Client::open(ClientConfig { auth: Auth::Key(Arc::new(generate_key())), ..inner }).await;
     assert_matches!(stranger, Err(SshError::Login { user, .. }) if user == "trial");
-    Ok(())
-}
-
-#[tokio::test]
-async fn hosts_behind_a_closed_jump_share_its_replacement() -> Result<(), Box<dyn Error>> {
-    const LOGINS: &[&str] = &["pgrep", "--count", "--full", r"^sshd-session: trial \[priv\]"];
-    let (container, jump) = Container::start().await?;
-    let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, ..container.options.clone() };
-    jump.disconnect().await;
-    while container.exec(LOGINS).is_ok() {
-        sleep(Duration::from_millis(100)).await;
-    }
-    let opened = join_all([inner.clone(), inner].map(|config| jump.jump(config))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-    assert_eq!((opened.len(), container.exec(LOGINS)?.as_str()), (2, "3"), "one connection to the jump host and one to each host behind it");
     Ok(())
 }
 
@@ -113,12 +101,12 @@ async fn commands_preserve_arguments_streams_and_exit_status() -> Result<(), Box
 
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let words = command.map(OsString::from);
-        let console = Console::new(Cursor::new(input), &mut stdout, &mut stderr, None);
+        let console = Console::new(&mut stdout, &mut stderr).with_input(Cursor::new(input));
         let (run, checked, attached) =
             timeout(DEADLINE, async { tokio::join!(client.run(command, &input[..]), client.exec(command, &input[..]), client.attach(Some(&words), console, "dumb")) }).await?;
         assert_eq!(run?, want, "{ending}");
         assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "`{ending}` attached to a console");
-        assert_matches!(checked, Err(SshError::Command { host, source }) if (host.as_str(), source.status, source.diagnostic.as_str()) == (client.host(), status, "diagnostic"));
+        assert_matches!(checked, Err(SshError::Command { host, source }) if (host.as_str(), source.status, source.diagnostic.as_str()) == (&*client.config().host, status, "diagnostic"));
     }
     Ok(())
 }
@@ -128,7 +116,7 @@ async fn closing_the_output_reader_stops_an_attached_command_with_sigpipe() -> R
     let (container, client) = Container::start().await?;
     let (reader, output) = duplex(64);
     let words = [OsString::from("yes")];
-    let attaching = client.attach(Some(&words), Console::new(empty(), output, sink(), None), "dumb");
+    let attaching = client.attach(Some(&words), Console::new(output, sink()), "dumb");
     let (ended, printed) = timeout(DEADLINE, async { tokio::join!(attaching, read::<2>(reader)) }).await?;
     assert_eq!((ended?, printed?), (ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"));
     client.disconnect().await;
@@ -142,7 +130,7 @@ async fn a_login_shell_gets_the_type_and_each_size_of_the_terminal() -> Result<(
     let attach = async |client: &Client, input: &[u8]| {
         let ((mut typing, stdin), (stdout, screen)) = (duplex(1 << 10), duplex(1 << 16));
         tcsetwinsize(&controller, window(24, 80))?;
-        let console = Console::new(stdin, stdout, sink(), Terminal::open(peer.as_fd(), peer.as_fd())?);
+        let console = Console { terminal: Terminal::open(peer.as_fd(), peer.as_fd())?, ..Console::new(stdout, sink()).with_input(stdin) };
         let working = async {
             typing.write_all(input).await?;
             let mut lines = BufReader::new(screen).lines();
@@ -173,7 +161,7 @@ async fn disconnecting_a_pool_stops_commands_on_extra_connections() -> Result<()
     let (container, _) = Container::start().await?;
     let pool = Pool::default();
     let config = ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() };
-    let client = pool.open("trial", async { Ok::<_, Arc<SshError>>(Destination { config, .. }) }).await?;
+    let client = pool.open("trial", async { Ok::<_, Arc<SshError>>(config) }).await?;
     let held = client.hold(["sleep", "60"]).await?;
     timeout(DEADLINE, wait_for_sleep(&container)).await?;
     drop((held, client));

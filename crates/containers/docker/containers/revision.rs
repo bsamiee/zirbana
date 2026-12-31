@@ -22,7 +22,6 @@ pub struct Revision {
 }
 
 impl Revision {
-    #[must_use]
     pub fn new(archives: &Path, digest: Digest) -> Self {
         let archive = archives.join(digest.digest()).with_added_extension("tar");
         Self { digest, archive, update: None }

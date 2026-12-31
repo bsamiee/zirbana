@@ -1,21 +1,49 @@
-use core::{assert_matches, error::Error, future::ready, pin::pin, time::Duration};
+use core::{assert_matches, error::Error, future::ready, ops::Deref, pin::pin, time::Duration};
 use std::{io, path::Path};
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use jiff::{SignedDuration, Timestamp};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana_backup::{Archive, ArchiveId, Capture, Expiry, Hold, Need, Policy, Problem, Pruned, Repository, RepositoryError, Store, Subject, Versions};
 use zirbana_faults::Failpoint;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct Archives {
+    pub repository: Repository,
+    pub subject: Subject,
+    pub source: NamedTempFile,
+}
+
+impl Archives {
+    pub fn new(store: Store) -> io::Result<Self> { Ok(Self { repository: Repository::new(store, "production"), subject: subject("orders"), source: file(b"archive")? }) }
+
+    pub fn capture(&self, slot: u64) -> Capture<'_, str> {
+        Capture { captured: Timestamp::UNIX_EPOCH + Duration::from_secs(slot), ..capture(&self.subject, Uuid::from_u128(slot.into()), self.source.path()) }
+    }
+
+    pub async fn saved<const COUNT: usize>(&self, slots: [u64; COUNT]) -> Result<[Archive; COUNT], RepositoryError> {
+        let saved = stream::iter(slots).then(async |slot| self.save(self.capture(slot)).await).try_collect::<Vec<_>>().await?;
+        saved.try_into().map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof).into())
+    }
+
+    pub async fn expire(&self) -> Result<Pruned, RepositoryError> { prune(self, &self.subject, Duration::ZERO).await }
+}
+
+impl Deref for Archives {
+    type Target = Repository;
+
+    fn deref(&self) -> &Repository { &self.repository }
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [CAPTURES]
 
-#[must_use]
 pub fn subject(name: &str) -> Subject { Subject { service: "postgres".to_owned(), name: name.to_owned() } }
 
-#[must_use]
 pub fn contents(length: usize) -> Vec<u8> { (1_u32..).flat_map(u32::to_le_bytes).take(length).collect() }
 
 pub fn file(contents: &[u8]) -> io::Result<NamedTempFile> {
@@ -24,7 +52,6 @@ pub fn file(contents: &[u8]) -> io::Result<NamedTempFile> {
     Ok(file)
 }
 
-#[must_use]
 pub const fn capture<'archive>(subject: &'archive Subject, id: Uuid, file: &'archive Path) -> Capture<'archive, str> {
     Capture { subject, id, captured: Timestamp::UNIX_EPOCH, expiry: Expiry::Scheduled, description: "primary", file, content_type: "application/x-tar", retain_until: None }
 }
@@ -33,23 +60,22 @@ pub async fn read(repository: &Repository, archive: &Archive) -> Result<Vec<u8>,
 
 // --- [RETENTION]
 
-pub async fn prune(repository: &Repository, subject: &Subject, keep: Duration) -> Result<Pruned<Need, RepositoryError>, RepositoryError> {
+pub async fn prune(repository: &Repository, subject: &Subject, keep: Duration) -> Result<Pruned, RepositoryError> {
     prune_by(repository, subject, Policy { keep, idle: Duration::MAX }, || true, |_| false).await
 }
 
-pub async fn prune_by(
-    repository: &Repository,
-    subject: &Subject,
-    policy: Policy,
-    admit: impl Fn() -> bool,
-    has_ended: impl Fn(Uuid) -> bool,
-) -> Result<Pruned<Need, RepositoryError>, RepositoryError> {
+pub async fn prune_by(repository: &Repository, subject: &Subject, policy: Policy, admit: impl Fn() -> bool, has_ended: impl Fn(Uuid) -> bool) -> Result<Pruned, RepositoryError> {
     let (admit, has_ended) = (|| ready(admit()), |request| ready(has_ended(request)));
     let mut pruning = pin!(repository.prune([subject], policy, &admit, &has_ended));
     pruning.next().await.map_or_else(|| Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()), |(_, pruned)| pruned)
 }
 
 // --- [STORE_CONTRACT]
+
+pub async fn a_store_keeps_what_a_backup_reports(store: Store, large: &[u8]) -> Result<(), RepositoryError> {
+    an_archive_keeps_its_first_contents("sequence/", store.clone()).await?;
+    a_cut_backup_keeps_what_it_reports(&Failpoint::off(), "kept", store.clone(), store, large).await
+}
 
 pub async fn a_cut_backup_keeps_what_it_reports(point: &Failpoint, prefix: &str, store: Store, interrupted: Store, large: &[u8]) -> Result<(), RepositoryError> {
     let [repository, interrupted] = [store, interrupted].map(|store| Repository::new(store, prefix));
@@ -84,7 +110,7 @@ pub async fn a_cut_backup_keeps_what_it_reports(point: &Failpoint, prefix: &str,
     Ok(())
 }
 
-pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Store) -> Result<(), RepositoryError> {
+async fn an_archive_keeps_its_first_contents(prefix: &str, store: Store) -> Result<(), RepositoryError> {
     let (repository, orders) = (Repository::new(store, prefix), subject("orders"));
     for length in [200_001, 1, 0] {
         let (id, original) = (Uuid::new_v4(), contents(length));
@@ -125,7 +151,7 @@ pub async fn a_lock_starts_with_the_upload_and_never_gets_shorter(store: Store, 
     }
     assert_eq!((save(week).await?.hold, hold().await?), (Some(whole(year)?), Some(whole(year)?)), "a repeated save");
     let (removed, end) = (repository.remove(&orders, &selected).await, whole(year)?);
-    assert_matches!(removed, Err(RepositoryError::Archive { problem: Problem::Held { hold }, .. }) if hold == end, "a locked archive");
+    assert_matches!(removed, Err(RepositoryError::Archive { problem: Problem::Needed(Need::Held(hold)), .. }) if hold == end, "a locked archive");
     let current = repository.list(Some(&orders), Versions::Current).await?.archives;
     assert!(current.iter().map(ArchiveId::from).any(|archive| archive == selected), "a refused removal hides the archive: {current:?}");
     assert!(read(&repository, &locked).await? == contents, "the locked archive differs from its file");

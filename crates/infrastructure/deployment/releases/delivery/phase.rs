@@ -1,3 +1,5 @@
+use std::error::Report;
+
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -26,22 +28,20 @@ pub enum Phase {
 }
 
 impl Phase {
-    #[must_use]
     pub fn of(outcome: &Outcome, endpoint: Option<Url>) -> Self {
         let unfinished = outcome.unfinished.iter().map(|(address, unfinished)| match unfinished {
-            Unfinished::Failed(error) => (0, Self::Failed(format!("{address}: {error}"))),
+            Unfinished::Failed(error) => (0, Self::Failed(format!("{address}: {}", Report::new(error)))),
             Unfinished::Withheld(needs) if needs.is_empty() => (2, Self::Failed(format!("the run stopped before {address}"))),
-            Unfinished::Pending(error) => (3, Self::Waiting(format!("{address}: {error}"))),
+            Unfinished::Pending(error) => (3, Self::Waiting(format!("{address}: {}", Report::new(error)))),
             Unfinished::Rolling(rollout) => (3, Self::Waiting(format!("{address}: {rollout}"))),
             Unfinished::Withheld(needs) => (4, Self::Waiting(format!("{address} needs {}", needs.keys().format(", ")))),
         });
-        let failures = outcome.failures.iter().map(|error| (1, Self::Failed(error.to_string())));
+        let failures = outcome.failures.iter().map(|error| (1, Self::Failed(Report::new(error).to_string())));
         unfinished.chain(failures).min_by_key(|(rank, _)| *rank).map_or(Self::Succeeded(endpoint), |(_, phase)| phase)
     }
 
     // --- [TRANSITIONS]
 
-    #[must_use]
     pub fn corrected(&self, release: &ReleaseState) -> Option<Self> {
         match (self, release) {
             (Self::Retired, _) | (Self::Succeeded(_), ReleaseState::Serving(_) | ReleaseState::Open | ReleaseState::Absent) => None,

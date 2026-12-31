@@ -13,7 +13,7 @@ use super::{Hardware, architecture};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct ResourceSku {
     pub name: String,
@@ -63,13 +63,13 @@ pub(crate) enum ResourceKind {
     Other,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Zones {
     pub zones: Vec<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub(crate) enum Restriction {
     Zone {
@@ -80,7 +80,7 @@ pub(crate) enum Restriction {
     Location,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Capability {
     name: String,
     value: Option<String>,

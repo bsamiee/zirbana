@@ -53,9 +53,9 @@ App `shop` with resource `db` gets database `shop_db`. Run `zirbana connect app:
 
 Without `structure`, the writer owns the database, can create tables and normally bypasses row security on its own tables. With `structure`, policies bind the writer, which can create temporary tables but cannot create permanent tables or `TRUNCATE` them. [`existing`](definition.md#031-databases_and_buckets) grants access to another owner's tables. Use `adopt` to take ownership.
 
-`adopt` hands over a database somebody made by hand, or one of another app, with all its objects. The former owners lose their rights there. Roles that hold rights of their own on its tables keep them and can still connect. Others who came in through `PUBLIC` cannot. Plans refuse an adoption that would take a role in use elsewhere: a superuser, or one with objects or rights in a second database. Take these away from the role first. A role the adoption brings in gets its new password once the database is taken over, so its former program works on after a run that stopped before. The next `apply` finishes an adoption that was interrupted. The plan has everybody who loses a database under `formerOwners`, and under `logins` what changes for each login that another environment has through a grant.
+`adopt` hands over a database somebody made by hand, or one of another app, with all its objects. The former owners lose their rights there. Roles that hold rights of their own on its tables keep them and can still connect. Others who came in through `PUBLIC` cannot. Plans refuse an adoption that would take a role in use elsewhere: a superuser, or one with objects or rights in a second database. Take these away from the role first. A role the adoption brings in gets its new password, or loses its login, once the database is taken over, so its former program works on after a run that stopped before. The next `apply` finishes an adoption that was interrupted. The plan has everybody who loses a database under `formerOwners`, and under `logins` what changes for each login that another environment has through a grant.
 
-After rotation, plans report the issued login separately from the original role. A replacement login needs a direct grant to inherit and assume its role without administering it. A missing grant or a password mismatch makes the login appear inactive. Plans list the attributes, memberships and databases of a role that nobody declared as separate fields, and say when a login has other session defaults than its role. A login of somebody else under the same name is refused before `apply` changes anything.
+After rotation, plans report the issued login separately from the original role. A replacement login needs a direct grant to inherit and assume its role without administering it. The state of a login names a missing grant (`membershipMismatch`) or another password (`drifted`), and a role of somebody else under its name (`foreign`). Plans list the attributes, memberships and databases of a role that nobody declared as separate fields, and say when a login has other session defaults than its role. A login of somebody else under the same name is refused before `apply` changes anything.
 
 `apply` restores managed grants and passwords. Replacement logins receive their role's connection limit and session defaults. The engine removes other memberships, direct grants and obsolete settings from those logins. It asks PgBouncer to reconnect affected sessions.
 
@@ -108,9 +108,10 @@ Plans show the steps of a schema change and its hazards. A saved plan fixes thos
 
 For an existing database, the engine compares the live catalog with the objects the files declare under the requested settings and extensions. It can skip the temporary server when the SQL filenames and bytes, live definitions and server inputs match the last successful apply, each release for which it kept something can still run, and no setting or extension change is pending. Partitions that are due are planned then too, without a comparison.
 
-Changes are rehearsed step by step on a copy without rows. The copy holds the definitions, extensions, settings and invalid indexes of the live one, and has to equal it. Tables whose partitions somebody else makes get one with the bounds of a real one. Extensions the image lacks are left out, and named when the comparison fails without them. Plans whose copy or rehearsal fails are refused with the step at fault, as nobody could say what it blocks. From the rehearsal, the plan states:
+Changes are rehearsed step by step on a copy without rows. The copy holds the definitions, extensions, settings and invalid indexes of the live one, and has to equal it. Constraints and indexes of a partition or an inheriting table have their own names there too, as they keep them when a step detaches it. Tables whose partitions somebody else makes get one with the bounds of a real one. Extensions the image lacks are left out, and named when the comparison fails without them. Plans whose copy or rehearsal fails are refused with the step at fault, as nobody could say what it blocks. From the rehearsal, the plan states:
 - What each step blocks, and whether it scans, builds, fills or rewrites an object of how many bytes
 - Disk that rewrites and backfills need at most at one time. Plans are refused when a server of the environment has less
+- Sizes of the tables as they are now, also when `apply` runs a saved plan. Steps that are done need no more space
 - Tables that get an index and new materialized views, whose size PostgreSQL cannot tell before they are built
 - Partitions the run creates, and tables whose declared partitions need more locks than the server has
 - Whether each release that somebody still needs works with the database afterwards, and which unique keys and checks it loses
@@ -132,7 +133,7 @@ Unresolved schema comparisons or rehearsals prevent any change. Rehearsal cannot
 
 ### [03.3]-[EXECUTION]
 
-After preparing the database, `apply` takes a lock on its schema, reads the live catalog and the recorded renames, finds the step the database has reached and runs the ones after it. The rehearsal noted the state behind each step, so nothing is compared a second time. Someone else's change since the plan gives a state that no step reaches, and `apply` refuses it. A plan that is applied again after it ended changes nothing.
+After preparing the database, `apply` takes a lock on its schema, reads the live catalog and the recorded renames, finds the step the database has reached and runs the ones after it. The rehearsal noted the state behind each step, so nothing is compared a second time. Someone else's change since the plan gives a state that no step reaches, and `apply` refuses it. Objects that an adoption left out of the schema are no part of these states, so their owner can change them. A plan that is applied again after it ended changes nothing.
 
 At an endpoint, extensions and settings change behind the same lock, in one transaction before the first step. A refusal leaves them as they were. The login of an endpoint cannot read the files of the server. When a time zone or date style stands there alone, the engine converts values as if it were UTC and `ISO, MDY`, so state both for the database or the role. Poolers that share sessions between clients cannot hold the lock, so the engine refuses their address.
 
@@ -142,11 +143,11 @@ Steps that open [renames](#037-renames) and fill their columns come first, and t
 3. Change objects that depend on each other in one transaction. Additions confined to new top-level objects commit in groups of 64 statements
 4. Build eligible indexes concurrently and validate eligible constraints separately
 
-After the last step, the engine compares the catalog with the rehearsed one. It records the digest of the SQL filenames and bytes in the database, with everything a release of these files can name, and creates missing [partitions](#036-partitions). PgBouncer reconnects and waits up to 30 seconds for active transactions. Connections that are busy for longer are replaced when their transaction ends.
+After the last step, the engine compares the catalog with the rehearsed one. If somebody changed it meanwhile, `apply` fails with the statements that are missing for the declared schema. It records the digest of the SQL filenames and bytes in the database, with everything a release of these files can name, and creates missing [partitions](#036-partitions). PgBouncer reconnects and waits up to 30 seconds for active transactions. Connections that are busy for longer are replaced when their transaction ends.
 
 Unrelated objects change in transactions of their own, so rewriting one table holds no lock on another. Objects that replace each other share a transaction, such as policies of one table or its former and new primary key. Transactions that add columns and tables come first, then those that change routines, then removals, as PostgreSQL does not know which columns the text of a function names.
 
-Constraints, indexes, statistics, triggers, rules, policies and owned sequences with a new name and an unchanged definition are renamed, so an index keeps its file.
+Constraints, indexes, statistics, triggers, rules, policies and owned sequences with a new name and an unchanged definition are renamed, so an index keeps its file. Indexes and keys that a partition has from its table are no part of the comparison. A new database gives them PostgreSQL's names, also where a file states others.
 
 New materialized views take the names of the former ones in a short transaction, together with the views that read them. If the new definition reads something else the same apply changes, PostgreSQL fills it inside the transaction and its readers wait. A key takes over its new index the same way, and builds it inside the transaction when one of its columns changes too. Whether a materialized view holds rows is up to the app: one declared `WITH NO DATA` stays filled once somebody refreshed it, also under another definition.
 
@@ -215,7 +216,7 @@ If a statement fails, the engine reports it with its error, whoever was in the w
 
 Execution or reconnect errors prevent starting the new app version, even when the catalog matches. A [worker interruption](releases.md#031-results) can prevent the report. Earlier commits remain. Correct the cause and rerun `apply`, which goes on after the last step that ended. A failed index build drops its [invalid index](https://www.postgresql.org/docs/19/sql-createindex.html), as a unique one would refuse duplicates already. A killed one leaves it to the next `apply`, which drops it first.
 
-To resume a saved plan for a live schema, the remaining groups must match the end of the reviewed sequence. The engine compares the target catalog and the recorded definitions of objects at risk. New hazards, new locks, a change in lock order or another answer for a release that is still needed require another plan. Nobody uses a database whose first deployment stopped, so locks do not matter there.
+Saved plans hold each step with the state of the schema behind it. `apply` finds the state of the live database among them and runs the steps after it, without comparing or rehearsing anything again. Another plan is required when the database is in none of these states, when the SQL files differ, or when a release that needs the database since then would not work with the new schema. A plan for a new database holds filenames alone, so an interrupted first deployment is rehearsed from its beginning to find the state it reached.
 
 ### [03.6]-[PARTITIONS]
 
@@ -425,6 +426,7 @@ Restarts end sessions for every database on the instance. Plans report `interrup
 3. Restart members that follow, one after the other, and then copy the data to new ones together
 4. Write the settings of the writer, and wait until every standby streams from it
 5. Let standbys vote. The record of the cluster gets the quorum once the server has proven it
+6. Restart standbys for limits that fell, such as `max_connections`, one after the other
 
 On the machine of each member, the unit `<instance>.member` starts the server, judges whether it may write and copies what it lacks. It goes on when `apply` ends. A copy that takes longer than the step does not start again with the next `apply`.
 
@@ -434,7 +436,9 @@ On the machine of each member, the unit `<instance>.member` starts the server, j
 - Plans and `drift` name a member's unit that was stopped, disabled, changed or removed by hand
 - `apply` repairs such a unit without touching the server
 - Plans and `drift` also say when the server of a member has lost its data or waits for the others
-- Every member states the same connection and worker limits, so a promotion alone needs no restart
+- Every member has the same settings, so a promotion alone needs no restart
+- Lower connection and worker limits restart the writer first, and each standby once it has replayed that. Plans name both restarts
+- Until then, a standby runs and starts with the former limits, as PostgreSQL refuses to replay their WAL with less
 - With a lower `count`, the writer stays, and then who follows it. Servers that leave end, and the writer keeps no log for them. Their volumes stay
 - Delete such a volume by its address, such as `destroy production --delete instance:main/machine:web2`
 - `destroy` refuses the volume of a server that writes or follows, unless the data of the whole instance goes too
@@ -492,7 +496,10 @@ zirbana database promote production main --apply
 - `machine drain` and updates of a machine switch over in the same way first
 - While no standby may take over, the election is held again for 3 minutes
 - After that, nothing is promoted, the alert opens, and the engine tries to start the lost machine or the failed server again
-- Former writers that return follow the new one
+- Standbys keep the log that the archive of their writer lacks, up to half of what their disk has left
+- After a takeover, the new writer archives this log, also when the store answers only later. Instants of such an outage so stay in reach
+- Past that half, a standby drops the oldest log. `recovery-point-late` has opened long before, once changes were older than `recoveryPointObjective`
+- Former writers that return follow the new one, and archive nothing meanwhile
 - Before the data of a former writer is rewound or copied, `database status` keeps the commits it alone has, with their time and tables
 - With them it keeps which messages another database accepted, whose jobs run without their rows, and which nobody else has, whose jobs never run
 - Other programs of a returning machine start before its former writer follows. `machine status` names one that cannot, and the controller retries it
@@ -508,7 +515,7 @@ List extension names under `extensions`, or use `{ name, version }` to pin a ver
 - Unpinned extensions follow the default in the server catalog. Plans report an extension update's interruption as `unknown`
 - Plans can list indexes that depend on an updated extension under `outdatedIndexes`
 - `zirbana reindex` rebuilds outdated indexes locally. Use `zirbana reindex production` for a deployment on your machines
-- Pass `--instance` and `--database` together to select one database
+- Pass `--database main/shop_db` to select one database
 - Reindexing an exclusion constraint can block its table
 - Extension updates leave generated values and materialized views as stored. Follow the extension's release notes for rewrites and refreshes
 - `pg_cron` and `pg_net` each bind to one database per server. That binding stays with a retained database
@@ -612,7 +619,7 @@ For suppliers with `admits`, the engine allows connections from whatever uses th
 - Allowed addresses at Neon belong to a project. After a restore they apply to the former server too, as it shares the project
 - `existing` leaves access rules in place and refuses a declared range they exclude
 
-Database work can [add the operator's address](../../crates/databases/managed-databases/README.md#051-this_computer) temporarily, even during a deletion plan. The engine takes that address out again after success, failure, cancellation or timeout, and keeps rules that others added meanwhile. Cleanup can outlast the command deadline. If cleanup fails, the command reports it alongside any database error. An interruption can leave the temporary address until the next apply.
+Database work can [add the operator's address](../../crates/databases/managed-databases/README.md#051-one_server) temporarily, even during a deletion plan. The engine takes that address out again after success, failure, cancellation or timeout, and keeps rules that others added meanwhile. Cleanup can outlast the command deadline. If cleanup fails, the command reports it alongside any database error. An interruption can leave the temporary address until the next apply.
 
 RDS uses `securityGroups`. Supply groups that grant access to the apps' machines and to the operator. Omitting the field uses the default group of the VPC. That group admits its own members, and the plan warns that its rules may admit others.
 
@@ -698,6 +705,8 @@ Types say what the driver delivers. Columns can be null unless [PostgreSQL prove
 ## [08]-[NOT_BUILT]
 
 - `apply` changes no schema on hosted servers yet. The [library](../../crates/databases/postgres/README.md#041-one_login) does, with one login
+- `pg_dump` makes no copy for a [rehearsal](#032-plan). It locks every table and fails where the login has no rights to one of another role
+- Its script has no statement from one definition to the next either, so the comparison writes each definition itself
 - Give change streams a snapshot and matching WAL position. Acknowledge commits after the consumer stores them
 - Bound slot retention to protect the primary's disk. A lost slot requires a new snapshot
 - Major upgrades need the [movement protocol](backup-and-movement.md#08-not_built), including a retained source and an explicit cutover

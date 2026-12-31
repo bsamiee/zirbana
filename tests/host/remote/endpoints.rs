@@ -14,8 +14,8 @@ use zirbana_postgres::schema::changes::Step;
 use zirbana_postgres_tests::{OwnServer, image, login};
 use zirbana_provisioning::graph::Change;
 
-use crate::support::deployment::{Deployment, WITHIN, app, internet, unrouted};
-use crate::support::{Report, succeeded};
+use crate::support::deployment::{Deployment, app, internet, unrouted};
+use crate::support::{Report, WITHIN, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +36,7 @@ const CONTENTS: &str = "SELECT concat_ws(' ', (SELECT string_agg(concat_ws('.', 
     current_setting('statement_timeout'), current_setting('work_mem'))";
 
 fn define(shop: &Deployment, word: &str, sql: &str) -> io::Result<()> {
-    [&shop.author, &shop.runner].into_iter().map(|checkout| checkout.path().join("sql")).try_for_each(|folder| {
+    [&shop.root, &shop.runner].into_iter().map(|checkout| checkout.path().join("sql")).try_for_each(|folder| {
         fs_err::create_dir_all(&folder)?;
         fs_err::write(folder.join("orders.sql"), sql)
     })?;
@@ -49,7 +49,7 @@ fn define(shop: &Deployment, word: &str, sql: &str) -> io::Result<()> {
 
 fn steps(plan: Reviewed) -> Result<Vec<Step>, Box<dyn Error>> {
     let change = plan.changes.into_iter().find(|change| change.address.to_string() == DATABASE).ok_or("the plan names no change of the database")?;
-    let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/database/schema/changes/change/steps/changes/steps"));
+    let steps = change.observed.as_ref().and_then(|observed| observed.pointer("/database/schema/changes/change/steps"));
     Ok(read(steps.ok_or("the plan shows no statement")?.to_string().as_bytes())?)
 }
 
@@ -69,7 +69,7 @@ async fn a_database_another_team_runs_gets_the_reviewed_schema_keeps_what_nobody
 
     let mut shop = Deployment::start("elsewhere").await?;
     let url = format!("postgresql://billing:indigo@127.0.0.1:{port}/orders?sslmode=disable");
-    shop.credentials.extend([("DOCKER_HOST".to_owned(), format!("unix://{}", engine_socket()?.display())), ("ORDERS_DB".to_owned(), url)]);
+    shop.author.credentials.extend([("DOCKER_HOST".to_owned(), format!("unix://{}", engine_socket()?.display())), ("ORDERS_DB".to_owned(), url)]);
     let before = contents().await?;
     define(&shop, "first", ORDERS)?;
     let reviewed = read::<Reviewed>(shop.saved(&["plan", "--json", "production"]).await?.as_bytes())?;

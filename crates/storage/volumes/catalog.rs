@@ -23,7 +23,7 @@ use crate::versions::Versions;
 
 // --- [VOLUMES]
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, strum::EnumTryAs)]
 pub enum Volume {
     Data(Data),
     Versions(Versions),
@@ -37,10 +37,16 @@ impl Volume {
         }
     }
 
-    #[must_use]
     pub fn directory(&self) -> PathBuf {
         match self {
             Self::Data(Data { directory, .. }) | Self::Versions(Versions { directory }) => directory.path(),
+        }
+    }
+
+    pub async fn permit(&self, permissions: &Permissions) -> Result<(), VolumeError> {
+        match self {
+            Self::Data(data) => data.permit(permissions).await,
+            Self::Versions(versions) => versions.permit(permissions).await,
         }
     }
 }
@@ -73,7 +79,6 @@ pub struct Catalog<T> {
 impl<T> Catalog<T> {
     pub fn owners(&self) -> impl Iterator<Item = (&str, &T)> { self.volumes.iter().filter_map(|(name, listed)| Some((name.as_str(), listed.owner.as_ref()?))) }
 
-    #[must_use]
     pub fn owner(&self, name: &str) -> Option<&T> { self.volumes.get(name)?.owner.as_ref() }
 
     pub fn unrecorded(&self) -> impl Iterator<Item = &str> { self.volumes.iter().filter(|(_, listed)| listed.owner.is_none()).map(|(name, _)| name.as_str()) }
@@ -161,7 +166,6 @@ pub struct OwnedEntry<T> {
 }
 
 impl<T> OwnedEntry<T> {
-    #[must_use]
     pub fn volume(self) -> Volume { self.volume }
 }
 
@@ -246,6 +250,21 @@ impl Mount {
         Ledger::while_locked(machine, &self.path.join(CATALOG), Access::Create, working).await
     }
 
+    pub async fn volume(&self, machine: &Machine, id: Uuid) -> Result<Option<Volume>, VolumeError> {
+        let machine = machine.root();
+        self.filesystem(&machine).await?;
+        let place = Directory { machine, mount: self.path.clone(), id, name: id.to_string() };
+        let opening = async |Record { name, folders, .. }: Record, _: Ledger| {
+            let directory = Directory { name, ..place.clone() };
+            let folders = folders.ok_or_else(|| directory.refused(VolumeRefusal::Removing))?;
+            Ok::<_, VolumeError>(Volume::new(directory, &folders))
+        };
+        match place.while_locked(Access::Read, opening).await {
+            Err(VolumeError::Volume { refusal: VolumeRefusal::Missing, .. }) => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+
     pub async fn volumes<T: DeserializeOwned>(&self, machine: &Machine) -> Result<BTreeMap<Uuid, Listing<T>>, VolumeError> {
         let machine = &machine.root();
         self.filesystem(machine).await?;
@@ -288,10 +307,10 @@ impl Mount {
                 printf '%b\000' "$path"
             done"#;
         let exports = match &self.source {
-            Source::Device(_) => machine.exec(shell(EXPORTED)).await?,
+            Source::Device(_) => machine.records::<1>("exports of a machine", shell(EXPORTED)).await?,
             Source::Nfs(_) => Vec::new(),
         };
-        let is_exported = machine.records::<1>("exports of a machine", &exports)?.into_iter().any(|[path]| self.path.starts_with(OsStr::from_bytes(path)));
+        let is_exported = exports.iter().any(|[path]| self.path.starts_with(OsStr::from_bytes(path)));
         (!is_exported).ok_or_else(|| VolumeError::Mount { host: machine.host().into_owned(), path: self.path.clone(), refusal: MountRefusal::Exported })
     }
 }

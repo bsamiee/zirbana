@@ -11,6 +11,7 @@ use crate::environment::Environment;
 use crate::errors::{Pointer, Refusal, Segment, Site, Subject};
 use crate::project::Document;
 use crate::reference::{Address, LOCAL};
+use crate::values::View;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,12 +48,10 @@ impl Serialize for SourceMap {
 }
 
 impl SourceMap {
-    #[must_use]
     pub fn position(&self, pointer: &Pointer) -> Option<&Position> {
         iter::successors(Some(pointer.0.as_slice()), |steps| steps.split_last().map(|(_, parent)| parent)).find_map(|prefix| self.0.get(prefix))
     }
 
-    #[must_use]
     pub fn shape(&self, error: &serde_path_to_error::Error<serde_json::Error>) -> Option<&Position> {
         let path = error.path().iter().map_while(|segment| match segment {
             serde_path_to_error::Segment::Seq { index } => Some(Segment::Index(*index)),
@@ -62,10 +61,10 @@ impl SourceMap {
         self.position(&Pointer(path.collect()))
     }
 
-    #[must_use]
     pub fn locate(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> NEVec<Diagnostic> {
-        let others = document.environments.iter().rev().filter(|_| environment.is_none()).flat_map(|environment| environment.declarations().into_iter().rev());
-        let declared = others.chain(document.declarations(environment).into_iter().rev()).map(|declaration| (declaration.address, declaration.at)).collect::<BTreeMap<_, _>>();
+        let views = environment.map_or_else(|| document.views().collect(), |environment| vec![View { document, environment: Some(environment) }]);
+        let declarations = views.into_iter().rev().flat_map(|view| view.declarations().into_iter().rev());
+        let declared = declarations.map(|declaration| (declaration.address, declaration.at)).collect::<BTreeMap<_, _>>();
         let within = environment.map(|environment| Address::from(&environment.id));
         let position = |site: &Site| self.position(&pointer(&declared, within.as_ref(), site));
         refusals

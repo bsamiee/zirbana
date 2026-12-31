@@ -12,7 +12,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::{app::App, names::Name};
-use zirbana_configuration::{Inputs, Library, ProjectError, Reader, SourceTree, Toolchain, Written};
+use zirbana_configuration::{Inputs, Language, Library, ProjectError, Reader, SourceTree, Toolchain, Written};
 
 use super::{Failure, ROOT, document, run_command, write_files};
 
@@ -123,7 +123,7 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<Reader, Failu
 #[case::entry_file_that_cannot_import_it_yet(&[("tsconfig.worker.json", r#"{ "files": ["worker/main.ts"] }"#), ("worker/main.ts", "")], "worker/zirbana/resources.ts", None)]
 #[case::folder_a_workspace_project_includes(&[("../../tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("src/main.ts", "")], "src/zirbana/resources.ts", Some("../../tsconfig.json"))]
 #[case::workspace_project_that_leaves_the_app_out(&[("../../tsconfig.json", r#"{ "include": ["packages/*/src"] }"#), ("main.ts", "")], "zirbana/resources.ts", None)]
-#[case::project_of_javascript_alone(&[("jsconfig.json", r#"{ "include": ["lib"] }"#)], "lib/zirbana/resources.js", Some("jsconfig.json"))]
+#[case::project_of_javascript_alone(&[("jsconfig.json", r#"{ "include": ["lib"] }"#)], "lib/zirbana/resources.ts", Some("jsconfig.json"))]
 #[tokio::test]
 async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: &[(&str, &str)], #[case] want: &str, #[case] config: Option<&str>) -> Result<(), Failure> {
     let ((_temp, root), app) = (tree(files)?, app("portfolio", &source("tsconfig.json"))?);
@@ -151,6 +151,22 @@ async fn generated_modules_import_each_other_as_the_compiler_of_the_app_allows(#
 }
 
 #[rstest]
+#[case::checks_without_the_option("jsconfig.json", r#"{ "compilerOptions": { "checkJs": true } }"#, false, Some("apps/portfolio/jsconfig.json"))]
+#[case::checks_that_a_folder_above_states("../../jsconfig.json", r#"{ "compilerOptions": { "checkJs": true }, "include": ["apps"] }"#, false, Some("jsconfig.json"))]
+#[case::checks_above_that_leave_the_app_out("../../jsconfig.json", r#"{ "compilerOptions": { "checkJs": true }, "include": ["packages"] }"#, false, None)]
+#[case::checks_with_the_option("jsconfig.json", r#"{ "compilerOptions": { "checkJs": true, "allowImportingTsExtensions": true } }"#, false, None)]
+#[case::scripts_nobody_checks("jsconfig.json", "{}", false, None)]
+#[case::site_whose_reader_is_a_script("jsconfig.json", r#"{ "compilerOptions": { "checkJs": true } }"#, true, None)]
+#[tokio::test]
+async fn a_javascript_project_is_named_when_it_refuses_the_files_it_has_to_import(#[case] config: &str, #[case] text: &str, #[case] is_site: bool, #[case] want: Option<&str>) -> Result<(), Failure> {
+    let node = source("jsconfig.json");
+    let source = if is_site { json!({ "files": { "folder": "dist", "from": node } }) } else { node };
+    let reader = located(&[(config, text), ("main.js", "")], &source).await?;
+    assert_eq!((reader.language, reader.features.contains("allowImportingTsExtensions"), reader.incomplete_config.as_deref()), (Language::JavaScript, true, want.map(Path::new)), "{text}");
+    Ok(())
+}
+
+#[rstest]
 #[case::source_folder_before_a_flat_package("[project]\nname = \"My.App--Name\"", &["my_app_name/__init__.py", "src/my_app_name/__init__.py", "main.py"], "src/my_app_name")]
 #[case::installed_package_nobody_wrote_yet("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "src/my_api")]
 #[case::uv_namespace(
@@ -171,7 +187,8 @@ async fn generated_modules_import_each_other_as_the_compiler_of_the_app_allows(#
     &["python/geo/__init__.py", "tests/__init__.py"], "python/geo"
 )]
 #[case::scripts_in_a_source_folder("[project]\nname = \"desk\"", &["src/main.py", "setup.py"], "src")]
-#[case::project_uv_leaves_uninstalled("[build-system]\n\n[project]\nname = \"desk\"\n\n[tool.uv]\npackage = false", &["main.py"], "")]
+#[case::poetry_project_that_states_no_mode("[tool.poetry]\nname = \"my-api\"", &[], "src/my_api")]
+#[case::project_uv_leaves_uninstalled("[build-system]\n\n[project]\nname = \"desk\"\n\n[tool.poetry]\n\n[tool.uv]\npackage = false", &["main.py"], "")]
 #[tokio::test]
 async fn a_python_app_finds_its_package_beside_the_code_that_imports_it(#[case] project: &str, #[case] files: &[&str], #[case] want: &str) -> Result<(), Failure> {
     let file = located(&beside(("pyproject.toml", project), files), &source("pyproject.toml")).await?;
@@ -282,6 +299,22 @@ async fn a_python_app_shares_the_records_that_its_library_brings(#[case] lock: &
     Ok(())
 }
 
+#[rstest]
+#[case::without_a_lockfile(&[], Library::Referenced, &["httpx2", "zirbana"])]
+#[case::beside_a_lockfile(&[("uv.lock", package!(""))], Library::Embedded, &[])]
+#[case::below_the_lockfile_of_a_workspace(&[("../../uv.lock", package!(""))], Library::Referenced, &["httpx2", "zirbana"])]
+#[tokio::test]
+async fn a_python_app_and_its_clients_count_on_requirements_only_where_a_build_installs_them(
+    #[case] lockfiles: &[(&str, &str)],
+    #[case] library: Library,
+    #[case] features: &[&str],
+) -> Result<(), Failure> {
+    let project = [("pyproject.toml", "[project]\nname = \"desk\""), ("requirements.txt", "httpx2==1.0.0 --hash=sha256:00\nzirbana==1.0.0 --hash=sha256:00\n")];
+    let reader = located(&[project.as_slice(), lockfiles].concat(), &source("pyproject.toml")).await?;
+    assert_eq!((reader.library, reader.features), (library, features.iter().map(|&feature| feature.to_owned()).collect()), "{lockfiles:?}");
+    Ok(())
+}
+
 // --- [REFUSALS]
 
 #[rstest]
@@ -318,6 +351,7 @@ async fn private_feed_components_cannot_change_a_discovery_diagnostic(#[case] re
 #[case::manifest_of_another_form(&[("package.json", r#"{ "dependencies": ["zirbana"] }"#)], &["package manifest"])]
 #[case::setting_of_another_type(&[("pyproject.toml", "[tool.uv.build-backend]\nmodule-root = 3")], &["`tool.uv.build-backend.module-root`", "string"])]
 #[case::installed_scripts_without_a_package(&[("pyproject.toml", "[build-system]\n\n[project]\nname = \"desk\""), ("main.py", "")], &["no package", "`tool.uv.package = false`"])]
+#[case::scripts_that_poetry_would_install_without_a_package(&[("pyproject.toml", "[tool.poetry]\nname = \"desk\""), ("main.py", "")], &["no package", "`tool.poetry.package-mode = false`"])]
 #[case::wheel_that_would_leave_the_file_out(
     &[("pyproject.toml", "[build-system]\n\n[tool.setuptools]\npackages = [\"desk\"]"), ("desk/__init__.py", "")],
     &["`desk.app_resources`", "`tool.setuptools.packages`"]
@@ -643,7 +677,7 @@ async fn a_build_from_another_tree_reads_projects_there_and_served_folders_in_th
     let apps = [app("built", &source("Cargo.toml"))?, app("served", &json!({ "files": { "folder": format!("{FOLDER}/public") } }))?];
     let located = SourceTree { build_root: Some(&build), ..source_tree(&root) }.locate(&apps, |_, _| None).await?;
     let paths = located.into_iter().map(|(_, reader)| reader.map(|reader| reader.path)).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(paths, ["src/resources/mod.rs", "public/zirbana/resources.js"].map(|path| Path::new(FOLDER).join(path)));
+    assert_eq!(paths, ["src/resources/mod.rs", "public/zirbana/resources.ts"].map(|path| Path::new(FOLDER).join(path)));
     Ok(())
 }
 

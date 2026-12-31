@@ -6,7 +6,7 @@ use zirbana::network::Provider;
 use zirbana::reference::{Id, Kind, Origin, Rewriter};
 use zirbana_virtual_networks::topology::{PartSpec, RouteTarget};
 
-use super::{Infrastructure, Rewrite};
+use super::{Infrastructure, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,6 +24,8 @@ impl NetworkPart {
     pub(crate) fn destinations(&self) -> impl Iterator<Item = IpNet> {
         if let PartSpec::RouteTable { routes } = &self.spec { Some(routes) } else { None }.into_iter().flat_map(BTreeMap::keys).copied()
     }
+
+    pub(crate) const fn has_object(&self) -> bool { matches!(self.spec, PartSpec::Network { .. } | PartSpec::Subnet { .. } | PartSpec::NatGateway { .. }) }
 
     pub(crate) const fn is_empty_table(&self) -> bool { matches!(&self.spec, PartSpec::RouteTable { routes } if routes.is_empty()) }
 }
@@ -48,10 +50,9 @@ impl zirbana::reference::Rewrite<Infrastructure> for NetworkPart {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Copy)]
 pub struct NetworkDetails {
-    pub default: bool,
+    pub default: bool = false,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

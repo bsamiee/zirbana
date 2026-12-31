@@ -11,8 +11,8 @@ path = "main.rs"
 
 [dev-dependencies]
 async-trait.workspace = true
-derive_more = { workspace = true, features = ["debug", "display"] }
-futures = { workspace = true, features = ["alloc"] }
+derive_more = { workspace = true, features = ["debug"] }
+futures.workspace = true
 jiff.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true

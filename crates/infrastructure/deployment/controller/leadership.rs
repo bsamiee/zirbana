@@ -17,8 +17,9 @@ use super::scaling::Scaler;
 use super::{Controller, changes, every};
 use crate::DeploymentError;
 use crate::host::Run;
-use crate::observation::monitoring::{self, ControllerHealth};
-use crate::releases::runs::{self, Deployed};
+use crate::observation::monitoring::ControllerHealth;
+use crate::operator::Context;
+use crate::releases::runs::source::Deployed;
 use crate::state::Snapshot;
 use crate::state::controllers::{Duty, Enrollment, Fleet, Session};
 
@@ -34,7 +35,7 @@ pub(super) struct Leader<'controller> {
 
 impl Leader<'_> {
     async fn work(&self, run: &Run) {
-        let lease = self.controller.leadership.lease;
+        let lease = self.controller.fleet.main.lease;
         let (confirmed, cancellation) = (watch::Sender::new(None), CancellationToken::new());
         let worker = run.clone().with_cancellation(cancellation.clone());
         let duties = join_all(Duty::lanes().map(|lane| self.take_turns(&worker, lane)));
@@ -82,23 +83,23 @@ impl Leader<'_> {
         let Deployed { document, host, .. } = &*deployed;
         let failures = self.controller.leading.borrow().as_ref().map_or_default(|schedule| schedule.overdue(at));
         let waiting = state.operations.iter().filter_map(|(subject, record)| match subject.segments() {
-            [Segment::Machine(machine)] => Some((machine.clone(), record.open()?.waiting.clone()?)),
+            [Segment::Machine(machine)] => Some((machine.clone(), record.open()?.waiting()?)),
             _ => None,
         });
         let is_lasting = |since: Timestamp| Duration::try_from(at.duration_since(since)).is_ok_and(|age| age >= self.controller.period());
         let unmet = self.controller.unmet.borrow().iter().filter(|(_, unmet)| is_lasting(unmet.since)).map(|(process, unmet)| (process.clone(), unmet.clone())).collect();
         let health = ControllerHealth { session: self.session, through: at, failures, unmet, waiting: waiting.collect() };
-        monitoring::controller(run, document, &self.controller.configuration.environment, host, health).await
+        Context::new(run, host, document).operator(&self.controller.configuration.environment)?.review_controllers(health).await
     }
 
     // --- [CONDITIONS]
 
     pub(super) async fn deployed(&self, run: &Run) -> Result<Option<(Arc<Deployed>, Snapshot)>, DeploymentError> {
-        let Controller { configuration, document, host, connection, .. } = self.controller;
+        let operator = self.controller.operator(run)?;
         run.bounded(async || {
-            let fleet = connection.current();
+            let fleet = &self.controller.fleet;
             let state = fleet.state().await?;
-            let deployed = runs::deployment(document, &configuration.environment, &fleet.main, host, &state, &mut *self.release.lock().await).await?;
+            let deployed = operator.deployment(&fleet.main, &state, &mut *self.release.lock().await).await?;
             Ok(deployed.map(|deployed| (deployed, state)))
         })
         .await
@@ -115,13 +116,13 @@ impl Controller {
     pub(super) async fn stand_by(&self, run: Run, enrollments: impl Stream<Item = Enrollment>) {
         let electing = enrollments.take_until(run.interrupted()).for_each(async |enrollment| {
             let Some((machine, _)) = self.member(&enrollment) else { return };
-            let claim = match self.leadership.claim(Scope::everything(), &self.host.claimant(machine.name())).await {
+            let claim = match self.fleet.leadership().claim(Scope::everything(), &self.host.claimant(machine.name())).await {
                 Err(StateFailure::Held { .. }) => return,
                 claimed => claimed.map_err(DeploymentError::from),
             };
-            let Some((claim, session)) = self.report("claim leadership", claim).zip(self.connection.current().session(&enrollment)) else { return };
+            let Some((claim, session)) = self.report("claim leadership", claim).zip(self.fleet.session(&enrollment)) else { return };
             tracing::info!(environment = %self.configuration.environment, %machine, "controller acquired leadership");
-            self.leading.send_replace(Some(Schedule::new(self.leadership.lease, Instant::now())));
+            self.leading.send_replace(Some(Schedule::new(self.fleet.main.lease, Instant::now())));
             Leader { controller: self, claim: &claim, session, release: Mutex::default(), scaler: Mutex::default() }.work(&run).await;
             self.leading.send_replace(None);
             self.unmet.send_replace(BTreeMap::new());

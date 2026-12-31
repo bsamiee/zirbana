@@ -1,5 +1,3 @@
-experimental = ["setup-scripts"]
-
 # --- [PROFILES] -------------------------------------------------------------------------
 
 # --- [DEFAULT]
@@ -32,67 +30,9 @@ filter           = "test(/^remote::scaling::a_tenfold_peak/)"
 threads-required = "num-test-threads"
 
 [[profile.host.overrides]]
-filter           = "test(/^(runtime::interruption::|remote::(clusters::|interruption::a_release_killed|scaling::)|host::(replacement::|helpers::interrupted_readiness_probes))/) | (package(zirbana-k3s-tests) & test(/^host::upgrade::/))"
+filter           = "test(/^(runtime::interruption::|remote::(clusters::|interruption::a_release_killed|scaling::))/) | (package(zirbana-docker) & test(/^host::(replacement::|helpers::interrupted_readiness_probes)/)) | (package(zirbana-k3s-tests) & test(/^host::(replacement|upgrade)::/))"
 threads-required = 4
 
 [[profile.host.overrides]]
 filter           = "binary(host) | (package(zirbana-kubernetes-tests) & test(/^host::nodes::/)) | (package(zirbana-k3s-tests) & test(/^host::/))"
 threads-required = 2
-
-[[profile.host.scripts]]
-filter = "binary(host) & not test(/^platform::/)"
-setup  = "images"
-
-[[profile.host.scripts]]
-filter = "((package(zirbana-firewall) | package(zirbana-mesh-networks) | package(zirbana-volumes)) & test(/^host::/)) | (package(zirbana-build) & test(/^host::registry::an_engine_receives/))"
-setup  = "machines"
-
-[[profile.host.scripts]]
-filter = "test(/^remote::/)"
-setup  = "services"
-
-[[profile.host.scripts]]
-filter = "package(zirbana-k3s-tests) | test(/^remote::clusters::/)"
-setup  = "clusters"
-
-[[profile.host.scripts]]
-filter = "package(zirbana-kubernetes-tests)"
-setup  = "kubernetes"
-
-[[profile.host.scripts]]
-filter = "package(zirbana-build)"
-setup  = "toolchains"
-
-[[profile.host.scripts]]
-filter = "package(zirbana-postgres) | package(zirbana-jobs-tests) | package(zirbana-state-tests) | test(/^(database::jobs_sdk|remote|runtime::stores)::/)"
-setup  = "postgres"
-
-# --- [SCRIPTS] --------------------------------------------------------------------------
-
-[scripts.setup.images]
-command      = { command-line = "tests/crates/containers/docker/images.sh", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-[scripts.setup.machines]
-command      = { command-line = "tests/crates/containers/docker/machines.sh", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-[scripts.setup.services]
-command      = { command-line = "tests/crates/containers/docker/machines.sh images", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 15 }
-
-[scripts.setup.clusters]
-command      = { command-line = "tests/crates/containers/docker/machines.sh clusters", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-[scripts.setup.kubernetes]
-command      = { command-line = "tests/crates/containers/kubernetes/cluster.sh", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-[scripts.setup.toolchains]
-command      = { command-line = "tests/crates/containers/docker/images.sh crates/containers/build/images.toml", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 10 }
-
-[scripts.setup.postgres]
-command      = { command-line = "tests/crates/databases/postgres/server.sh", relative-to = "workspace-root" }
-slow-timeout = { period = "60s", terminate-after = 2 }

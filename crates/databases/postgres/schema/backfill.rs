@@ -82,7 +82,6 @@ struct Progress {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'step> Backfill<'step> {
-    #[must_use]
     pub const fn new(relation: &'step str, columns: &'step [Fill], lock_timeout: Duration) -> Self { Self { relation, columns, lock_timeout, blocks: NonZero::<u32>::MIN, written: None } }
 
     pub async fn run(mut self, connection: &mut PgConnection, standstill: Duration, mut report: impl FnMut(&Batch)) -> Result<Outcome, PostgresError> {

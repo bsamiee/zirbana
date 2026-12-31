@@ -4,11 +4,11 @@ Types record decisions: which states exist, which calls fit together and which o
 
 Use [functional programming](../quality/Functional.md) for the rules all languages share, and [TypeScript](../typescript/TypeScript.md) for what the compiler and the runtime do.
 
-| [INDEX] | [CODE]                        | [RUNS_ON]                                                                 |
-| :-----: | :---------------------------- | :------------------------------------------------------------------------ |
-|  [01]   | SDK and its tests             | Node 26 and later                                                         |
-|  [02]   | Discovery module              | Node 26 and later, compiler API of the app's TypeScript 7.1 or later      |
-|  [03]   | Readers generated into an app | Node 22, 24 or later as the app chooses, or a browser, also without types |
+| [INDEX] | [CODE]                        | [RUNS_ON]                                                            |
+| :-----: | :---------------------------- | :------------------------------------------------------------------- |
+|  [01]   | SDK and its tests             | Node 26 and later                                                    |
+|  [02]   | Discovery module              | Node 26 and later, compiler API of the app's TypeScript 7.1 or later |
+|  [03]   | Readers generated into an app | Node 22.18, 24 or later as the app chooses, or a browser             |
 
 Forms below are for the SDK and discovery. A reader has the members that [all its hosts](../typescript/TypeScript.md#01-hosts) share.
 

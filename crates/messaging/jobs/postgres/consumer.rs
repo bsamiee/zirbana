@@ -1,14 +1,10 @@
 use core::{future::pending, pin::pin, time::Duration};
-use std::borrow::Cow;
 
 use futures::future::select;
 use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
 use serde_json::value::RawValue;
-use sqlx::{
-    FromRow, PgExecutor, Row, ValueRef,
-    postgres::{PgBindIterExt, PgRow},
-    types::{Json, Text},
-};
+use sqlx::{FromRow, PgConnection, PgExecutor, Row, ValueRef, postgres::PgRow, types::Json};
 use tokio::{
     sync::{OnceCell, watch},
     time::{Instant, sleep},
@@ -16,7 +12,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::statistics::{WorkerDrain, WorkerStatistics};
-use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, retry_transient, with_connection};
+use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask, retry_transient, with_connection};
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{Envelope, InitialPosition, Lease};
@@ -25,13 +21,12 @@ use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, sqlx::Type)]
-#[sqlx(type_name = "text", rename_all = "lowercase")]
-enum StepKind {
-    Step,
-    Effect,
-    Sleep,
-    Wait,
+#[derive(Serialize)]
+struct Update<'change> {
+    #[serde(flatten)]
+    lease: &'change Lease,
+    #[serde(flatten)]
+    change: &'change DeliveryChange,
 }
 
 #[derive(Debug)]
@@ -83,33 +78,18 @@ impl Store for Consumer {
     }
 
     async fn update(&self, changes: &[(Lease, DeliveryChange)], WorkerRecord { config, .. }: &WorkerRecord) -> Result<Vec<LeaseStatus>, JobsError> {
-        let delay = |change: &DeliveryChange| match change {
-            DeliveryChange::Renew => Some(config.lease.get()),
-            DeliveryChange::Retry { delay, .. } => Some(*delay),
-            DeliveryChange::Dead { .. } | DeliveryChange::Done | DeliveryChange::Release | DeliveryChange::Expire => None,
+        let changes = serde_json::to_string(&changes.iter().map(|(lease, change)| Update { lease, change }).collect::<Vec<_>>())?;
+        let updating = async |connection: &mut PgConnection| -> Result<Vec<LeaseStatus>, JobsError> {
+            Ok(ask!(self.postgres.schema(), connection, "array(SELECT jobs.update_deliveries($1::json, $2))", &changes, config.lease.get()))
         };
-        let reasons = changes.iter().map(|(_, change)| match change {
-            DeliveryChange::Retry { reason, .. } | DeliveryChange::Dead { reason, .. } => reason.as_deref().map(|text| match text {
-                text if text.contains('\0') => Cow::Owned(text.replace('\0', "\u{FFFD}")),
-                text => Cow::Borrowed(text),
-            }),
-            DeliveryChange::Renew | DeliveryChange::Done | DeliveryChange::Release | DeliveryChange::Expire => None,
-        });
-        let updating = sqlx::query_scalar::<_, LeaseStatus>(self.postgres.schema().sql("SELECT jobs.update_deliveries($1, $2, $3, $4, $5)::text"))
-            .bind(changes.iter().map(|(lease, _)| lease.id).bind_iter())
-            .bind(changes.iter().map(|(lease, _)| lease.delivery).bind_iter())
-            .bind(changes.iter().map(|(_, change)| Text(change)).bind_iter())
-            .bind(changes.iter().map(|(_, change)| delay(change)).bind_iter())
-            .bind(reasons.bind_iter());
-        with_connection(self.postgres.leases(), lease_request_timeout(config), async |connection| updating.fetch_all(connection).await).await
+        with_connection(self.postgres.leases(), lease_request_timeout(config), updating).await
     }
 
     async fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> Result<ScheduleState, JobsError> {
-        let enqueuing =
-            sqlx::query_as::<_, (Option<jiff_sqlx::Timestamp>, jiff_sqlx::Timestamp)>(self.postgres.schema().sql("SELECT last_scheduled_at, clock FROM jobs.enqueue_scheduled($1, $2, $3)"));
-        let enqueuing = enqueuing.bind(&self.name).bind(name).bind(due.map(jiff_sqlx::Timestamp::from));
-        let (last, clock) = with_connection(self.postgres.leases(), REQUEST_LIMIT, async |connection| enqueuing.fetch_one(connection).await).await?;
-        Ok(ScheduleState { last: last.map(jiff_sqlx::Timestamp::to_jiff), clock: clock.to_jiff() })
+        let enqueuing = async |connection: &mut PgConnection| -> Result<ScheduleState, JobsError> {
+            Ok(ask!(self.postgres.schema(), connection, "(SELECT s FROM jobs.enqueue_scheduled($1, $2, $3) s)", &self.name, name, due.map(jiff_sqlx::Timestamp::from)))
+        };
+        with_connection(self.postgres.leases(), REQUEST_LIMIT, enqueuing).await
     }
 
     async fn record_step(&self, step: &StepRequest) -> Result<StepRecord, JobsError> {
@@ -144,10 +124,10 @@ impl Consumer {
         let schema = self.postgres.schema();
         let StepRequest { lease, id, operation, parent, result, receipt } = step;
         let kind = match operation {
-            Operation::Step { .. } => StepKind::Step,
-            Operation::Effect { .. } => StepKind::Effect,
-            Operation::Sleep { .. } => StepKind::Sleep,
-            Operation::Wait { .. } => StepKind::Wait,
+            Operation::Step { .. } => "step",
+            Operation::Effect { .. } => "effect",
+            Operation::Sleep { .. } => "sleep",
+            Operation::Wait { .. } => "wait",
             Operation::Completion => {
                 let completed = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
                 let is_completed = sqlx::query_scalar::<_, bool>(schema.sql(completed)).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?;

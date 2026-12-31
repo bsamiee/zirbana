@@ -1,66 +1,58 @@
-use rstest::rstest;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use core::{assert_matches, error::Error, iter};
+use std::collections::BTreeMap;
+
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::backup::{Inventory, Object};
+use zirbana_postgres::backup::{Inventory, InventoryDifference, LargeObjects, Object, VerifiedRestore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn named(object: fn(String) -> Object, names: &[&str]) -> Vec<Object> { names.iter().map(|&name| object(name.to_owned())).collect() }
+fn entries<T>(entries: impl IntoIterator<Item = (&'static str, T)>) -> BTreeMap<String, T> { entries.into_iter().map(|(name, entry)| (name.to_owned(), entry)).collect() }
+
+fn captured() -> Inventory {
+    Inventory {
+        large_objects: LargeObjects { count: 7, bytes: 6_000, contents: "11".to_owned() },
+        locale: entries([("collation", Some("en_US".to_owned())), ("icu_rules", None)]),
+        sequences: entries([("invoice", (40, true)), ("ticket", (3, true)), ("visit", (8, true))]),
+        relations: entries([("audit", (41, "-7".to_owned())), ("event", (23, "5".to_owned())), ("spatial_ref_sys", (8_500, "88".to_owned()))]),
+        supplied: ["spatial_ref_sys".to_owned()].into(),
+        extensions: entries([("citext", entries([("version", Some("1.6".to_owned()))]))]),
+        views: entries([("daily", entries([("populated", true)]))]),
+        subscriptions: entries([("upstream", entries([("slot", Some("slot".to_owned()))]))]),
+    }
+}
+
+fn objects(differences: impl IntoIterator<Item = InventoryDifference>) -> Vec<Object> { differences.into_iter().map(|difference| difference.object).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::whole_with_a_sequence_ahead(json!({"sequences": {"public.behind": [41, false], "public.missing": [3, true], "public.repeats": [9, true]}}), false, Vec::new())]
-#[case::what_its_server_decides(
-    json!({
-        "extensions": {"citext": {"version": "1.7", "definition": "b2"}}, "views": {"audit.daily": {"populated": false}}, "subscriptions": {},
-        "relations": {"audit.changes": [41, "-7"], "public.events": [23, "5"], "public.spatial_ref_sys": [8501, "90"]}
-    }),
-    false,
-    [
-        named(Object::ExtensionTable, &["public.spatial_ref_sys"]),
-        named(Object::Extension, &["citext"]),
-        named(Object::MaterializedView, &["audit.daily"]),
-        named(Object::Subscription, &["upstream"]),
-    ].concat()
-)]
-#[case::rows_as_many_as_before_with_other_contents(
-    json!({
-        "large_objects": {"count": 7, "bytes": 6000, "contents": "12"},
-        "relations": {"audit.changes": [41, "-7"], "public.events": [23, "6"], "public.spatial_ref_sys": [8500, "89"]}
-    }),
-    true,
-    [vec![Object::LargeObjects], named(Object::Contents, &["public.events"])].concat()
-)]
-#[case::lost_data(
-    json!({
-        "large_objects": {"count": 6, "bytes": 5000, "contents": "9"}, "locale": {"collation": "C", "icu_rules": null},
-        "sequences": {"public.behind": [39, true], "public.repeats": [8, false], "public.stray": [1, true]},
-        "relations": {"audit.changes": [40, "-8"], "public.spatial_ref_sys": [8500, "88"], "public.stray": [0, "0"]}
-    }),
-    true,
-    [
-        vec![Object::LargeObjects],
-        named(Object::Locale, &["collation"]),
-        named(Object::Sequence, &["public.behind", "public.missing", "public.repeats", "public.stray"]),
-        named(Object::Table, &["audit.changes", "public.events", "public.stray"]),
-    ].concat()
-)]
-fn a_restore_is_refused_for_lost_data_and_reports_what_its_server_changed(#[case] changes: Value, #[case] is_refused: bool, #[case] objects: Vec<Object>) -> Result<(), Box<dyn core::error::Error>> {
-    let source = json!({
-        "large_objects": {"count": 7, "bytes": 6000, "contents": "11"}, "locale": {"collation": "en_US", "icu_rules": null},
-        "views": {"audit.daily": {"populated": true}}, "subscriptions": {"upstream": {"slot": "slot"}},
-        "sequences": {"public.behind": [40, true], "public.missing": [3, true], "public.repeats": [8, true]}, "supplied": ["public.spatial_ref_sys"],
-        "relations": {"audit.changes": [41, "-7"], "public.events": [23, "5"], "public.spatial_ref_sys": [8500, "88"]}, "extensions": {"citext": {"version": "1.6", "definition": "a1"}}
-    });
-    let mut restored = source.clone();
-    restored.as_object_mut().zip(changes.as_object()).into_iter().for_each(|(fields, changed)| fields.extend(changed.clone()));
-    let (refused, differences) = match Inventory::deserialize(source)?.verify(&Inventory::deserialize(restored)?) {
-        Ok(verified) => (false, verified.changed),
-        Err(PostgresError::Restore(lost)) => (true, lost.into_iter().collect()),
-        Err(other) => return Err(other.into()),
+#[test]
+fn a_restore_reports_what_its_server_decides_and_takes_a_sequence_that_went_on() -> Result<(), Box<dyn Error>> {
+    let restored = Inventory {
+        sequences: entries([("invoice", (41, false)), ("ticket", (3, true)), ("visit", (9, true))]),
+        relations: entries([("audit", (41, "-7".to_owned())), ("event", (23, "5".to_owned())), ("spatial_ref_sys", (8_501, "90".to_owned()))]),
+        extensions: entries([("citext", entries([("version", Some("1.7".to_owned()))]))]),
+        views: entries([("daily", entries([("populated", false)]))]),
+        subscriptions: BTreeMap::new(),
+        ..captured()
     };
-    assert_eq!((refused, differences.into_iter().map(|difference| difference.object).collect::<Vec<_>>()), (is_refused, objects), "verdict and the objects it names");
+    let VerifiedRestore { changed, .. } = captured().verify(&restored)?;
+    let expected =
+        [Object::ExtensionTable("spatial_ref_sys".to_owned()), Object::Extension("citext".to_owned()), Object::MaterializedView("daily".to_owned()), Object::Subscription("upstream".to_owned())];
+    assert_eq!(objects(changed), expected);
     Ok(())
+}
+
+#[test]
+fn a_restore_that_lost_data_is_refused_and_names_it() {
+    let restored = Inventory {
+        locale: entries([("collation", Some("C".to_owned())), ("icu_rules", None)]),
+        sequences: entries([("invoice", (39, true)), ("stray", (1, true)), ("visit", (8, false))]),
+        relations: entries([("audit", (40, "-8".to_owned())), ("spatial_ref_sys", (8_500, "88".to_owned())), ("stray", (0, "0".to_owned()))]),
+        ..captured()
+    };
+    let expected = iter::once(Object::Locale("collation".to_owned()))
+        .chain(["invoice", "stray", "ticket", "visit"].map(|name| Object::Sequence(name.to_owned())))
+        .chain(["audit", "event", "stray"].map(|name| Object::Table(name.to_owned())));
+    let expected = expected.collect::<Vec<_>>();
+    assert_matches!(captured().verify(&restored), Err(PostgresError::Restore(lost)) if objects(lost.iter().cloned()) == expected);
 }

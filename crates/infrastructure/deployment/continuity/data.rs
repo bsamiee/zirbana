@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read};
 
@@ -8,23 +7,22 @@ use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, copy};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 use zirbana::app::process::Ready;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedName};
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::{Kv, Request};
 use zirbana_backup::Subject;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Docker, DockerError, ProjectClient};
 use zirbana_object_storage::{BucketArchive, BucketCapture, BucketError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
-use zirbana_postgres::backup::Snapshot as DatabaseSnapshot;
+use zirbana_postgres::backup;
 use zirbana_valkey::container::Dataset;
 use zirbana_valkey::{ADMINISTRATOR, Server};
 use zirbana_volumes::catalog::Volume;
@@ -34,15 +32,14 @@ use zirbana_volumes::{Summary, VersionId};
 use super::refused;
 use crate::DeploymentError;
 use crate::containers::volumes::claims::ClaimedVolume;
-use crate::containers::volumes::records::{RecordedVolume, machine};
-use crate::containers::volumes::versions::opened;
-use crate::host::ownership::NAMESPACE;
+use crate::containers::volumes::open_directory;
+use crate::containers::volumes::records::RecordedVolume;
 use crate::host::paths::EngineHome;
-use crate::operator::Operator;
+use crate::operator::{Context, Operator};
 use crate::services::{ServiceTarget, object_storage, valkey};
 use crate::state::record::Engine;
-use crate::state::volumes::{Mounts, NamedStorage, NamedVolume, VolumeEntry};
-use crate::state::work::continuity::{Data, Database, Omission, Resource};
+use crate::state::volumes::{NamedVolume, VolumeEntry};
+use crate::state::work::continuity::{Data, Database, Omission, Resource, Selector};
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -52,7 +49,7 @@ use crate::state::{Claim, Snapshot};
 impl Database {
     const KEY_VALUE: &str = "0";
 
-    pub(super) fn key_value(instance: RecordedName) -> Self { Self { instance, name: Self::KEY_VALUE.to_owned() } }
+    pub(crate) fn key_value(instance: RecordedName) -> Self { Self { instance, name: Self::KEY_VALUE.to_owned() } }
 
     pub(super) fn subject(&self) -> Subject { Subject { service: self.instance.to_string(), name: self.name.clone() } }
 
@@ -71,6 +68,14 @@ impl Data {
             (ServiceEngine::Valkey | ServiceEngine::Redis, ShareKind::Prefix) if instance.category == ServiceKind::Resource(ResourceKind::Kv) => Some(Self::KeyValue(server)),
             (ServiceEngine::Seaweedfs | ServiceEngine::Rustfs, ShareKind::Bucket(_)) => Some(Self::Bucket { owner: share.owner.clone(), instance: server, name, writable: !share.is_read() }),
             _ => None,
+        }
+    }
+
+    pub(super) fn copied(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Self> {
+        match (Self::of(instance, share), &share.kind) {
+            (Some(Self::KeyValue(instance)), _) => Some(Self::Keys { instance, namespace: share.object().to_owned() }),
+            (None, ShareKind::Database { .. }) => Some(Self::Database(Database { instance: instance.name().clone().into(), name: share.object().to_owned() })),
+            (data, _) => data,
         }
     }
 
@@ -100,31 +105,23 @@ impl Data {
     }
 
     pub(super) fn shared<'state>(&self, state: &'state Snapshot) -> Option<(&'state Id<{ Kind::Volume }>, &'state NamedVolume)> {
-        self.volume(state)?.named().filter(|(_, recorded)| matches!(recorded.storage, NamedStorage::Shared { .. } | NamedStorage::Cluster { .. }))
-    }
-
-    pub(super) fn claimed<'state>(&self, state: &'state Snapshot) -> Option<(&'state Id<{ Kind::Cluster }>, &'state Id<{ Kind::Volume }>, &'state NamedVolume)> {
-        let (id, recorded) = self.volume(state)?.named()?;
-        if let NamedStorage::Cluster { cluster, .. } = &recorded.storage { Some((cluster, id, recorded)) } else { None }
+        self.volume(state)?.named().filter(|(_, recorded)| recorded.shared().is_some() || recorded.claim().is_some())
     }
 
     pub(super) fn target(&self, state: &Snapshot) -> Result<ComputeTarget, DeploymentError> {
-        match self.claimed(state) {
-            Some((cluster, ..)) => Ok(cluster.clone().into()),
+        match self.volume(state).and_then(VolumeEntry::named).and_then(|(_, recorded)| recorded.claim()) {
+            Some((cluster, _)) => Ok(cluster.clone().into()),
             None => Ok(Id::<{ Kind::Machine }>::try_from(self.machine(state)?.clone())?.into()),
         }
     }
 
-    pub(crate) fn version(&self, state: &Snapshot) -> Option<VersionId> {
-        let (_, recorded) = self.shared(state)?;
-        if let NamedStorage::Shared { mounts: Mounts::Versions { published, .. }, .. } = &recorded.storage { Some((*published)?.version) } else { None }
-    }
+    pub(crate) fn version(&self, state: &Snapshot) -> Option<VersionId> { Some(self.shared(state)?.1.published()?.version) }
 
     pub(super) fn machine<'state>(&self, state: &'state Snapshot) -> Result<&'state Name, DeploymentError> {
         let volume = self.volume(state);
         let machine = match self.instance() {
             Some(instance) => state.writer(instance)?.machine.map(Id::name),
-            None => volume.and_then(|volume| volume.machine().or_else(|| shared_machine(state, volume))),
+            None => volume.and_then(|volume| volume.machine().or_else(|| volume.machines().find(|machine| !state.is_down(machine)))),
         };
         machine.ok_or_else(|| match volume {
             Some(volume) => refused(self, format_args!("is recorded as {volume}, and no machine in service has files of it that an archive could hold")),
@@ -132,18 +129,11 @@ impl Data {
         })
     }
 
-    pub(super) async fn docker(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<Docker, DeploymentError> {
-        operator.docker(operator.environment.map(|_| self.machine(state)).transpose()?, state).await
+    pub(super) async fn docker(&self, context: &Context<'_>, state: &Snapshot) -> Result<ProjectClient, DeploymentError> {
+        context.docker(context.environment.map(|_| self.machine(state)).transpose()?, state).await
     }
 
-    pub(crate) fn subject(&self, state: &Snapshot) -> Subject {
-        match self {
-            Self::Database(database) => database.subject(),
-            Self::KeyValue(instance) => Database::key_value(instance.clone()).subject(),
-            Self::Keys { instance, namespace } => Subject { service: instance.to_string(), name: namespace.clone() },
-            Self::Bucket { owner, .. } | Self::Volume(owner) => archived_subject(state, owner),
-        }
-    }
+    pub(crate) fn subject(&self, state: &Snapshot) -> Subject { Selector::from(self).subject(state) }
 
     pub(crate) fn covered(&self, state: &Snapshot) -> bool {
         let awaits_version = self.shared(state).is_some_and(|(_, recorded)| recorded.awaits_version());
@@ -151,30 +141,25 @@ impl Data {
     }
 
     pub(super) async fn in_cluster(&self, operator: &Operator<'_>, state: &Snapshot, claim: Option<&Claim>) -> Result<Option<Opened<'static>>, DeploymentError> {
-        let Some((_, id, recorded)) = self.claimed(state) else { return Ok(None) };
+        let Some((id, _)) = self.volume(state).and_then(VolumeEntry::named) else { return Ok(None) };
         self.covered(state).ok_or_else(|| refused(self, "another resource owns its data or archive history"))?;
-        Ok(ClaimedVolume::of(operator, state, (id, recorded), claim).await?.map(Box::new).map(Opened::Claim))
+        Ok(operator.claimed_volume(state, id, claim).await?.map(Box::new).map(Opened::Claim))
     }
 
-    pub(crate) async fn open<'opened>(
-        &'opened self,
-        place: (&'opened Docker, &'opened Project, EngineHome<'_>),
-        state: &'opened Snapshot,
-        bound: NonZero<usize>,
-    ) -> Result<Opened<'opened>, DeploymentError> {
+    pub(crate) async fn open<'opened>(&'opened self, docker: &'opened ProjectClient, home: EngineHome<'_>, state: &'opened Snapshot) -> Result<Opened<'opened>, DeploymentError> {
         let volume = self.volume(state).map(|volume| RecordedVolume::of(state, volume)).transpose()?;
-        self.open_recorded(place, state, volume.as_ref(), bound).await
+        self.open_recorded(docker, home, state, volume.as_ref()).await
     }
 
     pub(super) async fn open_recorded<'opened>(
         &'opened self,
-        (docker, project, home): (&'opened Docker, &'opened Project, EngineHome<'_>),
+        docker: &'opened ProjectClient,
+        home: EngineHome<'_>,
         state: &'opened Snapshot,
         volume: Option<&RecordedVolume>,
-        bound: NonZero<usize>,
     ) -> Result<Opened<'opened>, DeploymentError> {
         self.covered(state).ok_or_else(|| refused(self, "another resource owns its data or archive history"))?;
-        let server = |instance: &'opened Name| Ok::<_, DeploymentError>(ServiceTarget { docker, project, stored: state.writer(instance)?, bound });
+        let server = |instance: &'opened Name| Ok::<_, DeploymentError>(ServiceTarget { docker, stored: state.writer(instance)? });
         let running = |instance: &'opened Name, is_expected: fn(&Engine) -> bool| {
             let target = server(instance)?;
             let engine = &target.stored.ownership()?.engine;
@@ -188,12 +173,12 @@ impl Data {
             Self::Bucket { instance, name, .. } => Ok(Opened::Bucket { target: server(instance)?, name }),
             Self::Volume(owner) => {
                 let volume = volume.ok_or_else(|| refused(owner, "apply its volume before using its archives"))?;
-                let observed = volume.observe(project, docker, home).await?.ok_or_else(|| refused(owner, "its retained volume is missing"))?;
+                let observed = volume.observe(docker, home).await?.ok_or_else(|| refused(owner, "its retained volume is missing"))?;
                 let source = volume.entry().named().map(|(_, recorded)| recorded.source());
                 let is_published = source.as_ref().is_some_and(|source| source.read_only);
                 (!is_published).ok_or_else(|| refused(owner, "holds versions, which never change. `zirbana volume publish` with `archive:UUID` brings the one of an archive back"))?;
                 let disk = volume.on_disk().map(|(mount, directory)| Box::new(VolumeOnDisk { owner: owner.clone(), mount: mount.clone(), directory }));
-                Ok(Opened::Volume { docker, project, observed: Box::new(observed), subpath: source.and_then(|source| source.subpath), disk })
+                Ok(Opened::Volume { docker, observed: Box::new(observed), subpath: source.and_then(|source| source.subpath), disk })
             }
         }
     }
@@ -210,15 +195,18 @@ impl<P> Declared<'_, P> {
     pub(super) fn is_read(&self) -> bool { self.share.is_some_and(|(_, share)| share.is_read()) }
 }
 
-impl Resource {
-    pub(crate) fn omits(&self, name: &[u8]) -> bool { matches!(&self.omission, Some(Omission::Names(copies)) if copies.omits(name)) }
-
-    pub(super) fn omitted_tables(&self) -> BTreeSet<String> {
-        match &self.omission {
-            Some(Omission::Tables(patterns)) => patterns.iter().map(ToString::to_string).collect(),
-            Some(Omission::Names(_)) | None => BTreeSet::new(),
+impl Omission {
+    pub(super) fn of(request: &Request) -> Option<Self> {
+        match request {
+            Request::Postgres(Postgres { copies, .. }) => Some(Self::Tables(copies.as_ref()?.omit.clone())),
+            Request::Kv(Kv { copies, .. }) | Request::Bucket(Bucket { copies, .. }) => copies.clone().map(Self::Names),
+            _ => None,
         }
     }
+
+    pub(crate) fn omits(&self, name: &[u8]) -> bool { matches!(self, Self::Names(copies) if copies.omits(name)) }
+
+    pub(super) fn tables(&self) -> BTreeSet<String> { if let Self::Tables(patterns) = self { patterns.iter().map(ToString::to_string).collect() } else { BTreeSet::new() } }
 }
 
 // --- [CONTENTS]
@@ -232,7 +220,7 @@ pub(crate) struct VolumeOnDisk {
 impl VolumeOnDisk {
     pub(super) async fn replace(&self, docker: &Docker, restore: Uuid, archive: File) -> Result<(), DeploymentError> {
         let Self { owner, mount, directory } = self;
-        let Volume::Data(data) = opened(&machine(docker), mount, (owner, *directory)).await? else { return Err(refused(owner, "holds versions")) };
+        let Volume::Data(data) = open_directory(owner, &docker.host().machine, mount, *directory).await? else { return Err(refused(owner, "holds versions")) };
         let restoration = data.restoration(restore);
         let remarks = restoration.stage(archive).await?;
         (!remarks.is_empty()).then(|| tracing::warn!(volume = %owner, remarks, "the disk cannot keep every attribute of the files in the archive"));
@@ -246,7 +234,7 @@ pub(crate) enum Opened<'opened> {
     KeyValue { target: ServiceTarget<'opened>, state: &'opened Snapshot },
     Keys { target: ServiceTarget<'opened>, namespace: &'opened str },
     Bucket { target: ServiceTarget<'opened>, name: &'opened str },
-    Volume { docker: &'opened Docker, project: &'opened Project, observed: Box<bollard::models::Volume>, subpath: Option<String>, disk: Option<Box<VolumeOnDisk>> },
+    Volume { docker: &'opened ProjectClient, observed: Box<bollard::models::Volume>, subpath: Option<String>, disk: Option<Box<VolumeOnDisk>> },
     Claim(Box<ClaimedVolume>),
 }
 
@@ -266,7 +254,7 @@ impl fmt::Display for Opened<'_> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Contents {
-    Postgres(DatabaseSnapshot),
+    Postgres(backup::Snapshot),
     KeyValue(Dataset),
     Keys,
     Bucket(BucketArchive),
@@ -277,7 +265,7 @@ impl Contents {
     pub(crate) fn holds(&self, version: VersionId) -> bool { matches!(self, Self::Volume(Summary { id, .. }) if *id == version) }
 
     pub(super) fn image(&self) -> Option<Result<Reference, DockerError>> {
-        let (Self::Postgres(DatabaseSnapshot { image, .. }) | Self::KeyValue(Dataset { image, .. })) = self else { return None };
+        let (Self::Postgres(backup::Snapshot { image, .. }) | Self::KeyValue(Dataset { image, .. })) = self else { return None };
         let reference = image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some());
         Some(reference.ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{image}`") }))
     }
@@ -325,51 +313,34 @@ pub(crate) fn sources<'placed, P: 'placed>(declared: impl IntoIterator<Item = De
     zirbana::errors::grouped(declared.into_iter().map(|Declared { data, owner, .. }| (data, [owner])))
 }
 
-pub(crate) fn resources<'placed, P: ServicePlacement + 'placed>(
-    document: &Document,
-    instances: impl IntoIterator<Item = &'placed Instance<P>, IntoIter: Clone>,
-    volumes: impl IntoIterator<Item = Address>,
-) -> BTreeMap<Address, Resource> {
-    let omissions = document.apps.iter().flat_map(|app| {
-        app.resources.iter().filter_map(move |(key, request)| {
-            let omission = match request {
-                Request::Postgres(Postgres { copies, .. }) => Omission::Tables(copies.as_ref()?.omit.clone()),
-                Request::Kv(Kv { copies, .. }) | Request::Bucket(Bucket { copies, .. }) => Omission::Names(copies.clone()?),
-                _ => return None,
-            };
-            Some((app.address(key)?, omission))
-        })
-    });
-    let mut omissions = omissions.collect::<BTreeMap<_, _>>();
-    let writable = declared(instances, volumes).filter(|source| !source.is_read());
-    let resources = writable.map(|Declared { data, owner, share }| {
-        let data = match (data, share) {
-            (Data::KeyValue(instance), Some((_, share))) => Data::Keys { instance, namespace: share.object().to_owned() },
-            (data, _) => data,
-        };
-        let omission = omissions.remove(&owner);
-        (owner.clone(), Resource { owner, data, omission })
-    });
-    resources.collect()
+impl Context<'_> {
+    pub(crate) fn copied_resources<'placed, P: ServicePlacement + 'placed>(
+        &self,
+        instances: impl IntoIterator<Item = &'placed Instance<P>, IntoIter: Clone>,
+        volumes: impl IntoIterator<Item = Address>,
+    ) -> BTreeMap<Address, Resource> {
+        let omissions = self.document.apps.iter().flat_map(|app| app.resources.iter().filter_map(move |(key, request)| Some((app.address(key)?, Omission::of(request)?))));
+        let mut omissions = omissions.collect::<BTreeMap<_, _>>();
+        let writable = declared(instances, volumes).filter(|source| !source.is_read());
+        let resources = writable.map(|Declared { data, owner, share }| {
+            let data = share.and_then(|(instance, share)| Data::copied(instance, share)).unwrap_or(data);
+            let omission = omissions.remove(&owner);
+            (owner.clone(), Resource { owner, data, omission, .. })
+        });
+        resources.collect()
+    }
 }
 
-fn archive_owner<'state>(state: &'state Snapshot, owner: &'state Address) -> &'state Address { state.archive_owners.get(owner).map_or(owner, |original| &original.0) }
+pub(super) fn archive_owner<'state>(state: &'state Snapshot, owner: &'state Address) -> &'state Address { state.archive_owners.get(owner).map_or(owner, |original| &original.0) }
 
 pub(super) fn owns_archive(state: &Snapshot, owner: &Address) -> bool {
     let archive = archive_owner(state, owner);
     state.volumes.named_at(owner).is_none_or(|(_, volume)| volume.archive.is_some()) && state.archive_owners.iter().all(|(current, original)| current == owner || original.0 != *archive)
 }
 
-fn shared_machine<'state>(state: &'state Snapshot, volume: VolumeEntry<'state>) -> Option<&'state Name> { volume.machines().find(|machine| !state.is_down(machine)) }
-
 pub(super) fn covered(state: &Snapshot, owner: &Address) -> bool {
     let held_by_services = state.volumes.named_at(owner).is_some_and(|(_, recorded)| state.services.occupants(&recorded.volume).next().is_some());
     owns_archive(state, owner) && !held_by_services
-}
-
-pub(super) fn archived_subject(state: &Snapshot, owner: &Address) -> Subject {
-    let owner = archive_owner(state, owner);
-    Subject { service: owner.to_string(), name: owner.kind().to_string() }
 }
 
 impl Opened<'_> {
@@ -395,14 +366,14 @@ impl Opened<'_> {
                 let dataset = dataset(*target, &mut File::from_std(whole.reopen()?), taken).await?;
                 let image = target.docker.image_of(&target.container()).await?.id.to_string();
                 let exporting = async |server: Server| Ok::<_, DeploymentError>(server.export_keys(namespace, omits, &mut output).await?);
-                dataset.with_server(target.docker, &NAMESPACE, &image, File::from_std(whole.reopen()?), exporting).await?;
+                dataset.with_server(target.docker, &image, File::from_std(whole.reopen()?), exporting).await?;
                 (dataset.captured, Contents::Keys)
             }
             Self::Bucket { target, name } => {
                 let archiving = object_storage::connected(*target, async |server| {
                     let captured = Timestamp::now();
                     let snapshot = server.storage().snapshot_bucket(name, omits).await.map_err(bucket_error)?;
-                    let (is_versioned, archiving) = (snapshot.is_versioned(), snapshot.capture(file.reopen()?, target.bound));
+                    let (is_versioned, archiving) = (snapshot.is_versioned(), snapshot.capture(file.reopen()?, target.docker.concurrency));
                     let archive = if is_versioned {
                         taken(captured);
                         archiving.await
@@ -414,15 +385,15 @@ impl Opened<'_> {
                 });
                 archiving.await?
             }
-            Self::Volume { docker, project, observed, subpath, .. } => {
+            Self::Volume { docker, observed, subpath, .. } => {
                 let captured = Timestamp::now();
-                docker.archive_volume(project, observed, subpath.as_deref(), file.reopen()?).await?;
+                docker.archive_volume(observed, subpath.as_deref(), file.reopen()?).await?;
                 taken(captured);
                 (captured, Contents::Volume(summary(file.reopen()?).await?))
             }
             Self::Claim(volume) => {
                 let captured = Timestamp::now();
-                volume.read(&mut output).await?;
+                volume.opened(async |files| Ok(copy(&mut files.read(None).await?, &mut output).await?)).await?;
                 output.flush().await?;
                 taken(captured);
                 (captured, Contents::Volume(summary(file.reopen()?).await?))

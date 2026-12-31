@@ -29,6 +29,6 @@ with objects(classid, oid, kind, namespace, owner, admits) as (
     ) held
     where relkind in ('r', 'p', 'm') and not starts_with(nspname, 'pg_') and nspname <> 'information_schema'
 )
-select current_setting('server_version_num')::int / 10000 as major, pg_is_in_recovery() as is_standby,
-       (select coalesce(jsonb_object_agg(id, jsonb_build_object('owner', owner, 'admits', admits)), '{}') from foreign_objects) as foreign_objects,
-       (select coalesce(jsonb_object_agg(path, to_jsonb(relations) - 'path'), '{}') from relations) as relations
+select jsonb_build_object('major', current_setting('server_version_num')::int / 10000, 'is_standby', pg_is_in_recovery(),
+    'foreign_objects', (select coalesce(jsonb_object_agg(id, jsonb_build_object('owner', owner, 'admits', admits)), '{}') from foreign_objects),
+    'relations', (select coalesce(jsonb_object_agg(path, to_jsonb(relations) - 'path'), '{}') from relations))

@@ -1,8 +1,10 @@
 #![feature(default_field_values)]
 
 use core::error::Error;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
@@ -11,8 +13,8 @@ use proptest::collection::{btree_set, vec};
 use proptest::prelude::{Strategy, TestCaseError, prop_assert_eq};
 use proptest::property_test;
 use rstest::rstest;
-use zirbana_reachability::networks::{Attachment, Carrier, Host, Interface, Links, Network, NetworkIdentity, NextHop, Opening, Peer, Topology};
-use zirbana_reachability::paths::{Admission, Audience, Binding, Caller, Connection, Encryption, Listener, Namespace, Path, Port, Route, Server, Transport, Trust};
+use zirbana_reachability::networks::{Attachment, Carrier, Host, Interface, Network, NetworkIdentity, Opening, Peer, Topology};
+use zirbana_reachability::paths::{Admission, Binding, Caller, Encryption, Listener, Namespace, Path, Port, Server, Transport, Trust, Unanswered, select};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -63,12 +65,12 @@ fn host(id: &'static str, interfaces: impl IntoIterator<Item = Interface<&'stati
 }
 
 fn via(gateway: &'static str, to: &str, interface: Interface<&'static str>) -> Result<Interface<&'static str>, Box<dyn Error>> {
-    Ok(Interface { routes: [(to.parse()?, NextHop::Host(gateway))].into(), ..interface })
+    Ok(Interface { routes: [(to.parse()?, gateway)].into(), ..interface })
 }
 
 fn listener(binding: Binding<&'static str>, transport: Transport) -> Listener<&'static str> {
     let hostname = Some(url::Host::Domain("db".to_owned()));
-    Listener { binding, audience: Audience::Callers, ports: NEBTreeMap::new("postgres".to_owned(), Port { transport, hostname, number: Some(PORT) }) }
+    Listener { binding, ports: NEBTreeMap::new("postgres".to_owned(), Port { transport, hostname, number: Some(PORT) }) }
 }
 
 fn answering(interface: &Interface<&'static str>, admits: Option<&str>) -> Result<Listener<&'static str>, Box<dyn Error>> {
@@ -100,8 +102,10 @@ const fn container<'caller>(host: &'caller &'static str) -> Caller<'caller, &'st
 fn hosts_meet_in_networks_both_sides_know(#[case] producer: Declared, #[case] consumer: Declared, #[case] is_joined: bool) -> Result<(), Box<dyn Error>> {
     let [server, client] = [("server", "10.20.1.0/24", SERVER, producer), ("client", "10.20.2.0/24", "10.20.2.9", consumer)]
         .map(|(id, range, address, network)| Ok::<_, Box<dyn Error>>(host(id, [interface(range, address, network)?])));
-    let links = Topology::new([server?, client?]).links();
-    assert_eq!([links.between(&"client", &"server").len(), links.between(&"server", &"client").len()], [usize::from(is_joined); 2]);
+    let topology = Topology::new([server?, client?]);
+    let ways = [topology.between(&"client", &"server").count(), topology.between(&"server", &"client").count()];
+    let joined = [("client", "server"), ("server", "client")].into_iter().filter(|_| is_joined).collect::<BTreeSet<_>>();
+    assert_eq!((ways, topology.joined()), ([usize::from(is_joined); 2], joined));
     Ok(())
 }
 
@@ -125,19 +129,19 @@ fn hosts_known_by_their_range_alone_reach_a_plain_port_in_their_network_and_neve
 fn an_address_the_caller_has_itself_leads_nowhere() -> Result<(), Box<dyn Error>> {
     let both = || interface("10.20.1.0/24", SERVER, PRODUCER);
     let topology = Topology::new([host("server", [both()?]), host("client", [both()?, interface("10.20.1.0/24", CLIENT, PRODUCER)?])]);
-    assert_eq!(topology.links(), Links::default());
+    assert_eq!(topology.joined(), BTreeSet::new());
     Ok(())
 }
 
 #[rstest]
-#[case::the_gateway_forwards_both_ways(true, "10.20.2.0/24", Some(Carrier::Gateway { network: "office".to_owned(), host: "hub" }))]
-#[case::the_gateway_keeps_what_it_receives(false, "10.20.2.0/24", None)]
-#[case::the_network_knows_a_nearer_way(true, "10.0.0.0/8", Some(Carrier::Network { network: "office".to_owned() }))]
-fn a_static_route_counts_while_its_next_hop_forwards(#[case] forwards: bool, #[case] to: &str, #[case] want: Option<Carrier<&'static str>>) -> Result<(), Box<dyn Error>> {
+#[case::the_gateway_forwards_both_ways(true, "10.20.2.0/24", &[Some("hub")])]
+#[case::the_gateway_keeps_what_it_receives(false, "10.20.2.0/24", &[])]
+#[case::the_network_knows_a_nearer_way(true, "10.0.0.0/8", &[None])]
+fn a_static_route_counts_while_its_next_hop_forwards(#[case] forwards: bool, #[case] to: &str, #[case] want: &[Option<&str>]) -> Result<(), Box<dyn Error>> {
     let (near, far) = (interface("10.20.1.0/24", CLIENT, PRODUCER)?, interface("10.20.2.0/24", "10.20.2.4", PRODUCER)?);
     let hub = [interface("10.20.1.0/24", "10.20.1.1", PRODUCER)?, interface("10.20.2.0/24", "10.20.2.1", PRODUCER)?].map(|interface| Interface { forwards, ..interface });
     let topology = Topology::new([host("client", [via("hub", to, near)?]), host("server", [via("hub", "10.20.1.0/24", far)?]), host("hub", hub)]);
-    assert_eq!(topology.between(&"client", &"server").next().map(|link| link.carrier), want);
+    assert_eq!(topology.between(&"client", &"server").map(|route| route.through).collect::<Vec<_>>(), want);
     Ok(())
 }
 
@@ -147,7 +151,7 @@ fn a_way_there_in_one_network_and_back_in_another_joins_nobody() -> Result<(), B
     let (back, there) = (interface("10.20.2.0/24", "10.20.2.4", PRODUCER)?, interface("10.30.1.0/24", "10.30.1.9", lab)?);
     let server = host("server", [via("hub", "10.20.1.0/24", back)?, interface("10.30.2.0/24", "10.30.2.4", lab)?]);
     let client = host("client", [interface("10.20.1.0/24", CLIENT, PRODUCER)?, via("hub", "10.30.2.0/24", there)?]);
-    assert_eq!(Topology::new([server, client]).links(), Links::default());
+    assert_eq!(Topology::new([server, client]).joined(), BTreeSet::new());
     Ok(())
 }
 
@@ -167,7 +171,7 @@ fn a_range_of_an_unrelated_network_hides_no_peer() -> Result<(), Box<dyn Error>>
     let lab = Declared { name: "lab", identity: Some("c"), ..PRODUCER };
     let client = host("client", [interface("10.30.1.0/24", "10.30.1.9", Declared { name: "main", ..ours })?, interface("10.20.1.0/24", CLIENT, lab)?]);
     let topology = Topology::new([host("server", [interface("10.20.1.0/24", SERVER, theirs)?]), client]);
-    let carriers = topology.between(&"client", &"server").map(|link| link.carrier).collect::<Vec<_>>();
+    let carriers = topology.between(&"client", &"server").map(|route| route.carrier).collect::<Vec<_>>();
     assert_eq!(carriers, [Carrier::Peering { network: "main".to_owned(), peer: "office".to_owned() }]);
     Ok(())
 }
@@ -219,15 +223,15 @@ fn between_two_meshes_the_first_one_of_the_caller_wins_once_the_server_has_an_ad
 }
 
 #[rstest]
-#[case::container_the_server_lets_in(Namespace::Container, &["shop"], (Route::Bridge, Admission::Open))]
-#[case::container_of_another_project(Namespace::Container, &["blog"], (Route::Bridge, Admission::Project))]
-#[case::program_on_the_host(Namespace::Host, &[], (Route::Loopback, Admission::Open))]
-fn programs_of_one_machine_meet_there(#[case] namespace: Namespace, #[case] projects: &[&'static str], #[case] want: (Route<&'static str>, Admission)) -> Result<(), Box<dyn Error>> {
+#[case::container_the_server_lets_in(Namespace::Container, &["shop"], (Carrier::Bridge, Admission::Open))]
+#[case::container_of_another_project(Namespace::Container, &["blog"], (Carrier::Bridge, Admission::Project))]
+#[case::program_on_the_host(Namespace::Host, &[], (Carrier::Loopback, Admission::Open))]
+fn programs_of_one_machine_meet_there(#[case] namespace: Namespace, #[case] projects: &[&'static str], #[case] want: (Carrier, Admission)) -> Result<(), Box<dyn Error>> {
     let own = interface("10.20.1.0/24", SERVER, PRODUCER)?;
     let bindings = [Binding::Loopback, Binding::Bridge { projects: projects.iter().copied().collect() }];
     let listeners = bindings.map(|binding| listener(binding, Transport::Plain)).into_iter().chain([answering(&own, Some("192.0.2.0/24"))?]).collect();
     let paths = Topology::new([host("shared", [own])]).paths(&caller(&"shared", namespace), &Server { host: Some("shared"), listeners })?;
-    assert_eq!((paths.first().route.clone(), paths.first().admission.clone()), want);
+    assert_eq!((paths.first().route.carrier.clone(), paths.first().admission.clone()), want);
     Ok(())
 }
 
@@ -293,16 +297,34 @@ fn a_supplier_names_the_addresses_it_has_yet_to_admit(#[case] admits: Option<&st
     Ok(())
 }
 
+#[rstest]
+#[case::the_first_one(Transport::Plain, &[], Ok("100.64.0.4"))]
+#[case::another_encrypted_one_when_the_first_is_silent(Transport::Tls(Trust::Public), &["100.64.0.4"], Ok(SERVER))]
+#[case::none_that_gives_up_encryption(Transport::Plain, &["100.64.0.4"], Err("100.64.0.4"))]
+fn of_the_ways_to_a_server_the_first_that_answers_is_taken(#[case] transport: Transport, #[case] silent: &[&str], #[case] want: Result<&str, &str>) -> Result<(), Box<dyn Error>> {
+    let (mesh, office) = (interface("100.64.0.4/32", "100.64.0.4", MESH)?, interface("10.20.1.0/24", SERVER, PRODUCER)?);
+    let server = Server { host: Some("server"), listeners: vec![answering(&mesh, None)?, listener(Binding::from(&office), transport)] };
+    let topology = Topology::new([host("server", [office, mesh]), host("client", [interface("10.20.1.0/24", CLIENT, PRODUCER)?, interface("100.64.0.9/32", "100.64.0.9", MESH)?])]);
+    let candidates = BTreeMap::from([("db", topology.paths(&container(&"client"), &server)?)]);
+    let address = |socket: SocketAddr| socket.ip().to_string();
+    let dial = async |sockets: BTreeSet<SocketAddr>| {
+        let unanswered = sockets.into_iter().filter(|socket| silent.contains(&address(*socket).as_str()));
+        Ok::<_, Unanswered>(unanswered.map(|socket| (socket, "timed out".to_owned())).collect())
+    };
+    let selected = pin!(select(candidates, dial)).poll(&mut Context::from_waker(Waker::noop()));
+    let selected = selected.map(|selected| selected.map(|paths| paths.values().flat_map(Path::sockets).map(address).collect::<Vec<_>>()).map_err(|unanswered| address(unanswered.socket)));
+    assert_eq!(selected, Poll::Ready(want.map(|address| vec![address.to_owned()]).map_err(str::to_owned)));
+    Ok(())
+}
+
 #[test]
-fn a_listener_for_visitors_opens_to_its_networks_and_their_peers() -> Result<(), Box<dyn Error>> {
+fn a_host_opens_to_visitors_from_its_networks_and_their_peers() -> Result<(), Box<dyn Error>> {
     let mut office = interface("10.20.1.0/24", SERVER, PRODUCER)?;
     office.network.peers = [("lab".to_owned(), Peer { identity: None, prefixes: ["10.30.0.0/16".parse()?].into() })].into();
     let mesh = Interface { device: Some("wt0".to_owned()), ..interface("100.64.0.4/32", "100.64.0.4", MESH)? };
     let unnamed = Interface { device: None, ..interface("100.64.0.6/32", "100.64.0.6", MESH)? };
-    let listeners = [&office, &mesh, &unnamed].map(|interface| Ok::<_, Box<dyn Error>>(Listener { audience: Audience::Networks, ..answering(interface, None)? }));
-    let server = Server { host: Some("server"), listeners: listeners.into_iter().collect::<Result<_, _>>()? };
-    let openings = Topology::new([host("server", [office, mesh, unnamed])]).visitors(&server);
-    let got = openings.iter().map(|(Opening { source, device, address }, _)| (source.to_string(), device.as_deref(), address.to_string())).collect::<Vec<_>>();
+    let openings = [office, mesh, unnamed].iter().flat_map(Interface::visitors).collect::<BTreeSet<_>>();
+    let got = openings.iter().map(|Opening { source, device, address }| (source.to_string(), device.as_deref(), address.to_string())).collect::<Vec<_>>();
     let want = [("0.0.0.0/0", Some("wt0"), "100.64.0.4"), ("10.20.0.0/16", None, SERVER), ("10.30.0.0/16", None, SERVER)];
     assert_eq!(got, want.map(|(source, device, address)| (source.to_owned(), device, address.to_owned())));
     Ok(())
@@ -315,7 +337,7 @@ fn a_connection_is_as_encrypted_as_its_weakest_part() -> Result<(), Box<dyn Erro
     let copy = Server { host: Some("server"), listeners: vec![answering(&far, None)?] };
     let topology = Topology::new([host("client", [near]), host("server", [far])]);
     let [local, remote] = [topology.paths(&container(&"client"), &proxy)?, topology.paths(&container(&"client"), &copy)?].map(|paths| paths.first().clone());
-    assert_eq!([Connection(NEVec::new(local.clone())).encryption(), Connection(NEVec::from((local, vec![remote]))).encryption()], [Encryption::Local, Encryption::None]);
+    assert_eq!((local.encryption(), [local, remote].iter().map(Path::encryption).max()), (Encryption::Local, Some(Encryption::None)));
     Ok(())
 }
 
@@ -343,7 +365,7 @@ fn openings_for_callers_admit_each_of_them_and_nobody_else(#[strategy = addresse
     let known = openings.iter().map(|(opening, _)| opening.source).collect::<BTreeSet<_>>();
     for caller in &callers {
         let is_admitted = topology.paths(caller, &opened).is_ok_and(|paths| paths.iter().any(|path| path.admission == Admission::Open));
-        let want = topology.paths(caller, &opened).is_ok_and(|paths| paths.iter().any(|path| !path.route.sources().is_disjoint(&known)));
+        let want = topology.paths(caller, &opened).is_ok_and(|paths| paths.iter().any(|path| path.route.from.iter().flatten().any(|source| known.contains(source))));
         prop_assert_eq!(is_admitted, want, "{} against {:?}", caller.host, opened.listeners);
     }
 }

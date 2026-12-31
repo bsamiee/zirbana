@@ -1,26 +1,26 @@
 use core::fmt::{self, Display};
-use core::mem::{Discriminant, discriminant};
-use core::{future::ready, iter, pin::pin, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::{future::ready, iter, mem, ptr, time::Duration};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
-use object_store::{Error, UpdateVersion, path::Path};
+use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::{Error, path::Path};
+use percent_encoding::percent_decode_str;
+use serde_json::value::RawValue;
 use tokio::task::spawn_blocking;
+use tokio::time::{Instant, sleep, sleep_until};
 use uuid::Uuid;
 
-use crate::changes::{Versioned, changes};
-use crate::encryption::{Readers, Seal, StateKey, Vault};
+use crate::encryption::{Readers, Seal, StateKey};
 use crate::errors::{KeyFault, StateFailure};
-use crate::head::{Active, ClaimRecord, Head, Status};
-use crate::journal::{Entry, Journal};
-use crate::lease::Fence;
-use crate::object::Object;
-use crate::records::{Address, Change, Snapshot, Value};
+use crate::head::{Active, ClaimRecord, Contents, Head, Stage, Superseded};
+use crate::lease::{Fence, has_passed};
+use crate::object::{Object, Revision};
+use crate::records::{Address, Change, RawAddress, Snapshot, Value};
 use crate::scope::{Holder, Scope, Subtree};
-use crate::store::{Since, Store, decode, require_conditional_writes, write_confirmed};
+use crate::store::{Store, Stored, decode, write_confirmed};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,11 +32,17 @@ const CHECKPOINTS: &str = "checkpoints";
 
 const CLAIMS: &str = "claims";
 
-const RESERVED: [&str; 3] = [ATTACHMENTS, CHECKPOINTS, CLAIMS];
-
-pub(crate) const EMPTY: &[u8] = b"[]";
+const DOCUMENTS: &str = "documents";
 
 const LEASE: &str = "lease";
+
+const RESERVED: [&str; 5] = [HEAD, ATTACHMENTS, CHECKPOINTS, CLAIMS, DOCUMENTS];
+
+const EMPTY: &[u8] = b"[]";
+
+const FIRST: u64 = 1;
+
+const CLOSED: Bytes = Bytes::from_static(b"closed");
 
 pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 32;
 
@@ -62,84 +68,16 @@ pub struct Inspection<A, V> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Records {
-    pub seal: Seal,
-    pub lists: Arc<[(Path, Vec<u8>)]>,
-}
-
-impl Records {
-    pub(crate) fn joined(&self) -> Result<Vec<u8>, StateFailure> {
-        let changes = self.lists.iter().map(|(path, list)| list.strip_prefix(b"[").and_then(|list| list.strip_suffix(b"]")).ok_or_else(|| StateFailure::altered(path)));
-        let changes = changes.filter_ok(|changes| !changes.is_empty()).collect::<Result<Vec<_>, _>>()?;
-        Ok([b"[".as_slice(), &changes.join(&b','), b"]"].concat())
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct Loaded<A, V> {
     pub head: Head<Active>,
     pub seal: Seal,
     pub state: Snapshot<A, V>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Superseded {
-    pub ended: BTreeSet<Uuid>,
-    pub listed: Vec<Path>,
-}
-
-// --- [CHANGES]
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Contents {
-    status: Option<Discriminant<Status>>,
-    location: Option<Uuid>,
-    checkpoint: Option<Uuid>,
-    logs: BTreeMap<Uuid, BTreeSet<u64>>,
-}
-
-impl Contents {
-    fn new(head: &Head, scope: &Scope) -> Self {
-        let logs = head.claims().iter().filter(|record| scope.conflict(&record.scope).is_some()).map(|record| (record.id, BTreeSet::new()));
-        Self { status: Some(discriminant(&head.status)), location: head.lineage.last().copied(), checkpoint: head.checkpoint(), logs: logs.collect() }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct Version {
-    head: Option<UpdateVersion>,
-    contents: Contents,
-}
-
-impl PartialEq for Version {
-    fn eq(&self, other: &Self) -> bool { self.contents == other.contents }
-}
-
-struct Scoped {
-    partition: Partition,
-    scope: Scope,
-}
-
-impl Versioned for Scoped {
-    type Version = Version;
-
-    fn place(&self) -> (&Arc<dyn Store>, &Path) { (&self.partition.store, &self.partition.root) }
-
-    async fn version(&self, known: Option<&Version>) -> Result<Version, StateFailure> {
-        let Self { partition, scope } = self;
-        let (object, Version { head: known, contents }) = (partition.head(), known.cloned().unwrap_or_default());
-        let (head, contents) = match partition.store.read_since(object.path(), known.as_ref()).await? {
-            Since::Unchanged => (known, contents),
-            Since::Changed(Some(stored)) => {
-                let contents = Contents::new(&object.decode(&stored.bytes)?, scope);
-                (Some(stored.version), contents)
-            }
-            Since::Changed(None) => (None, Contents::default()),
-        };
-        let listed = if contents.logs.is_empty() { Vec::new() } else { partition.store.list(&partition.claims()).await? };
-        let logs = contents.logs.into_keys().map(|claim| (claim, partition.journal(claim).listed(&listed))).collect();
-        Ok(Version { head, contents: Contents { logs, ..contents } })
-    }
+enum Record {
+    Checkpoint(Uuid),
+    Lease(Uuid),
+    Entry(Uuid, u64),
 }
 
 // --- [PARTITIONS]
@@ -147,73 +85,66 @@ impl Versioned for Scoped {
 impl Partition {
     // --- [PLACES]
 
-    #[must_use]
-    pub fn child(&self, name: &str) -> Self {
-        let is_reserved = RESERVED.iter().chain([&HEAD]).any(|reserved| *reserved == name.trim_end_matches('~'));
-        let root = self.root.clone().join(if is_reserved { format!("{name}~") } else { name.to_owned() });
-        Self { root, ..self.clone() }
+    pub fn child(&self, name: &str) -> Self { self.at(self.root.clone().join(if is_reserved(name) { format!("{name}~") } else { name.to_owned() })) }
+
+    pub(crate) fn document_folder(&self) -> Path { self.root.clone().join(DOCUMENTS) }
+
+    pub(crate) fn document_place(&self, name: &str) -> Self { self.at(self.document_folder()).child(name) }
+
+    pub(crate) fn is_document(&self) -> bool { self.root.parent().is_some_and(|folder| folder.filename() == Some(DOCUMENTS)) }
+
+    pub(crate) fn at(&self, root: Path) -> Self { Self { root, ..self.clone() } }
+
+    fn around(&self) -> Option<Self> {
+        let folder = self.root.parent()?;
+        Some(self.at(if self.is_document() { folder.parent()? } else { folder }))
     }
 
     pub async fn stored(&self) -> Result<BTreeSet<Path>, StateFailure> { Ok(self.children().await?.into_iter().map(|(child, _)| child.root).collect()) }
 
     async fn children(&self) -> Result<Vec<(Self, Head)>, StateFailure> {
-        let reading = stream::iter(self.store.folders(&self.root).await?).map(async |root| {
-            let child = Self { root, ..self.clone() };
+        let folders = self.store.folders(&self.root).await?.into_iter().filter(|folder| folder.filename().is_some_and(|name| !RESERVED.contains(&name)));
+        let reading = stream::iter(folders).map(async |root| {
+            let child = self.at(root);
             Ok::<_, StateFailure>(child.read_head().await?.map(|head| (child, head)))
         });
         reading.buffered(MAX_CONCURRENT_REQUESTS).try_filter_map(|child| ready(Ok(child))).try_collect().await
     }
 
-    pub async fn is_initialized(&self) -> Result<bool, StateFailure> { Ok(self.read_head().await?.is_some()) }
-
-    pub async fn location(&self) -> Result<Option<Uuid>, StateFailure> {
-        let head = self.read_head().await?.map(|head| self.active(head)).transpose()?;
-        Ok(head.and_then(|head| head.lineage.last().copied()))
-    }
+    pub async fn location(&self) -> Result<Option<Uuid>, StateFailure> { Ok(self.current().await?.and_then(|head| head.lineage.last().copied())) }
 
     // --- [CONTENTS]
 
     pub async fn inspect<A: Address, V: Value>(&self) -> Result<Inspection<A, V>, StateFailure> {
-        let loaded = self.load_current(|_| true).await?;
+        let loaded = self.load(self.current().await?, |_| true).await?;
         Ok(loaded.map_or_else(
             || Inspection { state: Snapshot::default(), claims: Vec::new(), readers: None },
-            |Loaded { head: Head { status: Active { claims, .. }, vault, .. }, state, .. }| {
-                let claims = claims.into_iter().filter(|record| !record.ended).map(|record| (record.holder, record.scope)).collect();
-                Inspection { state, claims, readers: vault.map(|vault| vault.readers) }
+            |Loaded { head, state, .. }| {
+                let claims = head.stage.claims.into_iter().filter(|record| !record.ended).map(|record| (record.holder, record.scope)).collect();
+                Inspection { state, claims, readers: head.vault.map(|vault| vault.readers) }
             },
         ))
     }
 
     pub async fn read<A: Address, V: Value>(&self, scope: &Scope) -> Result<Snapshot<A, V>, StateFailure> {
-        let loaded = self.load_current(|record| scope.conflict(&record.scope).is_some()).await?;
+        let loaded = self.load(self.current().await?, |record| scope.conflict(&record.scope).is_some()).await?;
         Ok(loaded.map_or_default(|loaded| loaded.state.within(scope)))
     }
 
-    pub fn changes(&self, scope: &Scope, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<> {
-        changes(Scoped { partition: self.clone(), scope: scope.clone() }, interval)
-    }
-
-    async fn load_current<A: Address, V: Value>(&self, included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
-        match self.read_head().await? {
-            Some(head) => self.load(self.active(head)?, included).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) async fn load<A: Address, V: Value>(&self, mut head: Head<Active>, included: impl Fn(&ClaimRecord) -> bool) -> Result<Loaded<A, V>, StateFailure> {
-        loop {
-            match self.records(&head, &included).await? {
-                Some(records) => {
-                    let state = self.decode(&records).await?;
-                    break Ok(Loaded { head, seal: records.seal, state });
-                }
-                None => head = self.active(self.read_head().await?.ok_or_else(|| self.altered())?)?,
+    pub(crate) async fn load<A: Address, V: Value>(&self, mut head: Option<Head<Active>>, included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
+        while let Some(current) = head {
+            let seal = Seal::of(current.vault.as_ref(), self.key.as_deref())?;
+            if let Some(lists) = self.lists(&current, &seal, &included).await? {
+                let state = self.decode(lists).await?;
+                return Ok(Some(Loaded { head: current, seal, state }));
             }
+            head = self.current().await?;
         }
+        Ok(None)
     }
 
-    pub(crate) async fn decode<A: Address, V: Value>(&self, records: &Records) -> Result<Snapshot<A, V>, StateFailure> {
-        let (store, lists) = (Arc::clone(&self.store), Arc::clone(&records.lists));
+    async fn decode<A: Address, V: Value>(&self, lists: Vec<(Path, Vec<u8>)>) -> Result<Snapshot<A, V>, StateFailure> {
+        let store = Arc::clone(&self.store);
         let decoding = spawn_blocking(move || {
             let changes = lists.iter().map(|(path, list)| decode::<Vec<Change<A, V>>>(&*store, path, list)).collect::<Result<Vec<_>, _>>()?;
             Ok::<_, StateFailure>(Snapshot::default().replayed(changes.iter().flatten()))
@@ -221,66 +152,52 @@ impl Partition {
         decoding.await.map_err(Error::from)?
     }
 
-    pub(crate) async fn records(&self, head: &Head<Active>, included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Records>, StateFailure> {
-        let seal = Seal::of(head.vault.as_ref(), self.key.as_deref())?;
-        let logs = head.status.claims.iter().filter(|record| included(record)).collect::<Vec<_>>();
-        let (checkpoint, entries) = tokio::join!(self.checkpoint_list(head.status.checkpoint, &seal), self.log_lists(&logs, &seal));
-        match checkpoint?.zip(entries?).map(|(checkpoint, entries)| checkpoint.into_iter().chain(entries).collect::<Arc<[_]>>()) {
-            Some(lists) if logs.is_empty() => Ok(Some(Records { seal, lists })),
-            lists => {
-                let current = self.read_head().await?;
-                let names_logs = logs.iter().all(|log| current.iter().flat_map(Head::claims).any(|record| record.id == log.id));
-                let names_checkpoint = current.as_ref().and_then(Head::checkpoint) == head.status.checkpoint;
-                match lists {
-                    Some(lists) => Ok(names_logs.then_some(Records { seal, lists })),
-                    None if names_logs && names_checkpoint => Err(self.altered()),
-                    None => Ok(None),
-                }
-            }
+    async fn lists(&self, head: &Head<Active>, seal: &Seal, included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Vec<(Path, Vec<u8>)>>, StateFailure> {
+        let logs = head.stage.claims.iter().filter(|record| included(record)).collect::<Vec<_>>();
+        let listed = if logs.is_empty() { Vec::new() } else { self.list_claims().await? };
+        let entries = logs.iter().flat_map(|record| (record.compacted + 1..=self.last_entry(record.id, &listed).unwrap_or_default()).map(move |position| self.entry(record.id, position)));
+        let reading = stream::iter(self.saved(head.stage.contents.as_ref()).into_iter().chain(entries)).map(async |path| {
+            let stored = self.store.read(&path).await?;
+            let list = stored.map(|stored| if stored.bytes == CLOSED { Ok(EMPTY.to_vec()) } else { seal.open(&path, &stored.bytes) }).transpose()?;
+            Ok::<_, StateFailure>(list.map(|list| (path, list)))
+        });
+        let lists = reading.buffered(MAX_CONCURRENT_REQUESTS).try_collect::<Vec<_>>().await?.into_iter().collect::<Option<Vec<_>>>();
+        if lists.is_some() && logs.is_empty() {
+            return Ok(lists);
         }
+        let current = self.read_head().await?;
+        let names_logs = logs.iter().all(|log| current.iter().flat_map(Head::claims).any(|record| record.id == log.id));
+        let is_altered = lists.is_none() && names_logs && current.as_ref().and_then(Head::contents) == head.stage.contents.as_ref();
+        (!is_altered).ok_or_else(|| StateFailure::altered(format_args!("a record that `{}` of {} names", self.head_path(), self.store)))?;
+        Ok(lists.filter(|_| names_logs))
     }
 
-    async fn checkpoint_list(&self, checkpoint: Option<Uuid>, seal: &Seal) -> Result<Option<Vec<(Path, Vec<u8>)>>, StateFailure> {
-        let Some(path) = checkpoint.map(|id| self.checkpoint(id)) else { return Ok(Some(Vec::new())) };
-        let stored = self.store.read(&path).await?;
-        stored.map(|stored| Ok(vec![(path.clone(), seal.open(&path, &stored.bytes)?)])).transpose()
-    }
-
-    async fn log_lists(&self, logs: &[&ClaimRecord], seal: &Seal) -> Result<Option<Vec<(Path, Vec<u8>)>>, StateFailure> {
-        let listed = if logs.is_empty() { Vec::new() } else { self.store.list(&self.claims()).await? };
-        let positions = logs.iter().flat_map(|record| {
-            let journal = self.journal(record.id);
-            let last = journal.listed(&listed).last().copied().unwrap_or_default();
-            (record.compacted + 1..=last).map(move |position| (journal.clone(), position))
-        });
-        let reading = stream::iter(positions).map(async |(journal, position)| {
-            let entry = journal.read(position).await?;
-            let path = journal.path(position);
-            let list = entry.map(|entry| match entry {
-                Entry::Written(sealed) => seal.open(&path, &sealed),
-                Entry::Closed => Ok(EMPTY.to_vec()),
-            });
-            Ok::<_, StateFailure>(list.transpose()?.map(|list| (path, list)))
-        });
-        Ok(reading.buffered(MAX_CONCURRENT_REQUESTS).try_collect::<Vec<_>>().await?.into_iter().collect())
+    pub(crate) async fn is_vacant(&self, head: &Head<Active>) -> Result<bool, StateFailure> {
+        if head.stage.contents.is_some() {
+            return Ok(false);
+        }
+        let lists = self.lists(head, &Seal::of(head.vault.as_ref(), self.key.as_deref())?, |_| true).await?;
+        Ok(lists.is_some_and(|lists| lists.iter().all(|(_, list)| list == EMPTY)))
     }
 
     // --- [READERS]
 
     pub async fn readers(&self) -> Result<Option<Readers>, StateFailure> {
         match self.read_head().await? {
-            Some(head) if !head.is_plain() => head.vault.map(|vault| vault.verify_reader(self.key.as_deref())).transpose(),
-            Some(_) | None => self.inherited_readers().await,
+            Some(Head { vault: Some(vault), .. }) => vault.verify_reader(self.key.as_deref()).map(Some),
+            Some(Head { stage: Stage::Arriving { .. } | Stage::Moved { .. }, .. }) => Ok(None),
+            Some(Head { stage: Stage::Active(_) | Stage::Removed { .. }, .. }) | None => self.inherited(self.ancestors().await?.into_iter().map(|(_, head)| head)).await,
         }
     }
 
-    pub(crate) async fn inherited_readers(&self) -> Result<Option<Readers>, StateFailure> {
+    pub(crate) async fn inherited(&self, above: impl IntoIterator<Item = Head<Active>>) -> Result<Option<Readers>, StateFailure> {
         let Some(key) = self.key.as_deref() else { return Ok(None) };
-        let ancestors = stream::iter(iter::successors(self.root.parent(), Path::parent)).then(async |root| Self { root, ..self.clone() }.read_head().await);
-        let nearest = pin!(ancestors.try_filter_map(|head| ready(Ok(head.and_then(|head| head.vault))))).try_next().await?;
-        let vault = match nearest {
+        let vault = match above.into_iter().find_map(|head| head.vault) {
             Some(vault) => Some(vault),
-            None => self.vault_beside(key).await?,
+            None => {
+                let beside = self.around().unwrap_or_else(|| self.clone()).children().await?;
+                beside.into_iter().filter(|(_, head)| matches!(head.stage, Stage::Active(_))).filter_map(|(_, head)| head.vault).find(|vault| vault.readers.shares(key))
+            }
         };
         match vault {
             Some(vault) if vault.readers.shares(key) => vault.verify_reader(Some(key)).map(Some),
@@ -289,119 +206,242 @@ impl Partition {
         }
     }
 
-    async fn vault_beside(&self, key: &StateKey) -> Result<Option<Vault>, StateFailure> {
-        let beside = Self { root: self.root.parent().unwrap_or_default(), ..self.clone() }.children().await?;
-        let active = beside.into_iter().filter(|(_, head)| matches!(head.status, Status::Active(_)));
-        Ok(active.filter_map(|(_, head)| head.vault).find(|vault| vault.readers.shares(key)))
-    }
-
     pub(crate) fn require_reader(&self, readers: &Readers) -> Result<(), StateFailure> { self.key.as_deref().is_some_and(|key| readers.shares(key)).ok_or(StateFailure::Key(KeyFault::Departing)) }
 
     // --- [HEADS]
 
     pub(crate) fn head(&self) -> Object<Head> { Object::new(&self.store, self.head_path()) }
 
-    pub(crate) async fn read_head(&self) -> Result<Option<Head>, StateFailure> { Ok(self.head().read().await?.map(|(_, head)| head)) }
+    pub(crate) async fn stored_head(&self) -> Result<Option<(Stored, Head)>, StateFailure> { Ok(self.head().read().await?.filter(|(_, head)| !head.is_removed())) }
 
-    pub(crate) async fn first_head(&self) -> Result<Head<Active>, StateFailure> {
-        let (readers, ancestors) = tokio::join!(self.inherited_readers(), self.ancestors());
-        if ancestors?.is_empty() {
-            self.require_conditional_writes().await?;
-        }
-        Ok(Head::new(Vault::create(readers?)?.0))
-    }
+    pub(crate) async fn read_head(&self) -> Result<Option<Head>, StateFailure> { Ok(self.stored_head().await?.map(|(_, head)| head)) }
 
-    async fn require_conditional_writes(&self) -> Result<(), StateFailure> {
-        let (store, trial) = (&*self.store, self.checkpoint(Uuid::new_v4()));
-        let trying = async {
-            let created = write_confirmed(store, &trial, None, &Bytes::new()).await?.ok_or_else(|| StateFailure::altered(&trial))?;
-            require_conditional_writes(store, &trial, &created, [b"first".as_slice(), b"second"].map(Bytes::from_static)).await
-        };
-        let (proven, removed) = (trying.await, store.remove(&trial).await);
-        proven?;
-        Ok(removed?)
-    }
+    pub(crate) async fn current(&self) -> Result<Option<Head<Active>>, StateFailure> { self.read_head().await?.map(|head| self.active(head)).transpose() }
 
-    pub(crate) fn active(&self, Head { lineage, vault, status }: Head) -> Result<Head<Active>, StateFailure> {
-        match status {
-            Status::Active(status) => Ok(Head { lineage, vault, status }),
-            Status::Arriving { from, holder, .. } => Err(StateFailure::Arriving { partition: self.name(), from, holder: Box::new(holder) }),
-            Status::Moved { to } => Err(StateFailure::Moved { partition: self.name(), to }),
+    pub(crate) fn active(&self, Head { lineage, vault, stage }: Head) -> Result<Head<Active>, StateFailure> {
+        match stage {
+            Stage::Active(stage) => Ok(Head { lineage, vault, stage }),
+            Stage::Arriving { from, holder, .. } => Err(StateFailure::Arriving { partition: self.name(), from, holder: Box::new(holder) }),
+            Stage::Moved { to } => Err(StateFailure::Moved { partition: self.name(), to }),
+            Stage::Removed { .. } => Ok(Head { lineage, vault, stage: Active::default() }),
         }
     }
 
-    // --- [RECORDS]
+    pub(crate) async fn ancestors(&self) -> Result<Vec<(Self, Head<Active>)>, StateFailure> {
+        let reading = stream::iter(iter::successors(self.around(), Self::around)).map(async |ancestor| Ok::<_, StateFailure>(ancestor.current().await?.map(|head| (ancestor, head))));
+        reading.buffered(MAX_CONCURRENT_REQUESTS).try_filter_map(|ancestor| ready(Ok(ancestor))).try_collect().await
+    }
 
-    pub(crate) async fn save(&self, changes: Vec<u8>, seal: &Seal) -> Result<Option<Uuid>, StateFailure> {
-        if changes == EMPTY {
+    pub(crate) async fn surveyed(&self, head: &Head<Active>, fence: Option<&Fence>, is_proven: &mut bool) -> Result<Option<Vec<Head<Active>>>, StateFailure> {
+        let above = self.free_ancestors(fence).await?;
+        if above.is_empty() && head.stage.is_blank() && !mem::replace(is_proven, true) {
+            self.head().require_conditional_writes().await?;
+            return Ok(None);
+        }
+        Ok(Some(above))
+    }
+
+    // --- [CHANGES]
+
+    pub(crate) async fn change<R, E: From<StateFailure>>(&self, mut derive: impl AsyncFnMut(Option<&Head>) -> Result<Revision<Head, R>, E>) -> Result<R, E> {
+        let object = self.head();
+        let changing = object.revise(async |head: Option<&Head>| {
+            let revision = derive(head.filter(|head| !head.is_removed())).await?;
+            Ok(self.succeeding(head, revision).await?)
+        });
+        changing.await
+    }
+
+    pub(crate) async fn erase(&self, is_spent: impl AsyncFn(&Head) -> Result<bool, StateFailure>) -> Result<bool, StateFailure> {
+        let (object, lasts, mut is_marked) = (self.head(), self.lease, false);
+        loop {
+            let mut marked = None;
+            let marking = object.revise(async |head: Option<&Head>| {
+                marked = None;
+                let Some(head) = head.filter(|head| !is_marked || head.is_removed()) else { return Ok(Revision::Keep(true)) };
+                if !is_marked && !is_spent(head).await? {
+                    return Ok(Revision::Keep(false));
+                }
+                let deadline = Instant::now() + lasts / 2;
+                let mark = Head { lineage: head.lineage.clone(), vault: None, stage: Stage::Removed { since: None, lasts } };
+                let revision = self.succeeding(Some(head), Revision::Replace(mark, true)).await?;
+                marked = matches!(revision, Revision::Replace(..)).then(|| (deadline, head.claims().iter().map(|record| record.id).collect()));
+                Ok::<_, StateFailure>(revision)
+            });
+            let is_gone = marking.await?;
+            let Some((deadline, ended)) = marked else { break Ok(is_gone) };
+            is_marked = true;
+            tokio::select! {
+                biased;
+                () = sleep_until(deadline) => (),
+                cleared = self.clear(ended) => break cleared.map(|()| true),
+            }
+        }
+    }
+
+    async fn succeeding<R>(&self, head: Option<&Head>, next: Revision<Head, R>) -> Result<Revision<Head, R>, StateFailure> {
+        let is_written = matches!(next, Revision::Replace(..) | Revision::Continue(_));
+        let Some(Head { lineage, stage: Stage::Removed { since, lasts }, .. }) = head.filter(|_| is_written) else { return Ok(next) };
+        let Some((Stored { modified, .. }, _)) = self.head().read().await? else { return Ok(Revision::Outdated) };
+        let began = since.unwrap_or(modified);
+        if has_passed(began, *lasts, modified) {
+            return Ok(next);
+        }
+        OptionFuture::from(since.map(|_| sleep(*lasts / 60))).await;
+        Ok(Revision::Continue(Head { lineage: lineage.clone(), vault: None, stage: Stage::Removed { since: Some(began), lasts: *lasts } }))
+    }
+
+    async fn clear(&self, ended: BTreeSet<Uuid>) -> Result<(), StateFailure> {
+        let (listed, attached) = tokio::join!(self.list_records(), self.list_attached());
+        let superseded = Superseded { ended, listed: listed? };
+        let unused = self.unused(Active { superseded, ..Active::default() }, None).await;
+        self.remove_all(unused.into_iter().chain(attached?)).await?;
+        Ok(self.store.remove(&self.head_path()).await?)
+    }
+
+    // --- [FOLDING]
+
+    pub(crate) async fn compacted(&self, head: Head<Active>, written: Vec<(Path, Vec<u8>)>, seal: &Seal) -> Result<Option<Head<Active>>, StateFailure> {
+        let ended = head.stage.ended();
+        let is_settled = written.is_empty() && ended.is_empty() && seal.vault() == head.vault.as_ref();
+        let folding = async { if is_settled { Ok(Some(head.stage.clone())) } else { self.fold(&head, written, self, seal).await } };
+        let (listed, folded) = tokio::join!(self.list_records(), folding);
+        let superseded = Superseded { ended, listed: listed.unwrap_or_default() };
+        Ok(folded?.map(|stage| Head { lineage: head.lineage, vault: seal.vault().cloned(), stage: Active { superseded, ..stage } }))
+    }
+
+    pub(crate) async fn fold(&self, head: &Head<Active>, written: Vec<(Path, Vec<u8>)>, to: &Self, seal: &Seal) -> Result<Option<Active>, StateFailure> {
+        let (current, contents) = (Seal::of(head.vault.as_ref(), self.key.as_deref())?, head.stage.contents.as_ref());
+        if let Some(value) = self.value(head, &current)? {
+            return to.sealed(value, seal).map(|value| Some(head.stage.folded(Some(value))));
+        }
+        let Some(lists) = self.lists(head, &current, |record| record.ended).await? else { return Ok(None) };
+        let checkpoint = self.saved(contents);
+        let is_changed = lists.iter().chain(&written).any(|(path, list)| Some(path) != checkpoint.as_ref() && list != EMPTY);
+        if ptr::eq(self, to) && seal.vault() == head.vault.as_ref() && !is_changed {
+            return Ok(Some(head.stage.folded(contents.cloned())));
+        }
+        let folded = self.decode::<RawAddress, Box<RawValue>>(lists.into_iter().chain(written).collect()).await?;
+        Ok(Some(head.stage.folded(to.save(&folded.changes(), seal).await?)))
+    }
+
+    async fn save(&self, changes: &[Change<RawAddress, Box<RawValue>>], seal: &Seal) -> Result<Option<Contents>, StateFailure> {
+        if changes.is_empty() {
             return Ok(None);
         }
         let id = Uuid::new_v4();
         let path = self.checkpoint(id);
-        write_confirmed(&*self.store, &path, None, &seal.seal(&path, changes)?).await?.ok_or_else(|| StateFailure::altered(&path))?;
-        Ok(Some(id))
+        write_confirmed(&*self.store, &path, None, &seal.seal(&path, serde_json::to_vec(changes)?)?.into()).await?.ok_or_else(|| StateFailure::altered(&path))?;
+        Ok(Some(Contents::Checkpoint(id)))
     }
+
+    pub(crate) fn value(&self, head: &Head<Active>, seal: &Seal) -> Result<Option<serde_json::Value>, StateFailure> {
+        match &head.stage.contents {
+            Some(Contents::Plain(value)) => Ok(Some(value.clone())),
+            Some(Contents::Sealed(value)) => decode(&*self.store, &self.root, &seal.open(&self.root, value)?).map(Some),
+            Some(Contents::Checkpoint(_)) | None => Ok(None),
+        }
+    }
+
+    pub(crate) fn sealed(&self, value: serde_json::Value, seal: &Seal) -> Result<Contents, StateFailure> {
+        Ok(match seal.vault() {
+            Some(_) => Contents::Sealed(seal.seal(&self.root, serde_json::to_vec(&value)?)?),
+            None => Contents::Plain(value),
+        })
+    }
+
+    // --- [RECORDS]
 
     pub(crate) async fn list_records(&self) -> Result<Vec<Path>, StateFailure> {
-        let (checkpoints, claims) = (self.checkpoints(), self.claims());
-        let (saved, logs) = tokio::join!(self.store.list(&checkpoints), self.store.list(&claims));
-        let is_identity = |folder: &Path| folder.filename().is_some_and(|name| name.parse::<Uuid>().is_ok());
-        let saved = saved?.into_iter().filter(|key| key.parent().as_ref() == Some(&checkpoints) && is_identity(key));
-        let logs = logs?.into_iter().filter(|key| {
-            key.filename().is_some_and(|name| name == LEASE || name.parse::<u64>().is_ok()) && key.parent().is_some_and(|log| log.parent().as_ref() == Some(&claims) && is_identity(&log))
-        });
-        Ok(saved.chain(logs).collect())
+        if self.is_document() {
+            return Ok(Vec::new());
+        }
+        let checkpoints = self.root.clone().join(CHECKPOINTS);
+        let (saved, logs) = tokio::join!(self.store.list(&checkpoints), self.list_claims());
+        Ok(saved?.into_iter().chain(logs?).filter(|key| self.record(key).is_some()).collect())
     }
 
-    pub(crate) async fn list_attachments(&self) -> Result<Vec<Path>, StateFailure> { Ok(self.store.list(&self.attachments()).await?) }
+    pub(crate) async fn list_attached(&self) -> Result<Vec<Path>, StateFailure> { if self.is_document() { Ok(Vec::new()) } else { Ok(self.store.list(&self.attachments()).await?) } }
 
-    pub(crate) async fn remove_superseded(&self, Superseded { ended, listed }: Superseded, Head { status: next, .. }: &Head<Active>, fence: &Fence) {
-        let checkpoint = next.checkpoint.map(|id| self.checkpoint(id));
-        let is_named = |key: &Path| checkpoint.as_ref() == Some(key) || next.claims.iter().any(|record| key.prefix_matches(&self.log(record.id)));
-        let leaseholder = |key: &Path| key.parent().filter(|_| key.filename() == Some(LEASE))?.filename()?.parse::<Uuid>().ok();
-        let unused = stream::iter(listed.into_iter().filter(|key| !is_named(key))).map(async |key| match leaseholder(&key).filter(|claim| *claim != fence.claim && !ended.contains(claim)) {
-            Some(waiting) => self.is_abandoned(waiting, Some(fence)).await.is_ok_and(|abandoned| abandoned).then_some(key),
-            None => Some(key),
+    pub(crate) async fn list_claims(&self) -> Result<Vec<Path>, StateFailure> { Ok(self.store.list(&self.claims()).await?) }
+
+    pub(crate) async fn sweep(&self, active: Active, fence: Option<&Fence>) { drop(self.remove_all(self.unused(active, fence).await).await); }
+
+    async fn unused(&self, Active { claims, contents, superseded: Superseded { ended, listed }, .. }: Active, fence: Option<&Fence>) -> Vec<Path> {
+        let is_named = |claim: Uuid| claims.iter().any(|record| record.id == claim);
+        let judging = stream::iter(listed).map(async |key| {
+            let is_unused = match self.record(&key) {
+                Some(Record::Checkpoint(id)) => contents != Some(Contents::Checkpoint(id)),
+                Some(Record::Entry(claim, _)) => !is_named(claim),
+                Some(Record::Lease(claim)) if is_named(claim) => false,
+                Some(Record::Lease(claim)) if ended.contains(&claim) || fence.is_some_and(|fence| fence.claim == claim) => true,
+                Some(Record::Lease(claim)) => self.is_abandoned(claim, fence).await.is_ok_and(|is_abandoned| is_abandoned),
+                None => false,
+            };
+            is_unused.then_some(key)
         });
-        drop(self.remove_records(unused.buffer_unordered(MAX_CONCURRENT_REQUESTS).filter_map(ready).collect().await).await);
+        judging.buffer_unordered(MAX_CONCURRENT_REQUESTS).filter_map(ready).collect().await
     }
 
-    pub(crate) async fn remove_records(&self, keys: Vec<Path>) -> Result<(), StateFailure> {
+    pub(crate) async fn remove_all(&self, keys: impl IntoIterator<Item = Path>) -> Result<(), StateFailure> {
         let removing = stream::iter(keys).map(async |key| self.store.remove(&key).await).buffer_unordered(MAX_CONCURRENT_REQUESTS);
         Ok(removing.fold(Ok(()), async |removed, result| removed.and(result)).await?)
     }
 
+    pub(crate) async fn close_log(&self, claim: Uuid) -> Result<(), StateFailure> {
+        let mut position = self.last_entry(claim, &self.store.list(&self.claims().join(claim.to_string())).await?).unwrap_or(FIRST);
+        while write_confirmed(&*self.store, &self.entry(claim, position), None, &CLOSED).await?.is_none() {
+            position += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn last_entry(&self, claim: Uuid, listed: &[Path]) -> Option<u64> {
+        listed.iter().filter_map(|key| if let Record::Entry(of, position) = self.record(key)? { (of == claim).then_some(position) } else { None }).max()
+    }
+
     // --- [NAMES]
 
-    pub(crate) fn name(&self) -> String { self.root.filename().unwrap_or_default().to_owned() }
+    pub(crate) fn name(&self) -> String {
+        let name = percent_decode_str(self.root.filename().unwrap_or_default()).decode_utf8_lossy();
+        name.strip_suffix('~').filter(|unmarked| is_reserved(unmarked)).unwrap_or(&name).to_owned()
+    }
 
     pub(crate) fn ended(&self) -> StateFailure { StateFailure::Ended { partition: self.name() } }
 
-    fn altered(&self) -> StateFailure { StateFailure::altered(format_args!("a record that `{}` of {} names", self.head().path(), self.store)) }
-
-    pub(crate) fn below(&self, listed: Vec<Path>) -> (Vec<Self>, Vec<Self>) {
-        let is_own = |key: &Path| key.prefix_match(&self.root).is_none_or(|mut names| names.any(|name| RESERVED.contains(&name.as_ref())));
-        listed.into_iter().filter(|key| !is_own(key) && *key != self.head_path()).partition_map(|key| {
-            let place = |root| Self { root, ..self.clone() };
-            if key.filename() == Some(HEAD) { Either::Left(place(key.parent().unwrap_or_default())) } else { Either::Right(place(key)) }
-        })
-    }
-
     fn head_path(&self) -> Path { self.root.clone().join(HEAD) }
-
-    fn checkpoints(&self) -> Path { self.root.clone().join(CHECKPOINTS) }
-
-    pub(crate) fn checkpoint(&self, id: Uuid) -> Path { self.checkpoints().join(id.to_string()) }
 
     fn claims(&self) -> Path { self.root.clone().join(CLAIMS) }
 
-    fn log(&self, claim: Uuid) -> Path { self.claims().join(claim.to_string()) }
+    fn saved(&self, contents: Option<&Contents>) -> Option<Path> { if let Some(Contents::Checkpoint(id)) = contents { Some(self.checkpoint(*id)) } else { None } }
 
-    pub(crate) fn journal(&self, claim: Uuid) -> Journal { Journal::new(&self.store, self.log(claim)) }
+    pub(crate) fn checkpoint(&self, id: Uuid) -> Path { self.root.clone().join(CHECKPOINTS).join(id.to_string()) }
 
-    pub(crate) fn lease_path(&self, claim: Uuid) -> Path { self.log(claim).join(LEASE) }
+    pub(crate) fn entry(&self, claim: Uuid, position: u64) -> Path { self.claims().join(claim.to_string()).join(position.to_string()) }
 
-    fn attachments(&self) -> Path { self.root.clone().join(ATTACHMENTS) }
+    pub(crate) fn lease_of(&self, claim: Uuid) -> Object<Duration> { Object::new(&self.store, self.claims().join(claim.to_string()).join(LEASE)) }
+
+    pub(crate) fn attachments(&self) -> Path { self.root.clone().join(ATTACHMENTS) }
 
     pub(crate) fn attached_to(&self, address: &Subtree) -> Path { address.segments().fold(self.attachments(), Path::join) }
+
+    pub(crate) fn home(&self, key: &Path) -> Option<Path> {
+        let depth = key.prefix_match(&self.root)?.position(|name| name.as_ref() != DOCUMENTS && RESERVED.contains(&name.as_ref()))?;
+        Some(key.parts().take(self.root.parts_count() + depth).collect())
+    }
+
+    fn record(&self, key: &Path) -> Option<Record> {
+        let mut names = key.prefix_match(&self.root)?;
+        let (folder, id) = (names.next()?, names.next()?.as_ref().parse::<Uuid>().ok()?);
+        match (folder.as_ref(), names.next(), names.next()) {
+            (CHECKPOINTS, None, _) => Some(Record::Checkpoint(id)),
+            (CLAIMS, Some(name), None) if name.as_ref() == LEASE => Some(Record::Lease(id)),
+            (CLAIMS, Some(name), None) => Some(Record::Entry(id, name.as_ref().parse().ok()?)),
+            _ => None,
+        }
+    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_reserved(name: &str) -> bool { RESERVED.contains(&name.trim_end_matches('~')) }

@@ -1,3 +1,5 @@
+use core::iter;
+
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
 use zirbana::decoding;
@@ -8,34 +10,33 @@ use zirbana::project::Version;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub struct Places {
+pub(crate) struct Places {
     paths: Vec<Pointer>,
-    pub refused: Vec<Pointer>,
-    pub related: Vec<Pointer>,
-    pub excluded: Vec<(Pointer, Value)>,
+    pub(crate) refused: Vec<Pointer>,
+    pub(crate) named: Vec<(Pointer, String)>,
+    pub(crate) related: Vec<Pointer>,
+    pub(crate) excluded: Vec<(Pointer, Value)>,
 }
 
 impl Places {
-    pub fn read(marked: &str) -> Result<(Value, Self), Error<serde_json::Error>> {
+    pub(crate) fn read(marked: &str) -> Result<(Value, Self), Error<serde_json::Error>> {
         decoding::read::<Value>(marked.replace("<version>", Version::VERSION).as_bytes()).map(|document| Self::of(&document))
     }
 
-    #[must_use]
-    pub fn of(marked: &Value) -> (Value, Self) {
+    pub(crate) fn of(marked: &Value) -> (Value, Self) {
         let mut places = Self::default();
         let document = places.visit(marked, Pointer::default());
         (document, places)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Pointer> { self.paths.iter() }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Pointer> { self.paths.iter() }
 
-    pub fn map(&self) -> Result<SourceMap, Error<serde_json::Error>> {
+    pub(crate) fn map(&self) -> Result<SourceMap, Error<serde_json::Error>> {
         let rows = self.paths.iter().zip(1_u32..).map(|(path, line)| json!([path, "backend.ts", line])).collect::<Value>();
         decoding::read(rows.to_string().as_bytes())
     }
 
-    #[must_use]
-    pub fn found(&self, position: Option<&Position>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.line.get() - 1).ok()?) }
+    pub(crate) fn found(&self, position: Option<&Position>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.line.get() - 1).ok()?) }
 
     fn visit(&mut self, value: &Value, path: Pointer) -> Value {
         match value {
@@ -44,7 +45,9 @@ impl Places {
                 self.visit(admitted, path)
             }
             Value::Object(fields) if let Some(refused) = fields.get("refused") => {
-                self.refused.push(path.clone());
+                let names = fields.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+                self.refused.extend(iter::repeat_n(path.clone(), names.clone().count().max(1)));
+                self.named.extend(names.map(|name| (path.clone(), name.to_owned())));
                 self.visit(refused, path)
             }
             Value::Object(fields) if let Some(related) = fields.get("related") => {

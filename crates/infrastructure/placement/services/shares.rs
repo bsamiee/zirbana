@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Itertools, chain};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantArray;
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
@@ -18,25 +18,23 @@ use crate::postgres::{EngineRole, engine_role, installation};
 
 // --- [SHARES]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
 pub struct Share {
     pub owner: Address,
-    #[serde(flatten)]
-    pub kind: ShareKind,
     #[serde(rename = "name")]
     pub native_name: String,
     #[serde(flatten)]
     pub origin: Origin,
+    #[serde(flatten)]
+    pub kind: ShareKind,
     pub replicas: usize,
 }
 
 impl Share {
     pub fn sources(&self) -> impl Iterator<Item = &Address> { iter::chain([&self.owner], self.kind.messages().filter(|message| message.delivery.is_stored()).map(|message| &message.name)) }
 
-    #[must_use]
     pub fn object(&self) -> &str { self.origin.id().unwrap_or(&self.native_name) }
 
-    #[must_use]
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
     pub fn logins(&self) -> impl Iterator<Item = (&Address, Cow<'_, str>)> {
@@ -55,8 +53,8 @@ impl Share {
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> { installation(self.database()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ShareKind {
     Database {
         extensions: BTreeSet<Extension>,
@@ -66,6 +64,7 @@ pub enum ShareKind {
         messages: BTreeSet<MessageBinding> = BTreeSet::new(),
     },
     Bucket(BucketPolicy),
+    #[serde(deserialize_with = "no_settings")]
     Prefix,
     Identity(Identity),
 }
@@ -107,6 +106,7 @@ impl fmt::Display for ShareKind {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(deny_unknown_fields)]
 pub struct BucketPolicy {
     pub public: bool,
     pub expire: Option<Days>,
@@ -138,7 +138,6 @@ pub enum Delivery {
 }
 
 impl Delivery {
-    #[must_use]
     pub const fn is_stored(&self) -> bool {
         match self {
             Self::Queue { .. } | Self::Stream { .. } => true,
@@ -153,4 +152,14 @@ impl Delivery {
 pub struct DirectSender {
     pub role: String,
     pub replicas: usize,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[expect(clippy::empty_enums, clippy::empty_structs_with_brackets, reason = "A share decodes from a JSON object, which a unit struct refuses, and Serde derives an enum of its fields")]
+fn no_settings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoSettings {}
+    NoSettings::deserialize(deserializer).map(|NoSettings {}| ())
 }

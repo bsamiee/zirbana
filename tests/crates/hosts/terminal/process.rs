@@ -1,29 +1,27 @@
-use core::{convert::identity, error::Error, future::pending, iter, net::Ipv4Addr, time::Duration};
+use core::{error::Error, future::pending, iter, num::NonZero, time::Duration};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::{env, io, os::fd::OwnedFd, process::Stdio, thread};
+use std::{env, io, process::Stdio, sync::Arc, thread};
 
-use rstest::rstest;
-use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
-use rustix::io::Errno;
-use rustix::process::{Pid, getpgid, test_kill_process, test_kill_process_group};
-use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, sink, split};
-use tokio::net::{TcpListener, TcpStream};
+use futures::{FutureExt, stream};
+use proptest::{collection::vec, prop_assert, prop_assert_eq, property_test};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, empty, sink, split};
 use tokio::process::Command;
 use tokio::sync::oneshot;
-use tokio::time::{sleep, timeout};
-use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{CommandError, ExitStatus, Process, Streams, line, run, with_group};
+use tokio::task::yield_now;
+use tokio::time::timeout;
+use tokio_util::io::{StreamReader, simplex};
+use zirbana_terminal::capture::{Capture, Contents};
+use zirbana_terminal::process::{CommandError, ExitStatus, Process, line, with_group};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod descendants;
 mod foreground;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(10);
-const GRACE: Duration = Duration::from_millis(200);
 
 pub(super) fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
@@ -42,89 +40,48 @@ pub(super) fn caller() -> io::Result<Option<Command>> {
     env::var_os(case).is_none().then(launch).transpose()
 }
 
-fn held_group() -> io::Result<(TempDir, OwnedFd)> {
-    let folder = TempDir::new()?;
-    let idle = folder.path().join("idle");
-    mkfifoat(CWD, &idle, Mode::RUSR | Mode::WUSR)?;
-    let release = open(&idle, OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
-    Ok((folder, release))
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [PROCESS_GROUPS]
-
-#[rstest]
-#[case::that_ends_when_asked("read -r release <&3 & echo $$; wait", DEADLINE * 2)]
-#[case::of_a_deaf_descendant("(trap '' TERM; echo $$; read -r release <&3) & wait", GRACE)]
-#[case::that_forks_while_it_is_killed("trap '' TERM; echo $$; while test -p idle; do read -r release <&3 & kill -KILL $!; wait; done", GRACE)]
-#[tokio::test]
-async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str, #[case] grace: Duration) -> Result<(), Box<dyn Error>> {
-    let (folder, _release) = held_group()?;
-    let mut command = shell(&format!("exec 3<idle; {script}"));
-    command.current_dir(&folder);
-    let ((mut stdout, started), mut stderr) = (duplex(64), sink());
-    let running = async {
-        let leader = BufReader::new(started).lines().next_line().await?.ok_or("missing group leader")?;
-        let pid = Pid::from_raw(leader.parse()?).ok_or("invalid group leader")?;
-        getpgid(Some(pid)).map_err(Box::<dyn Error>::from)
-    };
-    let capture = run(command, Streams::Copied { input: None, stdout: &mut stdout, stderr: &mut stderr }, grace, running);
-    let group = timeout(DEADLINE, capture).await??.err().ok_or("the interruption is the outcome")??;
-    let ending = async {
-        loop {
-            match test_kill_process_group(group) {
-                Ok(()) => sleep(Duration::from_millis(1)).await,
-                Err(error) => break error,
-            }
-        }
-    };
-    assert_eq!(timeout(DEADLINE, ending).await?, Errno::SRCH, "group {group} after {script}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_command_that_ends_by_itself_leaves_its_descendants_running() -> Result<(), Box<dyn Error>> {
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let (folder, _release) = held_group()?;
-    let input = b"input\0\n";
-    let mut command = shell(r#"exec 3<idle; cat; read -r release <&3 & echo "$!" >&2; exit 7"#);
-    command.current_dir(&folder);
-    let capture = run(command, Streams::Copied { input: Some(input), stdout: &mut stdout, stderr: &mut stderr }, GRACE, pending::<()>());
-    let output = timeout(DEADLINE, capture).await??;
-    assert_eq!((output, stdout.as_slice()), (Ok(ExitStatus::Exited(7)), input.as_slice()), "output queued before the command exited, whose pipes a descendant holds");
-    let descendant = Pid::from_raw(str::from_utf8(&stderr)?.trim_end().parse()?).ok_or("missing descendant")?;
-    assert_eq!(test_kill_process(descendant), Ok(()), "a stop alone ends what a command leaves behind");
-    Ok(())
-}
 
 // --- [STREAMS]
 
-#[rstest]
-#[case::reader_who_asked_for_it(Process::fail_on_exit_status, true)]
-#[case::reader_who_did_not(identity, false)]
 #[tokio::test]
-async fn a_failed_command_ends_its_stream_in_failure_only_for_a(#[case] configure: fn(Process<io::Error>) -> Process<io::Error>, #[case] is_checked: bool) -> Result<(), Box<dyn Error>> {
+async fn a_dropped_process_has_ended_its_work_once_the_drop_returns() {
+    let (work, (_, stdout)) = (Arc::new(()), simplex::new(1));
+    let held = work.clone();
+    let ended = pending().inspect(move |_| drop(held));
+    let process = Process::<io::Error>::new("held".to_owned(), sink(), stdout, ended, io::Error::other);
+    yield_now().await;
+    drop(process);
+    assert_eq!(Arc::strong_count(&work), 1, "an owner that waits for the cleanup of its commands finds none begun");
+}
+
+#[tokio::test]
+async fn a_failed_command_is_a_failure_at_the_end_of_its_stream_and_a_status_beside_its_output() -> Result<(), Box<dyn Error>> {
     const SCRIPT: &str = "cat; echo diagnostic >&2; exit 37";
-    let mut process = configure(Process::spawn(&mut shell(SCRIPT))?);
     let input = b"source\0\n";
-    process.write_all(input).await?;
-    process.shutdown().await?;
-    let mut output = Vec::new();
-    let ended = process.read_to_end(&mut output).await;
-    assert_eq!((output.as_slice(), ended.is_err()), (input.as_slice(), is_checked), "stream from {SCRIPT}");
+    let start = async || {
+        let mut process = Process::<io::Error>::spawn(shell(SCRIPT))?;
+        process.write_all(input).await?;
+        process.shutdown().await?;
+        Ok::<_, io::Error>(process)
+    };
+    let (mut checked, mut unchecked) = (start().await?, start().await?);
+    let (mut read, mut output) = (Vec::new(), Vec::new());
+    let failure = checked.read_to_end(&mut read).await.err().ok_or("the stream of a failed command counts as whole")?;
     let want = CommandError { command: line(["sh", "-c", SCRIPT]), status: ExitStatus::Exited(37), diagnostic: "diagnostic".to_owned() };
-    match ended {
-        Err(failure) => assert_eq!(failure.downcast::<io::Error>()?.downcast::<CommandError>()?, want, "failure from {SCRIPT}"),
-        Ok(_) => assert_eq!(process.output(tokio::io::empty()).await?.status, want.status, "status from {SCRIPT}"),
-    }
+    assert_eq!(failure.downcast::<CommandError>()?, want);
+    unchecked.stdout.read_to_end(&mut output).await?;
+    assert_eq!(unchecked.output(empty()).await?.status, want.status);
+    assert_eq!([read, output], [input; 2]);
+    let absent = Process::<io::Error>::spawn(shell("exit 127"))?.read_to_end(&mut Vec::new()).await;
+    assert_eq!(absent.map_err(|failure| failure.kind()), Err(io::ErrorKind::NotFound), "a program that its shell cannot find");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_reader_hears_a_program_that_answers_while_another_task_writes_to_it() -> Result<(), Box<dyn Error>> {
     let (started, ready) = oneshot::channel();
-    let ((output, mut reply), (answer, answered)) = (duplex(1), oneshot::channel::<u8>());
+    let ((mut reply, output), (answer, answered)) = (simplex::new(1), oneshot::channel::<u8>());
     let ending = async move {
         started.send(()).map_err(|()| io::ErrorKind::BrokenPipe)?;
         reply.write_u8(answered.await.map_err(io::Error::other)?).await?;
@@ -141,16 +98,35 @@ async fn a_reader_hears_a_program_that_answers_while_another_task_writes_to_it()
 }
 
 #[tokio::test]
-async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let (connected, accepted) = tokio::join!(TcpStream::connect(listener.local_addr()?), listener.accept());
-    let (mut peer, (input, _)) = (connected?, accepted?);
-    peer.write_all(b"row\n").await?;
-    peer.set_zero_linger()?;
-    drop(peer);
-    let failed = Process::spawn(&mut shell("cat"))?.output(input).await;
-    assert_eq!(failed.map_err(|failure| failure.kind()), Err(io::ErrorKind::ConnectionReset), "input ended by TCP reset");
+async fn input_that_breaks_off_is_the_failure_of_the_command() -> io::Result<()> {
+    let input = StreamReader::new(stream::iter([Ok(b"row\n".as_slice()), Err(io::ErrorKind::ConnectionReset)]));
+    let failed = Process::<io::Error>::spawn(shell("cat"))?.output(input).await;
+    assert_eq!(failed.map_err(|failure| failure.kind()), Err(io::ErrorKind::ConnectionReset));
     Ok(())
+}
+
+// --- [CAPTURES]
+
+#[property_test]
+fn a_capture_holds_all_output_or_both_ends_of_it_as_text(
+    #[strategy = 1_usize..7] limit: usize, #[strategy = "[aé€🦀]{0,12}"] text: String, #[strategy = vec(1_usize..9, 0..24)] writes: Vec<usize>
+) {
+    const LONGEST: usize = '🦀'.len_utf8();
+    let mut capture = Capture::new(NonZero::try_from(limit)?);
+    let rest = writes.into_iter().fold(text.as_bytes(), |rest, length| {
+        let (write, rest) = rest.split_at(length.min(rest.len()));
+        capture.push(write);
+        rest
+    });
+    capture.push(rest);
+    match capture.finish() {
+        Contents::Whole(bytes) => prop_assert_eq!((bytes.as_slice(), text.len() <= 2 * limit), (text.as_bytes(), true)),
+        Contents::Ends { first, last, omitted } => {
+            prop_assert!(text.starts_with(&first) && text.ends_with(&last), "{:?} and {:?}", first, last);
+            prop_assert_eq!(first.len() + omitted + last.len(), text.len());
+            prop_assert!(omitted > 0 && first.len() + LONGEST > limit && last.len() + LONGEST > limit, "{:?} and {:?} are shorter than whole characters demand", first, last);
+        }
+    }
 }
 
 // --- [USER_GROUPS]

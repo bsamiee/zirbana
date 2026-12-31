@@ -1,55 +1,24 @@
-use core::assert_matches;
 use core::pin::{Pin, pin};
-use core::time::Duration;
+use core::{assert_matches, iter, time::Duration};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use async_trait::async_trait;
-use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt};
-use object_store::{Error, UpdateVersion, path::Path};
-use proptest::{prelude::prop_assert_eq, property_test};
+use object_store::{Error, path::Path};
+use proptest::{prelude::prop_assert_eq, property_test, sample::select};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use zirbana_faults::{Failpoint, Fault, Schedule, SweepError, block_on_paused, preempt_after, sweep};
-use zirbana_state::{Document, Files, Scope, StateFailure, Store, store::Stored};
-use zirbana_state_tests::{Memory, holder, over};
+use zirbana_state::{Document, Files, Partition, Scope, StateFailure, Store};
+use zirbana_state_tests::{Access, Memory, holder, over};
 
 use crate::model::notifies;
+use crate::{key, object_count};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const INTERVAL: Duration = Duration::from_secs(5);
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, derive_more::Display)]
-#[display("a store that lets this program write {own}")]
-struct Restricted {
-    memory: Memory,
-    own: Path,
-}
-
-impl Restricted {
-    fn admit(&self, key: &Path) -> object_store::Result<()> { (*key == self.own).ok_or_else(|| Error::PermissionDenied { path: key.to_string(), source: "the credential does not reach it".into() }) }
-}
-
-#[async_trait]
-impl Store for Restricted {
-    async fn read(&self, key: &Path) -> object_store::Result<Option<Stored>> { self.memory.read(key).await }
-
-    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> object_store::Result<Option<UpdateVersion>> {
-        self.admit(key)?;
-        self.memory.write(key, at, bytes).await
-    }
-
-    async fn list(&self, prefix: &Path) -> object_store::Result<Vec<Path>> { self.memory.list(prefix).await }
-
-    async fn remove(&self, key: &Path) -> object_store::Result<()> {
-        self.admit(key)?;
-        self.memory.remove(key).await
-    }
-}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -83,32 +52,47 @@ fn concurrent_revisions_each_build_on_the_one_before(schedule: Schedule) {
 }
 
 #[property_test]
-fn a_revision_whose_reply_is_lost_counts_once_beside_another_writer(schedule: Schedule, #[strategy = 0_usize..12] call: usize) {
-    let memory = Memory::default();
-    let [interrupted, other] = [memory.behind(&Fault::LostReply.at(call)), memory].map(|store| over(store).document::<Vec<usize>>("published"));
+fn a_revision_counts_once_beside_another_writer_whatever_is_lost(
+    schedule: Schedule,
+    #[strategy = 0_usize..12] call: usize,
+    #[strategy = select(vec![Fault::LostRequest, Fault::LostReply, Fault::Cancellation])] fault: Fault,
+) {
+    let (memory, point) = (Memory::default(), fault.at(call));
+    let [interrupted, other] = [memory.behind(&point), memory].map(|store| over(store).document::<Vec<usize>>("published"));
     let append =
         async |document: &Document<Vec<usize>>, writer: usize| document.revise(|published| Ok::<_, StateFailure>((published.unwrap_or_default().into_iter().chain([writer]).collect(), ()))).await;
     let (answers, published) = block_on_paused(async {
-        let answers = schedule.run([append(&interrupted, 0).boxed_local(), append(&other, 1).boxed_local()]).await;
+        let first = async { point.run(append(&interrupted, 0)).await.is_some_and(|answer| answer.is_ok()) };
+        let second = async { append(&other, 1).await.is_ok() };
+        let answers = schedule.run([first.boxed_local(), second.boxed_local()]).await;
+        append(&other, 2).await?;
         Ok::<_, StateFailure>((answers, other.read().await?.unwrap_or_default()))
     })??;
-    let counts = [0, 1].map(|writer| published.iter().filter(|entry| **entry == writer).count());
-    let is_counted_once = answers.iter().zip(counts).all(|(answer, count)| count == 1 || answer.is_err() && count == 0);
+    let counts = [0, 1, 2].map(|writer| published.iter().filter(|entry| **entry == writer).count());
+    let is_counted_once = iter::zip(answers.iter().chain([&true]), counts).all(|(is_acknowledged, count)| count == 1 || !is_acknowledged && count == 0);
     prop_assert_eq!((is_counted_once, counts.iter().sum::<usize>()), (true, published.len()), "{:?} after {:?}", published, answers);
 }
 
-#[tokio::test]
-async fn a_program_publishes_with_access_to_its_own_document_alone() -> Result<(), StateFailure> {
-    let memory = Memory::default();
-    let own = over(memory.clone()).root.join("published");
-    let document = over(Restricted { memory: memory.clone(), own: own.clone() }).document("published");
+#[tokio::test(start_paused = true)]
+async fn a_program_publishes_and_begins_anew_with_access_to_its_own_document_alone() -> Result<(), StateFailure> {
+    const OWN: &str = "shop/production/documents/published/head";
+    let (memory, point) = (Memory::default(), Fault::CrashBefore.at(2));
+    let restricted = memory.clone().admitting(|key, access| {
+        let is_admitted = access == Access::Read || key.as_ref() == OWN;
+        is_admitted.ok_or_else(|| Error::PermissionDenied { path: key.to_string(), source: "the credential does not reach it".into() })
+    });
+    let document = over(restricted).document("published");
     publish(&document, 1).await?;
     publish(&document, 2).await?;
-    assert_eq!((document.read().await?, memory.list(&Path::default()).await?), (Some(BTreeSet::from([1, 2])), vec![own]));
+    assert_eq!(document.read().await?, Some(BTreeSet::from([1, 2])));
+    assert_matches!(point.run(over(memory.behind(&point)).document::<BTreeSet<u8>>("published").remove()).await, None, "it dies before it deletes");
+    assert_eq!(document.read().await?, None);
+    publish(&document, 3).await?;
+    assert_eq!((document.read().await?, memory.list(&Path::default()).await?), (Some(BTreeSet::from([3])), vec![Path::from(OWN)]));
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_removal_never_takes_a_later_value_along() -> Result<(), StateFailure> {
     for polls in 0.. {
         let document = over(Memory::default()).document::<BTreeSet<u8>>("published");
@@ -127,26 +111,6 @@ async fn a_removal_never_takes_a_later_value_along() -> Result<(), StateFailure>
     Ok(())
 }
 
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn an_acknowledged_revision_survives_a_lost_reply(#[values(Fault::LostRequest, Fault::LostReply, Fault::Cancellation)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
-    sweep(fault, 1, async |point| {
-        let memory = Memory::default();
-        let [interrupted, recovered] = [memory.behind(point), memory].map(|store| over(store).document("published"));
-        let mut acknowledged = BTreeSet::new();
-        for id in 1..=3 {
-            acknowledged.extend(point.run(publish(&interrupted, id)).await.and_then(Result::ok).map(|()| id));
-        }
-        let published = recovered.read().await?.unwrap_or_default();
-        assert!(acknowledged.is_subset(&published), "{point} acknowledged {acknowledged:?} and kept {published:?}");
-        publish(&recovered, 4).await?;
-        assert_eq!(recovered.read().await?.unwrap_or_default(), &published | &BTreeSet::from([4]), "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
 #[tokio::test]
 async fn a_revision_that_changes_nothing_writes_nothing() -> Result<(), StateFailure> {
     let point = Failpoint::off();
@@ -158,8 +122,35 @@ async fn a_revision_that_changes_nothing_writes_nothing() -> Result<(), StateFai
     };
     assert_eq!((requests(1).await?, requests(2).await?), (1, 2), "one read, then one read and one write");
     document.remove().await?;
+    document.remove().await?;
     assert_eq!(document.read().await?, None);
     Ok(())
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_removed_document_leaves_the_store_also_after_an_interruption(
+    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
+) -> Result<(), SweepError<StateFailure>> {
+    sweep(fault, 1, async |point| {
+        let memory = Memory::default();
+        let [interrupted, partition] = [memory.behind(point), memory].map(over);
+        let document = partition.document::<BTreeSet<u8>>("published");
+        publish(&document, 1).await?;
+        let answer = point.run(interrupted.document::<BTreeSet<u8>>("published").remove()).await;
+        sleep(partition.lease * 2).await;
+        let left = document.read().await?;
+        assert!(left.is_none() || !matches!(answer, Some(Ok(()))), "{point} left {left:?} after {answer:?}");
+        for named in partition.documents::<BTreeSet<u8>>().await?.values() {
+            named.remove().await?;
+        }
+        assert_eq!(object_count(&partition).await?, 0, "{point} after the next removal");
+        publish(&document, 2).await?;
+        assert_eq!(document.read().await?, Some(BTreeSet::from([2])), "{point}");
+        Ok(())
+    })
+    .await
+    .map(drop)
 }
 
 #[tokio::test]
@@ -189,6 +180,41 @@ async fn a_document_is_dated_by_the_clock_of_its_store() -> Result<(), StateFail
     publish(&document, 2).await?;
     let dated = document.read_dated().await?.map(|(at, published)| (at.duration_since(earlier).unsigned_abs(), published));
     assert_eq!(dated, Some((INTERVAL, BTreeSet::from([1, 2]))));
+    Ok(())
+}
+
+// --- [NEIGHBOURS]
+
+#[tokio::test]
+async fn a_first_revision_reads_no_document_beside_it() -> Result<(), StateFailure> {
+    let requests = async |beside: usize| {
+        let (memory, point) = (Memory::default(), Failpoint::off());
+        let partition = Partition { key: Some(key()?), ..over(memory.clone()) };
+        for page in 0..beside {
+            partition.document(&page.to_string()).revise(|_| Ok::<_, StateFailure>((page, ()))).await?;
+        }
+        let last = Partition { store: Arc::new(memory.behind(&point)), ..partition }.document("last");
+        last.revise(|_| Ok::<_, StateFailure>((beside, ()))).await?;
+        Ok::<_, StateFailure>(point.calls())
+    };
+    assert_eq!(requests(20).await?, requests(1).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn partitions_and_documents_are_listed_apart() -> Result<(), StateFailure> {
+    let partition = over(Memory::default());
+    partition.child("runs").claim::<String, u8>(Scope::everything(), &holder("ann")).await?.release().await?;
+    let names = ["head", "head~", "theme/dark"];
+    for name in names {
+        publish(&partition.document(name), 1).await?;
+    }
+    assert_eq!(partition.stored().await?, BTreeSet::from([partition.child("runs").root]));
+    let documents = partition.documents::<BTreeSet<u8>>().await?;
+    assert_eq!(documents.keys().map(String::as_str).collect::<Vec<_>>(), names);
+    for (name, document) in documents {
+        assert_eq!(document.read().await?, Some(BTreeSet::from([1])), "{name}");
+    }
     Ok(())
 }
 

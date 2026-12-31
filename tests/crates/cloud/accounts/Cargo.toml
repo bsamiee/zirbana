@@ -13,23 +13,24 @@ bench   = false
 
 [dependencies]
 async-trait.workspace = true
-derive_more = { workspace = true, features = ["debug", "display"] }
+base64.workspace = true
+derive_more = { workspace = true, features = ["debug"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-itertools = { workspace = true, features = ["use_std"] }
+hyper-util.workspace = true
+itertools.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 temp-env.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
-tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+tokio-rustls.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4", "v5"] }
-zirbana-accounts.workspace = true
+zirbana-accounts = { workspace = true, features = ["aws", "azure", "google"] }
 zirbana-faults.workspace = true
 
 [lints]

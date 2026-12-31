@@ -1,5 +1,5 @@
 use core::{assert_matches, error::Error, iter, num::NonZero, time::Duration};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use croner::Cron;
@@ -10,18 +10,16 @@ use proptest::collection::{btree_map, vec};
 use proptest::sample::select;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::TestRunner;
-use tokio::time::{sleep, timeout};
-use zirbana_machine::Machine;
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Stop};
 use zirbana_service_manager::units::{DropIn, KillMode, Limit, MountUnit, NotifyAccess, ServiceType, ServiceUnit, SliceUnit, TransientService, Unit, UnitName, UnitOptions, UnitType, Units};
-use zirbana_service_manager::{ActiveState, ExecutedCommand, Execution, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceStatus, Timing, Trigger, UnitResult};
+use zirbana_service_manager::{ExecutedCommand, Execution, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceStatus, Timing, Trigger, UnitResult};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{HOURLY, PARALLEL, manager, sleeper};
-use crate::fixtures::{PREFIX, first};
+use super::fixtures::{apply, manager, sleeper, start, until};
+use crate::fixtures::{HOURLY, PREFIX, first};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -61,10 +59,11 @@ fn script(line: &str) -> NEVec<String> { nev!["/bin/sh".to_owned(), "-c".to_owne
 async fn units_run_as_declared_until_somebody_overrides_them_and_leave_nothing_behind() -> Result<(), Box<dyn Error>> {
     const SETTINGS: &str = "Type=notify\nKillMode=process\nDelegate=yes\nTasksMax=infinity\nSlice=example.slice\nStartLimitIntervalUSec=0\nUnitFileState=enabled";
     const OVERRIDE: &str = r#"mkdir -p "${1%/*}" && printf '[Service]\nNice=5\n' > "$1" && systemctl daemon-reload"#;
+    const PATH: &str = "/srv/my data-é";
     const FAIL: &str = "systemctl kill --signal=KILL example.service && until systemctl is-failed --quiet example.service; do sleep 0.1; done";
     let (container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    let units = Units::connect(&machine, Scope::System).await?;
+    let units = Units::connect(&client.into(), Scope::System).await?;
+    let mount = Unit { definition: MountUnit { what: "tmpfs".to_owned(), r#where: PATH.into(), r#type: Some("tmpfs".to_owned()), .. }.into(), .. };
     let slice = Unit { definition: SliceUnit { name: "example".to_owned(), memory_max: Some(Limit::At(const { NonZero::new(1 << 30).unwrap() })), .. }.into(), .. };
     let program = ServiceUnit {
         name: "example".to_owned(),
@@ -79,10 +78,11 @@ async fn units_run_as_declared_until_somebody_overrides_them_and_leave_nothing_b
         ..
     };
     let options = UnitOptions { start_limit_interval: Some(Limit::At(Duration::ZERO)), .. };
-    let declared = [slice, Unit { definition: program.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }];
-    let name = UnitName::new("example", UnitType::Service);
+    let (name, mounted) = (UnitName::new("example", UnitType::Service), mount.name());
+    let declared = [slice, mount, Unit { definition: program.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }];
     units.install(&declared).await?;
-    units.start([&name]).await?;
+    units.start([&name, &mounted]).await?;
+    container.exec(&["mountpoint", PATH])?;
     assert!(units.are_installed(&declared).await?);
     assert_eq!(container.exec(&["cat", "/tmp/share"])?, r#"50% of "$HOME" \ é"#);
     let shown = container.exec(&["systemctl", "show", "example.service"])?;
@@ -102,7 +102,7 @@ async fn units_run_as_declared_until_somebody_overrides_them_and_leave_nothing_b
     container.exec(&["sh", "-c", FAIL])?;
 
     units.remove(&declared).await?;
-    assert_eq!(units.status(&name).await?, ServiceStatus::default());
+    assert_eq!([units.status(&name).await?, units.status(&mounted).await?], [ServiceStatus::default(), ServiceStatus::default()]);
     assert_eq!(container.exec(&["find", "/etc/systemd/system", "-name", "example.*"])?, "");
     Ok(())
 }
@@ -115,8 +115,7 @@ async fn a_unit_of_a_package_takes_a_disk_it_waits_for_and_restarts_without_what
         printf '[Unit]\nRequires=base.service\nAfter=base.service\n[Service]\nExecStart=/usr/bin/sleep 600\n' > server.service
         systemctl daemon-reload";
     let (container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    let units = Units::connect(&machine, Scope::System).await?;
+    let units = Units::connect(&client.into(), Scope::System).await?;
     let [base, server] = ["base", "server"].map(|name| UnitName::new(name, UnitType::Service));
     container.exec(&["sh", "-ec", PACKAGED])?;
     units.enable([&base]).await?;
@@ -138,27 +137,9 @@ async fn a_unit_of_a_package_takes_a_disk_it_waits_for_and_restarts_without_what
 }
 
 #[tokio::test]
-async fn a_mount_unit_takes_its_name_from_any_path() -> Result<(), Box<dyn Error>> {
-    const PATH: &str = "/srv/my data-é";
-    let (container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    let units = Units::connect(&machine, Scope::System).await?;
-    let mount = Unit { definition: MountUnit { what: "tmpfs".to_owned(), r#where: PATH.into(), r#type: Some("tmpfs".to_owned()), .. }.into(), .. };
-    let (name, declared) = (mount.name(), [mount]);
-    units.install(&declared).await?;
-    units.start(&declared).await?;
-    container.exec(&["mountpoint", PATH])?;
-    assert_eq!(units.status(&name).await?.active, Some(ActiveState::Active));
-    units.remove(&declared).await?;
-    assert_eq!(units.status(&name).await?, ServiceStatus::default(), "nothing is mounted there");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_transient_service_runs_its_commands_once_and_tells_how_each_ended() -> Result<(), Box<dyn Error>> {
     let (container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    let units = Units::connect(&machine, Scope::System).await?;
+    let units = Units::connect(&client.into(), Scope::System).await?;
     let update = TransientService {
         name: "update".to_owned(),
         exec_start: nev![script("echo first >> /tmp/steps"), script("exit 3"), script("echo third >> /tmp/steps")],
@@ -167,19 +148,14 @@ async fn a_transient_service_runs_its_commands_once_and_tells_how_each_ended() -
         ..
     };
     let name = UnitName::new(&update.name, UnitType::Service);
-    let ended = async || loop {
-        match units.execution(&name).await? {
-            Some(execution) if !execution.is_running => break Ok::<_, ServiceError>(execution),
-            Some(_) | None => sleep(Duration::from_millis(50)).await,
-        }
-    };
     let exits = [Some(ExitStatus::Exited(0)), Some(ExitStatus::Exited(3)), None];
     let commands = iter::zip(&update.exec_start, exits).map(|(command, exit)| ExecutedCommand { command: command.iter().cloned().collect(), exit }).collect();
     let want = Execution { is_running: false, result: UnitResult::ExitCode, commands };
-    units.run(&update).await?;
-    assert_eq!(timeout(Duration::from_secs(20), ended()).await??, want);
-    units.run(&update).await?;
-    assert_eq!(timeout(Duration::from_secs(20), ended()).await??, want);
+    for call in ["the first call", "a second one, which starts nothing"] {
+        units.run(&update).await?;
+        until(async || Ok(units.execution(&name).await?.is_some_and(|execution| !execution.is_running))).await?;
+        assert_eq!(units.execution(&name).await?.as_ref(), Some(&want), "{call}");
+    }
     assert_eq!(container.exec(&["cat", "/tmp/steps"])?, "first\nafter");
     units.unload(&name).await?;
     assert_eq!(units.execution(&name).await?, None);
@@ -193,12 +169,14 @@ KillSignal=1\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=1us\nRestart=always\nRe
     const PLACES: &str = r#"while test $# -gt 0; do mkdir "$1" && ln -s /bin/sh "$2" || exit; shift 2; done"#;
     const RECEIVED: &str = r#"cd "/proc/$1" && test -e cwd/ready && cat cmdline && printf '\1' && cat environ && printf '\1' && readlink -n cwd"#;
     let (_container, client) = Container::start().await?;
-    let mut services = manager(Machine::from(client)).await?;
+    let mut services = manager(client.into()).await?;
     services.user.state = PathBuf::from(r"/tmp/example/st[a]te* 5%\d");
     let wanted = vec(started(), 36).new_tree(&mut TestRunner::deterministic()).map_err(|reason| reason.to_string())?.current();
     let places = wanted.iter().flat_map(|service| service.working_directory.clone().into_iter().chain([PathBuf::from(&service.program)]));
     services.machine.exec(shell(PLACES).args(places)).await?;
-    services.reconcile(PREFIX, &wanted, |_| true, PARALLEL).await.map_err(first)?;
+    apply(&services, &wanted).await?;
+    let [user, system] = [services.installed(PREFIX, Scope::User).await, services.installed(PREFIX, Scope::System).await];
+    let installed = iter::chain(user.map_err(first)?, system.map_err(first)?).filter_map(|unit| Some((unit.service, unit.command?))).collect::<BTreeMap<_, _>>();
     for Service { id, program, arguments, environment, working_directory, .. } in wanted {
         let (manager, own) = match id.scope {
             Scope::User => ("--user", "StartLimitIntervalUSec=0"),
@@ -215,6 +193,7 @@ KillSignal=1\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=1us\nRestart=always\nRe
         let received_variables = variables.split_terminator('\0').collect::<BTreeSet<_>>();
         let missing = environment.iter().map(|(name, value)| format!("{name}={value}")).filter(|expected| !received_variables.contains(expected.as_str())).collect::<Vec<_>>();
         let command = iter::once(&program).chain(&arguments).map(String::as_str).collect::<Vec<_>>();
+        assert!(installed.get(&id).is_some_and(|words| command.iter().all(|word| words.contains(*word))), "{command:?} of {id} is read back as {:?}", installed.get(&id));
         assert_eq!((line.split_terminator('\0').collect::<Vec<_>>(), missing, Some(PathBuf::from(folder))), (command, Vec::new(), working_directory), "{id}");
     }
     Ok(())
@@ -226,8 +205,7 @@ async fn a_timer_elapses_at_the_times_its_patterns_state() -> Result<(), Box<dyn
     const TIMES: usize = 10;
     const SINCE: i64 = 1_672_531_200;
     let soonest = |times: BTreeSet<Timestamp>| times.into_iter().take(TIMES).collect::<Vec<_>>();
-    let (_container, client) = Container::start().await?;
-    let services = manager(Machine::from(client)).await?;
+    let (_container, services) = start().await?;
     let clocks = select(vec![("*", "UTC"), ("0", "Asia/Kolkata"), ("5,22", "Europe/Berlin"), ("9-17/4", "America/New_York")]);
     let calendars = vec((clocks, vec(PATTERN, 1..3), SINCE..SINCE + 1_461 * 86_400), 60);
     let drawn = calendars.new_tree(&mut TestRunner::deterministic()).map_err(|reason| reason.to_string())?.current();

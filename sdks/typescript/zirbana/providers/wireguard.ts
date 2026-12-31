@@ -3,7 +3,8 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build, type Declared } from "#values";
+import { build } from "#values";
+import type * as values from "#values";
 
 export type NetworkOptions = {
     /** Largest packet inside the network in bytes. The default passes every usual path. State `1420` where all machines reach each other with packets of 1500 bytes, and up to `8921` in a network with jumbo frames. */
@@ -17,7 +18,7 @@ export type NetworkOptions = {
 };
 
 /** WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it. */
-export interface Network extends Declared<"wireguard.network"> {}
+export interface Network extends values.Declared<"wireguard.network"> {}
 
 /** WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it. */
 function network(options?: NetworkOptions): Network;

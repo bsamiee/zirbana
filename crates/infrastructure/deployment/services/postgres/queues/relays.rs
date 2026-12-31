@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::join_all;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{daemon::HostDuty, names::Name};
 use zirbana_docker::Project;
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::postgres::{OutboxRelay, RunningRelay};
+use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_machine::Machine;
 use zirbana_placement::connection::{DatabaseEndpoint, Endpoint};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -27,24 +26,25 @@ use zirbana_placement::{IssuedValue, PlanError};
 use zirbana_postgres::connection::{Connection, Tls};
 use zirbana_postgres::installation::{LOCK_TIMEOUT, PORT};
 use zirbana_provisioning::outputs::Exposed;
-use zirbana_reachability::paths::{Caller, Namespace, Path, Reach};
+use zirbana_reachability::networks::Reach;
+use zirbana_reachability::paths::{Namespace, Path};
 use zirbana_service_manager::supervision::Restart;
 use zirbana_service_manager::{Service, Trigger};
 
 use super::exchange::MessageExchange;
 use super::failed;
 use crate::DeploymentError;
-use crate::changes::machine_address;
 use crate::continuity::recovery;
 use crate::host::Run;
 use crate::host::duty::{Duty, Output};
 use crate::host::paths::{EngineHome, Location};
-use crate::machines::daemons::unit_place;
-use crate::network::connectivity::{Connectivity, Probe, select};
+use crate::machines::daemons::UnitName;
+use crate::network::connectivity::{Connectivity, Position, Probe};
 use crate::plan::notes::Note;
 use crate::state::record::Record;
 use crate::state::work::continuity::Database;
 use crate::state::work::servers::{HostedServer, PublicEndpoint};
+use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -104,18 +104,16 @@ impl Relay {
     }
 
     pub(crate) fn service(&self, project: &Project, version: &str) -> Result<Service, DeploymentError> {
-        let unit = self.unit(unit_place(project, HostDuty::OutboxRelay), &EngineHome::System.path(Location::Engine { version }))?;
+        let unit = self.unit(UnitName::from(HostDuty::OutboxRelay).place(project), &EngineHome::System.path(Location::Engine { version }))?;
         let environment = [("ZIRBANA_LOG", "warn")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
         Ok(Service { trigger: Trigger::Continuous { restart: Restart::Always, .. }, environment, ..unit })
     }
 
-    pub(crate) fn start(&self) -> Result<Vec<RunningRelay>, DeploymentError> {
+    pub(crate) fn start(&self) -> Result<Vec<OutboxRelay>, DeploymentError> {
         let reached = self.logins.iter().map(|login| Ok((&login.database, login.options()?))).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let relays = reached.iter().filter(|(source, _)| self.sources.contains(**source)).map(|(source, options)| {
             let destinations = reached.iter().filter(|(destination, _)| *destination != source);
-            destinations
-                .fold(OutboxRelay::new(options.clone(), Schema::default()), |relay, (destination, options)| relay.with_destination(destination.to_string(), options.clone(), Schema::default()))
-                .spawn()
+            OutboxRelay::spawn(options.clone().into(), destinations.map(|(destination, options)| (destination.to_string(), options.clone().into())))
         });
         Ok(relays.collect())
     }
@@ -130,34 +128,38 @@ pub(crate) struct RelayHost<'run> {
 }
 
 impl<'run> RelayHost<'run> {
-    pub(crate) fn caller(&self) -> Address { machine_address(self.machine.name(), Some(HostDuty::OutboxRelay.into())) }
+    pub(crate) fn caller(&self) -> Address { Address::from(StepKind::Machine(self.machine.name())).child(HostDuty::OutboxRelay.into()) }
 
-    pub(crate) fn planned(&self) -> Result<Option<Relay>, DeploymentError> {
-        let relayed = self.relayed()?;
-        let (selected, failures): (BTreeMap<_, _>, BTreeMap<_, _>) = self.candidates(&relayed).into_iter().partition_map(|(server, paths)| match paths {
-            Ok(paths) => Either::Left((server.clone(), self.expected(server, &paths))),
-            Err(failure) => Either::Right((server, failure)),
-        });
-        self.relay(&relayed, &selected, failures)
-    }
-
-    pub(crate) async fn selected(&self, machine: &Machine) -> Result<(Option<Relay>, BTreeMap<Address, Path<Address>>), DeploymentError> {
-        let (relayed, host, services) = (self.relayed()?, Address::from(self.machine), &self.connectivity.state.services);
-        let probe = Probe::Host(machine);
+    pub(crate) async fn relay(&self, probing: Option<&Machine>) -> Result<(Option<Relay>, BTreeMap<Address, Path<Address>>), DeploymentError> {
+        let (relayed, state, host) = (self.relayed()?, self.connectivity.state, Address::from(self.machine));
         let selecting = self.candidates(&relayed).into_iter().map(async |(server, paths)| {
             let selected = async {
                 let paths = paths?;
-                if self.is_away(server) {
-                    return Ok::<_, DeploymentError>(BTreeMap::from([(server.clone(), self.expected(server, &paths))]));
+                let is_away = || state.services.members(server).filter_map(|member| member.machine).all(|machine| !state.retains_work(machine.name()));
+                if let Some(machine) = probing.filter(|_| !is_away()) {
+                    return Probe::Host(machine).select(&host, BTreeMap::from([(server.clone(), paths)])).await;
                 }
-                Ok(select(&host, &probe, BTreeMap::from([(server.clone(), paths)])).await?)
+                let (first, _) = paths.split_first();
+                let recorded = self.recorded(server).filter(|recorded| recorded.can_replace(first) && paths.iter().any(|path| path == *recorded));
+                Ok(BTreeMap::from([(server.clone(), recorded.unwrap_or(first).clone())]))
             };
             selected.await.map_err(|failure| (server, failure))
         });
         let (selected, failures): (Vec<_>, BTreeMap<_, _>) = join_all(selecting).await.into_iter().partition_result();
-        let selected = selected.into_iter().flatten().collect::<BTreeMap<_, _>>();
-        let relay = self.relay(&relayed, &selected, failures)?;
-        let given = selected.into_iter().filter(|(_, path)| path.route.reach() != Reach::Machine).map(|(server, path)| (services.address(&server), path));
+        let (selected, unreached) = (selected.into_iter().flatten().collect::<BTreeMap<_, _>>(), failures.keys().copied().collect::<BTreeSet<_>>());
+        let is_sent_to =
+            |server: &Name| relayed.iter().any(|(source, destinations)| destinations.iter().any(|destination| destination.instance.0 == *server && self.exchange.sends(source, destination)));
+        DeploymentError::all(failures.into_iter().filter(|(server, _)| is_sent_to(server)).map(|(_, failure)| failure))?;
+        let reached = relayed.iter().map(|(&source, destinations)| (source, destinations.iter().copied().filter(|destination| !unreached.contains(&destination.instance.0)).collect()));
+        let relay = Relay::new(&reached.collect(), &state.services, |server| match selected.get(server) {
+            Some(path) => match Endpoint::new(ServiceKind::Resource(ResourceKind::Postgres), &path.endpoints) {
+                Some(Endpoint::Database(endpoint)) => Ok(endpoint),
+                Some(_) | None => Err(unissued(&state.services, server)),
+            },
+            None if self.is_hosted(server) => self.supplied(server),
+            None => loopback(&state.services, server, Some(self.machine.name())),
+        })?;
+        let given = selected.into_iter().filter(|(_, path)| path.route.reach() != Reach::Machine).map(|(server, path)| (state.services.address(&server), path));
         Ok((relay, given.collect()))
     }
 
@@ -197,21 +199,15 @@ impl<'run> RelayHost<'run> {
         })
     }
 
-    fn is_away(&self, server: &Name) -> bool {
-        let state = self.connectivity.state;
-        state.services.members(server).filter_map(|member| member.machine).all(|machine| !state.retains_work(machine.name()))
-    }
-
     // --- [PATHS]
 
     fn candidates(&self, relayed: &BTreeMap<&'run Database, BTreeSet<&'run Database>>) -> BTreeMap<&'run Name, Result<NEVec<Path<Address>>, DeploymentError>> {
-        let host = Address::from(self.machine);
-        let caller = Caller { host: &host, namespace: Namespace::Host, project: &self.connectivity.own };
+        let from = NEVec::new(Position { host: self.machine.into(), namespace: Namespace::Host });
         let sources = relayed.keys().map(|source| &source.instance.0).collect::<BTreeSet<_>>();
         let is_own = |server: &Name| sources.contains(server) || self.declared(server).is_none() && self.holds(server);
         let others = relayed.values().flatten().map(|destination| &destination.instance.0).filter(|server| !is_own(server) && !self.is_hosted(server)).collect::<BTreeSet<_>>();
         let paths = |server: &Name| match self.declared(server) {
-            Some(instance) => self.connectivity.paths(&caller, instance),
+            Some(instance) => self.connectivity.paths(&from, instance),
             None => self.recorded(server).cloned().map(NEVec::new).ok_or_else(|| unissued(&self.connectivity.state.services, server)),
         };
         others.into_iter().map(|server| (server, paths(server))).collect()
@@ -223,40 +219,12 @@ impl<'run> RelayHost<'run> {
     }
 
     fn supplied(&self, server: &Name) -> Result<DatabaseEndpoint, DeploymentError> {
-        let Connectivity { state, environment, .. } = self.connectivity;
+        let (state, environment) = (self.connectivity.state, self.connectivity.environment);
         let address = state.services.address(server).child(Segment::Runtime);
         let serving = state.outputs::<HostedServer>(&address).and_then(|outputs| outputs.details.endpoint.clone());
         let admitted = serving.filter(|_| state.admits(environment, &address, &self.machine.into()));
         let PublicEndpoint { host, port, tls } = admitted.ok_or_else(|| unissued(&state.services, server))?;
         Ok(DatabaseEndpoint { host, port, tls, pool: None })
-    }
-
-    fn expected(&self, server: &Name, paths: &NEVec<Path<Address>>) -> Path<Address> {
-        let (first, _) = paths.split_first();
-        let recorded = self.recorded(server).filter(|recorded| recorded.can_replace(first) && paths.iter().any(|path| path == *recorded));
-        recorded.unwrap_or(first).clone()
-    }
-
-    fn relay(
-        &self,
-        relayed: &BTreeMap<&'run Database, BTreeSet<&'run Database>>,
-        selected: &BTreeMap<Name, Path<Address>>,
-        failures: BTreeMap<&'run Name, DeploymentError>,
-    ) -> Result<Option<Relay>, DeploymentError> {
-        let services = &self.connectivity.state.services;
-        let sends_to =
-            |server: &Name| relayed.iter().any(|(source, destinations)| destinations.iter().any(|destination| destination.instance.0 == *server && self.exchange.sends(source, destination)));
-        let unreached = failures.keys().copied().collect::<BTreeSet<_>>();
-        DeploymentError::all(failures.into_iter().filter(|(server, _)| sends_to(server)).map(|(_, failure)| failure))?;
-        let relayed = relayed.iter().map(|(&source, destinations)| (source, destinations.iter().copied().filter(|destination| !unreached.contains(&destination.instance.0)).collect()));
-        Relay::new(&relayed.collect(), services, |server| match selected.get(server) {
-            Some(path) => match Endpoint::new(ServiceKind::Resource(ResourceKind::Postgres), &path.endpoints) {
-                Some(Endpoint::Database(endpoint)) => Ok(endpoint),
-                Some(_) | None => Err(unissued(services, server)),
-            },
-            None if self.is_hosted(server) => self.supplied(server),
-            None => loopback(services, server, Some(self.machine.name())),
-        })
     }
 }
 
@@ -279,8 +247,8 @@ pub(crate) fn loopback(record: &Record, server: &Name, machine: Option<&Name>) -
 
 fn unissued(record: &Record, server: &Name) -> DeploymentError { PlanError::unissued(record.address(server), IssuedValue::Endpoint).into() }
 
-pub(crate) async fn finish<T>(relays: Vec<RunningRelay>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let left = join_all(relays.into_iter().map(RunningRelay::close)).await.into_iter().flatten();
+pub(crate) async fn finish<T>(relays: Vec<OutboxRelay>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let left = join_all(relays.into_iter().map(OutboxRelay::close)).await.into_iter().flatten();
     let failures = left.filter(|(_, source)| !matches!(source, JobsError::UnknownDestination { .. })).map(|(database, source)| failed(&database, source));
     DeploymentError::cleaned(result, DeploymentError::all(failures))
 }

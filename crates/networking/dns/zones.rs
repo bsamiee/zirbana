@@ -2,48 +2,41 @@ use core::{fmt, future::ready};
 use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
-use futures::{TryStreamExt, future::join3};
+use futures::{Stream, StreamExt, TryStreamExt, future::join3, stream};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
-use zirbana_accounts::{Comparison, Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Supplier};
+use zirbana_accounts::{Condition, Discovery, Limits, Lookup, Mutations, Observation, Operation, Provider, ProviderError, Refusal, Resource, Submission, Supplier};
 
 use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
+use crate::changes::{RecordChange, Write};
 use crate::delegation::{Delegation, Share};
 use crate::errors::DnsError;
 use crate::name_servers::{Servers, lookup, resolver};
-use crate::records::{RecordChange, RecordKey, RecordSet, Ttl, presentation::PresentationFormat};
+use crate::records::{RecordKey, RecordSet, Ttl, presentation::PresentationFormat};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "azure")]
-pub mod azure_dns;
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-mod changes;
+#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
+mod azure_dns;
 #[cfg(feature = "google")]
-pub mod cloud_dns;
+mod cloud_dns;
 #[cfg(feature = "cloudflare")]
 mod cloudflare;
 #[cfg(feature = "digitalocean")]
-pub mod digitalocean;
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-mod fields;
-#[cfg(any(feature = "aws", feature = "google"))]
-mod native_sets;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-mod orders;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-mod record_sets;
+#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
+mod digitalocean;
 #[cfg(feature = "aws")]
-pub mod route53;
-#[cfg(any(feature = "cloudflare", feature = "digitalocean"))]
-mod separate_records;
+mod route53;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const AUTHORITY: [RecordType; 2] = [RecordType::NS, RecordType::SOA];
 
 pub(crate) const SIGNED: &str = "it is signed. Take its DS record out of the parent zone, wait for the TTL of that record and end the signing first";
 
@@ -55,17 +48,28 @@ pub(crate) const SIGNED: &str = "it is signed. Take its DS record out of the par
 pub trait ZoneProvider: Supplier<Zone> {
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone>;
 
+    async fn current_capabilities(&self) -> Result<Capabilities, DnsError> { Ok(self.capabilities()) }
+
     async fn capacity(&self, zone: &Observation<Zone>) -> Result<Capacity, DnsError>;
 
     fn check_values(&self, _: &RecordSet) -> Result<(), DnsError> { Ok(()) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
 
-    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], previous: &[Observation<Record>], owner: Option<Uuid>) -> Result<Vec<Operation>, DnsError>;
+    async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError>;
 
-    async fn apex_ttls(&self, zone: &Observation<Zone>) -> Result<ApexTtls, DnsError>;
+    async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, _: u32) -> Result<Operation, ProviderError> {
+        Err(self.provider().refuse(format_args!("{} of {}", row.observed.key, zone.observed.domain), Refusal::Unsupported("the provider changes no TTL by itself")))
+    }
 
-    async fn set_apex_ttls(&self, zone: &Observation<Zone>, ttls: ApexTtls) -> Result<Vec<Operation>, DnsError>;
+    async fn apex_ttls(&self, zone: &Observation<Zone>) -> Result<ApexTtls, DnsError> { ApexTtls::longest(&zone.observed.domain, &authority(self, zone).await?) }
+
+    async fn set_apex_ttls(&self, zone: &Observation<Zone>, ttls: ApexTtls) -> Result<Operation, DnsError> {
+        let rows = authority(self, zone).await?;
+        ApexTtls::longest(&zone.observed.domain, &rows)?;
+        let changes = rows.iter().filter_map(|row| Some((row, ttls.change(row.observed.key.kind, row.observed.ttl?)?)));
+        Ok(Mutations::new().then_each(changes.map(|(row, ttl)| self.set_ttl(zone, row, ttl))).await?)
+    }
 }
 
 // --- [ZONES]
@@ -91,14 +95,11 @@ pub struct Zone {
 
 impl Resource for Zone {
     type Capabilities = Capabilities;
-    type Change<'input> = Fixed;
     type Request<'input> = &'input str;
 
     const KIND: &'static str = "DNS zone";
 
     fn native_account(&self) -> Option<&str> { self.account.as_deref() }
-
-    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, _: Capabilities) -> Comparison { Comparison::default() }
 }
 
 impl Zone {
@@ -108,7 +109,6 @@ impl Zone {
         Self { domain: without_root(domain), provider, account: None, status: None, visibility: Some(Visibility::Public), name_servers }
     }
 
-    #[must_use]
     pub fn serves(&self, domain: &str) -> bool { PresentationFormat::ZONE.absolute(domain).is_ok_and(|name| self.apex().is_ok_and(|apex| apex == name)) }
 
     pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> { RecordSet::new(self.apex()?, ttl, self.servers()?.into_iter().map(|server| RData::NS(NS(server)))) }
@@ -148,20 +148,14 @@ pub struct ApexTtls {
 }
 
 impl ApexTtls {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    fn longest(domain: &str, rows: impl IntoIterator<Item = (RecordType, u32)>) -> Result<Self, DnsError> {
-        let ttls = rows.into_iter().into_grouping_map().max();
+    fn longest(domain: &str, rows: &[Observation<Record>]) -> Result<Self, DnsError> {
+        let ttls = rows.iter().filter_map(|row| Some((row.observed.key.kind, row.observed.ttl?))).into_grouping_map().max();
         let name_servers = ttls.get(&RecordType::NS).copied().ok_or_else(|| DnsError::refused(domain, "its provider lists no NS records for its apex"))?;
         Ok(Self { name_servers, start_of_authority: ttls.get(&RecordType::SOA).copied() })
     }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
     fn change(self, kind: RecordType, current: u32) -> Option<u32> {
-        let desired = match kind {
-            RecordType::NS => Some(self.name_servers),
-            RecordType::SOA => self.start_of_authority,
-            _ => None,
-        };
+        let desired = if kind == RecordType::NS { Some(self.name_servers) } else { self.start_of_authority };
         desired.filter(|ttl| *ttl != current)
     }
 }
@@ -171,81 +165,62 @@ impl ApexTtls {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub key: RecordKey,
+    pub ttl: Option<u32>,
     pub content: Content,
     pub native: Value,
 }
 
 impl Record {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-    fn observe(key: RecordKey, id: Option<String>, content: Content, native: Value) -> Observation<Self> {
-        let id = id.unwrap_or_else(|| key.to_string());
-        let content = match key.kind {
-            RecordType::SOA => Content::Managed,
-            kind if kind.is_dnssec() && kind != RecordType::DS => Content::Signing,
-            _ => content,
+    fn observe(id: Option<String>, native_kind: &str, record: Self) -> Observation<Self> {
+        let id = id.unwrap_or_else(|| record.key.to_string());
+        let content = match (record.key.kind, record.content) {
+            (RecordType::SOA, _) => Content::Managed,
+            (kind, _) if kind.is_dnssec() && kind != RecordType::DS => Content::Signing,
+            (RecordType::ZERO, Content::Unreadable { .. }) => Content::Unreadable { reason: format!("its type {native_kind} is unknown here") },
+            (_, content) => content,
         };
-        Observation::new(id.clone(), id, None, true, Self { key, content, native })
+        Observation::new(id.clone(), id, None, Condition::Ready, Self { content, ..record })
     }
 
-    pub fn set(&self) -> Result<&RecordSet, DnsError> {
-        let Self { key, content, .. } = self;
-        match content {
-            Content::Set(set) => Ok(set),
-            Content::Unreadable { reason } => Err(DnsError::protocol(format_args!("read {key}"))(reason.clone())),
-            Content::Alias { .. } | Content::Routed(_) | Content::Managed | Content::Signing => Err(DnsError::refused(format_args!("{key}, {content},"), "its provider alone can answer it")),
-        }
-    }
+    pub fn set(&self) -> Result<&RecordSet, DnsError> { self.content.set().ok_or_else(|| self.content.bound(&self.key)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 pub enum Content {
-    #[display("a record set")]
     Set(RecordSet),
     #[display("an alias of {target}")]
-    Alias { target: String },
-    #[display("a set with {_0}")]
-    Routed(Routing),
+    Alias {
+        target: String,
+    },
+    #[display("a set that its provider routes by {}", policies.join(", "))]
+    Routed {
+        policies: Vec<String>,
+    },
     #[display("a record that the provider manages")]
     Managed,
     #[display("a record that signs the zone")]
     Signing,
-    #[display("an unreadable record")]
-    Unreadable { reason: String },
+    #[display("an unreadable record ({reason})")]
+    Unreadable {
+        reason: String,
+    },
 }
 
 impl Content {
-    #[must_use]
     pub const fn set(&self) -> Option<&RecordSet> { if let Self::Set(set) = self { Some(set) } else { None } }
+
+    pub(crate) fn bound(&self, key: &RecordKey) -> DnsError {
+        if let Self::Unreadable { reason } = self {
+            DnsError::protocol(format_args!("read {key}"))(reason.clone())
+        } else {
+            DnsError::refused(format_args!("{key}, {self},"), "its provider alone can answer it")
+        }
+    }
 }
 
 impl From<Result<RecordSet, DnsError>> for Content {
     fn from(set: Result<RecordSet, DnsError>) -> Self { set.map_or_else(|error| Self::Unreadable { reason: error.to_string() }, Self::Set) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-pub enum Routing {
-    #[display("a failover policy")]
-    Failover,
-    #[display("a geolocation policy")]
-    Geolocation,
-    #[display("a geoproximity policy")]
-    Geoproximity,
-    #[display("a health check")]
-    HealthCheck,
-    #[display("an IP-based policy")]
-    IpBased,
-    #[display("a latency policy")]
-    Latency,
-    #[display("a multivalue answer policy")]
-    MultivalueAnswer,
-    #[display("a routing policy")]
-    Other,
-    #[display("a traffic policy")]
-    TrafficPolicy,
-    #[display("a weighted policy")]
-    Weighted,
 }
 
 // --- [CLIENTS]
@@ -256,6 +231,7 @@ pub struct ZoneClient {
     pub(crate) provider: Option<Arc<dyn ZoneProvider>>,
     pub(crate) servers: Servers,
     pub(crate) resolver: TokioResolver,
+    pub(crate) mirror: Option<Box<Self>>,
 }
 
 impl ZoneClient {
@@ -268,34 +244,28 @@ impl ZoneClient {
                 supplier.unique(zone_candidates(domain, &zones), zones)?
             }
         };
-        match found {
-            Some(zone) if zone.observed.serves(domain) => Ok(Self { zone, provider: Some(provider), servers: Servers::Delegated, resolver: resolver()? }),
-            Some(zone) => Err(DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain")),
-            None => Err(supplier.refuse(id.unwrap_or(domain), id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent)).into()),
-        }
+        let absent = id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent);
+        let zone = found.ok_or_else(|| supplier.refuse(id.unwrap_or(domain), absent))?;
+        zone.observed.serves(domain).ok_or_else(|| DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain"))?;
+        let account = match &zone.observed.account {
+            Some(account) => Some(account.clone()),
+            None => provider.account().await?,
+        };
+        Ok(Self { zone: zone.map(|zone| Zone { account, ..zone }), provider: Some(provider), servers: Servers::Delegated, resolver: resolver()?, mirror: None })
     }
 
     pub async fn external(domain: &str, resolver: TokioResolver) -> Result<Self, DnsError> {
         let apex = PresentationFormat::ZONE.absolute(domain)?;
         let zone = Zone { visibility: None, ..Zone::new(&PresentationFormat::ZONE.name(&apex), None, lookup(&resolver, &apex).await?) };
         let id = zone.domain.clone();
-        Ok(Self { zone: Observation::new(id.clone(), id, None, true, zone), provider: None, servers: Servers::Delegated, resolver })
+        Ok(Self { zone: Observation::new(id.clone(), id, None, Condition::Ready, zone), provider: None, servers: Servers::Delegated, resolver, mirror: None })
     }
 
-    #[must_use]
     pub const fn zone(&self) -> &Observation<Zone> { &self.zone }
 
-    pub async fn account(&self) -> Result<Option<String>, DnsError> {
-        match (&self.zone.observed.account, &self.provider) {
-            (None, Some(provider)) => Ok(provider.account().await?),
-            (stated, _) => Ok(stated.clone()),
-        }
-    }
-
-    #[must_use]
     pub fn is(&self, zone: &Observation<Zone>) -> bool {
         let (own, other) = (&self.zone.observed, &zone.observed);
-        self.zone.identity == zone.identity && (own.provider, &own.account) == (other.provider, &other.account)
+        self.zone.identity == zone.identity && own.provider == other.provider && own.account.as_ref().zip(other.account.as_ref()).is_none_or(|(own, other)| own == other)
     }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
@@ -304,52 +274,47 @@ impl ZoneClient {
 
     // --- [CAPACITY]
 
-    #[must_use]
-    pub fn capabilities(&self) -> Capabilities { self.provider.as_ref().map_or_default(|provider| provider.capabilities()) }
+    pub fn capabilities(&self) -> Capabilities {
+        let unmanaged = || Capabilities { ttl: TtlLimits { automatic: true, .. }, proxies: true, flattens_cnames: true, .. };
+        self.provider.as_ref().map_or_else(unmanaged, |provider| provider.capabilities())
+    }
 
     pub async fn capacity(&self) -> Result<Capacity, DnsError> { self.managed()?.capacity(&self.zone).await }
 
-    pub fn check(&self, set: &RecordSet) -> Result<(), DnsError> {
-        self.zone.observed.check_record_name(set.key())?;
-        match self.provider.as_deref() {
-            Some(provider) => self.check_set(provider, &provider.capabilities(), set),
-            None => self.check_ttl(set.ttl()).map_err(|reason| DnsError::Unsupported { key: set.key().clone(), reason, source: None }),
-        }
-    }
+    pub fn check(&self, set: &RecordSet) -> Result<(), DnsError> { self.check_set(self.provider.as_deref(), &self.capabilities(), set) }
 
-    pub fn check_ttl(&self, ttl: Ttl) -> Result<(), Unsupported> {
-        let unmanaged = || TtlLimits { automatic: true, ..TtlLimits::default() };
-        self.provider.as_ref().map_or_else(unmanaged, |provider| provider.capabilities().ttl).check(ttl)
-    }
+    pub fn check_ttl(&self, ttl: Ttl) -> Result<(), Unsupported> { self.capabilities().check_ttl(ttl) }
 
-    pub async fn refusals(&self, sets: &[RecordSet], replaced: &[Observation<Record>]) -> Result<Vec<DnsError>, DnsError> {
-        if sets.is_empty() {
+    pub async fn refusals(&self, changes: &[RecordChange]) -> Result<Vec<DnsError>, DnsError> {
+        if changes.is_empty() {
             return Ok(Vec::new());
         }
-        let (provider, zone, capacity) = (self.managed()?, &self.zone.observed, self.capacity().await?);
-        let used = match capacity.quota.used {
-            None if capacity.quota.limit.is_some() => Some(provider.records(&self.zone, None).await?.len()),
+        let Capacity { capabilities, limit, used, protected, .. } = self.capacity().await?;
+        let used = match used {
+            None if limit.is_some() => Some(self.records(None).await?.len()),
             used => used,
         };
-        let demand = capacity.demand(sets).saturating_sub(replaced.len());
-        let exceeded = capacity.quota.limit.zip(used).filter(|(limit, used)| used.saturating_add(demand) > *limit);
-        let full = exceeded.map(|(limit, used)| DnsError::refused(format_args!("{} with {demand} more beside {used} of {limit}", zone.domain), "it would hold more records than its quota"));
-        let single = sets.iter().filter_map(|set| zone.check_record_name(set.key()).and_then(|()| self.check_set(provider, &capacity.capabilities, set)).err());
-        let shared = capacity.refusals(sets).map(|(key, reason)| DnsError::Unsupported { key: key.clone(), reason, source: None });
-        Ok(single.chain(shared).chain(full).collect())
+        let demand = changes.iter().filter_map(|change| change.desired.as_ref()).map(|set| if capabilities.separate_records { set.values().len() } else { 1 }).sum::<usize>();
+        let demand = demand.saturating_sub(changes.iter().map(|change| change.previous.len()).sum());
+        let exceeded = limit.zip(used).filter(|(limit, used)| used.saturating_add(demand) > *limit);
+        let domain = &self.zone.observed.domain;
+        let full = exceeded.map(|(limit, used)| DnsError::refused(format_args!("{domain} with {demand} more beside {used} of {limit}"), "it would hold more records than its quota"));
+        let protected = changes.iter().map(|change| &change.key).filter(|key| protected.contains(*key)).map(|key| DnsError::unsupported(key)(Unsupported::Protected));
+        Ok(self.unsupported(&capabilities, changes).into_iter().chain(protected).chain(full).collect())
     }
 
-    pub(crate) fn check_set(&self, provider: &dyn ZoneProvider, capabilities: &Capabilities, set: &RecordSet) -> Result<(), DnsError> {
-        capabilities.check(&self.zone.observed.apex()?, set).map_err(|reason| DnsError::Unsupported { key: set.key().clone(), reason, source: None })?;
-        provider.check_values(set)
+    pub(crate) fn check_set(&self, provider: Option<&dyn ZoneProvider>, capabilities: &Capabilities, set: &RecordSet) -> Result<(), DnsError> {
+        self.zone.observed.check_record_name(set.key())?;
+        capabilities.check(&self.zone.observed.apex()?, set).map_err(DnsError::unsupported(set.key()))?;
+        provider.map_or(Ok(()), |provider| provider.check_values(set))
     }
 
     // --- [RECORDS]
 
     pub async fn records(&self, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let capabilities = self.capabilities();
+        let proxies = self.capabilities().proxies;
         let shares_name = |key: &RecordKey, requested: &RecordKey| {
-            key.name == requested.name && (key == requested || [key.kind, requested.kind].contains(&RecordType::CNAME) || capabilities.proxies && key.kind.is_ip_addr() && requested.kind.is_ip_addr())
+            key.name == requested.name && (key == requested || [key.kind, requested.kind].contains(&RecordType::CNAME) || proxies && key.kind.is_ip_addr() && requested.kind.is_ip_addr())
         };
         let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|requested| shares_name(&row.observed.key, requested)));
         match keys {
@@ -360,15 +325,11 @@ impl ZoneClient {
 
     pub async fn contents(&self) -> Result<Vec<Observation<Record>>, DnsError> { contents(self.managed()?, &self.zone).await }
 
-    pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
-        Ok(self.contents().await?.into_iter().map(|row| row.observed.key).filter(|key| !known.contains(key)).collect())
-    }
-
     // --- [APEX]
 
     pub async fn apex_ttls(&self) -> Result<ApexTtls, DnsError> { self.managed()?.apex_ttls(&self.zone).await }
 
-    pub async fn set_apex_ttls(&self, ttls: ApexTtls) -> Result<Vec<Operation>, DnsError> { self.managed()?.set_apex_ttls(&self.zone, ttls).await }
+    pub async fn set_apex_ttls(&self, ttls: ApexTtls) -> Result<Operation, DnsError> { self.managed()?.set_apex_ttls(&self.zone, ttls).await }
 
     // --- [REMOVAL]
 
@@ -386,6 +347,40 @@ async fn public_zones(provider: &dyn ZoneProvider, apex: &Name) -> Result<Vec<Ob
 
 fn zone_candidates(domain: &str, zones: &[Observation<Zone>]) -> String { format!("{domain} ({})", zones.iter().map(|zone| &zone.identity.id).format(", ")) }
 
+async fn own_zone(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> {
+    Ok(public_zones(provider, &apex(provider.provider(), domain)?).await?.into_iter().find(|zone| zone.is_owned_by(owner)))
+}
+
+async fn create_once(provider: &dyn ZoneProvider, domain: &str, owner: Uuid, create: impl AsyncFnOnce(Name) -> Result<Submission, ProviderError>) -> Result<Submission, ProviderError> {
+    let apex = apex(provider.provider(), domain)?;
+    let zones = public_zones(provider, &apex).await?;
+    match zones.iter().find(|zone| zone.is_owned_by(owner)) {
+        Some(own) => Ok(Submission::new(&own.identity.id, ())),
+        None if zones.is_empty() => create(apex).await,
+        None => Err(provider.provider().refuse(zone_candidates(domain, &zones), Refusal::State("the account already has a zone for it"))),
+    }
+}
+
+async fn list_record_sets<T, Place, Rows>(
+    limits: Limits,
+    places: Option<BTreeSet<Place>>,
+    page: usize,
+    whole: impl Stream<Item = Result<T, ProviderError>>,
+    read: impl Fn(Place) -> Rows,
+) -> Result<Vec<T>, ProviderError>
+where
+    Rows: Future<Output = Result<Vec<T>, ProviderError>>,
+{
+    let limit = places.as_ref().map_or(usize::MAX, |places| page * (places.len().saturating_sub(1) / limits.concurrency));
+    let records = whole.take(limit).try_collect::<Vec<_>>().await?;
+    match places {
+        Some(places) if records.len() == limit => stream::iter(places.into_iter().map(read).collect_vec()).buffered(limits.concurrency.get()).try_concat().await,
+        _ => Ok(records),
+    }
+}
+
+fn policies(native: &Value, others: &[&str]) -> Vec<String> { native.as_object().into_iter().flat_map(Map::keys).filter(|field| !others.contains(&field.as_str())).cloned().collect() }
+
 // --- [REMOVAL]
 
 async fn check_removal(provider: &dyn ZoneProvider, found: &Observation<Zone>, resolver: &TokioResolver) -> Result<(), DnsError> {
@@ -393,7 +388,7 @@ async fn check_removal(provider: &dyn ZoneProvider, found: &Observation<Zone>, r
     let share = async {
         match zone.visibility {
             Some(Visibility::Private) => Ok(Share::None),
-            Some(Visibility::Public) | None => Delegation::read(resolver, &zone.domain).await?.referred_share(resolver, zone).await,
+            Some(Visibility::Public) | None => Delegation::read(resolver, &zone.domain).await?.referring().share(resolver, zone).await,
         }
     };
     let (share, capacity, contents) = join3(share, provider.capacity(found), contents(provider, found)).await;
@@ -404,18 +399,30 @@ async fn check_removal(provider: &dyn ZoneProvider, found: &Observation<Zone>, r
     Ok(matches!(share?, Share::None).ok_or_else(|| supplier.refuse(&zone.domain, Refusal::State("its parent zone still delegates to it")))?)
 }
 
+async fn check_unused(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Result<(), ProviderError> {
+    let checked = async { check_removal(provider, zone, &resolver()?).await };
+    checked.await.map_err(|error| if let DnsError::Provider(source) = error { source } else { ProviderError::sdk(provider.provider(), "read what the zone serves")(error) })
+}
+
 async fn contents(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
     let apex = zone.observed.apex()?;
-    let is_own = |row: &Observation<Record>| is_authority(&apex, &row.observed.key) || row.observed.content == Content::Signing;
-    Ok(provider.records(zone, None).await?.into_iter().filter(|row| !is_own(row)).collect())
+    Ok(provider.records(zone, None).await?.into_iter().filter(|row| !is_authority(&apex, &row.observed.key) && row.observed.content != Content::Signing).collect())
+}
+
+// --- [APEX]
+
+fn is_authority(apex: &Name, key: &RecordKey) -> bool { key.name == *apex && AUTHORITY.contains(&key.kind) }
+
+async fn authority<Account: ZoneProvider + ?Sized>(account: &Account, zone: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
+    let name = zone.observed.apex()?;
+    let keys = AUTHORITY.into_iter().map(|kind| RecordKey { name: name.clone(), kind }).collect::<BTreeSet<_>>();
+    Ok(account.records(zone, Some(&keys)).await?.into_iter().filter(|row| keys.contains(&row.observed.key)).collect())
 }
 
 // --- [NAMES]
 
-fn is_authority(apex: &Name, key: &RecordKey) -> bool { key.name == *apex && matches!(key.kind, RecordType::NS | RecordType::SOA) }
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 fn apex(provider: Provider, domain: &str) -> Result<Name, ProviderError> { PresentationFormat::ZONE.absolute(domain).map_err(ProviderError::sdk(provider, "read the domain")) }
 
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
 fn bare_name(name: &Name) -> String { PresentationFormat::ZONE.name(name).trim_end_matches('.').to_owned() }
+
+fn single_name(keys: Option<&BTreeSet<RecordKey>>) -> Option<String> { keys?.iter().map(|key| &key.name).dedup().exactly_one().ok().map(bare_name) }

@@ -41,7 +41,6 @@ pub enum Protocol {
 }
 
 impl Process {
-    #[must_use]
     pub const fn protocol(&self) -> Protocol {
         match self.api {
             Some(Api::Grpc { .. }) => Protocol::Http2,
@@ -49,7 +48,6 @@ impl Process {
         }
     }
 
-    #[must_use]
     pub fn lifecycle(&self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> {
         let implied = match self.protocol() {
             Protocol::Http1 => None,
@@ -61,7 +59,6 @@ impl Process {
 }
 
 impl App {
-    #[must_use]
     pub fn api(&self, process: &Process) -> Option<Api> {
         process.api.clone().map(|api| match api {
             Api::Openapi { document, print } => Api::Openapi { document: self.folder(&document), print },
@@ -69,10 +66,8 @@ impl App {
         })
     }
 
-    #[must_use]
     pub fn calls(&self, process: &ProcessReference) -> bool { self.resources.values().any(|request| request.try_as_process_ref() == Some(process)) }
 
-    #[must_use]
     pub fn without_documents(&self) -> Self {
         let app = self.clone();
         let processes = app.processes.into_iter().map(|(name, process)| {

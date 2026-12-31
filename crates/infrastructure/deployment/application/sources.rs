@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::source::{Base, BuildContext, Crate, Files, ImageDigest, NodePackage, Package, Source};
+use zirbana::declaration::Lookup;
 use zirbana::errors::Site;
 use zirbana::names::{self, Name};
 use zirbana::project::Document;
@@ -22,21 +23,21 @@ use zirbana_build::{Application, BaseImages, Capture, Content, Development, Ecos
 use zirbana_configuration::{ProjectError, Reader, SourceTree};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_filesystem::Cache;
-use zirbana_registry::PinnedImage;
+use zirbana_registry::{Client, PinnedImage};
 
-use super::generated_files::{place, render, source_tree};
+use super::generated_files::{place, source_tree};
 use crate::DeploymentError;
 use crate::definition::values::{Suppliers, Values, plain_variables};
-use crate::development::configuration::{interfaces, readings};
-use crate::errors::both;
+use crate::development::configuration::{interfaces, render};
 use crate::host::docker::LocalEngine;
 use crate::host::ownership::{NAMESPACE, WorkloadLabel};
-use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::paths::{EngineHome, Location};
 use crate::host::{Host, Sql};
+use crate::operator::Context;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct BuildValues {
     pub arguments: BTreeMap<Name, BTreeMap<VariableName, String>>,
     pub secrets: BTreeMap<VariableName, SecretSlice<u8>>,
@@ -74,16 +75,11 @@ impl Sources {
 
     pub(super) fn identity(&self, app: &Name) -> Result<Value, serde_json::Error> { serde_json::to_value((self.tree().to_string(), self.located.get(app).and_then(|located| located.generated.get()))) }
 
-    pub(crate) async fn open(
-        host: &Host,
-        document: &Document,
-        sources: &[(&App, &BuildValues)],
-        bound: NonZero<usize>,
-        working: impl Future<Output = Result<WorkingTree, SourceError>>,
-    ) -> Result<Self, DeploymentError> {
+    pub(crate) async fn open(context: &Context<'_>, sources: &[(&App, &BuildValues)], working: impl Future<Output = Result<WorkingTree, SourceError>>) -> Result<Self, DeploymentError> {
+        let (host, document, bound) = (context.host, context.document, context.run.parallel);
         let read = sources.iter().flat_map(|&(app, values)| document.built_apps(app).into_iter().map(move |app| (app, values))).unique_by(|(app, _)| app.id.clone());
         let (apps, values): (Vec<_>, BTreeMap<_, _>) = read.map(|(app, values)| (app, (app.id.name(), values))).unzip();
-        let readings = EngineHome::User(&host.home).path(Location::Directory(Directory::Readings));
+        let readings = EngineHome::User(&host.home).path(Location::Readings);
         let evaluator = Evaluator { cache: Cache::new(readings, host.root.clone()), namespace: NAMESPACE, .. };
         let queries = host.sql.is_none().then(|| Sql::capture(host, apps.iter().copied(), |database| database.queries.is_some()));
         let (working, queries) = tokio::join!(working, OptionFuture::from(queries));
@@ -97,7 +93,8 @@ impl Sources {
         };
         let evaluated = document.apps.iter().filter_map(|app| app.source.base()).filter(|base| matches!(base, Base::Dotnet(_) | Base::Rust(_)));
         let applications = evaluated.filter_map(|base| application(String::new(), base, BTreeMap::new()).ok());
-        let retaining = evaluator.retain(&working, applications);
+        let dockerfiles = document.apps.iter().filter(|app| matches!(app.source, Source::Dockerfile(_))).map(|app| app.id.name());
+        let retaining = evaluator.retain(&working, applications, dockerfiles);
         let (located, retained) = tokio::join!(locating, retaining);
         drop(retained.inspect_err(|error| tracing::warn!(%error, "could not retain build readings")));
         let located = located?.into_iter().map(|(app, reader)| {
@@ -115,10 +112,9 @@ impl Sources {
             generated.get_or_try_init(async || {
                 let reader = reader.as_ref().map_err(|error| (name.clone(), error.clone()))?;
                 let readers = [(app, reader)];
-                let (described, undescribed) = interfaces(&self.document, &self.host, self.bound, |process| app.calls(process)).await;
+                let described = interfaces(&self.document, &self.host, self.bound, |process| app.calls(process)).await;
                 let secret = |_: &App, id: &names::VariableName| secrets.get(id).map(ExposeSecret::expose_secret);
-                let (readings, unread) = Box::pin(readings(&self.host, &readers, described, self.bound, secret)).await;
-                let (files, ()) = both(render(&self.document, &readers, &readings), DeploymentError::all(undescribed.into_iter().chain(unread)))?;
+                let files = Box::pin(render(&self.document, &self.host, self.bound, &readers, described, secret)).await?;
                 let files =
                     files.into_iter().map(|(_, path, text)| Ok((path.into_os_string().into_string().map_err(|path| io::Error::new(ErrorKind::InvalidFilename, path.display().to_string()))?, text)));
                 files.collect::<Result<Vec<_>, DeploymentError>>()
@@ -132,35 +128,37 @@ impl Sources {
         Ok(place(&self.host, declared, files).await?.files)
     }
 
-    pub(crate) async fn capture(&self, backend: &Name, app: &App, engine: Option<(&Docker, &Platform)>, values: &BuildValues) -> Result<Capture, DeploymentError> {
-        let image = self.image(backend, app, values).await?;
+    pub(super) async fn capture(&self, app: &App, engine: Option<(&Docker, &Platform)>, values: &BuildValues) -> Result<Capture, DeploymentError> {
+        let image = self.image(app, values).await?;
         self.working.capture(&image, async |evaluation: Evaluation<'_>| self.evaluate(engine, evaluation, values).await).await
     }
 
     pub(crate) async fn develop(
         &self,
-        backend: &Name,
         (app, reaction, process): (&App, Reaction, &ProcessReference),
         engine: (&Docker, &Platform),
+        registry: &Client,
         earlier: Option<&Development>,
         values: &BuildValues,
     ) -> Result<Development, DeploymentError> {
-        let image = &self.image(backend, app, values).await?;
+        let image = &self.image(app, values).await?;
         let refused = (reaction == Reaction::Reload && !image.reloads())
             .then(|| Site::from(process).key("develop").refuse("has no recipe for a development server yet. Without it, each edited version takes over once it is ready"));
         refused.map_or(Ok(()), Err)?;
-        self.working.develop(image, engine.1, reaction, earlier, async |evaluation: Evaluation<'_>| self.evaluate(Some(engine), evaluation, values).await).await
+        let evaluate = async |evaluation: Evaluation<'_>| self.evaluate(Some(engine), evaluation, values).await;
+        let paths = async |capture: &Capture| Ok::<_, DeploymentError>(self.evaluator.paths(engine.0, engine.1, registry, app.id.name().as_ref(), capture).await?);
+        self.working.develop(image, engine.1, reaction, earlier, evaluate, paths).await
     }
 
-    async fn context(&self, backend: &Name, context: &BuildContext, values: &BuildValues) -> Result<zirbana_build::BuildContext, DeploymentError> {
+    async fn context(&self, context: &BuildContext, values: &BuildValues) -> Result<zirbana_build::BuildContext, DeploymentError> {
         let pinned = |ImageDigest { reference, digest }: &ImageDigest| zirbana_build::BuildContext::Image(PinnedImage::new(reference, digest.clone()));
         Ok(match context {
             BuildContext::App(used) => {
-                let used = self.document.app(used.name()).ok_or_else(|| missing(used))?;
+                let used = self.document.apps.find(used.name()).ok_or_else(|| missing(used))?;
                 match &used.source {
                     Source::Image(source) => pinned(&source.reference),
                     Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => {
-                        let zirbana_build::Image { content, generated, .. } = Box::pin(self.image(backend, used, values)).await?;
+                        let zirbana_build::Image { content, generated, .. } = Box::pin(self.image(used, values)).await?;
                         zirbana_build::BuildContext::App { content: Box::new(content), generated }
                     }
                 }
@@ -170,9 +168,10 @@ impl Sources {
         })
     }
 
-    async fn image(&self, backend: &Name, app: &App, values: &BuildValues) -> Result<zirbana_build::Image, DeploymentError> {
+    async fn image(&self, app: &App, values: &BuildValues) -> Result<zirbana_build::Image, DeploymentError> {
+        let backend = self.document.backend.to_string();
         let arguments = values.arguments.get(app.id.name()).cloned().unwrap_or_default();
-        let application = |base| application(backend.to_string(), base, arguments.clone());
+        let application = |base| application(backend.clone(), base, arguments.clone());
         let content = match &app.source {
             Source::Image(source) => return Err(missing(&source.reference).into()),
             Source::Base(base) => Content::Application(application(base)?),
@@ -180,10 +179,7 @@ impl Sources {
             Source::Dockerfile(source) => Content::Dockerfile(zirbana_build::Dockerfile {
                 path: source.path.to_path_buf(),
                 context: source.context.as_ref().map(|context| context.to_path_buf()),
-                contexts: stream::iter(&source.contexts)
-                    .then(async |(name, context)| Ok::<_, DeploymentError>((name.to_string(), self.context(backend, context, values).await?)))
-                    .try_collect()
-                    .await?,
+                contexts: stream::iter(&source.contexts).then(async |(name, context)| Ok::<_, DeploymentError>((name.to_string(), self.context(context, values).await?))).try_collect().await?,
                 target: source.target.clone(),
                 develop: source.develop.as_ref().map(|develop| zirbana_build::DevelopmentStage {
                     target: develop.target.clone(),
@@ -193,7 +189,7 @@ impl Sources {
                 secrets: mount_ids(&source.secrets)?,
             }),
         };
-        let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Backend), backend.to_string())]);
+        let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Backend), backend)]);
         Ok(zirbana_build::Image { content, generated: self.generated(app).await?.iter().cloned().collect(), labels })
     }
 

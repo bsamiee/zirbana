@@ -1,14 +1,14 @@
 use core::{net::IpAddr, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_machine::Machine;
+use zirbana_machine::commands::shell;
+use zirbana_machine::{Machine, MachineError};
 
 use crate::errors::FirewallError;
-use crate::listing::live_rules;
-use crate::manager::Manager;
+use crate::listing::listed;
 use crate::policy::{Policy, table};
 use crate::ruleset::{self, Observation, Ruleset};
 
@@ -20,19 +20,19 @@ const LOCK: &str = "/run/host-firewall.lock";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub enum Change<'policy> {
-    Open(&'policy Policy),
-    Set(&'policy Policy),
-    Remove,
+// --- [OWNERS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Open,
+    Set,
 }
 
-impl Change<'_> {
-    fn apply(self, current: BTreeSet<Policy>) -> BTreeSet<Policy> {
+impl Change {
+    pub fn apply(self, current: &Policy, policy: &Policy) -> Policy {
         match self {
-            Self::Open(policy) => current.into_iter().chain([policy.clone()]).collect(),
-            Self::Set(policy) => [policy.clone()].into(),
-            Self::Remove => BTreeSet::new(),
+            Self::Open => current | policy,
+            Self::Set => policy.clone(),
         }
     }
 }
@@ -45,22 +45,19 @@ pub struct Installed {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Owners(BTreeMap<Uuid, BTreeSet<Policy>>);
+pub struct Owners(BTreeMap<Uuid, Policy>);
 
 impl Owners {
-    #[must_use]
-    pub fn policies(&self, owner: Uuid) -> Option<&BTreeSet<Policy>> { self.0.get(&owner) }
+    pub fn policy(&self, owner: Uuid) -> Option<&Policy> { self.0.get(&owner) }
 
-    #[must_use]
-    pub fn with(mut self, owner: Uuid, change: Change<'_>) -> Self {
-        let policies = change.apply(self.0.remove(&owner).unwrap_or_default());
-        self.0.extend(Some((owner, policies)).filter(|(_, policies)| !policies.is_empty()));
+    pub fn with(mut self, owner: Uuid, change: Change, policy: &Policy) -> Self {
+        let next = change.apply(&self.0.remove(&owner).unwrap_or_default(), policy);
+        self.0.extend(Some((owner, next)).filter(|(_, next)| *next != Policy::NONE));
         self
     }
 
-    #[must_use]
     pub fn admits(&self, caller: IpAddr, port: u16) -> bool {
-        let mut hosts = self.0.values().flatten().filter_map(|policy| policy.host.as_ref()).peekable();
+        let mut hosts = self.0.values().filter_map(|policy| policy.host.as_ref()).peekable();
         hosts.peek().is_none() || hosts.any(|host| host.admits(caller, port))
     }
 
@@ -69,20 +66,43 @@ impl Owners {
         match root.read(&path).await? {
             Some(saved) => Ok(Some(machine.decode("owners of the host firewall", ruleset::comment(&saved))?)),
             None => {
-                let live = live_rules(&root, &[format!("inet {NAME}")].into()).await?;
+                let live = listed(&root, &[format!("inet {NAME}")].into(), None).await?;
                 live.is_empty().then_some(None).ok_or_else(|| FirewallError::Unattributed { host: machine.host().into_owned(), path })
             }
         }
     }
 
-    async fn require_login(&self, machine: &Machine) -> Result<(), FirewallError> {
-        let Some((caller, target)) = machine.ssh_connection().await? else { return Ok(()) };
-        self.admits(caller.ip(), target.port()).ok_or_else(|| FirewallError::Excluded { host: machine.host().into_owned(), caller: caller.ip(), port: target.port() })
-    }
-
     fn ruleset(&self, machine: &Machine) -> Result<Ruleset, FirewallError> {
         let comment = serde_json::to_string(self).map_err(|source| machine.failed("encode the owners of its firewall", Some(source.into())))?;
-        Ok(Ruleset { name: NAME.to_owned(), comment, tables: vec![table(NAME, self.0.values().flatten())] })
+        let joint = self.0.values().fold(Policy::NONE, |joint, policy| &joint | policy);
+        Ok(Ruleset { name: NAME.to_owned(), comment, tables: vec![table(NAME, &joint)] })
+    }
+}
+
+// --- [HOSTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
+#[display(rename_all = "lowercase")]
+pub enum Manager {
+    Firewalld,
+    Ufw,
+}
+
+impl Manager {
+    pub async fn active(machine: &Machine) -> Result<Option<Self>, MachineError> {
+        const ACTIVE: &str = "
+            ! systemctl is-active --quiet firewalld.service 2>/dev/null || { echo firewalld; exit; }
+            test ! -x /usr/sbin/ufw || ! grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf || echo ufw";
+        let printed = machine.text(shell(ACTIVE)).await?;
+        let active = Some(printed.trim()).filter(|name| !name.is_empty()).map(str::parse).transpose();
+        active.map_err(|_| machine.malformed("active firewall manager", None))
+    }
+
+    pub const fn disabling(self) -> &'static str {
+        match self {
+            Self::Firewalld => "systemctl disable --now firewalld",
+            Self::Ufw => "ufw disable",
+        }
     }
 }
 
@@ -102,29 +122,30 @@ impl Firewall<'_> {
         machine.root().while_locked(Path::new(LOCK), observing, FirewallError::from).await
     }
 
-    pub async fn reconcile(self, change: Change<'_>, within: Duration) -> Result<BTreeSet<Policy>, FirewallError> {
+    pub async fn reconcile(self, change: Change, policy: &Policy, within: Duration) -> Result<Policy, FirewallError> {
         let Self { machine, owner } = self;
         let changing = async {
             let current = Owners::read(machine).await?.unwrap_or_default();
-            let is_absent = current.policies(owner).is_none();
-            let owners = current.with(owner, change);
-            match change {
-                Change::Remove if is_absent => return Ok(BTreeSet::new()),
-                Change::Remove => (),
-                Change::Open(policy) | Change::Set(policy) => {
-                    if policy.host.is_some()
-                        && let Some(manager) = Manager::active(machine).await?
-                    {
-                        return Err(FirewallError::Managed { host: machine.host().into_owned(), manager });
-                    }
-                    owners.require_login(machine).await?;
+            let is_absent = current.policy(owner).is_none();
+            let owners = current.with(owner, change, policy);
+            let Some(next) = owners.policy(owner) else {
+                match owners.0.first_key_value() {
+                    _ if is_absent => (),
+                    Some(_) => owners.ruleset(machine)?.install(machine, within).await?,
+                    None => Ruleset::remove(machine, NAME).await?,
                 }
+                return Ok(Policy::NONE);
+            };
+            if policy.host.is_some()
+                && let Some(manager) = Manager::active(machine).await?
+            {
+                return Err(FirewallError::Managed { host: machine.host().into_owned(), manager });
             }
-            match owners.0.first_key_value() {
-                Some(_) => owners.ruleset(machine)?.install(machine, within).await?,
-                None => Ruleset::remove(machine, NAME).await?,
+            if let Some((caller, port)) = machine.ssh_connection().await?.map(|(caller, target)| (caller.ip(), target.port())) {
+                owners.admits(caller, port).ok_or_else(|| FirewallError::Excluded { host: machine.host().into_owned(), caller, port })?;
             }
-            Ok(owners.policies(owner).cloned().unwrap_or_default())
+            owners.ruleset(machine)?.install(machine, within).await?;
+            Ok(next.clone())
         };
         machine.root().while_locked(Path::new(LOCK), changing, FirewallError::from).await
     }
